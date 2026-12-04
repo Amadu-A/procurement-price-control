@@ -1,0 +1,32 @@
+<!-- app/presentation/templates/prices.html -->
+{% extends "base.html" %}
+{% block content %}
+{% if operator %}
+<form class="panel form" data-upload>
+  <div class="form__row">
+    <label>Поставщик <select data-supplier required><option value="">Выберите поставщика</option>{% for supplier in suppliers %}<option value="{{ supplier.id }}">{{ supplier.name }}</option>{% endfor %}</select></label>
+    <label>Серия прайса <select name="source_id" data-source required><option value="">Выберите источник</option>{% for source in sources if source.kind == 'xlsx' %}<option value="{{ source.id }}" data-owner="{{ source.supplier_id }}" data-online="{{ 'yes' if source.url and source.enabled else 'no' }}" hidden disabled>{{ source.name }}</option>{% endfor %}</select></label>
+  </div>
+  <label class="drop-zone" data-drop><span class="drop-zone__icon" aria-hidden="true">⇧</span><strong>Перетащите прайс-лист сюда</strong><span class="muted">Поддерживаемый формат XLSX</span><input name="file" type="file" accept=".xlsx" data-file></label>
+  <div class="form__actions">
+    <button class="button button--primary" type="submit" title="Обработать XLSX, добавить товары, обновить цены и сохранить предыдущую принятую версию">Загрузить прайс</button>
+    <button class="button" type="button" data-download disabled title="Скачать актуальный прайс с сайта выбранного поставщика и обновить каталог">Скачать с сайта</button>
+  </div>
+  <output class="form__message" aria-live="polite" data-message></output>
+</form>
+{% else %}<p><a href="/login">Войдите как оператор</a>, чтобы загрузить или скачать прайс.</p>{% endif %}
+<section class="panel job-list" aria-label="Последние операции">
+  {% for job in jobs %}
+    <article class="record" data-job="{{ job.id }}" data-status="{{ job.status }}">
+      <span class="record__icon" aria-hidden="true">▤</span>
+      <div><strong data-filename>{{ job.filename or job.progress.filename or 'Скачивание с сайта' }}</strong><div class="muted">{{ job.supplier_name }} · {{ job.created_at.strftime('%d.%m.%Y') }}</div></div>
+      <div data-progress>{{ job.error or job.progress.stage or (job.progress.product_rows|string ~ ' строк' if job.progress.product_rows else '') }}</div>
+      <span data-badge class="badge badge--{{ job.status }}">{{ 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
+      {% if job.status == 'succeeded' %}<details class="record__details"><summary title="Показать результаты принятого прайса">Сводка</summary>
+        {% if job.progress.unchanged_file or job.progress.not_modified %}<p>Прайс уже принят. Каталог не изменился.</p>
+        {% else %}<p>Товарных строк: {{ job.progress.product_rows|default('—') }} · Создано товаров: {{ job.progress.new_products|default('—') }} · Обновлено предложений: {{ job.progress.updated_offers|default('—') }} · Изменилось цен: {{ job.progress.changed_prices|default('—') }} · Цены без изменений: {{ job.progress.unchanged_prices|default('—') }} · Всего товаров поставщика: {{ job.progress.supplier_products|default('—') }}</p>{% endif %}
+      </details>{% endif %}
+    </article>
+  {% else %}<p class="empty">Операций с прайсами пока нет.</p>{% endfor %}
+</section>
+{% endblock %}

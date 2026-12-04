@@ -1,0 +1,89 @@
+# app/workers/imports.py
+"""Ограниченный обработчик проекта и доставка сохранённых заданий."""
+
+import asyncio
+import logging
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+from app.application.source_ports import SourceAccessError, SourceFormatError
+from app.composition.container import Container
+from app.infrastructure.database.jobs import Conflict
+from app.infrastructure.messaging import QUEUE_NAME, connect, publish
+from app.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+
+async def process(container: Container, message) -> None:
+    async with message.process(requeue=True):
+        try:
+            job_id = UUID(message.body.decode("ascii"))
+        except (UnicodeError, ValueError):
+            logger.warning("Некорректное сообщение очереди проекта")
+            return
+        claimed = await container.jobs.claim(job_id)
+        if claimed is None:
+            return
+        job, source = claimed
+        try:
+            await container.import_price.execute(job, source, container.jobs.progress)
+        except (SourceAccessError, SourceFormatError, Conflict) as error:
+            await container.import_store.finish(job, error=str(error))
+        except Exception as error:
+            logger.error("Импорт %s прерван, тип ошибки %s", job_id, type(error).__name__)
+            await container.import_store.finish(job, error="Внутренняя ошибка обработки прайса")
+        await container.import_store.rotate(source["id"])
+
+
+async def consume(container: Container, queue) -> None:
+    async with queue.iterator() as iterator:
+        async for message in iterator:
+            await process(container, message)
+
+
+async def dispatch(container: Container, channel) -> None:
+    async def send(ident):
+        await publish(channel, ident)
+
+    last_cleanup = 0.0
+    while True:
+        await container.jobs.recover()
+        await container.jobs.dispatch(send)
+        now = asyncio.get_running_loop().time()
+        if now - last_cleanup >= 60:
+            for source_id in await container.import_store.sources_to_rotate():
+                await container.import_store.rotate(source_id)
+            last_cleanup = now
+            cutoff = datetime.now(UTC) - timedelta(hours=container.settings.staging_retention_hours)
+            for path in container.storage.path("staging").glob("*.xlsx"):
+                if path.stat().st_mtime < cutoff.timestamp():
+                    path.unlink(missing_ok=True)
+        await asyncio.sleep(2)
+
+
+async def run() -> None:
+    container = Container(Settings())
+    try:
+        while True:
+            try:
+                connection = await connect(container.settings)
+                async with connection:
+                    publisher = await connection.channel()
+                    consumer = await connection.channel()
+                    await consumer.set_qos(prefetch_count=1)
+                    queue = await consumer.declare_queue(QUEUE_NAME, durable=True)
+                    async with asyncio.TaskGroup() as tasks:
+                        tasks.create_task(consume(container, queue))
+                        tasks.create_task(dispatch(container, publisher))
+                    raise ConnectionError("Канал обработчика закрылся")
+            except Exception as error:
+                logger.warning("Обработчик переподключается, тип ошибки %s", type(error).__name__)
+                await asyncio.sleep(5)
+    finally:
+        await container.engine.dispose()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    asyncio.run(run())

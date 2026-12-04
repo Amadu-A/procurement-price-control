@@ -1,0 +1,26 @@
+<!-- app/presentation/templates/agreements.html -->
+{% extends "base.html" %}
+{% block action %}{% if operator %}<button class="button button--primary" type="button" data-agreement-new title="Ввести условия нового соглашения и при необходимости приложить документ">＋ Соглашение</button>{% endif %}{% endblock %}
+{% block content %}
+{% if operator %}
+<form class="panel form" data-agreement-form hidden>
+  <div class="form__row"><label>Название<input name="name" required></label><label>Поставщик<select name="supplier_id" required><option value="">Выберите поставщика</option>{% for s in suppliers %}<option value="{{ s.id }}">{{ s.name }}</option>{% endfor %}</select></label><label>Вид<select name="agreement_type"><option value="contract">Договорное</option><option value="project">Проектное</option><option value="volume">Объёмное</option></select></label><label>Номер<input name="number"></label></div>
+  <div class="form__row"><label>Действует с<input name="valid_from" type="date"></label><label>До<input name="valid_until" type="date"></label><label>Проект<input name="project_code"></label><label>GUID организации<input name="organization_guid"></label><label>GUID договора<input name="contract_guid"></label></div>
+  <div class="form__row"><label>Скидка, %<input name="percentage" type="number" min="0" max="100" step="0.0001"></label><label>Исходный документ<input name="file" type="file"></label></div>
+  <label><input name="enabled" type="checkbox" checked> Применять соглашение</label>
+  <label>Расширенные правила (JSON)<textarea name="rules" rows="3" placeholder="Области, пороги и совместимость скидок"></textarea></label>
+  <div class="form__actions"><button class="button button--primary" title="Сохранить соглашение и правила новой ревизией">Сохранить соглашение</button></div><output data-message aria-live="polite"></output>
+</form>
+{% endif %}
+<div class="cards">
+{% for row in rows %}
+<article class="panel card card--agreement">
+  <div><h2>{{ row.name }}</h2><div class="muted">{{ row.supplier_name }}</div><p>{{ 'Проект ' ~ row.project_code if row.project_code else 'Область определяется правилами соглашения' }}</p><span class="muted">{{ 'До ' ~ row.valid_until.strftime('%d.%m.%Y') if row.valid_until else 'Срок окончания не указан' }}</span></div>
+  <div>{% for rule in row.rules %}<span class="badge badge--agreement">{{ rule.discount_value|money }}{{ '%' if rule.discount_type == 'percentage' else ' ' ~ rule.currency }}</span>{% endfor %}</div>
+  <div class="card__actions"><span class="badge {% if row.active %}badge--succeeded{% endif %}">{{ 'Действует' if row.active else 'Не действует' }}</span>
+  {% if operator and row.has_document %}<a href="/api/v1/agreements/{{ row.id }}/document" title="Скачать исходный документ соглашения">Документ</a>{% endif %}
+  {% if operator %}<button class="button button--plain" data-agreement-edit="{{ row.id }}" title="Открыть для редактирования и создания новой ревизии">Изменить</button>{% endif %}</div>
+</article>
+{% else %}<p>Соглашений пока нет.</p>{% endfor %}
+</div>
+{% endblock %}

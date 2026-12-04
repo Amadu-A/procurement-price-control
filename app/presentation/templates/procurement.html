@@ -1,0 +1,27 @@
+<!-- app/presentation/templates/procurement.html -->
+{% extends "base.html" %}
+{% block content %}
+{% if operator %}
+<form class="panel form" data-need>
+  <div class="form__row"><label>Потребность<input name="external_need_id" required></label><label>Версия<input name="external_revision" value="1" required></label><label>Организация 1С<input name="organization_guid"></label><label>Проект<input name="project_code"></label></div>
+  <div class="form__row"><label>Название товара<input name="name" required></label><label>Артикул<input name="article"></label><label>Производитель<input name="manufacturer"></label><label>GUID товара 1С<input name="onec_guid"></label></div>
+  <div class="form__row"><label>Количество<input name="quantity" type="number" min="0.00000001" step="any" required></label><label>Единица<input name="unit"></label><label>Валюта сравнения<input name="comparison_currency" value="RUB" pattern="[A-Z]{3}" required></label><label>Налоговая база<select name="tax_comparison_mode"><option value="with_vat">С НДС</option><option value="without_vat">Без НДС</option></select></label></div>
+  <button class="button button--primary" title="Сохранить потребность и подобрать текущие предложения из каталога">Подобрать предложения</button>
+  {% if mapper %}<button class="button" type="button" data-need-mapper disabled title="Отправить конкретную сохранённую потребность в Mapper, чтобы получить кандидатов">Подобрать в Mapper</button>{% endif %}
+  <output data-message aria-live="polite"></output>
+</form>
+{% if mapper %}
+<section class="panel form" data-mapper-job hidden><h2>Результат Mapper</h2>
+  <div data-mapper-results></div><button class="button" data-mapper-status type="button" title="Получить текущее состояние задания и готовые соответствия">Обновить состояние</button>
+  <output data-message aria-live="polite"></output>
+</section>
+{% endif %}
+<form class="panel form" data-allocate hidden>
+  <div class="table-scroll"><table class="data-table"><thead><tr><th>Поставщик и товар</th><th>Цена</th><th>Количество</th><th>Излишек</th><th>Доставка</th></tr></thead><tbody data-candidates></tbody></table></div>
+  <div class="form__row"><label>GUID договора<input name="contract_guid"></label><label>Курсы валют (JSON)<textarea name="rates" rows="2" placeholder="Код валюты, значение и дата">{}</textarea></label></div>
+  <button class="button button--primary" title="Распределить введённые количества и рассчитать упаковку, скидки и сопоставимую стоимость">Рассчитать закупку</button>
+  <output data-message aria-live="polite"></output>
+</form>
+<section class="panel form" data-preview hidden><h2>Предварительный расчёт</h2><div data-preview-lines></div><button class="button" data-confirm title="Зафиксировать расчёт для передачи планов заказов в 1С">Зафиксировать выбор</button><output data-message aria-live="polite"></output></section>
+{% else %}<p><a href="/login">Войдите как оператор</a>, чтобы подготовить расчёт закупки.</p>{% endif %}
+{% endblock %}

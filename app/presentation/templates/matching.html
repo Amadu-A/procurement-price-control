@@ -1,0 +1,17 @@
+<!-- app/presentation/templates/matching.html -->
+{% extends "base.html" %}
+{% block content %}
+<form class="panel form" data-match-search>
+  <label>Название или артикул<input name="q" type="search" required maxlength="240"></label>
+  <div class="form__actions"><button class="button button--primary" title="Найти товары в локальном каталоге">Найти в базе цен</button>{% if operator %}<button class="button" type="button" data-mapper-search title="Проверить подключение и найти записи в каталоге Mapper 8087">Найти в Mapper</button>{% endif %}</div>
+  <output data-message aria-live="polite"></output><ul data-match-results></ul>
+</form>
+{% if operator %}
+<form class="panel form" data-json="/api/v1/product-mappings">
+  <h2>Подтверждённая связь</h2>
+  <div class="form__row"><label>ID товара<input name="product_id" required></label><label>GUID номенклатуры 1С<input name="onec_guid" required></label><label>GUID характеристики<input name="onec_characteristic_guid"></label><label>ID записи Mapper<input name="mapper_catalog_guid"></label></div>
+  <label>Основание подтверждения<input name="evidence" required></label>
+  <button class="button" title="Сохранить проверенную связь для следующих потребностей">Подтвердить связь</button><output data-message aria-live="polite"></output>
+</form>
+{% endif %}
+{% endblock %}

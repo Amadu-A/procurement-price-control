@@ -1,0 +1,118 @@
+# app/main.py
+"""Веб-приложение, проверки состояния и границы HTTP."""
+
+import logging
+from contextlib import asynccontextmanager
+
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import IntegrityError
+from starlette.middleware.sessions import SessionMiddleware
+
+from app.application.source_ports import SourceAccessError
+from app.composition.container import Container
+from app.infrastructure.database.connection import ping
+from app.infrastructure.database.jobs import Conflict, NotFound
+from app.infrastructure.messaging import check
+from app.presentation import business_api, catalog_api, web
+from app.presentation.security import actor
+from app.settings import Settings
+
+logger = logging.getLogger(__name__)
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings()
+    container = Container(settings)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        yield
+        await container.engine.dispose()
+
+    app = FastAPI(title="Контроль закупочных цен", version="0.1.0", lifespan=lifespan)
+    app.state.container = container
+    app.add_middleware(
+        SessionMiddleware,
+        secret_key=settings.session_secret.get_secret_value(),
+        same_site="strict",
+        max_age=8 * 3600,
+        session_cookie="procurement_operator",
+        https_only=settings.session_https_only,
+    )
+    app.mount("/static", StaticFiles(directory=web.WEB / "static"), name="static")
+    app.include_router(catalog_api.router)
+    app.include_router(business_api.router)
+    app.include_router(web.router)
+
+    @app.middleware("http")
+    async def headers(request: Request, call_next):
+        content_length = request.headers.get("content-length", "")
+        if content_length.isdigit() and int(content_length) > settings.upload_max_bytes + 1_048_576:
+            return JSONResponse({"detail": "Превышен допустимый размер запроса"}, status_code=413)
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "same-origin"
+        response.headers["X-Frame-Options"] = "DENY"
+        if request.url.path not in {"/docs", "/redoc", "/docs/oauth2-redirect"}:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            )
+        return response
+
+    @app.exception_handler(NotFound)
+    async def not_found(request: Request, exc: NotFound):
+        return JSONResponse({"detail": str(exc)}, status_code=404)
+
+    @app.exception_handler(Conflict)
+    async def conflict(request: Request, exc: Conflict):
+        return JSONResponse({"detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(IntegrityError)
+    async def integrity(request: Request, exc: IntegrityError):
+        return JSONResponse(
+            {"detail": "Запись конфликтует с имеющимися данными или связями"}, status_code=409
+        )
+
+    @app.exception_handler(SourceAccessError)
+    async def dependency_error(request: Request, exc: SourceAccessError):
+        return JSONResponse({"detail": str(exc)}, status_code=502)
+
+    @app.post("/api/v1/operator/logout", include_in_schema=False)
+    async def logout(request: Request) -> dict:
+        actor(request)
+        request.session.clear()
+        return {"status": "logged_out"}
+
+    @app.get("/health/live")
+    async def live() -> dict:
+        return {"status": "ok"}
+
+    @app.get("/health/ready")
+    async def ready():
+        for name, test in (("postgres", database_ready), ("rabbitmq", check)):
+            try:
+                if name == "postgres":
+                    await test(container)
+                else:
+                    await test(settings, require_consumer=True)
+            except Exception as error:
+                logger.warning("Не готов %s (%s)", name, type(error).__name__)
+                return JSONResponse({"status": "not_ready", "dependency": name}, status_code=503)
+        return {"status": "ready"}
+
+    return app
+
+
+async def database_ready(container: Container) -> None:
+    async with container.engine.connect() as conn:
+        await ping(conn)
+
+
+if __name__ == "__main__":
+    configuration = Settings()
+    uvicorn.run(
+        create_app(configuration), host="0.0.0.0", port=configuration.api_port, proxy_headers=False
+    )

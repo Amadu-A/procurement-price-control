@@ -1,0 +1,5 @@
+# compose.publish.yaml
+services:
+  procurement-api:
+    ports:
+      - "${HTTP_BIND_IP}:${HTTP_HOST_PORT:?Укажите согласованный HTTP_HOST_PORT}:${API_PORT}"

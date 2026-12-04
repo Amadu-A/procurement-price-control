@@ -1,0 +1,118 @@
+# app/cli.py
+"""Первичный импорт, диагностика и запуск импорта локального прайса."""
+
+import argparse
+import asyncio
+import json
+import shutil
+from datetime import datetime
+from pathlib import Path
+from time import monotonic
+from urllib.request import urlopen
+from uuid import UUID, uuid4
+
+from app.composition.container import Container
+from app.infrastructure.messaging import check
+from app.infrastructure.storage import safe_name
+from app.settings import Settings
+
+
+def output(value) -> None:
+    print(json.dumps(value, ensure_ascii=False, default=str), flush=True)
+
+
+async def wait(container: Container, ident: UUID, seconds: int) -> int:
+    end = monotonic() + seconds
+    print(
+        f"Задание {ident}. Проверка: bash scripts/compose.sh exec -T procurement-api python -m app.cli job {ident}",
+        flush=True,
+    )
+    while True:
+        job = await container.jobs.get(ident)
+        if job["status"] in {"succeeded", "failed"} or monotonic() >= end:
+            output(job)
+            return 0 if job["status"] == "succeeded" else 1 if job["status"] == "failed" else 2
+        await asyncio.sleep(2)
+
+
+async def execute(args) -> int:
+    settings = Settings()
+    if args.command == "health":
+        with urlopen(f"http://127.0.0.1:{settings.api_port}/health/ready", timeout=10) as response:
+            return 0 if response.status == 200 else 1
+    if args.command == "broker":
+        await check(settings)
+        return 0
+    container = Container(settings)
+    try:
+        if args.command == "job":
+            output(await container.jobs.get(args.id))
+        elif args.command == "report":
+            output(
+                {
+                    "counts": await container.catalog.totals(),
+                    **await container.catalog.audit(),
+                    "price_lists": await container.catalog.snapshots(None),
+                }
+            )
+        elif args.command in {"bootstrap", "refresh-santech", "import-santech"}:
+            if args.command == "bootstrap" and not settings.bootstrap_santech:
+                return 0
+            source = await container.catalog.bootstrap(settings.santech_publication_url)
+            if args.command == "import-santech":
+                file = args.file
+                if (
+                    file.suffix.lower() != ".xlsx"
+                    or not 0 < file.stat().st_size <= settings.upload_max_bytes
+                ):
+                    raise ValueError("Нужен допустимый файл XLSX")
+                job_id = uuid4()
+                target = container.storage.staging(job_id)
+                try:
+                    shutil.copyfile(file, target)
+                    ident = await container.jobs.enqueue(
+                        source,
+                        "cli",
+                        job_id=job_id,
+                        filename=safe_name(file.name),
+                        received_at=args.received_at,
+                    )
+                except BaseException:
+                    target.unlink(missing_ok=True)
+                    raise
+            else:
+                ident = await container.jobs.enqueue(
+                    source, "cli", bootstrap=args.command == "bootstrap"
+                )
+            if ident is not None:
+                return await wait(container, ident, settings.bootstrap_wait_seconds)
+            output(await container.catalog.totals())
+        return 0
+    finally:
+        await container.engine.dispose()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="command", required=True)
+    for name in ("health", "broker", "bootstrap", "refresh-santech", "report"):
+        modes.add_parser(name)
+    modes.add_parser("job").add_argument("id", type=UUID)
+    import_santech = modes.add_parser("import-santech")
+    import_santech.add_argument("file", type=Path)
+    import_santech.add_argument("--received-at", type=parse_timestamp)
+    return asyncio.run(execute(parser.parse_args()))
+
+
+def parse_timestamp(text: str) -> datetime:
+    try:
+        timestamp = datetime.fromisoformat(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("Ожидается дата и время ISO 8601") from error
+    if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+        raise argparse.ArgumentTypeError("Требуется часовой пояс исходной даты получения")
+    return timestamp
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

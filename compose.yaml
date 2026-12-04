@@ -1,0 +1,97 @@
+# compose.yaml
+name: procurement-price-control
+
+x-runtime: &runtime
+  image: procurement-price-control:local
+  environment:
+    APP_ENV: ${APP_ENV}
+    API_PORT: ${API_PORT}
+    HTTP_BIND_IP: ${HTTP_BIND_IP}
+    HTTP_HOST_PORT: ${HTTP_HOST_PORT}
+    POSTGRES_HOST: ${POSTGRES_HOST}
+    POSTGRES_PORT: ${POSTGRES_PORT}
+    POSTGRES_DB: ${POSTGRES_DB}
+    POSTGRES_USER: ${POSTGRES_USER}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Укажите POSTGRES_PASSWORD}
+    RABBITMQ_HOST: ${RABBITMQ_HOST}
+    RABBITMQ_PORT: ${RABBITMQ_PORT}
+    RABBITMQ_USER: ${RABBITMQ_USER}
+    RABBITMQ_VHOST: ${RABBITMQ_VHOST}
+    RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?Укажите RABBITMQ_PASSWORD}
+    OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:?Укажите OPERATOR_PASSWORD}
+    SESSION_SECRET: ${SESSION_SECRET:?Укажите SESSION_SECRET}
+    SESSION_HTTPS_ONLY: ${SESSION_HTTPS_ONLY}
+    APP_PUBLIC_ORIGIN: ${APP_PUBLIC_ORIGIN}
+    ONEC_API_KEY: ${ONEC_API_KEY}
+    MAPPER_BASE_URL: ${MAPPER_BASE_URL}
+    MAPPER_API_KEY: ${MAPPER_API_KEY}
+    DATA_DIR: ${DATA_DIR}
+    BOOTSTRAP_SANTECH: ${BOOTSTRAP_SANTECH}
+    BOOTSTRAP_WAIT_SECONDS: ${BOOTSTRAP_WAIT_SECONDS}
+    SANTECH_PUBLICATION_URL: ${SANTECH_PUBLICATION_URL}
+    IMPORT_BATCH_SIZE: ${IMPORT_BATCH_SIZE}
+    UPLOAD_MAX_BYTES: ${UPLOAD_MAX_BYTES}
+    UPLOAD_ZIP_MAX_BYTES: ${UPLOAD_ZIP_MAX_BYTES}
+    UPLOAD_ZIP_MAX_RATIO: ${UPLOAD_ZIP_MAX_RATIO}
+    UPLOAD_MAX_SHEETS: ${UPLOAD_MAX_SHEETS}
+    UPLOAD_MAX_ROWS: ${UPLOAD_MAX_ROWS}
+    UPLOAD_MAX_CELLS: ${UPLOAD_MAX_CELLS}
+    HTTP_TIMEOUT_SECONDS: ${HTTP_TIMEOUT_SECONDS}
+    JOB_TIMEOUT_SECONDS: ${JOB_TIMEOUT_SECONDS}
+    STAGING_RETENTION_HOURS: ${STAGING_RETENTION_HOURS}
+  volumes:
+    - catalog_files:${DATA_DIR}
+  networks: [private, ai-shared]
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Укажите POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks: [private]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      timeout: 4s
+      interval: 5s
+      retries: 12
+
+  procurement-api:
+    <<: *runtime
+    build: .
+    command: ["python", "-m", "app.main"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.cli", "health"]
+      timeout: 12s
+      interval: 10s
+      retries: 6
+
+  procurement-worker:
+    <<: *runtime
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.imports"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  catalog_files:
+  postgres_data:
+
+networks:
+  private:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${PRIVATE_NETWORK_SUBNET:-}
+  ai-shared:
+    external: true
+    name: ai-shared

@@ -1,0 +1,127 @@
+# app/application/import_price.py
+"""Единый сценарий для ручной загрузки и получения прайса поставщика."""
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from time import monotonic
+from typing import Protocol
+from urllib.parse import unquote, urlsplit
+
+from app.application.source_ports import SourceDownload, SourceFormatError, SourcePriceList
+
+
+@dataclass(frozen=True, slots=True)
+class ImportFile:
+    staged: Path
+    sha256: str
+    size: int
+    filename: str
+    download: SourceDownload | None
+    received_at: datetime
+    origin: str
+
+
+class ImportPort(Protocol):
+    async def previous(self, source_id): ...
+    async def accept(self, job, source, parsed, file, report): ...
+    async def unchanged(self, job, source, previous, download, reason): ...
+
+
+class DownloadPort(Protocol):
+    def download(self, source, path, previous) -> SourceDownload: ...
+
+
+class ImportPrice:
+    def __init__(
+        self,
+        store: ImportPort,
+        downloader: DownloadPort,
+        parse: Callable[..., SourcePriceList],
+        staged: Callable[..., Path],
+        digest: Callable[[Path], str],
+        safe_name: Callable[[str], str],
+        timeout: int,
+    ) -> None:
+        self.store = store
+        self.downloader = downloader
+        self.parse = parse
+        self.staged = staged
+        self.digest = digest
+        self.safe_name = safe_name
+        self.timeout = timeout
+
+    async def execute(self, job: dict, source: dict, progress: Callable) -> None:
+        start = monotonic()
+        path = self.staged(job["id"])
+        previous = await self.store.previous(source["id"])
+        download = None
+        filename = job["filename"]
+        if job["kind"] == "refresh":
+            await progress(job, stage="Получение файла")
+            conditional = None
+            if previous and previous["validator_url"]:
+                conditional = SourceDownload(
+                    previous["validator_url"],
+                    previous["etag"],
+                    previous["last_modified"],
+                )
+            download = await asyncio.to_thread(self.downloader.download, source, path, conditional)
+            if download.not_modified:
+                await self.store.unchanged(job, source, previous, download, "not_modified")
+                return
+            filename = self.safe_name(unquote(urlsplit(download.url).path.rsplit("/", 1)[-1]))
+        download_seconds = monotonic() - start
+        if not path.is_file():
+            raise SourceFormatError("Временный файл не найден")
+        sha256 = await asyncio.to_thread(self.digest, path)
+        if job["request_sha256"] and sha256 != job["request_sha256"]:
+            raise SourceFormatError("Контрольная сумма временного файла изменилась")
+        if previous and previous["sha256"] == sha256:
+            await self.store.unchanged(job, source, previous, download, "unchanged_file")
+            path.unlink(missing_ok=True)
+            return
+
+        scan = (0, None)
+
+        def checkpoint(processed: int, total: int | None) -> None:
+            nonlocal scan
+            if monotonic() - start >= self.timeout:
+                raise SourceFormatError("Превышено допустимое время обработки прайса")
+            scan = (processed, total)
+
+        await progress(job, stage="Чтение товарных строк")
+        parse_start = monotonic()
+        task = asyncio.create_task(asyncio.to_thread(self.parse, path, source, checkpoint))
+        try:
+            while not task.done():
+                done, _ = await asyncio.wait({task}, timeout=2)
+                if not done:
+                    processed, total = scan
+                    await progress(
+                        job,
+                        stage="Чтение товарных строк",
+                        processed_rows=processed,
+                        total_rows=total,
+                    )
+            parsed = task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+        checkpoint(*scan)
+        await progress(job, stage="Публикация каталога", **parsed.counts)
+        received = job["received_at"] or datetime.fromtimestamp(path.stat().st_mtime, UTC)
+        origin = "website" if download else "archive" if job["received_at"] else "manual"
+        await self.store.accept(
+            job,
+            source,
+            parsed,
+            ImportFile(path, sha256, path.stat().st_size, filename, download, received, origin),
+            {
+                "download_seconds": round(download_seconds, 3),
+                "parse_seconds": round(monotonic() - parse_start, 3),
+            },
+        )
+        path.unlink(missing_ok=True)

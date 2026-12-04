@@ -1,0 +1,112 @@
+# app/settings.py
+"""Настройки проекта и обязательные секреты среды выполнения."""
+
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from pydantic import Field, SecretStr, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import URL
+
+_SECRET_NAMES = ("postgres_password", "rabbitmq_password", "operator_password", "session_secret")
+_REJECTED = {"example", "password", "changeme", "placeholder", "guest", "secret", "test"}
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=(".env.example", ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+    app_env: str
+    api_port: int
+    http_bind_ip: str
+    http_host_port: str
+    postgres_host: str
+    postgres_port: int
+    postgres_db: str
+    postgres_user: str
+    postgres_password: SecretStr
+    rabbitmq_host: str
+    rabbitmq_port: int
+    rabbitmq_user: str
+    rabbitmq_vhost: str
+    rabbitmq_password: SecretStr
+    operator_password: SecretStr
+    session_secret: SecretStr
+    session_https_only: bool
+    app_public_origin: str
+    onec_api_key: SecretStr
+    mapper_base_url: str
+    mapper_api_key: SecretStr
+    data_dir: Path
+    bootstrap_santech: bool
+    bootstrap_wait_seconds: int = Field(ge=0, le=300)
+    santech_publication_url: str
+    import_batch_size: int = Field(ge=1, le=2000)
+    upload_max_bytes: int = Field(gt=0)
+    upload_zip_max_bytes: int = Field(gt=0)
+    upload_zip_max_ratio: int = Field(gt=0)
+    upload_max_sheets: int = Field(gt=0)
+    upload_max_rows: int = Field(gt=0)
+    upload_max_cells: int = Field(gt=0)
+    http_timeout_seconds: int = Field(gt=0, le=120)
+    job_timeout_seconds: int = Field(ge=60)
+    staging_retention_hours: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def secrets_present(self) -> "Settings":
+        for name in _SECRET_NAMES:
+            self.check_secret(name)
+        if self.mapper_base_url:
+            self.check_secret("mapper_api_key")
+            mapper = urlsplit(self.mapper_base_url)
+            if (
+                mapper.scheme not in {"http", "https"}
+                or not mapper.hostname
+                or mapper.username
+                or mapper.query
+                or mapper.fragment
+            ):
+                raise ValueError("Укажите корректный MAPPER_BASE_URL")
+        if self.app_public_origin:
+            parts = urlsplit(self.app_public_origin)
+            if (
+                parts.scheme not in {"http", "https"}
+                or not parts.hostname
+                or parts.username is not None
+                or parts.query
+                or parts.fragment
+                or parts.path not in {"", "/"}
+            ):
+                raise ValueError(
+                    "APP_PUBLIC_ORIGIN должен содержать только схему, хост и необязательный порт"
+                )
+            self.app_public_origin = self.app_public_origin.rstrip("/")
+        if self.onec_api_key.get_secret_value():
+            self.check_secret("onec_api_key")
+        if self.rabbitmq_vhost == "/" or self.rabbitmq_user.lower() in {
+            "guest",
+            "admin",
+            "shared_admin",
+            "shared-admin",
+        }:
+            raise ValueError("Для RabbitMQ обязательны отдельные vhost и пользователь проекта")
+        return self
+
+    def check_secret(self, name: str) -> None:
+        value = getattr(self, name).get_secret_value()
+        if value.strip().lower() in _REJECTED or len(value.strip()) < 16:
+            raise ValueError(f"Переменная {name.upper()} должна содержать реальный секрет")
+
+    @property
+    def database_url(self) -> URL:
+        return URL.create(
+            "postgresql+asyncpg",
+            username=self.postgres_user,
+            password=self.postgres_password.get_secret_value(),
+            host=self.postgres_host,
+            port=self.postgres_port,
+            database=self.postgres_db,
+        )

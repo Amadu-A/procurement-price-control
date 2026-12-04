@@ -1,0 +1,61 @@
+/* app/presentation/static/components.css */
+.panel{background:var(--paper);border:1px solid var(--border);border-radius:var(--radius);overflow:hidden}
+.button,input,select,textarea{font:inherit;color:inherit;background:var(--paper);border:1px solid var(--border);border-radius:.42rem}
+.button{display:inline-block;padding:.35rem .7rem;cursor:pointer;font-size:.9rem;text-align:center;color:var(--heading)}
+.button:hover{background:var(--bg);text-decoration:none}
+.button:disabled{cursor:default;opacity:.65}
+.button--primary,.button--primary:hover{background:var(--primary);border-color:var(--primary)}
+.button--plain{border-color:transparent}
+input:not([type=checkbox]),select,textarea{padding:.42rem .6rem;min-height:2.1rem;max-width:100%}
+input[type=checkbox]{width:1rem;height:1rem;vertical-align:middle}
+textarea{resize:vertical}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:.5rem;margin:0 0 .6rem}
+.stats__item{padding:.45rem .75rem}
+.stats dd{margin:0;color:var(--heading);font-size:1.22rem;font-weight:650}
+.stats dt{font-size:.92rem}
+.filter{display:grid;gap:.4rem;margin-bottom:.6rem}
+.filter--inline{grid-template-columns:minmax(8rem,1fr) auto}
+.filter__options,.form__row,.form__actions{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap}
+.filter__options select{min-height:1.85rem;padding:.22rem .45rem;font-size:.87rem}
+.form__row label{min-width:9rem}
+.data-table{width:100%;border-collapse:collapse}
+.data-table th,.data-table td{border-bottom:1px solid var(--border);padding:.4rem .8rem;text-align:left;vertical-align:middle}
+.data-table th{font-size:.88rem;font-weight:550}
+.data-table .data-table__end{text-align:right}
+.offer-link{color:var(--green);font-size:.91rem}
+.pagination{display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.35rem .8rem;font-size:.9rem}
+.form{padding:.9rem;display:grid;gap:.7rem;margin-bottom:.7rem}
+.form label{display:grid;gap:.25rem;font-size:.92rem}
+.form label:has(input[type=checkbox]){display:flex;align-items:center}
+.form>.button{justify-self:start}
+.form__actions{justify-content:flex-start}
+.form__message:empty,output:empty{display:none}
+.message--error{color:#9b3030}
+.drop-zone{justify-items:center;gap:.25rem;border:1px dashed #9bb9da;border-radius:.52rem;padding:1.1rem;background:#f8fafc;text-align:center}
+.drop-zone--over{background:var(--primary)}
+.drop-zone__icon{font-size:1.95rem;color:#456585}
+.cards{display:grid;gap:.65rem}
+.card{padding:.8rem 1rem}
+.card__summary{display:grid;grid-template-columns:1fr 1fr;gap:.45rem;cursor:pointer;position:relative;padding-right:1rem}
+.card__summary::after{content:"›";position:absolute;right:0;top:.1rem;font-size:1.15rem}
+details[open]>.card__summary::after{transform:rotate(90deg)}
+.card__body{padding-top:.75rem;margin-top:.7rem;border-top:1px solid var(--border)}
+.card__body .form{padding:.65rem 0}
+.card--agreement{display:grid;grid-template-columns:1.2fr .75fr auto;gap:.7rem}
+.card__actions{display:grid;gap:.3rem;justify-items:end;align-content:start}
+.badge{padding:.2rem .45rem;border-radius:.4rem;background:#e9edf2;display:inline-block;font-size:.83rem;white-space:nowrap}
+.badge--succeeded{background:var(--success);color:#174632}
+.badge--failed{background:var(--error);color:#8e2525}
+.badge--running,.badge--queued{background:var(--primary)}
+.badge--agreement{background:var(--agreement);color:#412758;font-weight:600;margin:.08rem}
+.record{display:grid;grid-template-columns:1.25rem minmax(10rem,1fr) minmax(6rem,.8fr) auto;gap:.5rem;border-bottom:1px solid var(--border);padding:.65rem .85rem;align-items:center}
+.record:last-child{border-bottom:0}
+.record__icon{color:var(--green)}
+.record__details{grid-column:2/-1;font-size:.88rem}
+.drawer{position:fixed;inset:4rem 1rem 1rem auto;width:min(37rem,calc(100vw - 2rem));z-index:2;overflow:auto;padding:.85rem}
+.drawer__offer{border-top:1px solid var(--border);padding:.55rem 0}
+.empty{padding:.8rem}
+.table-scroll{overflow-x:auto}
+.settings div{display:grid;grid-template-columns:minmax(8rem,1fr) 1.5fr;border-bottom:1px solid var(--border);padding:.35rem}
+.settings dd{margin:0}
+@media(max-width:40rem){.card__summary,.card--agreement{grid-template-columns:1fr}.card__actions{justify-items:start}.record{grid-template-columns:1rem minmax(0,1fr) auto}.record [data-progress]{grid-column:2/-1}.record .badge{grid-row:1;grid-column:3}.data-table th,.data-table td{padding:.35rem}.data-table .data-table__end{min-width:7rem}}

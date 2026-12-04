@@ -1,0 +1,9 @@
+<!-- app/presentation/templates/login.html -->
+{% extends "base.html" %}
+{% block content %}
+<form class="panel form" method="post" action="/login">
+  <label>Пароль оператора<input name="password" type="password" autocomplete="current-password" maxlength="1024" required></label>
+  {% if error %}<p class="message--error" role="alert">{{ error }}</p>{% endif %}
+  <button class="button button--primary" title="Войти для работы с поставщиками, прайсами и соглашениями">Войти</button>
+</form>
+{% endblock %}

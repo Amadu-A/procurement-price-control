@@ -1,0 +1,287 @@
+# app/presentation/schemas.py
+"""Входные контракты HTTP API."""
+
+from datetime import date
+from decimal import Decimal
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+
+from app.application.supplier_enrichment import supplier_url
+
+Code = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")]
+Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+Currency = Annotated[str, StringConstraints(pattern=r"^[A-Z]{3}$")]
+Quantity = Annotated[Decimal, Field(gt=0, max_digits=24, decimal_places=8)]
+Nonnegative = Annotated[Decimal, Field(ge=0, max_digits=24, decimal_places=8)]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SupplierFields(Input):
+    legal_name: str | None = None
+    inn: Annotated[str, StringConstraints(pattern=r"^(?:\d{10}|\d{12})$")] | None = None
+    kpp: Annotated[str, StringConstraints(pattern=r"^\d{9}$")] | None = None
+    onec_guid: UUID | None = None
+    website_url: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    contact_name: str | None = None
+    notes: str | None = None
+
+    @model_validator(mode="after")
+    def url_ok(self):
+        if self.website_url and not supplier_url(self.website_url):
+            raise ValueError("Укажите корректный адрес сайта")
+        return self
+
+
+class SupplierCreate(SupplierFields):
+    slug: Code
+    name: Label
+
+
+class SupplierPatch(SupplierFields):
+    name: Label | None = None
+
+
+class Commercial(Input):
+    currency: Currency | None = None
+    vat_mode: Literal["included", "excluded", "no_vat", "unknown"] | None = None
+    vat_rate: Nonnegative | None = None
+    unit: str | None = None
+    price_unit: str | None = None
+    price_quantity: Quantity | None = None
+    pack_quantity: Quantity | None = None
+    minimum_order_quantity: Quantity | None = None
+    order_increment: Quantity | None = None
+    available_quantity: Nonnegative | None = None
+    discount_included: bool | None = None
+    payment_terms: str | None = None
+    delivery_terms: str | None = None
+    lead_time_days: int | None = Field(default=None, ge=0, le=3660)
+
+
+ColumnName = Literal[
+    "name",
+    "article",
+    "ens_number",
+    "jde_number",
+    "sku",
+    "mpn",
+    "manufacturer",
+    "unit",
+    "brand",
+    "model",
+    "series",
+    "technical_characteristics",
+    "item_code",
+    "listed_price",
+    "price_without_vat",
+    "price_with_vat",
+]
+
+
+class SourceConfig(Input):
+    allowed_hosts: list[str] = Field(default_factory=list, max_length=15)
+    link_text: str = Field(default="", max_length=200)
+    sheet: str | None = Field(default=None, max_length=31)
+    header_row: int | None = Field(default=None, ge=1, le=128)
+    columns: dict[ColumnName, str] = Field(default_factory=dict)
+    key_field: ColumnName | None = None
+    min_catalog_ratio: Decimal = Field(default=Decimal("0.75"), gt=0, le=1)
+    page_fields: dict[ColumnName, str] = Field(default_factory=dict)
+    commercial: Commercial = Field(default_factory=Commercial)
+
+
+class SourceSettings(Input):
+    name: Label
+    url: str | None = Field(default=None, max_length=1500)
+    enabled: bool = False
+    full_catalog: bool = True
+    config: SourceConfig = Field(default_factory=SourceConfig)
+
+    @model_validator(mode="after")
+    def host_allowed(self):
+        if self.url:
+            if not supplier_url(self.url):
+                raise ValueError("Недопустимый адрес источника")
+            host = urlsplit(self.url).hostname
+            if host not in self.config.allowed_hosts:
+                self.config.allowed_hosts.append(host)
+        elif self.enabled:
+            raise ValueError("Для интернет-обновления укажите адрес")
+        return self
+
+
+class SourceCreate(SourceSettings):
+    code: Code
+    adapter: Literal["generic"] = "generic"
+    kind: Literal["xlsx", "web"] = "xlsx"
+
+    @model_validator(mode="after")
+    def valid_kind(self):
+        if self.kind == "web":
+            if not self.url or not {"name", "listed_price"} <= self.config.page_fields.keys():
+                raise ValueError(
+                    "Для карточки товара нужны адрес и XPath полей name и listed_price"
+                )
+            self.full_catalog = False
+        return self
+
+
+class JobAccepted(BaseModel):
+    id: UUID
+    status_url: str
+
+
+class Scope(Input):
+    manufacturer_id: UUID | None = None
+    product_id: UUID | None = None
+    source_id: UUID | None = None
+    source_group_path: str | None = None
+    organization_guid: UUID | None = None
+    project_code: str | None = None
+    contract_guid: UUID | None = None
+    article: str | None = None
+
+    @model_validator(mode="after")
+    def nonempty(self):
+        if not any(self.model_dump().values()):
+            raise ValueError("Область скидки должна содержать ограничения")
+        return self
+
+
+class Rule(Input):
+    discount_type: Literal["percentage", "fixed_price", "fixed_amount"]
+    discount_value: Nonnegative
+    currency: Currency | None = None
+    min_quantity: Quantity | None = None
+    min_amount: Nonnegative | None = None
+    amount_basis: Literal["goods_total", "supplier_total"] | None = None
+    priority: int = 0
+    stacking_mode: Literal["exclusive", "stackable"] = "exclusive"
+    enabled: bool = True
+    whole_supplier: bool = False
+    scopes: list[Scope] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def rule_consistent(self):
+        if self.discount_type == "percentage" and self.discount_value > 100:
+            raise ValueError("Процент скидки должен быть от 0 до 100")
+        if (
+            self.discount_type != "percentage" or self.min_amount is not None
+        ) and not self.currency:
+            raise ValueError("Укажите валюту денежной скидки или порога")
+        if self.min_amount is not None and not self.amount_basis:
+            raise ValueError("Укажите базу порога суммы")
+        if not self.whole_supplier and not self.scopes:
+            raise ValueError("Определите область действия скидки")
+        return self
+
+
+class AgreementInput(Input):
+    supplier_id: UUID
+    name: Label
+    number: str | None = None
+    agreement_type: Literal["contract", "project", "volume"] = "contract"
+    signed_date: date | None = None
+    valid_from: date | None = None
+    valid_until: date | None = None
+    enabled: bool = True
+    organization_guid: UUID | None = None
+    project_code: str | None = None
+    contract_guid: UUID | None = None
+    notes: str | None = None
+    rules: list[Rule] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def period(self):
+        if self.valid_from and self.valid_until and self.valid_until < self.valid_from:
+            raise ValueError("Период действия указан неверно")
+        if self.agreement_type == "project" and not self.project_code:
+            raise ValueError("Укажите шифр проекта")
+        return self
+
+
+class NeedLine(Input):
+    external_line_id: Label
+    name: Label
+    manufacturer: str | None = None
+    article: str | None = None
+    candidate_article: str | None = None
+    onec_guid: UUID | None = None
+    onec_characteristic_guid: UUID | None = None
+    quantity: Quantity
+    already_ordered_quantity: Nonnegative = Decimal(0)
+    unit: str | None = None
+    required_delivery_date: date | None = None
+
+    @model_validator(mode="after")
+    def remaining(self):
+        if self.already_ordered_quantity > self.quantity:
+            raise ValueError("Заказанное количество превышает потребность")
+        return self
+
+
+class Need(Input):
+    external_need_id: Label
+    external_revision: Label
+    organization_guid: UUID | None = None
+    project_code: str | None = None
+    comparison_currency: Currency = "RUB"
+    tax_comparison_mode: Literal["with_vat", "without_vat"] = "with_vat"
+    items: list[NeedLine] = Field(min_length=1, max_length=300)
+
+    @model_validator(mode="after")
+    def unique_lines(self):
+        if len({r.external_line_id for r in self.items}) != len(self.items):
+            raise ValueError("Идентификаторы строк должны быть уникальными")
+        return self
+
+
+class Allocation(Input):
+    candidate_id: UUID
+    quantity: Quantity
+    excess_confirmed: bool = False
+
+
+class AllocationInput(Input):
+    revision: int = Field(ge=1)
+    items: list[Allocation] = Field(min_length=1, max_length=500)
+
+
+class Rate(Input):
+    value: Quantity
+    date: date
+
+
+class Comparison(Input):
+    revision: int = Field(ge=1)
+    contract_guid: UUID | None = None
+    rates: dict[Currency, Rate] = Field(default_factory=dict)
+    delivery: dict[UUID, Nonnegative] = Field(default_factory=dict)
+    delivery_rule: Literal["proportional_goods"] | None = None
+
+
+class Confirm(Input):
+    revision: int = Field(ge=1)
+    preview_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class Acknowledge(Input):
+    idempotency_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    external_order_guid: UUID
+    lines: dict[UUID, Label] = Field(default_factory=dict)
+
+
+class MappingInput(Input):
+    product_id: UUID
+    onec_guid: UUID
+    onec_characteristic_guid: UUID | None = None
+    mapper_catalog_guid: UUID | None = None
+    evidence: Label

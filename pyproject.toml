@@ -1,0 +1,29 @@
+# pyproject.toml
+[project]
+name = "procurement-price-control"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+  "aio-pika>=9.5,<11", "alembic>=1.14,<2", "asyncpg>=0.30,<1",
+  "defusedxml>=0.7,<1", "fastapi>=0.115,<1", "httpx>=0.28,<1",
+  "itsdangerous>=2.2,<3", "jinja2>=3.1,<4", "lxml>=6,<7",
+  "openpyxl>=3.1,<4", "pydantic-settings>=2.7,<3",
+  "python-multipart>=0.0.20,<1", "sqlalchemy[asyncio]>=2.0,<2.1",
+  "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.3,<10", "pytest-asyncio>=0.25,<2", "ruff>=0.11,<1"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+cache_dir = ".tmp/pytest_cache"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

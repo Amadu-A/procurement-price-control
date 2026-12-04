@@ -1,0 +1,9 @@
+# .dockerignore
+.git
+.env
+.tmp
+data
+examples
+renders
+__pycache__
+.venv

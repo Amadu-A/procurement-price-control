@@ -1,0 +1,8 @@
+<!-- app/presentation/templates/journal.html -->
+{% extends "base.html" %}
+{% block content %}
+<div class="panel table-scroll"><table class="data-table"><thead><tr><th>Дата</th><th>Операция</th><th>Поставщик</th><th>Источник</th><th>Результат</th><th>Время</th><th>Подробности</th></tr></thead>
+<tbody>{% for row in rows %}<tr><td>{{ row.created_at.strftime('%d.%m.%Y %H:%M') }}</td><td>{{ row.action }}</td><td>{{ row.supplier_name or '—' }}</td><td>{{ row.source_name or '—' }}</td><td>{{ row.result }}</td>
+<td>{{ ((row.finished_at - row.started_at).total_seconds()|round(1)) ~ ' с' if row.finished_at and row.started_at else '—' }}</td>
+<td>{% if row.details %}<details><summary>{{ row.details.error or 'Результаты' }}</summary><dl>{% for key,value in row.details.items() %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}</dl></details>{% else %}—{% endif %}</td></tr>{% else %}<tr><td colspan="7">Операций пока нет.</td></tr>{% endfor %}</tbody></table></div>
+{% endblock %}

@@ -1,0 +1,385 @@
+# app/infrastructure/database/jobs.py
+"""Транзакционные задания, восстановление аренды и журнал."""
+
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from app.domain.catalog import fingerprint
+from app.infrastructure.database.schema import (
+    jobs,
+    operations,
+    outbox,
+    price_lists,
+    requests,
+    sources,
+)
+
+
+class Conflict(ValueError):
+    """Операция конфликтует с текущим состоянием."""
+
+
+class NotFound(LookupError):
+    """Запись не существует."""
+
+
+def now() -> datetime:
+    return datetime.now(UTC)
+
+
+async def log(connection: AsyncConnection, action: str, actor: str, result: str, **data) -> None:
+    await connection.execute(
+        insert(operations).values(
+            action=action,
+            actor=actor,
+            result=result,
+            details=data.pop("details", {}),
+            **data,
+        )
+    )
+
+
+class JobRepository:
+    def __init__(self, engine: AsyncEngine, timeout: int) -> None:
+        self.engine = engine
+        self.timeout = timeout
+
+    async def enqueue(
+        self,
+        source_id: UUID,
+        actor: str,
+        *,
+        job_id: UUID | None = None,
+        filename: str | None = None,
+        bootstrap: bool = False,
+        received_at: datetime | None = None,
+        request_sha256: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> UUID | None:
+        async with self.engine.begin() as conn:
+            source = (
+                (
+                    await conn.execute(
+                        select(sources).where(sources.c.id == source_id).with_for_update(),
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if not source:
+                raise NotFound("Источник не найден")
+            scope = f"price_import:{source_id}"
+            signature = fingerprint([actor, filename, request_sha256, received_at])
+            if idempotency_key:
+                previous = (
+                    (
+                        await conn.execute(
+                            select(requests).where(
+                                requests.c.scope == scope,
+                                requests.c.key == idempotency_key,
+                            )
+                        )
+                    )
+                    .mappings()
+                    .one_or_none()
+                )
+                if previous:
+                    if previous["request_hash"] != signature:
+                        raise Conflict("Ключ идемпотентности уже использован с другим запросом")
+                    return previous["result_id"]
+            if not filename and (not source["enabled"] or not source["url"]):
+                raise Conflict("Обновление для источника не подключено")
+            if filename and source["kind"] != "xlsx":
+                raise Conflict("Загрузить файл можно только для XLSX-источника")
+            if bootstrap and await conn.scalar(
+                select(price_lists.c.id)
+                .where(
+                    price_lists.c.source_id == source_id,
+                )
+                .limit(1)
+            ):
+                return None
+            active = await conn.scalar(
+                select(jobs.c.id).where(
+                    jobs.c.source_id == source_id,
+                    jobs.c.status.in_(("queued", "running")),
+                )
+            )
+            if active:
+                if filename:
+                    raise Conflict(f"Источник уже обрабатывается, задание {active}")
+                if idempotency_key:
+                    await conn.execute(
+                        insert(requests).values(
+                            scope=scope,
+                            key=idempotency_key,
+                            request_hash=signature,
+                            result_id=active,
+                        )
+                    )
+                return active
+            ident = job_id or uuid4()
+            await conn.execute(
+                insert(jobs).values(
+                    id=ident,
+                    source_id=source_id,
+                    actor=actor,
+                    filename=filename,
+                    kind="upload" if filename else "refresh",
+                    status="queued",
+                    received_at=received_at,
+                    request_sha256=request_sha256,
+                    progress={"stage": "Ожидает обработки"},
+                )
+            )
+            if idempotency_key:
+                await conn.execute(
+                    insert(requests).values(
+                        scope=scope,
+                        key=idempotency_key,
+                        request_hash=signature,
+                        result_id=ident,
+                    )
+                )
+            await conn.execute(insert(outbox).values(job_id=ident))
+            await log(conn, "price_import", actor, "queued", job_id=ident, source_id=source_id)
+            return ident
+
+    async def claim(self, job_id: UUID) -> tuple[dict, dict] | None:
+        token = uuid4()
+        async with self.engine.begin() as conn:
+            source_id = await conn.scalar(select(jobs.c.source_id).where(jobs.c.id == job_id))
+            if source_id is None:
+                return None
+            await self.lock_source(conn, source_id)
+            job = (
+                (
+                    await conn.execute(
+                        update(jobs)
+                        .where(
+                            jobs.c.id == job_id,
+                            jobs.c.status == "queued",
+                        )
+                        .values(
+                            status="running",
+                            attempts=jobs.c.attempts + 1,
+                            started_at=func.coalesce(jobs.c.started_at, func.now()),
+                            lease_until=now() + timedelta(seconds=self.timeout + 60),
+                            lease_token=token,
+                        )
+                        .returning(jobs)
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if not job:
+                return None
+            await conn.execute(
+                update(sources)
+                .where(sources.c.id == source_id)
+                .values(
+                    last_attempt_at=func.clock_timestamp(),
+                )
+            )
+            source = (
+                (
+                    await conn.execute(
+                        select(sources).where(sources.c.id == job["source_id"]),
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            return dict(job), dict(source)
+
+    async def progress(self, job: dict, **values) -> None:
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                update(jobs)
+                .where(
+                    jobs.c.id == job["id"],
+                    jobs.c.lease_token == job["lease_token"],
+                )
+                .values(progress=values, updated_at=func.now())
+            )
+
+    async def get(self, job_id: UUID) -> dict:
+        async with self.engine.connect() as conn:
+            row = (
+                (
+                    await conn.execute(
+                        select(
+                            jobs.c.id,
+                            jobs.c.source_id,
+                            jobs.c.filename,
+                            jobs.c.status,
+                            jobs.c.error,
+                            jobs.c.progress,
+                            jobs.c.created_at,
+                            jobs.c.started_at,
+                            jobs.c.finished_at,
+                        ).where(jobs.c.id == job_id)
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+        if row is None:
+            raise NotFound("Задание не найдено")
+        return dict(row)
+
+    async def lock_active(self, conn: AsyncConnection, job: dict) -> None:
+        active = await conn.scalar(
+            select(jobs.c.id)
+            .where(
+                jobs.c.id == job["id"],
+                jobs.c.status == "running",
+                jobs.c.lease_token == job["lease_token"],
+            )
+            .with_for_update()
+        )
+        if active is None:
+            raise Conflict("Аренда задания истекла")
+
+    @staticmethod
+    async def lock_source(conn: AsyncConnection, source_id: UUID) -> int | None:
+        return await conn.scalar(
+            select(sources.c.revision)
+            .where(
+                sources.c.id == source_id,
+            )
+            .with_for_update()
+        )
+
+    async def finish(
+        self,
+        conn: AsyncConnection,
+        job: dict,
+        *,
+        summary: dict | None = None,
+        error: str | None = None,
+    ) -> None:
+        await self.lock_source(conn, job["source_id"])
+        status = "failed" if error else "succeeded"
+        count = await conn.execute(
+            update(jobs)
+            .where(
+                jobs.c.id == job["id"],
+                jobs.c.lease_token == job["lease_token"],
+            )
+            .values(
+                status=status,
+                error=error,
+                finished_at=func.clock_timestamp(),
+                updated_at=func.clock_timestamp(),
+                progress=summary or {},
+                lease_token=None,
+                lease_until=None,
+            )
+        )
+        if count.rowcount != 1:
+            raise Conflict("Аренда задания истекла")
+        changes = {"last_error": error}
+        if not error:
+            changes["last_checked_at"] = func.clock_timestamp()
+        await conn.execute(
+            update(sources).where(sources.c.id == job["source_id"]).values(**changes)
+        )
+        await log(
+            conn,
+            "price_import",
+            job["actor"],
+            status,
+            job_id=job["id"],
+            source_id=job["source_id"],
+            details=summary or {"error": error},
+        )
+
+    async def recover(self) -> None:
+        async with self.engine.connect() as conn:
+            expired = (
+                (
+                    await conn.execute(
+                        select(jobs.c.id, jobs.c.source_id).where(
+                            jobs.c.status == "running",
+                            jobs.c.lease_until < func.now(),
+                        )
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        for row in expired:
+            async with self.engine.begin() as conn:
+                if (
+                    await conn.scalar(
+                        select(sources.c.id)
+                        .where(
+                            sources.c.id == row["source_id"],
+                        )
+                        .with_for_update(skip_locked=True)
+                    )
+                    is None
+                ):
+                    continue
+                stale = (
+                    (
+                        await conn.execute(
+                            select(jobs)
+                            .where(
+                                jobs.c.id == row["id"],
+                                jobs.c.status == "running",
+                                jobs.c.lease_until < func.now(),
+                            )
+                            .with_for_update(skip_locked=True)
+                        )
+                    )
+                    .mappings()
+                    .one_or_none()
+                )
+                if stale is None:
+                    continue
+                job = dict(stale)
+                if job["attempts"] >= 3:
+                    await self.finish(conn, job, error="Истекло время работы обработчика")
+                else:
+                    await conn.execute(
+                        update(jobs)
+                        .where(jobs.c.id == job["id"])
+                        .values(
+                            status="queued",
+                            lease_token=None,
+                            lease_until=None,
+                            progress={"stage": "Повтор после прерывания"},
+                        )
+                    )
+                    await conn.execute(
+                        update(outbox).where(outbox.c.job_id == job["id"]).values(sent_at=None)
+                    )
+
+    async def dispatch(self, send) -> None:
+        async with self.engine.begin() as conn:
+            rows = (
+                (
+                    await conn.execute(
+                        select(outbox.c.job_id)
+                        .where(
+                            outbox.c.sent_at.is_(None),
+                        )
+                        .order_by(outbox.c.created_at)
+                        .limit(10)
+                        .with_for_update(skip_locked=True)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for job_id in rows:
+                await send(job_id)
+                await conn.execute(
+                    update(outbox).where(outbox.c.job_id == job_id).values(sent_at=func.now())
+                )

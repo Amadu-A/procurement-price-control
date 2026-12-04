@@ -1,0 +1,34 @@
+<!-- app/presentation/templates/base.html -->
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>{{ title }} · Контроль закупочных цен</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/actions.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <a class="app-header__brand" href="/"><img src="/static/favicon.svg" alt="" width="24" height="24">Контроль закупочных цен</a>
+    {% if operator %}
+      <button type="button" class="button button--plain" data-logout title="Завершить защищённую сессию на этом компьютере">Выйти</button>
+    {% else %}
+      <a class="button button--plain" href="/login" title="Войти для изменения данных и запуска импорта">Войти</a>
+    {% endif %}
+  </header>
+  <div class="workspace">
+    <nav class="sidebar" aria-label="Разделы">
+      {% for path, label, icon in nav %}
+      <a class="sidebar__link{% if request.url.path == path %} sidebar__link--current{% endif %}" href="{{ path }}" {% if request.url.path == path %}aria-current="page"{% endif %}><span aria-hidden="true">{{ icon }}</span>{{ label }}</a>
+      {% endfor %}
+    </nav>
+    <main class="workspace__main" id="main">
+      <div class="page-header"><h1>{{ title }}</h1>{% block action %}{% endblock %}</div>
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</body>
+</html>

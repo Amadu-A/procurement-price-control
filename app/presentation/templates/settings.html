@@ -1,0 +1,11 @@
+<!-- app/presentation/templates/settings.html -->
+{% extends "base.html" %}
+{% block content %}
+<dl class="panel form settings">
+  <div><dt>Каталог Mapper 8087</dt><dd>{{ 'Подключение настроено' if mapper else 'Подключение не настроено' }} · <a href="/matching">Проверка поиска</a></dd></div>
+  <div><dt>API 1С</dt><dd>{{ 'Ключ установлен' if onec else 'Ключ не установлен' }} · <a href="/docs">Контракт API</a></dd></div>
+  <div><dt>Максимальный размер прайса</dt><dd>{{ max_size }} МиБ</dd></div>
+  <div><dt>Шаблоны форматов и разрешённые хосты</dt><dd><a href="/suppliers">Настройки источников поставщиков</a></dd></div>
+  <div><dt>Налоговая база, курс, доставка</dt><dd><a href="/procurement">Параметры расчёта закупки</a></dd></div>
+</dl>
+{% endblock %}

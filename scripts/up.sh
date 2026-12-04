@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# scripts/up.sh
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+internal=false
+if [[ ${1:-} == --internal ]]; then
+    internal=true
+    shift
+fi
+if [[ $# -ne 0 ]]; then
+    printf 'Использование: bash scripts/up.sh [--internal]\n' >&2
+    exit 2
+fi
+
+compose=(bash scripts/compose.sh)
+if ! "$internal"; then
+    compose+=(--publish)
+fi
+"${compose[@]}" version >/dev/null
+"${compose[@]}" config --quiet
+docker network inspect ai-shared >/dev/null
+api_id=$("${compose[@]}" ps -q procurement-api)
+if "$internal" && [[ -n $api_id ]] && [[ -n $(docker port "$api_id") ]]; then
+    printf 'Текущий API уже опубликован. Повторите запуск без --internal.\n' >&2
+    exit 1
+fi
+
+if ! "$internal"; then
+    readarray -t binding < <("${compose[@]}" config --format json | python3 -c '
+import json, sys
+ports = json.load(sys.stdin)["services"]["procurement-api"]["ports"][0]
+print(ports.get("host_ip", "0.0.0.0"))
+print(ports["published"])
+')
+    host=${binding[0]:?Не удалось прочитать IP публикации}
+    port=${binding[1]:?Не удалось прочитать порт публикации}
+    existing=
+    if [[ -n $api_id ]]; then
+        existing=$(docker port "$api_id" | awk -v addr="$host:$port" '$NF == addr {print $NF}')
+    fi
+    if [[ -z $existing ]]; then
+        python3 - "$host" "$port" <<'PY'
+import ipaddress
+import socket
+import sys
+ip, port = sys.argv[1:]
+family = socket.AF_INET6 if ipaddress.ip_address(ip).version == 6 else socket.AF_INET
+with socket.socket(family) as sock:
+    try:
+        sock.bind((ip, int(port)))
+    except OSError as exc:
+        sys.exit(f"Публикация {ip}:{port} невозможна: {exc}")
+PY
+    fi
+fi
+
+"${compose[@]}" build procurement-api
+"${compose[@]}" run --rm --no-deps procurement-api python -m app.cli broker
+"${compose[@]}" up -d --wait postgres
+"${compose[@]}" run --rm --no-deps procurement-api alembic upgrade head
+"${compose[@]}" up -d --wait procurement-api procurement-worker
+if "$internal"; then
+    printf 'API доступен внутри проекта. Для публикации укажите согласованный IP и порт.\n'
+else
+    printf 'Сервис: http://%s:%s/\n' "$host" "$port"
+fi
+"${compose[@]}" exec -T procurement-api python -m app.cli bootstrap

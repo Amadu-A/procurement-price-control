@@ -1,0 +1,19 @@
+# Dockerfile
+FROM python:3.12-slim AS base
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1 PYTHONPYCACHEPREFIX=/app/.tmp/pycache TMPDIR=/app/.tmp/temp \
+    PATH="/app/.venv/bin:$PATH"
+COPY --from=ghcr.io/astral-sh/uv:0.12.23 /uv /usr/local/bin/uv
+COPY --chown=11001:11001 pyproject.toml uv.lock ./
+RUN uv sync --locked --no-install-project --no-dev
+COPY --chown=11001:11001 app app
+COPY --chown=11001:11001 migrations migrations
+COPY --chown=11001:11001 alembic.ini .env.example ./
+RUN groupadd --gid 11001 procurement \
+    && useradd --uid 11001 --gid procurement --no-create-home procurement \
+    && chmod -R a+rX /app/app /app/migrations \
+    && chmod a+r /app/.env.example /app/alembic.ini /app/pyproject.toml /app/uv.lock \
+    && mkdir -p /app/data /app/.tmp/temp /app/.tmp/incoming \
+    && chown -R procurement:procurement /app/data /app/.tmp
+USER procurement
+CMD ["python", "-m", "app.main"]

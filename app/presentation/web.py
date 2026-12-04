@@ -1,0 +1,182 @@
+# app/presentation/web.py
+"""Серверные страницы для каталога и рабочих операций."""
+
+from decimal import Decimal
+from pathlib import Path
+from typing import Annotated
+from urllib.parse import urlencode
+from uuid import UUID
+
+from fastapi import APIRouter, Form, HTTPException, Query, Request
+from fastapi.responses import RedirectResponse
+from fastapi.templating import Jinja2Templates
+from pydantic import BeforeValidator
+
+from app.presentation.catalog_api import c
+from app.presentation.security import login
+
+WEB = Path(__file__).parent
+templates = Jinja2Templates(directory=WEB / "templates")
+FilterId = Annotated[UUID | None, BeforeValidator(lambda value: value or None)]
+router = APIRouter(include_in_schema=False)
+
+NAV = (
+    ("/", "База цен", "▤"),
+    ("/suppliers", "Поставщики", "▥"),
+    ("/prices", "Прайсы", "▧"),
+    ("/agreements", "Соглашения", "▣"),
+    ("/matching", "Сопоставление", "⌘"),
+    ("/procurement", "Расчёт закупки", "▦"),
+    ("/settings", "Настройки", "⚙"),
+    ("/journal", "Журнал", "◷"),
+)
+
+
+def money(value) -> str:
+    return (
+        f"{Decimal(value):,.2f}".replace(",", " ").replace(".", ",") if value is not None else "—"
+    )
+
+
+def number(value) -> str:
+    return f"{value:,}".replace(",", " ")
+
+
+templates.env.filters.update(money=money, number=number)
+
+
+def page(request: Request, template: str, title: str, **context):
+    return templates.TemplateResponse(
+        request=request,
+        name=template + ".html",
+        context={
+            "nav": NAV,
+            "title": title,
+            "operator": request.session.get("operator"),
+            "csrf": request.session.get("csrf", ""),
+            **context,
+        },
+    )
+
+
+@router.get("/")
+async def home(
+    request: Request,
+    q: str = Query("", max_length=240),
+    supplier: FilterId = None,
+    maker: FilterId = None,
+    source: FilterId = None,
+    p: int = Query(1, ge=1, le=100000),
+    product: UUID | None = None,
+):
+    catalog = c(request).catalog
+    result = await catalog.search(q.strip(), supplier, maker, source, p, 50)
+    detail = await catalog.product(product) if product else None
+    selected = await catalog.product_offers(product) if product else []
+    filters = {
+        k: v
+        for k, v in {"q": q, "supplier": supplier, "maker": maker, "source": source}.items()
+        if v
+    }
+    return page(
+        request,
+        "catalog",
+        "База цен",
+        data=result,
+        totals=await catalog.totals(),
+        suppliers=await catalog.supplier_list(),
+        sources=await catalog.source_list(),
+        makers=await catalog.makers(),
+        query=q,
+        supplier=supplier,
+        maker=maker,
+        source=source,
+        selected=selected,
+        detail=detail,
+        pages=max(1, (result["total"] + 49) // 50),
+        filters=urlencode(filters),
+        detail_filters=urlencode({**filters, "p": p}),
+    )
+
+
+@router.get("/suppliers")
+async def suppliers(request: Request, q: str = Query("", max_length=240)):
+    return page(
+        request, "suppliers", "Поставщики", rows=await c(request).catalog.supplier_list(q), query=q
+    )
+
+
+@router.get("/prices")
+async def prices(request: Request):
+    catalog = c(request).catalog
+    return page(
+        request,
+        "prices",
+        "Прайсы",
+        suppliers=await catalog.supplier_list(),
+        sources=await catalog.source_list(),
+        jobs=await catalog.job_list(),
+    )
+
+
+@router.get("/agreements")
+async def agreements(request: Request, supplier_id: UUID | None = None):
+    return page(
+        request,
+        "agreements",
+        "Соглашения",
+        rows=await c(request).agreements.list_current(supplier_id),
+        suppliers=await c(request).catalog.supplier_list(),
+    )
+
+
+@router.get("/matching")
+async def matching(request: Request):
+    return page(request, "matching", "Сопоставление")
+
+
+@router.get("/procurement")
+async def procurement(request: Request):
+    return page(
+        request, "procurement", "Расчёт закупки", mapper=bool(c(request).settings.mapper_base_url)
+    )
+
+
+@router.get("/settings")
+async def settings(request: Request):
+    env = c(request).settings
+    return page(
+        request,
+        "settings",
+        "Настройки",
+        mapper=bool(env.mapper_base_url),
+        onec=bool(env.onec_api_key.get_secret_value()),
+        max_size=env.upload_max_bytes // 1048576,
+    )
+
+
+@router.get("/journal")
+async def journal(request: Request):
+    if not request.session.get("operator"):
+        return RedirectResponse("/login", status_code=303)
+    return page(request, "journal", "Журнал", rows=await c(request).catalog.journal())
+
+
+@router.get("/login")
+async def login_form(request: Request):
+    return page(request, "login", "Вход оператора")
+
+
+@router.post("/login")
+async def login_post(request: Request, password: str = Form(max_length=1024)):
+    origin = request.headers.get("origin")
+    expected = (
+        c(request).settings.app_public_origin or f"{request.url.scheme}://{request.url.netloc}"
+    )
+    if origin and origin != expected:
+        raise HTTPException(403, "Адрес отправителя не совпадает")
+    if not login(request, password):
+        response = page(request, "login", "Вход оператора", error="Пароль не принят")
+        response.status_code = 401
+        return response
+    return RedirectResponse("/", status_code=303)
