@@ -4,6 +4,7 @@
 from io import BytesIO
 
 import pytest
+from cryptography.fernet import Fernet
 from openpyxl import Workbook
 
 from app.settings import Settings
@@ -19,6 +20,7 @@ def settings(tmp_path) -> Settings:
         rabbitmq_password=TEST_SECRET,
         operator_password=TEST_SECRET,
         session_secret=TEST_SECRET,
+        supplier_credentials_key=Fernet.generate_key().decode("ascii"),
         onec_api_key=TEST_SECRET,
         mapper_base_url="",
         mapper_api_key="",

@@ -21,3 +21,12 @@ def supplier_url(value: str | None) -> str | None:
     except ValueError:
         return None
     return None
+
+
+def supplier_origin(value: str) -> tuple[str, str, int]:
+    parts = urlsplit(value)
+    return (
+        parts.scheme,
+        parts.hostname or "",
+        parts.port or (443 if parts.scheme == "https" else 80),
+    )

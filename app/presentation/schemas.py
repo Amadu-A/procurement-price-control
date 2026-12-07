@@ -4,10 +4,9 @@
 from datetime import date
 from decimal import Decimal
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 
 from app.application.supplier_enrichment import supplier_url
 from app.domain.xlsx_profile import header_key
@@ -23,6 +22,24 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class ConnectionInput(Input):
+    url: str | None = Field(default=None, max_length=1500)
+    auth_required: bool | None = None
+    auth_username: SecretStr | None = Field(default=None, min_length=1, max_length=256)
+    auth_password: SecretStr | None = Field(default=None, min_length=1, max_length=512)
+
+    def settings(self, *, exclude: set[str] | None = None) -> dict:
+        result = self.model_dump(mode="json", exclude_unset=True, exclude=exclude)
+        for name in ("auth_username", "auth_password"):
+            if secret := getattr(self, name):
+                result[name] = secret.get_secret_value()
+        return {key: value for key, value in result.items() if value is not None or key == "url"}
+
+
+class ConnectionCheck(ConnectionInput):
+    source_id: UUID | None = None
+
+
 class SupplierFields(Input):
     legal_name: str | None = None
     inn: Annotated[str, StringConstraints(pattern=r"^(?:\d{10}|\d{12})$")] | None = None
@@ -33,6 +50,7 @@ class SupplierFields(Input):
     phone: str | None = None
     contact_name: str | None = None
     notes: str | None = None
+    connection: ConnectionInput | None = None
 
     @model_validator(mode="after")
     def url_ok(self):
@@ -42,7 +60,7 @@ class SupplierFields(Input):
 
 
 class SupplierCreate(SupplierFields):
-    slug: Code
+    slug: Code | None = None
     name: Label
 
 
@@ -163,6 +181,20 @@ class PricingConfig(Input):
     ) = None
 
 
+class AuthFormConfig(Input):
+    login_path: str | None = Field(default=None, min_length=1, max_length=1000)
+    username_field: Label | None = None
+    password_field: Label | None = None
+
+    @model_validator(mode="after")
+    def local_login_path(self):
+        if self.login_path and (
+            not self.login_path.startswith("/") or self.login_path.startswith("//")
+        ):
+            raise ValueError("Укажите путь к форме входа на том же сайте")
+        return self
+
+
 class SourceConfig(Input):
     allowed_hosts: list[str] = Field(default_factory=list, max_length=15)
     link_text: str = Field(default="", max_length=200)
@@ -183,6 +215,7 @@ class SourceConfig(Input):
     key_field: ColumnName | None = None
     categories: CategoryConfig | None = None
     pricing: PricingConfig | None = None
+    auth_form: AuthFormConfig | None = None
     min_catalog_ratio: Decimal = Field(default=Decimal("0.75"), gt=0, le=1)
     page_fields: dict[ColumnName, str] = Field(default_factory=dict)
     commercial: Commercial = Field(default_factory=Commercial)
@@ -203,40 +236,17 @@ class SourceConfig(Input):
         return self
 
 
-class SourceSettings(Input):
-    name: Label
-    url: str | None = Field(default=None, max_length=1500)
-    enabled: bool = False
-    full_catalog: bool = True
-    config: SourceConfig = Field(default_factory=SourceConfig)
-
-    @model_validator(mode="after")
-    def host_allowed(self):
-        if self.url:
-            if not supplier_url(self.url):
-                raise ValueError("Недопустимый адрес источника")
-            host = urlsplit(self.url).hostname
-            if host not in self.config.allowed_hosts:
-                self.config.allowed_hosts.append(host)
-        elif self.enabled:
-            raise ValueError("Для интернет-обновления укажите адрес")
-        return self
+class SourceSettings(ConnectionInput):
+    name: Label | None = None
+    enabled: bool | None = None
+    full_catalog: bool | None = None
+    config: SourceConfig | None = None
 
 
 class SourceCreate(SourceSettings):
-    code: Code
+    code: Code | None = None
     adapter: Literal["generic"] = "generic"
     kind: Literal["xlsx", "web"] = "xlsx"
-
-    @model_validator(mode="after")
-    def valid_kind(self):
-        if self.kind == "web":
-            if not self.url or not {"name", "listed_price"} <= self.config.page_fields.keys():
-                raise ValueError(
-                    "Для карточки товара нужны адрес и XPath полей name и listed_price"
-                )
-            self.full_catalog = False
-        return self
 
 
 class JobAccepted(BaseModel):

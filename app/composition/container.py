@@ -1,8 +1,11 @@
 # app/composition/container.py
 """Сборка подключений, адаптеров и сценариев проекта."""
 
+from pathlib import Path
+
 from app.application.import_price import ImportPrice
 from app.application.mapper_matching import MapperMatching
+from app.application.supplier_connections import SupplierConnections
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
 from app.infrastructure.database.connection import database
@@ -12,6 +15,7 @@ from app.infrastructure.database.jobs import JobRepository
 from app.infrastructure.database.onec import OneCRepository
 from app.infrastructure.database.procurement import ProcurementRepository
 from app.infrastructure.mapper import Mapper
+from app.infrastructure.source_credentials import CredentialsCipher
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
 from app.infrastructure.sources.http import SupplierHTTP
 from app.infrastructure.sources.santech.parser import VERSION as SANTECH_VERSION
@@ -35,9 +39,18 @@ class Container:
         self.import_store = ImportStore(
             self.jobs, Publisher(settings.import_batch_size), self.storage
         )
-        self.downloader = SupplierHTTP(settings.http_timeout_seconds, settings.upload_max_bytes)
         santech = SantechParser(settings)
         generic = GenericParser(settings)
+        cipher = CredentialsCipher(settings.supplier_credentials_key.get_secret_value())
+        self.downloader = SupplierHTTP(
+            settings.http_timeout_seconds,
+            settings.upload_max_bytes,
+            cipher.decrypt,
+            santech.validate_zip,
+        )
+        self.connections = SupplierConnections(
+            self.catalog, self.downloader, cipher, Path(".tmp/temp/supplier-connections")
+        )
 
         def parse(path, source, checkpoint):
             if source["kind"] == "web":
@@ -60,4 +73,5 @@ class Container:
             safe_name,
             settings.job_timeout_seconds,
             algorithm,
+            self.catalog.record_connection,
         )

@@ -6,12 +6,14 @@ from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.application.source_ports import SourceAccessError
+from app.application.supplier_connections import ConnectionSettingsError
 from app.composition.container import Container
 from app.infrastructure.database.connection import ping
 from app.infrastructure.database.jobs import Conflict, NotFound
@@ -79,6 +81,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(SourceAccessError)
     async def dependency_error(request: Request, exc: SourceAccessError):
         return JSONResponse({"detail": str(exc)}, status_code=502)
+
+    @app.exception_handler(ConnectionSettingsError)
+    async def connection_input_error(request: Request, exc: ConnectionSettingsError):
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_input(request: Request, exc: RequestValidationError):
+        detail = [{key: failure[key] for key in ("loc", "msg", "type")} for failure in exc.errors()]
+        return JSONResponse({"detail": detail}, status_code=422)
 
     @app.post("/api/v1/operator/logout", include_in_schema=False)
     async def logout(request: Request) -> dict:

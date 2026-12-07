@@ -1,0 +1,118 @@
+<!-- app/presentation/templates/supplier_form.html -->
+{% macro supplier_fields(row) %}
+<label>Наименование
+  <input name="name" required maxlength="240" value="{{ row.name if row else '' }}" autofocus>
+</label>
+<div class="supplier-form__pair">
+  <label>ИНН
+    <input name="inn" inputmode="numeric" pattern="([0-9]{10}|[0-9]{12})" maxlength="12" placeholder="Введите ИНН" value="{{ row.inn or '' if row else '' }}">
+  </label>
+  <label>КПП
+    <input name="kpp" inputmode="numeric" pattern="[0-9]{9}" maxlength="9" placeholder="Введите КПП" value="{{ row.kpp or '' if row else '' }}">
+  </label>
+</div>
+<label>Адрес сайта
+  <input name="website_url" type="url" maxlength="1500" placeholder="https://supplier.ru" value="{{ row.website_url or '' if row else '' }}">
+</label>
+{% endmacro %}
+
+{% macro connection_fields(source, key) %}
+{% set required = source and source.auth_required %}
+{% set saved = source and source.password_saved %}
+{% set state = 'ready' if source and source.connection_ok else 'error' if source and source.connection_ok is sameas false else 'idle' %}
+<section class="supplier-form__connection" data-connection
+    data-connection-state="{{ state }}" data-source-id="{{ source.id if source else '' }}"
+    data-password-saved="{{ 'yes' if saved else 'no' }}"
+    data-source-enabled="{{ 'yes' if source and source.enabled else 'no' }}"
+    data-http-status="{{ source.connection_http_status or '' if source else '' }}">
+  <h3>Подключение обновления цен</h3>
+  <label for="price-url-{{ key }}">Адрес прайс-листа на сайте</label>
+  <div class="supplier-form__address">
+    <input id="price-url-{{ key }}" name="price_url" type="url" maxlength="1500"
+        value="{{ source.url or '' if source else '' }}" placeholder="https://supplier.ru/price.xlsx"
+        aria-describedby="price-status-{{ key }}">
+    <button class="supplier-form__indicator" type="button" data-check-connection
+        title="Проверить подключение" aria-label="Проверить подключение"
+        {% if not source or not source.url %}disabled{% endif %}>
+      <span aria-hidden="true">{{ '✓' if state == 'ready' else '!' if state == 'error' else '•' }}</span>
+    </button>
+  </div>
+  <p class="supplier-form__status" id="price-status-{{ key }}" data-connection-status role="status">
+    {%- if state == 'ready' -%}
+      Подключение доступно · HTTP {{ source.connection_http_status }}
+    {%- elif state == 'error' -%}
+      {{ source.connection_error }}
+    {%- endif -%}
+  </p>
+  <label><input type="checkbox" name="auth_required" {% if required %}checked{% endif %}> Нужна авторизация</label>
+  <fieldset class="supplier-form__pair supplier-form__auth" data-auth-fields {% if not required %}hidden disabled{% endif %}>
+    <legend class="sr-only">Учётные данные поставщика</legend>
+    <label>Логин
+      <input name="auth_username" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="256"
+          placeholder="{{ 'Логин сохранён' if saved else 'Введите логин' }}">
+    </label>
+    <div class="supplier-form__password">
+      <label>Пароль
+        <input name="auth_password" type="password" autocomplete="new-password" maxlength="512"
+            placeholder="{{ 'Пароль сохранён' if saved else 'Введите пароль' }}">
+      </label>
+      <button class="supplier-form__visibility" type="button" data-password-toggle
+          title="Показать пароль" aria-label="Показать пароль" aria-pressed="false"></button>
+    </div>
+  </fieldset>
+</section>
+{% endmacro %}
+
+{% macro supplier_editor(row=none, source=none) %}
+<form class="form supplier-form" data-supplier-editor data-supplier-endpoint="/api/v1/suppliers{% if row %}/{{ row.id }}{% endif %}"
+    data-method="{{ 'PATCH' if row else 'POST' }}">
+  {% if not row %}<h2>Добавление поставщика</h2>{% endif %}
+  {{ supplier_fields(row) }}
+  {{ connection_fields(source, row.id if row else 'new') }}
+  <div class="form__actions supplier-form__actions">
+    {% if not row %}<button class="button" type="button" data-cancel-new-supplier>Отмена</button>{% endif %}
+    {% if source and source.enabled %}
+    <button class="button" type="button" data-refresh-supplier {% if not source.connection_ok %}disabled{% endif %}
+        title="Скачать и обработать актуальный прайс">Обновить цены</button>
+    {% endif %}
+    <button class="button button--primary" type="submit">{{ 'Сохранить' if row else 'Добавить поставщика' }}</button>
+  </div>
+  <output data-message aria-live="polite"></output>
+</form>
+{% endmacro %}
+
+{% macro extra_source(supplier, source=none) %}
+<form class="form supplier-form" data-source-editor
+    data-method="{{ 'PATCH' if source else 'POST' }}"
+    data-supplier-endpoint="{{ '/api/v1/sources/' ~ source.id if source else '/api/v1/suppliers/' ~ supplier.id ~ '/sources' }}?verify_connection=true">
+  {% if source %}
+  <h3>{{ source.name }}</h3>
+  {% else %}
+  <label>Наименование прайса<input name="source_name" placeholder="Дополнительный прайс" maxlength="240"></label>
+  {% endif %}
+  {{ connection_fields(source, source.id if source else supplier.id ~ '-extra') }}
+  <div class="form__actions supplier-form__actions">
+    {% if source and source.enabled %}
+    <button class="button" type="button" data-refresh-supplier {% if not source.connection_ok %}disabled{% endif %}
+        title="Скачать и обработать актуальный прайс">Обновить цены</button>
+    {% endif %}
+    <button class="button" type="submit">{{ 'Сохранить источник' if source else 'Добавить источник' }}</button>
+  </div>
+  <output data-message aria-live="polite"></output>
+</form>
+{% endmacro %}
+
+{% macro advanced_source(source) %}
+<details class="supplier-form__advanced">
+  <summary>Расширенные настройки · {{ source.name }}</summary>
+  <form class="form" data-json="/api/v1/sources/{{ source.id }}" data-method="PATCH">
+    <label>Название источника<input name="name" required maxlength="240" value="{{ source.name }}"></label>
+    <label><input type="checkbox" name="full_catalog" {% if source.full_catalog %}checked{% endif %}>
+      Источник содержит полный каталог серии
+    </label>
+    <label>Профиль парсера (JSON)<textarea name="config" data-parse="json" rows="6">{{ source.config | tojson(indent=2) }}</textarea></label>
+    <button class="button" type="submit">Сохранить профиль</button>
+    <output data-message aria-live="polite"></output>
+  </form>
+</details>
+{% endmacro %}

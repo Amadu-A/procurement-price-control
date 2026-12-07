@@ -2,6 +2,7 @@
 import {api, element, formValues, message, withFeedback} from "./api.js";
 import {initializePrices} from "./prices.js";
 import {initializeProcurement} from "./procurement.js";
+import {initializeSuppliers} from "./suppliers.js";
 
 document.querySelectorAll("form[data-json]").forEach(form => {
     form.addEventListener("submit", event => {
@@ -45,64 +46,6 @@ document.querySelectorAll("[data-history]").forEach(details => {
         }
     });
 });
-
-document.querySelectorAll("[data-supplier-details]").forEach(details => {
-    details.addEventListener("toggle", async () => {
-        const holder = details.querySelector("[data-sources]");
-        if (!details.open || !holder || holder.dataset.loaded) return;
-        try {
-            const sources = await api("/api/v1/suppliers/" + details.dataset.id + "/sources");
-            holder.replaceChildren(...sources.map(makeSource));
-            holder.dataset.loaded = "true";
-        } catch (error) {
-            holder.textContent = error.message;
-        }
-    });
-});
-
-function makeSource(source) {
-    const form = element("form");
-    form.className = "form";
-    form.append(element("strong", source.name));
-    for (const [name, label] of [["name", "Название"], ["url", "Адрес источника"], ["config", "Параметры формата (JSON)"], ["enabled", "Интернет-обновление"], ["full_catalog", "Полный каталог серии"]]) {
-        const field = element("label", label);
-        const control = element(name === "config" ? "textarea" : "input");
-        control.name = name;
-        if (typeof source[name] === "boolean") {
-            control.type = "checkbox";
-            control.checked = source[name];
-        } else {
-            control.value = name === "config" ? JSON.stringify(source.config, null, 2) : source[name] ?? "";
-        }
-        if (name === "config") control.dataset.parse = "json";
-        field.append(control);
-        form.append(field);
-    }
-    const save = element("button", "Сохранить источник");
-    save.className = "button";
-    save.title = "Обновить адрес, формат и доступность ручного импорта";
-    const refresh = element("button", "Получить прайс");
-    refresh.type = "button";
-    refresh.className = "button";
-    refresh.title = "Скачать прайс и обработать новые цены";
-    refresh.disabled = !source.enabled || !source.url;
-    refresh.addEventListener("click", () => withFeedback(refresh, form, async () => {
-        await api("/api/v1/sources/" + source.id + "/refresh", "POST");
-        location.assign("/prices");
-    }));
-    const output = element("output");
-    output.dataset.message = "";
-    output.setAttribute("aria-live", "polite");
-    form.append(save, refresh, output);
-    form.addEventListener("submit", event => {
-        event.preventDefault();
-        withFeedback(save, form, async () => {
-            await api("/api/v1/sources/" + source.id, "PATCH", formValues(form));
-            location.reload();
-        });
-    });
-    return form;
-}
 
 const agreementForm = document.querySelector("[data-agreement-form]");
 document.querySelector("[data-agreement-new]")?.addEventListener("click", () => {
@@ -180,5 +123,6 @@ search?.addEventListener("submit", event => {
     find(false, event.submitter);
 });
 document.querySelector("[data-mapper-search]")?.addEventListener("click", event => find(true, event.currentTarget));
+initializeSuppliers();
 initializePrices();
 initializeProcurement();

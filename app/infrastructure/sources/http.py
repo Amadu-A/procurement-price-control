@@ -1,28 +1,48 @@
 # app/infrastructure/sources/http.py
-"""Получение данных только с явно разрешённых публичных ресурсов."""
+"""Получение прайсов из разрешённых публичных источников и сессий поставщика."""
 
 import ipaddress
+import re
 import socket
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from time import monotonic
+from urllib.parse import urldefrag, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
+from zipfile import BadZipFile, ZipFile
 
 import httpx
-from lxml import etree, html
+from lxml import etree
 
-from app.application.source_ports import SourceAccessError, SourceDownload, SourceFormatError
-from app.application.supplier_enrichment import supplier_url
+from app.application.source_ports import (
+    SourceAccessError,
+    SourceCredentials,
+    SourceDownload,
+    SourceFormatError,
+)
+from app.application.supplier_enrichment import supplier_origin, supplier_url
+from app.infrastructure.sources.http_auth import (
+    challenge_present,
+    document,
+    login_form,
+    login_present,
+)
 from app.infrastructure.sources.santech.rules import LINK_TEXT, key
 
 _AGENT = "ProcurementPriceControl/1.0"
-_EXCEL_TYPES = {
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/octet-stream",
-    "application/zip",
-    "application/vnd.ms-excel",
-}
+_HTML_TYPES = {"text/html", "application/xhtml+xml"}
+_HTML_BYTES = 2_000_000
+_REDIRECTIONS = {301, 302, 303, 307, 308}
+_PRICE_LINK = re.compile(r"\b(?:прайс|прайс[а-я]+|price\s+list|xlsx)\b", re.I)
+_WORKBOOK_MEMBERS = {"[Content_Types].xml", "xl/workbook.xml"}
+_SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+
+
+class PriceLinkMissing(SourceFormatError):
+    """На странице публикации нет ссылки на подходящий файл."""
 
 
 def public_ip(host: str, port: int) -> str:
@@ -44,140 +64,370 @@ def public_ip(host: str, port: int) -> str:
     return str(sorted(addresses, key=lambda addr: (addr.version, int(addr)))[0])
 
 
-def find_link(body: bytes, url: str, text_rule: str) -> str:
-    try:
-        document = html.document_fromstring(body, parser=html.HTMLParser(no_network=True))
-    except etree.LxmlError as error:
-        raise SourceFormatError("Не удалось прочитать страницу публикации") from error
-    links = {
-        address
-        for anchor in document.xpath("//a[@href]")
-        if key(text_rule) in key(anchor.text_content())
-        if (address := supplier_url(urljoin(url, anchor.get("href"))))
-        if urlsplit(address).path.lower().endswith(".xlsx")
-    }
+def find_link(body: bytes, url: str, text_rule: str, *, require_xlsx_suffix: bool = False) -> str:
+    links = set()
+    for anchor in document(body).xpath("//a[@href]"):
+        address = supplier_url(urldefrag(urljoin(url, anchor.get("href")))[0])
+        label = key(anchor.text_content())
+        if not address or (text_rule and key(text_rule) not in label):
+            continue
+        suffix = urlsplit(address).path.lower().endswith(".xlsx")
+        if require_xlsx_suffix and not suffix:
+            continue
+        if (
+            text_rule
+            or suffix
+            or anchor.get("download", "").lower().endswith(".xlsx")
+            or _PRICE_LINK.search(label)
+        ):
+            links.add(address)
+    if not links:
+        raise PriceLinkMissing("Ссылка на прайс не найдена", 200)
     if len(links) != 1:
-        raise SourceFormatError(
-            "Ссылка на прайс не найдена" if not links else "Найдены разные ссылки на прайс"
-        )
+        raise SourceFormatError("Найдены разные ссылки на прайс", 200)
     return links.pop()
 
 
-class SupplierHTTP:
-    def __init__(self, timeout: int, max_bytes: int) -> None:
+class PinnedTransport(httpx.BaseTransport):
+    """Фиксирует публичный IP, оставляя логический URL для проверки TLS и cookies."""
+
+    def __init__(self) -> None:
+        self.transport = httpx.HTTPTransport(
+            limits=httpx.Limits(max_keepalive_connections=0), trust_env=False
+        )
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        address = public_ip(
+            host, request.url.port or (443 if request.url.scheme == "https" else 80)
+        )
+        pinned = httpx.Request(
+            request.method,
+            request.url.copy_with(host=address),
+            headers=request.headers,
+            stream=request.stream,
+            extensions={**request.extensions, "sni_hostname": host},
+        )
+        return self.transport.handle_request(pinned)
+
+    def close(self) -> None:
+        self.transport.close()
+
+
+def require_ok(response: httpx.Response) -> None:
+    status = response.status_code
+    if status != 200:
+        reason = {401: "Ошибка авторизации", 403: "Доступ запрещён", 404: "Прайс не найден"}
+        message = (
+            f"{reason[status]} · HTTP {status}"
+            if status in reason
+            else f"Поставщик вернул HTTP {status}"
+        )
+        raise SourceAccessError(message, status)
+
+
+def limited_chunks(response: httpx.Response, limit: int) -> Iterator[bytes]:
+    length = response.headers.get("content-length", "")
+    if length.isascii() and length.isdigit() and (len(length) > 18 or int(length) > limit):
+        raise SourceAccessError(
+            "Ответ поставщика превышает допустимый размер", response.status_code
+        )
+    size = 0
+    for chunk in response.iter_bytes(65536):
+        size += len(chunk)
+        if size > limit:
+            raise SourceAccessError(
+                "Ответ поставщика превышает допустимый размер", response.status_code
+            )
+        yield chunk
+
+
+class DownloadSession:
+    def __init__(
+        self,
+        source: dict,
+        credentials: SourceCredentials | None,
+        timeout: int,
+        public: httpx.Client,
+        private: httpx.Client,
+    ) -> None:
+        self.public = public
+        self.private = private
+        self.credentials = credentials
+        self.origin = supplier_origin(source["url"])
+        self.hosts = set(source["config"].get("allowed_hosts", []))
+        self.robots = {}
+        self.basic = None
         self.timeout = timeout
-        self.max_bytes = max_bytes
+        self.deadline = monotonic() + timeout * 2
+
+    def time_left(self) -> float:
+        left = self.deadline - monotonic()
+        if left <= 0:
+            raise SourceAccessError("Истекло время ожидания ответа поставщика")
+        return min(left, self.timeout)
+
+    def permitted(self, url: str) -> bool:
+        if not supplier_url(url) or urlsplit(url).hostname not in self.hosts:
+            raise SourceAccessError("Хост источника или перенаправления не разрешён")
+        return self.credentials is not None and supplier_origin(url) == self.origin
 
     @contextmanager
     def response(
         self,
         url: str,
-        hosts: set[str],
         conditional: SourceDownload | None = None,
         *,
+        fields: dict | None = None,
+        form_url: str | None = None,
         robots: bool = False,
     ) -> Iterator[tuple[httpx.Response, str]]:
-        for _ in range(5):
-            parts = urlsplit(url)
-            host = parts.hostname
-            if not supplier_url(url) or host not in hosts:
-                raise SourceAccessError("Хост источника или перенаправления не разрешён")
-            port = 443 if parts.scheme == "https" else 80
-            address = public_ip(host, port)
+        for _ in range(6):
+            trusted = self.permitted(url)
+            if fields is not None and not trusted:
+                raise SourceAccessError("Авторизация на другом домене не поддерживается")
             if not robots:
-                self.check_robots(url, hosts)
-            pinned = httpx.URL(url).copy_with(host=address)
-            headers = {"Host": parts.netloc, "User-Agent": _AGENT, "Accept-Encoding": "identity"}
-            if conditional and url == conditional.url:
+                self.check_robots(url)
+            headers = {"User-Agent": _AGENT, "Accept-Encoding": "identity"}
+            if fields is not None and form_url:
+                form_origin = urlsplit(form_url)
+                headers["Origin"] = f"{form_origin.scheme}://{form_origin.netloc}"
+                headers["Referer"] = form_url
+            if conditional and url == conditional.url and fields is None:
                 if conditional.etag:
                     headers["If-None-Match"] = conditional.etag
                 if conditional.last_modified:
                     headers["If-Modified-Since"] = conditional.last_modified
+            client = self.private if trusted else self.public
             try:
-                with (
-                    httpx.Client(timeout=self.timeout, trust_env=False) as client,
-                    client.stream(
-                        "GET",
-                        pinned,
-                        headers=headers,
-                        extensions={"sni_hostname": host},
-                    ) as response,
-                ):
-                    if response.status_code in {301, 302, 303, 307, 308}:
+                with client.stream(
+                    "POST" if fields is not None else "GET",
+                    url,
+                    headers=headers,
+                    data=fields,
+                    auth=self.basic if trusted else None,
+                    timeout=self.time_left(),
+                ) as response:
+                    if response.status_code in _REDIRECTIONS:
                         location = response.headers.get("location")
                         if not location:
-                            raise SourceAccessError("Перенаправление без адреса")
-                        url = urljoin(url, location)
+                            raise SourceAccessError(
+                                "Перенаправление без адреса", response.status_code
+                            )
+                        if response.status_code not in {307, 308}:
+                            fields = None
+                        url = urldefrag(urljoin(url, location))[0]
                         continue
+                    if response.status_code == 401 and trusted and self.basic is None:
+                        challenge = response.headers.get("www-authenticate", "")
+                        if re.search(r"(?:^|,)\s*basic\b", challenge, re.I):
+                            self.basic = httpx.BasicAuth(
+                                self.credentials.username, self.credentials.password
+                            )
+                            continue
+                        if challenge:
+                            raise SourceAccessError(
+                                "Авторизация данного сайта не поддерживается", 401
+                            )
                     yield response, url
                     return
-            except httpx.TimeoutException as error:
-                raise SourceAccessError("Истекло время ожидания ответа поставщика") from error
-            except httpx.HTTPError as error:
-                raise SourceAccessError(f"Ошибка соединения ({type(error).__name__})") from error
+            except httpx.TimeoutException:
+                raise SourceAccessError("Истекло время ожидания ответа поставщика") from None
+            except (httpx.HTTPError, httpx.InvalidURL):
+                raise SourceAccessError("Ошибка соединения с поставщиком") from None
         raise SourceAccessError("Превышено допустимое число перенаправлений")
 
-    def check_robots(self, url: str, hosts: set[str]) -> None:
-        robots_url = urljoin(url, "/robots.txt")
-        with self.response(robots_url, hosts, robots=True) as (response, _):
-            if response.status_code in {404, 410}:
-                return
-            self.require_ok(response)
-            body = b"".join(self.chunks(response, 512_000))
-        parser = RobotFileParser()
-        parser.parse(body.decode("utf-8", errors="replace").splitlines())
-        if not parser.can_fetch(_AGENT, url):
-            raise SourceAccessError("Путь закрыт правилами robots.txt поставщика")
-
-    @staticmethod
-    def require_ok(response: httpx.Response) -> None:
-        if response.status_code != 200:
-            raise SourceAccessError(f"Поставщик вернул HTTP {response.status_code}")
-
-    @staticmethod
-    def chunks(response: httpx.Response, limit: int) -> Iterator[bytes]:
-        length = response.headers.get("content-length", "")
-        if length.isdigit() and int(length) > limit:
-            raise SourceAccessError("Ответ поставщика превышает допустимый размер")
-        size = 0
-        for chunk in response.iter_bytes(65536):
-            size += len(chunk)
-            if size > limit:
-                raise SourceAccessError("Ответ поставщика превышает допустимый размер")
+    def chunks(self, response: httpx.Response, limit: int) -> Iterator[bytes]:
+        for chunk in limited_chunks(response, limit):
+            self.time_left()
             yield chunk
 
-    def download(
+    def check_robots(self, url: str) -> None:
+        origin = supplier_origin(url)
+        if origin not in self.robots:
+            with self.response(urljoin(url, "/robots.txt"), robots=True) as (response, _):
+                if response.status_code in {404, 410}:
+                    self.robots[origin] = None
+                    return
+                require_ok(response)
+                body = b"".join(self.chunks(response, 512_000))
+            rules = RobotFileParser()
+            rules.parse(body.decode("utf-8", errors="replace").splitlines())
+            self.robots[origin] = rules
+        rules = self.robots[origin]
+        if rules is not None and not rules.can_fetch(_AGENT, url):
+            raise SourceAccessError("Путь закрыт правилами robots.txt поставщика")
+
+
+@dataclass(frozen=True, slots=True)
+class Publication:
+    body: bytes
+    file: SourceDownload
+
+
+class SupplierHTTP:
+    def __init__(
         self,
-        source: dict,
-        path: Path,
-        previous: SourceDownload | None,
-    ) -> SourceDownload:
-        config = source["config"]
+        timeout: int,
+        max_bytes: int,
+        decrypt: Callable[[str, str], SourceCredentials] | None = None,
+        validate_zip: Callable[[Path], None] | None = None,
+    ) -> None:
+        self.timeout = timeout
+        self.max_bytes = max_bytes
+        self.decrypt = decrypt
+        self.validate_zip = validate_zip
+
+    def download(self, source: dict, path: Path, previous: SourceDownload | None) -> SourceDownload:
         url = source["url"]
-        hosts = set(config.get("allowed_hosts", []))
-        if source["kind"] == "xlsx" and not urlsplit(url).path.lower().endswith(".xlsx"):
-            with self.response(url, hosts) as (response, origin):
-                self.require_ok(response)
-                body = b"".join(self.chunks(response, 2_000_000))
-            rule = LINK_TEXT if source["adapter"] == "santech" else config.get("link_text", "")
-            url = find_link(body, origin, rule)
-        with self.response(url, hosts, previous) as (response, origin):
+        credentials = None
+        if source.get("auth_required"):
+            if not url.startswith("https://"):
+                raise SourceAccessError("Для авторизации поставщика нужен адрес HTTPS")
+            if not self.decrypt or not source.get("auth_credentials_encrypted"):
+                raise SourceAccessError("Для источника не сохранены учётные данные")
+            credentials = self.decrypt(url, source["auth_credentials_encrypted"])
+        with (
+            httpx.Client(transport=PinnedTransport(), trust_env=False) as public,
+            httpx.Client(transport=PinnedTransport(), trust_env=False) as private,
+        ):
+            session = DownloadSession(source, credentials, self.timeout, public, private)
+            return self.resolve_price(session, source, path, previous)
+
+    def resolve_price(self, session, source, path, previous) -> SourceDownload:
+        rules = source["config"].get("auth_form", {})
+        if session.credentials and rules.get("login_path"):
+            login_url = urljoin(source["url"], rules["login_path"])
+            with session.response(login_url) as (response, origin):
+                require_ok(response)
+                body = b"".join(session.chunks(response, _HTML_BYTES))
+            self.sign_in(session, Publication(body, SourceDownload(origin)), rules)
+            signed_in = True
+        else:
+            signed_in = False
+        url = source["url"]
+        first_page = True
+        rule = (
+            LINK_TEXT if source["adapter"] == "santech" else source["config"].get("link_text", "")
+        )
+        for _ in range(4):
+            result = self.fetch(session, url, path, previous, source["kind"])
+            if isinstance(result, SourceDownload):
+                return result
+            page = document(result.body)
+            if source["kind"] == "xlsx" and first_page:
+                try:
+                    next_url = find_link(
+                        result.body,
+                        result.file.url,
+                        rule,
+                        require_xlsx_suffix=source["adapter"] == "santech",
+                    )
+                except PriceLinkMissing:
+                    pass
+                else:
+                    url = next_url
+                    first_page = False
+                    continue
+            if login_present(page) or challenge_present(page):
+                if signed_in:
+                    raise SourceAccessError(
+                        "Ошибка авторизации: поставщик снова показал форму входа", 200
+                    )
+                self.sign_in(session, result, rules)
+                signed_in = True
+                continue
+            if source["kind"] == "web":
+                path.write_bytes(result.body)
+                return result.file
+            if not first_page:
+                raise SourceFormatError("Вместо файла получена HTML-страница", 200)
+            raise PriceLinkMissing("Ссылка на прайс не найдена", 200)
+        raise SourceAccessError("Не удалось найти прайс после авторизации")
+
+    def sign_in(self, session, publication: Publication, rules: dict) -> None:
+        if not session.credentials or not session.permitted(publication.file.url):
+            raise SourceAccessError(
+                "Требуется авторизация поставщика"
+                if not session.credentials
+                else "Авторизация на другом домене не поддерживается",
+                200,
+            )
+        form = login_form(
+            document(publication.body), publication.file.url, session.credentials, rules
+        )
+        with session.response(form.url, fields=form.fields, form_url=publication.file.url) as (
+            response,
+            _,
+        ):
+            require_ok(response)
+
+    def fetch(self, session, url, path, previous, kind) -> SourceDownload | Publication:
+        with session.response(url, previous) as (response, origin):
             if response.status_code == 304:
-                if previous is None or origin != previous.url:
-                    raise SourceAccessError("HTTP 304 без ранее принятого файла")
+                if (
+                    not previous
+                    or origin != previous.url
+                    or not (previous.etag or previous.last_modified)
+                ):
+                    raise SourceAccessError("HTTP 304 без ранее принятого файла", 304)
                 return SourceDownload(origin, previous.etag, previous.last_modified, True)
-            self.require_ok(response)
-            content_type = response.headers.get("content-type", "").split(";", 1)[0]
-            allowed = (
-                _EXCEL_TYPES if source["kind"] == "xlsx" else {"text/html", "application/xhtml+xml"}
+            require_ok(response)
+            file = SourceDownload(
+                origin, response.headers.get("etag"), response.headers.get("last-modified")
             )
-            if content_type not in allowed:
-                raise SourceFormatError("Получен неподдерживаемый Content-Type")
-            with path.open("wb") as stream:
-                for chunk in self.chunks(response, self.max_bytes):
-                    stream.write(chunk)
-            return SourceDownload(
-                origin,
-                response.headers.get("etag"),
-                response.headers.get("last-modified"),
+            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            chunks = session.chunks(response, self.max_bytes)
+            head = next(chunks, b"")
+            if kind == "xlsx" and head.startswith(b"PK\x03\x04"):
+                with path.open("wb") as stream:
+                    stream.write(head)
+                    for chunk in chunks:
+                        stream.write(chunk)
+                self.check_workbook(path)
+                return file
+            if content_type in _HTML_TYPES or head.lstrip(b"\xef\xbb\xbf \r\n\t").startswith(b"<"):
+                body = bytearray()
+                limit = self.max_bytes if kind == "web" else _HTML_BYTES
+                for part in chain((head,), chunks):
+                    if len(body) + len(part) > limit:
+                        raise SourceAccessError("Ответ поставщика превышает допустимый размер", 200)
+                    body.extend(part)
+                return Publication(bytes(body), file)
+            raise SourceFormatError(
+                "Получен неподдерживаемый Content-Type или формат прайс-листа", 200
             )
+
+    def check_workbook(self, path: Path) -> None:
+        try:
+            if self.validate_zip:
+                self.validate_zip(path)
+            with ZipFile(path) as archive:
+                if not _WORKBOOK_MEMBERS <= set(archive.namelist()):
+                    raise SourceFormatError("В ответе отсутствует книга XLSX", 200)
+                self.check_sheet_metadata(archive)
+        except (BadZipFile, SourceFormatError, etree.LxmlError) as error:
+            path.unlink(missing_ok=True)
+            raise SourceFormatError(
+                "Получен повреждённый или неподдерживаемый XLSX", 200
+            ) from error
+
+    def check_sheet_metadata(self, archive: ZipFile) -> None:
+        workbook = archive.getinfo("xl/workbook.xml")
+        if workbook.file_size <= self.max_bytes:
+            with archive.open(workbook) as stream:
+                nodes = etree.iterparse(
+                    stream,
+                    events=("start",),
+                    no_network=True,
+                    load_dtd=False,
+                    resolve_entities=False,
+                )
+                root = next(nodes, (None, None))[1]
+                if (
+                    root is not None
+                    and root.tag == _SHEET_NS + "workbook"
+                    and any(element.tag == _SHEET_NS + "sheet" for _, element in nodes)
+                ):
+                    return
+        raise SourceFormatError("В книге XLSX отсутствует описание листов", 200)

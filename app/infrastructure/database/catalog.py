@@ -7,7 +7,13 @@ from sqlalchemy import func, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from app.infrastructure.database.jobs import NotFound, log
+from app.application.source_ports import SourceConnectionResult
+from app.application.supplier_connections import (
+    PRIMARY_SOURCE_NAME,
+    SourceChange,
+    connection_columns,
+)
+from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.schema import (
     agreements,
     jobs,
@@ -56,6 +62,7 @@ class Catalog:
                 sources.c.supplier_id == suppliers.c.id,
                 sources.c.enabled.is_(True),
                 sources.c.url.is_not(None),
+                sources.c.connection_ok.is_(True),
             )
             .correlate(suppliers)
             .exists()
@@ -121,9 +128,18 @@ class Catalog:
                 by_supplier.setdefault(row["supplier_id"], []).append(dict(row))
             return [{**r, "files": by_supplier.get(r["id"], [])} for r in rows]
 
-    async def change_supplier(self, values: dict, actor: str, ident: UUID | None = None) -> dict:
+    async def change_supplier(
+        self,
+        values: dict,
+        actor: str,
+        ident: UUID | None = None,
+        *,
+        primary: SourceChange | None = None,
+    ) -> dict:
         if ident is None:
-            statement = insert(suppliers).values(id=uuid4(), **values)
+            ident_new = uuid4()
+            slug = values.get("slug") or f"supplier-{ident_new.hex}"
+            statement = insert(suppliers).values(**{**values, "id": ident_new, "slug": slug})
         else:
             statement = (
                 update(suppliers)
@@ -137,48 +153,153 @@ class Catalog:
             row = (await conn.execute(statement.returning(suppliers))).mappings().one_or_none()
             if row is None:
                 raise NotFound("Поставщик не найден")
+            if primary:
+                active = await self.main_source(conn, row["id"])
+                if active is not None and active["id"] != primary.source_id:
+                    raise Conflict("Основной прайс уже настроен. Откройте карточку заново")
+                await self.write_source(conn, row["id"], "main", primary, actor)
             await log(conn, "supplier_update", actor, "succeeded", supplier_id=row["id"])
         return dict(row)
 
-    async def source_list(self, supplier_id: UUID | None = None) -> list[dict]:
-        stmt = select(sources).order_by(sources.c.name)
+    async def source_list(
+        self, supplier_id: UUID | None = None, *, supplier_ids: list[UUID] | None = None
+    ) -> list[dict]:
+        stmt = select(
+            *(column for column in sources.c if column.name != "auth_credentials_encrypted"),
+            sources.c.auth_credentials_encrypted.is_not(None).label("password_saved"),
+        ).order_by(sources.c.name)
         if supplier_id is not None:
             stmt = stmt.where(sources.c.supplier_id == supplier_id)
+        if supplier_ids is not None:
+            return await self.rows(stmt.where(sources.c.supplier_id.in_(supplier_ids)))
         return await self.rows(stmt.limit(300))
+
+    async def get_source(self, ident: UUID) -> dict:
+        rows = await self.rows(select(sources).where(sources.c.id == ident))
+        if not rows:
+            raise NotFound("Источник не найден")
+        return rows[0]
+
+    @staticmethod
+    async def main_source(conn, supplier_id: UUID) -> dict | None:
+        row = (
+            (
+                await conn.execute(
+                    select(sources).where(
+                        sources.c.supplier_id == supplier_id,
+                        sources.c.code == "main",
+                    )
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return dict(row) if row else None
+
+    async def primary_source(self, supplier_id: UUID) -> dict | None:
+        async with self.engine.connect() as conn:
+            return await self.main_source(conn, supplier_id)
+
+    async def record_connection(self, source: dict, result: SourceConnectionResult) -> bool:
+        async with self.engine.begin() as conn:
+            ident = await conn.scalar(
+                update(sources)
+                .where(
+                    sources.c.id == source["id"],
+                    sources.c.revision == source["revision"],
+                    or_(
+                        sources.c.connection_checked_at.is_(None),
+                        sources.c.connection_checked_at <= result.checked_at,
+                    ),
+                )
+                .values(**connection_columns(result))
+                .returning(sources.c.id)
+            )
+            return ident is not None
 
     async def change_source(
         self,
-        values: dict,
+        change: SourceChange,
         actor: str,
         *,
-        supplier_id: UUID | None = None,
-        ident: UUID | None = None,
+        supplier_id: UUID,
+        code: str | None = None,
     ) -> dict:
-        if ident is None:
-            statement = insert(sources).values(id=uuid4(), supplier_id=supplier_id, **values)
-        else:
-            statement = (
-                update(sources)
-                .where(sources.c.id == ident)
-                .values(
-                    **values,
-                    updated_at=func.now(),
-                    revision=sources.c.revision + 1,
-                )
-            )
         async with self.engine.begin() as conn:
-            row = (await conn.execute(statement.returning(sources))).mappings().one_or_none()
+            if change.source_id is None:
+                locked = await conn.scalar(
+                    select(suppliers.c.id).where(suppliers.c.id == supplier_id).with_for_update()
+                )
+                if not locked:
+                    raise NotFound("Поставщик не найден")
+                if (code or "main") == "main":
+                    main = await self.main_source(conn, supplier_id)
+                    if main is None:
+                        code = "main"
+                    elif code == "main" and self.is_placeholder(main):
+                        change = SourceChange(change.values, main["id"], main["revision"])
+            return await self.write_source(conn, supplier_id, code, change, actor)
+
+    @staticmethod
+    def is_placeholder(row: dict) -> bool:
+        return (
+            row["revision"] == 1
+            and row["name"] == PRIMARY_SOURCE_NAME
+            and row["adapter"] == "generic"
+            and row["kind"] == "xlsx"
+            and not row["url"]
+            and not row["enabled"]
+            and not row["config"]
+            and not row["full_catalog"]
+            and not row["auth_required"]
+        )
+
+    async def write_source(self, conn, supplier_id, code, change: SourceChange, actor: str) -> dict:
+        values = change.values
+        if change.source_id is None:
+            ident = uuid4()
+            statement = insert(sources).values(
+                id=ident,
+                supplier_id=supplier_id,
+                code=code or f"price-{ident.hex}",
+                **values,
+            )
+        else:
+            row = (
+                (
+                    await conn.execute(
+                        select(sources)
+                        .where(
+                            sources.c.id == change.source_id,
+                            sources.c.supplier_id == supplier_id,
+                        )
+                        .with_for_update()
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
             if row is None:
                 raise NotFound("Источник не найден")
-            await log(
-                conn,
-                "source_update",
-                actor,
-                "succeeded",
-                source_id=row["id"],
-                supplier_id=row["supplier_id"],
-            )
-        return dict(row)
+            if row["revision"] != change.revision:
+                raise Conflict("Настройки источника изменились. Откройте карточку заново")
+            values = {key: value for key, value in values.items() if row[key] != value}
+            if not values:
+                return self.public_source(row)
+            if any(not key.startswith("connection_") for key in values):
+                values.update(revision=sources.c.revision + 1, updated_at=func.now())
+            statement = update(sources).where(sources.c.id == change.source_id).values(**values)
+        row = (await conn.execute(statement.returning(sources))).mappings().one()
+        await log(
+            conn, "source_update", actor, "succeeded", source_id=row["id"], supplier_id=supplier_id
+        )
+        return self.public_source(row)
+
+    @staticmethod
+    def public_source(row) -> dict:
+        result = dict(row)
+        result["password_saved"] = bool(result.pop("auth_credentials_encrypted", None))
+        return result
 
     async def bootstrap(self, url: str) -> UUID:
         async with self.engine.begin() as conn:

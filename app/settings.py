@@ -1,6 +1,8 @@
 # app/settings.py
 """Настройки проекта и обязательные секреты среды выполнения."""
 
+from base64 import b64decode
+from binascii import Error as DecodeError
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -35,6 +37,7 @@ class Settings(BaseSettings):
     rabbitmq_password: SecretStr
     operator_password: SecretStr
     session_secret: SecretStr
+    supplier_credentials_key: SecretStr = SecretStr("")
     session_https_only: bool
     app_public_origin: str
     onec_api_key: SecretStr
@@ -59,6 +62,13 @@ class Settings(BaseSettings):
     def secrets_present(self) -> "Settings":
         for name in _SECRET_NAMES:
             self.check_secret(name)
+        if key := self.supplier_credentials_key.get_secret_value():
+            try:
+                valid = len(key) == 44 and len(b64decode(key, altchars=b"-_", validate=True)) == 32
+            except (DecodeError, ValueError):
+                valid = False
+            if not valid or "+" in key or "/" in key:
+                raise ValueError("SUPPLIER_CREDENTIALS_KEY должен быть ключом Fernet")
         if self.mapper_base_url:
             self.check_secret("mapper_api_key")
             mapper = urlsplit(self.mapper_base_url)

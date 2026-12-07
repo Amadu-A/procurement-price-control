@@ -11,7 +11,13 @@ from typing import Protocol
 from urllib.parse import unquote, urlsplit
 
 from app.application.import_profile import import_hashes
-from app.application.source_ports import SourceDownload, SourceFormatError, SourcePriceList
+from app.application.source_ports import (
+    SourceAccessError,
+    SourceConnectionResult,
+    SourceDownload,
+    SourceFormatError,
+    SourcePriceList,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +53,7 @@ class ImportPrice:
         safe_name: Callable[[str], str],
         timeout: int,
         algorithm: Callable[[dict], str],
+        record_connection: Callable,
     ) -> None:
         self.store = store
         self.downloader = downloader
@@ -56,6 +63,19 @@ class ImportPrice:
         self.safe_name = safe_name
         self.timeout = timeout
         self.algorithm = algorithm
+        self.record_connection = record_connection
+
+    async def download_file(self, source: dict, path: Path, conditional: SourceDownload | None):
+        try:
+            download = await asyncio.to_thread(self.downloader.download, source, path, conditional)
+        except (SourceAccessError, SourceFormatError) as error:
+            await self.record_connection(
+                source, SourceConnectionResult(False, error.http_status, str(error))
+            )
+            raise
+        if not download.not_modified:
+            await self.record_connection(source, SourceConnectionResult(True, 200))
+        return download
 
     async def execute(self, job: dict, source: dict, progress: Callable) -> None:
         start = monotonic()
@@ -77,13 +97,13 @@ class ImportPrice:
                     previous["etag"],
                     previous["last_modified"],
                 )
-            download = await asyncio.to_thread(self.downloader.download, source, path, conditional)
+            download = await self.download_file(source, path, conditional)
             if download.not_modified:
                 if same_profile:
                     await self.store.unchanged(job, source, previous, download, "not_modified")
                     return
                 if not previous or not await self.store.restore_file(previous, path):
-                    download = await asyncio.to_thread(self.downloader.download, source, path, None)
+                    download = await self.download_file(source, path, None)
                     if download.not_modified:
                         raise SourceFormatError(
                             "Файл недоступен для переобработки после изменения профиля"

@@ -22,17 +22,59 @@ class RevisionResult(ObjectResult):
 
 
 class SupplierResult(ObjectResult):
+    model_config = ConfigDict(extra="ignore")
+
     slug: str
     name: str
+    legal_name: str | None = None
+    inn: str | None = None
+    kpp: str | None = None
     onec_guid: UUID | None = None
+    website_url: str | None = None
+    email: str | None = None
+    phone: str | None = None
+    contact_name: str | None = None
+    notes: str | None = None
+    archived_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    offer_count: int | None = None
+    agreement_count: int | None = None
+    online: bool | None = None
+    files: list[dict] | None = None
 
 
 class SourceResult(ObjectResult):
+    model_config = ConfigDict(extra="ignore")
+
     supplier_id: UUID
     code: str
     name: str
     enabled: bool
     kind: Literal["xlsx", "web"]
+    adapter: str
+    url: str | None = None
+    full_catalog: bool
+    config: dict
+    revision: int
+    last_attempt_at: datetime | None = None
+    last_checked_at: datetime | None = None
+    last_error: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    auth_required: bool = False
+    password_saved: bool = False
+    connection_checked_at: datetime | None = None
+    connection_http_status: int | None = None
+    connection_ok: bool | None = None
+    connection_error: str | None = None
+
+
+class ConnectionResult(BaseModel):
+    ok: bool
+    http_status: int | None
+    error: str | None
+    checked_at: datetime
 
 
 class PriceListResult(ObjectResult):

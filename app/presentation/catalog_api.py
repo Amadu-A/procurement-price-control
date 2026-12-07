@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 
 from app.presentation.responses import (
     CatalogPage,
+    ConnectionResult,
     JobResult,
     OfferResult,
     OfferVersion,
@@ -22,6 +23,7 @@ from app.presentation.responses import (
     SupplierResult,
 )
 from app.presentation.schemas import (
+    ConnectionCheck,
     JobAccepted,
     SourceCreate,
     SourceSettings,
@@ -46,16 +48,28 @@ async def get_suppliers(request: Request, q: str = Query("", max_length=240)) ->
 @router.post("/suppliers", status_code=201, response_model=SupplierResult)
 async def create_supplier(request: Request, body: SupplierCreate) -> dict:
     user = actor(request)
-    return await c(request).catalog.change_supplier(body.model_dump(), user)
+    container = c(request)
+    primary = await container.connections.primary(
+        None, body.connection.settings() if body.connection else {}
+    )
+    return await container.catalog.change_supplier(
+        body.model_dump(exclude={"connection"}), user, primary=primary
+    )
 
 
 @router.patch("/suppliers/{supplier_id}", response_model=SupplierResult)
 async def patch_supplier(request: Request, supplier_id: UUID, body: SupplierPatch) -> dict:
     user = actor(request)
-    values = body.model_dump(exclude_unset=True)
+    values = body.model_dump(exclude_unset=True, exclude={"connection"})
     if values.get("name", "") is None:
         raise HTTPException(422, "Название не может быть пустым")
-    return await c(request).catalog.change_supplier(values, user, supplier_id)
+    container = c(request)
+    primary = (
+        await container.connections.primary(supplier_id, body.connection.settings())
+        if body.connection
+        else None
+    )
+    return await container.catalog.change_supplier(values, user, supplier_id, primary=primary)
 
 
 @router.get("/suppliers/{supplier_id}/sources", response_model=list[SourceResult])
@@ -64,19 +78,34 @@ async def get_sources(request: Request, supplier_id: UUID) -> list[dict]:
 
 
 @router.post("/suppliers/{supplier_id}/sources", status_code=201, response_model=SourceResult)
-async def create_source(request: Request, supplier_id: UUID, body: SourceCreate) -> dict:
+async def create_source(
+    request: Request, supplier_id: UUID, body: SourceCreate, verify_connection: bool = False
+) -> dict:
     user = actor(request)
-    return await c(request).catalog.change_source(
-        body.model_dump(mode="json", exclude_none=True), user, supplier_id=supplier_id
+    container = c(request)
+    change = await container.connections.prepare(
+        None, body.settings(exclude={"code"}), check=verify_connection
+    )
+    return await container.catalog.change_source(
+        change, user, supplier_id=supplier_id, code=body.code
     )
 
 
+@router.post("/sources/check", response_model=ConnectionResult)
+async def check_connection(request: Request, body: ConnectionCheck):
+    actor(request)
+    return await c(request).connections.check(body.source_id, body.settings(exclude={"source_id"}))
+
+
 @router.patch("/sources/{source_id}", response_model=SourceResult)
-async def patch_source(request: Request, source_id: UUID, body: SourceSettings) -> dict:
+async def patch_source(
+    request: Request, source_id: UUID, body: SourceSettings, verify_connection: bool = False
+) -> dict:
     user = actor(request)
-    values = body.model_dump(mode="json", exclude_none=True)
-    values["url"] = body.url
-    return await c(request).catalog.change_source(values, user, ident=source_id)
+    container = c(request)
+    current = await container.catalog.get_source(source_id)
+    change = await container.connections.prepare(current, body.settings(), check=verify_connection)
+    return await container.catalog.change_source(change, user, supplier_id=current["supplier_id"])
 
 
 def job_link(ident: UUID) -> JobAccepted:

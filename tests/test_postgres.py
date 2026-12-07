@@ -1,9 +1,11 @@
 # tests/test_postgres.py
 """Сквозные операции HTTP над отдельной тестовой PostgreSQL."""
 
+import asyncio
 import json
 import os
 import re
+from base64 import b64encode
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -15,7 +17,15 @@ from sqlalchemy import func, select, update
 
 from app.application.source_ports import SourceDownload, SourceFormatError
 from app.infrastructure.database.jobs import Conflict
-from app.infrastructure.database.schema import jobs, observations, offers, price_lists, versions
+from app.infrastructure.database.schema import (
+    jobs,
+    observations,
+    offers,
+    price_lists,
+    sources,
+    versions,
+)
+from app.infrastructure.sources import http
 from app.main import create_app
 
 pytestmark = pytest.mark.skipif(
@@ -70,6 +80,7 @@ async def create_supplier(client, name="Поставщик", commercial=None):
             json={
                 "name": f"Основной прайс {name}",
                 "code": "main",
+                "full_catalog": True,
                 "config": {"commercial": commercial or {}},
             },
         ),
@@ -102,6 +113,176 @@ async def consume(container, job_id):
         await container.import_store.finish(job, error=str(error))
     await container.import_store.rotate(source["id"])
     return await container.jobs.get(job["id"])
+
+
+@pytest.mark.asyncio
+async def test_supplier_form_creates_immutable_codes_and_manual_main(flow):
+    client, _ = flow
+    data = {
+        "name": "Поставщик без кода",
+        "inn": "0123456789",
+        "kpp": "012345678",
+        "website_url": "https://supplier.example",
+    }
+    concurrent = await asyncio.gather(
+        client.post("/api/v1/suppliers", json=data),
+        client.post("/api/v1/suppliers", json={"name": data["name"]}),
+    )
+    first, second = [ok(response, 201) for response in concurrent]
+    assert first["slug"] != second["slug"]
+    assert (first["inn"], first["kpp"]) == (data["inn"], data["kpp"])
+    path = f"/api/v1/suppliers/{first['id']}"
+    different = ok(await client.patch(path, json={"name": "Новое наименование"}))
+    assert different["id"] == first["id"] and different["slug"] == first["slug"]
+    assert (await client.post("/api/v1/suppliers", json=data)).status_code == 409
+    main = ok(await client.get(path + "/sources"))
+    assert len(main) == 1 and main[0]["code"] == "main" and main[0]["name"] == "Основной прайс"
+    assert not main[0]["enabled"] and not main[0]["full_catalog"] and not main[0]["url"]
+    extra = await asyncio.gather(*[client.post(path + "/sources", json={}) for _ in range(2)])
+    assert len({main[0]["code"], *(ok(response, 201)["code"] for response in extra)}) == 3
+    page = await client.get("/suppliers")
+    assert (
+        page.status_code == 200
+        and 'name="slug"' not in page.text
+        and 'name="code"' not in page.text
+    )
+    assert "Адрес прайс-листа на сайте" in page.text
+
+
+@pytest.mark.asyncio
+async def test_connected_supplier_preview_refresh_and_encrypted_credentials(
+    flow, xlsx, monkeypatch
+):
+    client, container = flow
+    username = "incoming-test-login"
+    password = "Incoming-Test-Secret"
+    auth_header = "Basic " + b64encode(f"{username}:{password}".encode()).decode("ascii")
+    url = "https://supplier.example/private-price"
+    content = xlsx(
+        [["Код", "Название товара", "Стоимость единицы"], ["1", "Позиция подключения", 123]]
+    )
+    denied = False
+    requests = []
+
+    def respond(request):
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        requests.append(request)
+        if denied:
+            return httpx.Response(403)
+        supplied = request.headers.get("authorization")
+        if supplied != auth_header:
+            return httpx.Response(401, headers={"WWW-Authenticate": 'Basic realm="sample"'})
+        if request.headers.get("if-none-match") == '"supplier-price-v1"':
+            return httpx.Response(304)
+        return httpx.Response(200, content=content, headers={"ETag": '"supplier-price-v1"'})
+
+    monkeypatch.setattr(http, "public_ip", lambda *_: "93.184.216.34")
+    monkeypatch.setattr(http.httpx, "HTTPTransport", lambda **_: httpx.MockTransport(respond))
+    settings = {
+        "url": url,
+        "auth_required": True,
+        "auth_username": username,
+        "auth_password": password,
+    }
+    bad_csrf = await client.post(
+        "/api/v1/sources/check", json=settings, headers={"X-CSRF-Token": "invalid"}
+    )
+    assert bad_csrf.status_code == 403 and not requests
+    invalid = await client.post(
+        "/api/v1/sources/check", json={**settings, "auth_password": password * 40}
+    )
+    assert invalid.status_code == 422 and password not in invalid.text and not requests
+    draft = ok(await client.post("/api/v1/sources/check", json=settings))
+    assert draft["ok"] is True and draft["http_status"] == 200
+    assert all("if-none-match" not in request.headers for request in requests)
+    supplier = ok(
+        await client.post(
+            "/api/v1/suppliers", json={"name": "Поставщик подключения", "connection": settings}
+        ),
+        201,
+    )
+    supplier_url = f"/api/v1/suppliers/{supplier['id']}"
+    first_list = await client.get(supplier_url + "/sources")
+    source = ok(first_list)[0]
+    identity = source["id"]
+    stored = await container.catalog.get_source(UUID(identity))
+    token = stored["auth_credentials_encrypted"]
+    assert token and username not in token and password not in token
+    assert (
+        source["password_saved"]
+        and source["connection_ok"]
+        and source["connection_http_status"] == 200
+    )
+    assert source["last_checked_at"] is None and source["last_attempt_at"] is None
+    view = await client.get("/suppliers")
+    for response in (view, first_list):
+        assert all(
+            secret not in response.text
+            for secret in (token, username, password, "auth_credentials_encrypted")
+        )
+    assert "Пароль сохранён" in view.text
+
+    source_url = f"/api/v1/sources/{identity}"
+    profile = {"columns": {"name": "Название товара"}, "commercial": {"currency": "RUB"}}
+    configured = ok(await client.patch(source_url, json={"config": profile}))
+    assert configured["config"]["columns"] == profile["columns"]
+    assert configured["config"]["commercial"] == profile["commercial"]
+    saved = ok(
+        await client.patch(
+            supplier_url,
+            json={"name": "Переименован", "connection": {"url": url, "auth_required": True}},
+        )
+    )
+    assert saved["slug"] == supplier["slug"]
+    assert (await container.catalog.get_source(UUID(identity)))[
+        "auth_credentials_encrypted"
+    ] == token
+    assert ok(await client.get(supplier_url + "/sources"))[0]["config"] == configured["config"]
+    bad_draft = ok(
+        await client.post(
+            "/api/v1/sources/check",
+            json={
+                "source_id": identity,
+                "auth_password": "wrong-password",
+            },
+        )
+    )
+    assert bad_draft["ok"] is False and bad_draft["http_status"] == 401
+    assert (await container.catalog.get_source(UUID(identity)))["connection_ok"] is True
+
+    pending = ok(await client.post(source_url + "/refresh"), 202)
+    accepted = await consume(container, pending["id"])
+    assert accepted["status"] == "succeeded" and accepted["progress"]["new_versions"] == 1
+    next_job = ok(await client.post(source_url + "/refresh"), 202)
+    repeat = await consume(container, next_job["id"])
+    assert repeat["progress"]["not_modified"] is True
+    before_failure = (await container.catalog.get_source(UUID(identity)))["last_checked_at"]
+    denied = True
+    failed = ok(await client.post("/api/v1/sources/check", json={"source_id": identity}))
+    assert not failed["ok"] and failed["http_status"] == 403
+    row = await container.catalog.get_source(UUID(identity))
+    assert row["last_checked_at"] == before_failure and row["auth_credentials_encrypted"] == token
+    assert row["enabled"] and row["connection_ok"] is False and "403" in row["connection_error"]
+    assert len(ok(await client.get("/api/v1/price-lists", params={"source_id": identity}))) == 1
+    async with container.engine.connect() as conn:
+        assert (
+            await conn.scalar(
+                select(func.count())
+                .select_from(observations)
+                .where(observations.c.source_id == UUID(identity))
+            )
+            == 1
+        )
+        assert (
+            await conn.scalar(select(sources.c.code).where(sources.c.id == UUID(identity)))
+            == "main"
+        )
+    changed = ok(await client.patch(source_url, json={"auth_required": False}))
+    assert not changed["password_saved"] and changed["connection_ok"] is None
+    assert (await container.catalog.get_source(UUID(identity)))[
+        "auth_credentials_encrypted"
+    ] is None
 
 
 @pytest.mark.asyncio

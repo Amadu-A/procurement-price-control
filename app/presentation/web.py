@@ -101,9 +101,14 @@ async def home(
 
 @router.get("/suppliers")
 async def suppliers(request: Request, q: str = Query("", max_length=240)):
-    return page(
-        request, "suppliers", "Поставщики", rows=await c(request).catalog.supplier_list(q), query=q
-    )
+    catalog = c(request).catalog
+    rows = await catalog.supplier_list(q)
+    connections = {}
+    if request.session.get("operator") and rows:
+        sources = await catalog.source_list(supplier_ids=[row["id"] for row in rows])
+        for source in sources:
+            connections.setdefault(source["supplier_id"], []).append(source)
+    return page(request, "suppliers", "Поставщики", rows=rows, query=q, connections=connections)
 
 
 @router.get("/prices")

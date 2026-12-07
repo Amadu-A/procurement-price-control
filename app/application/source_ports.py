@@ -1,17 +1,39 @@
 # app/application/source_ports.py
 """Данные, которые возвращают адаптеры источников."""
 
-from dataclasses import dataclass
-from datetime import date
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from typing import Any
 
 
 class SourceFormatError(ValueError):
     """Файл или публикацию нельзя интерпретировать однозначно."""
 
+    def __init__(self, message: str, http_status: int | None = None) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+
 
 class SourceAccessError(ValueError):
     """Получение данных источника не завершилось."""
+
+    def __init__(self, message: str, http_status: int | None = None) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+
+
+@dataclass(frozen=True, slots=True)
+class SourceCredentials:
+    username: str = field(repr=False)
+    password: str = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SourceConnectionResult:
+    ok: bool
+    http_status: int | None = None
+    error: str | None = None
+    checked_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 @dataclass(frozen=True, slots=True)
