@@ -1,0 +1,55 @@
+# app/domain/xlsx_profile.py
+"""Общие правила сравнения заголовков и единиц прайса."""
+
+import re
+import unicodedata
+
+PRICE_FIELDS = frozenset(
+    {
+        "listed_price",
+        "price_with_vat",
+        "price_without_vat",
+        "retail_price",
+        "wholesale_price",
+        "purchase_price",
+    }
+)
+TAX_FIELDS = frozenset({"price_with_vat", "price_without_vat"})
+TARIFF_FIELDS = PRICE_FIELDS - TAX_FIELDS - {"listed_price"}
+KEY_FIELDS = ("item_code", "sku", "ens_number", "jde_number", "article")
+CAT_COLUMNS = ("category", "subcategory")
+
+
+def header_key(value: object) -> str:
+    return " ".join(
+        re.findall(
+            r"[a-zа-я0-9]+",
+            unicodedata.normalize(
+                "NFKC",
+                str(value),
+            )
+            .casefold()
+            .replace("ё", "е"),
+        )
+    )
+
+
+_UNITS = {
+    "шт": "шт.",
+    "штука": "шт.",
+    "штуки": "шт.",
+    "пог м": "пог. м",
+    "погм": "пог. м",
+    "компл": "компл.",
+    "комплект": "компл.",
+    "рул": "рул.",
+    "рулон": "рул.",
+    "упак": "упак.",
+    "упаковка": "упак.",
+    "м2": "м²",
+    "м 2": "м²",
+}
+
+
+def normalize_unit(value: str) -> str:
+    return _UNITS.get(header_key(value), value.strip())

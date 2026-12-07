@@ -10,6 +10,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.application.supplier_enrichment import supplier_url
+from app.domain.xlsx_profile import header_key
 
 Code = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
@@ -83,19 +84,123 @@ ColumnName = Literal[
     "listed_price",
     "price_without_vat",
     "price_with_vat",
+    "retail_price",
+    "wholesale_price",
+    "purchase_price",
+    "category",
+    "subcategory",
+    "category_level",
+    "category_1",
+    "category_2",
+    "category_3",
+    "category_4",
+    "category_5",
+    "category_6",
+    "category_7",
+    "category_8",
+    "mark",
+    "info",
+    "pack_quantity",
+    "minimum_order_quantity",
+    "order_increment",
+    "available_quantity",
+    "currency",
+    "vat_mode",
+    "vat_rate",
+    "price_unit",
+    "price_quantity",
 ]
+
+
+class GroupRowRule(Input):
+    required_fields: list[ColumnName] = Field(min_length=1, max_length=20)
+    empty_fields: list[ColumnName] = Field(min_length=1, max_length=20)
+
+    @model_validator(mode="after")
+    def disjoint(self):
+        if set(self.required_fields) & set(self.empty_fields):
+            raise ValueError("Одно поле не может одновременно быть обязательным и пустым")
+        return self
+
+
+class CategoryConfig(Input):
+    mode: Literal["none", "columns", "hierarchical_rows"]
+    name_field: ColumnName = "name"
+    code_field: ColumnName | None = None
+    level_method: Literal["indent", "column"] = "indent"
+    indent_step: int = Field(default=1, ge=1, le=20)
+    level_field: ColumnName = "category_level"
+    columns: list[ColumnName] = Field(default_factory=list, max_length=16)
+    group_row_rule: GroupRowRule | None = None
+
+    @model_validator(mode="after")
+    def category_rules(self):
+        if len(set(self.columns)) != len(self.columns):
+            raise ValueError("Колонки категорий должны быть уникальны")
+        if self.mode == "hierarchical_rows":
+            if (
+                self.columns
+                or not self.group_row_rule
+                or self.name_field not in self.group_row_rule.required_fields
+            ):
+                raise ValueError("Задайте правило строк категорий с обязательным названием")
+        elif self.group_row_rule or (self.mode == "none" and self.columns):
+            raise ValueError("Настройки категорий противоречат выбранному режиму")
+        return self
+
+
+class PricingConfig(Input):
+    purchase_price_field: (
+        Literal[
+            "listed_price",
+            "price_with_vat",
+            "price_without_vat",
+            "retail_price",
+            "wholesale_price",
+            "purchase_price",
+        ]
+        | None
+    ) = None
 
 
 class SourceConfig(Input):
     allowed_hosts: list[str] = Field(default_factory=list, max_length=15)
     link_text: str = Field(default="", max_length=200)
     sheet: str | None = Field(default=None, max_length=31)
+    sheets: list[Annotated[str, StringConstraints(min_length=1, max_length=31)]] | None = Field(
+        default=None, min_length=1, max_length=32
+    )
     header_row: int | None = Field(default=None, ge=1, le=128)
-    columns: dict[ColumnName, str] = Field(default_factory=dict)
+    header_end_row: int | None = Field(default=None, ge=1, le=128)
+    date_cell: (
+        Annotated[
+            str,
+            StringConstraints(pattern=r"^[A-Za-z]{1,3}(?:[1-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$"),
+        ]
+        | None
+    ) = None
+    columns: dict[ColumnName, Label] = Field(default_factory=dict)
     key_field: ColumnName | None = None
+    categories: CategoryConfig | None = None
+    pricing: PricingConfig | None = None
     min_catalog_ratio: Decimal = Field(default=Decimal("0.75"), gt=0, le=1)
     page_fields: dict[ColumnName, str] = Field(default_factory=dict)
     commercial: Commercial = Field(default_factory=Commercial)
+
+    @model_validator(mode="after")
+    def workbook_layout(self):
+        if self.header_end_row is not None and (
+            self.header_row is None or self.header_end_row < self.header_row
+        ):
+            raise ValueError("Конец шапки не может предшествовать её началу")
+        if self.sheet and self.sheets:
+            raise ValueError("Укажите sheet или sheets")
+        if self.sheets and len(set(self.sheets)) != len(self.sheets):
+            raise ValueError("Названия листов должны быть уникальны")
+        labels = [header_key(label) for label in self.columns.values()]
+        if "" in labels or len(set(labels)) != len(labels):
+            raise ValueError("Явные заголовки должны иметь разные непустые названия")
+        return self
 
 
 class SourceSettings(Input):

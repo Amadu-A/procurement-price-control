@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Protocol
 from urllib.parse import unquote, urlsplit
 
+from app.application.import_profile import import_hashes
 from app.application.source_ports import SourceDownload, SourceFormatError, SourcePriceList
 
 
@@ -26,6 +27,7 @@ class ImportFile:
 
 class ImportPort(Protocol):
     async def previous(self, source_id): ...
+    async def restore_file(self, previous: dict, target: Path) -> bool: ...
     async def accept(self, job, source, parsed, file, report): ...
     async def unchanged(self, job, source, previous, download, reason): ...
 
@@ -44,6 +46,7 @@ class ImportPrice:
         digest: Callable[[Path], str],
         safe_name: Callable[[str], str],
         timeout: int,
+        algorithm: Callable[[dict], str],
     ) -> None:
         self.store = store
         self.downloader = downloader
@@ -52,11 +55,17 @@ class ImportPrice:
         self.digest = digest
         self.safe_name = safe_name
         self.timeout = timeout
+        self.algorithm = algorithm
 
     async def execute(self, job: dict, source: dict, progress: Callable) -> None:
         start = monotonic()
         path = self.staged(job["id"])
         previous = await self.store.previous(source["id"])
+        hashes = import_hashes(source, self.algorithm(source))
+        same_profile = bool(
+            previous
+            and previous["summary"].get("import_profile_hash") == hashes["import_profile_hash"]
+        )
         download = None
         filename = job["filename"]
         if job["kind"] == "refresh":
@@ -70,8 +79,15 @@ class ImportPrice:
                 )
             download = await asyncio.to_thread(self.downloader.download, source, path, conditional)
             if download.not_modified:
-                await self.store.unchanged(job, source, previous, download, "not_modified")
-                return
+                if same_profile:
+                    await self.store.unchanged(job, source, previous, download, "not_modified")
+                    return
+                if not previous or not await self.store.restore_file(previous, path):
+                    download = await asyncio.to_thread(self.downloader.download, source, path, None)
+                    if download.not_modified:
+                        raise SourceFormatError(
+                            "Файл недоступен для переобработки после изменения профиля"
+                        )
             filename = self.safe_name(unquote(urlsplit(download.url).path.rsplit("/", 1)[-1]))
         download_seconds = monotonic() - start
         if not path.is_file():
@@ -79,7 +95,7 @@ class ImportPrice:
         sha256 = await asyncio.to_thread(self.digest, path)
         if job["request_sha256"] and sha256 != job["request_sha256"]:
             raise SourceFormatError("Контрольная сумма временного файла изменилась")
-        if previous and previous["sha256"] == sha256:
+        if same_profile and previous and previous["sha256"] == sha256:
             await self.store.unchanged(job, source, previous, download, "unchanged_file")
             path.unlink(missing_ok=True)
             return
@@ -120,6 +136,8 @@ class ImportPrice:
             parsed,
             ImportFile(path, sha256, path.stat().st_size, filename, download, received, origin),
             {
+                **hashes,
+                "source_revision": source["revision"],
                 "download_seconds": round(download_seconds, 3),
                 "parse_seconds": round(monotonic() - parse_start, 3),
             },

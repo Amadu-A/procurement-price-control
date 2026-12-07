@@ -12,8 +12,9 @@ from app.infrastructure.database.jobs import JobRepository
 from app.infrastructure.database.onec import OneCRepository
 from app.infrastructure.database.procurement import ProcurementRepository
 from app.infrastructure.mapper import Mapper
-from app.infrastructure.sources.generic import GenericParser, parse_web
+from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
 from app.infrastructure.sources.http import SupplierHTTP
+from app.infrastructure.sources.santech.parser import VERSION as SANTECH_VERSION
 from app.infrastructure.sources.santech.parser import SantechParser
 from app.infrastructure.storage import Storage, digest, safe_name
 from app.settings import Settings
@@ -45,6 +46,11 @@ class Container:
                 return santech.parse(path, checkpoint)
             return generic.parse_configured(path, source["config"], checkpoint)
 
+        def algorithm(source: dict) -> str:
+            if source["kind"] == "web":
+                return WEB_VERSION
+            return SANTECH_VERSION if source["adapter"] == "santech" else XLSX_VERSION
+
         self.import_price = ImportPrice(
             self.import_store,
             self.downloader,
@@ -53,4 +59,5 @@ class Container:
             digest,
             safe_name,
             settings.job_timeout_seconds,
+            algorithm,
         )

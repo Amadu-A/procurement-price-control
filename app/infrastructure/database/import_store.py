@@ -1,6 +1,9 @@
 # app/infrastructure/database/import_store.py
 """Атомарная фиксация результата импорта и ротация принятых файлов."""
 
+import asyncio
+import shutil
+from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
@@ -11,7 +14,7 @@ from app.application.source_ports import SourceDownload, SourceFormatError, Sour
 from app.infrastructure.database.imports import Publisher, item_key, latest, verify_snapshot
 from app.infrastructure.database.jobs import Conflict, JobRepository
 from app.infrastructure.database.schema import observations, price_lists, sources
-from app.infrastructure.storage import Storage
+from app.infrastructure.storage import Storage, digest
 
 
 class ImportStore:
@@ -23,6 +26,19 @@ class ImportStore:
     async def previous(self, source_id):
         async with self.jobs.engine.connect() as conn:
             return await latest(conn, source_id)
+
+    async def restore_file(self, previous: dict, target: Path) -> bool:
+        if not previous["path"]:
+            return False
+
+        def copy_verified() -> bool:
+            source = self.storage.path(previous["path"])
+            if not source.is_file() or digest(source) != previous["sha256"]:
+                return False
+            shutil.copyfile(source, target)
+            return True
+
+        return await asyncio.to_thread(copy_verified)
 
     async def finish(self, job, *, summary=None, error=None):
         async with self.jobs.engine.begin() as conn:
@@ -66,8 +82,8 @@ class ImportStore:
         await self.jobs.lock_active(conn, job)
 
     @staticmethod
-    async def retained_identity(conn, source, previous, parsed) -> dict[str, int]:
-        if not previous or not source["full_catalog"] or parsed.counts.get("errors"):
+    async def retained_identity(conn, previous, parsed) -> dict[str, int]:
+        if not previous or parsed.counts.get("errors"):
             return {}
         jde = observations.c.original_payload["jde_number"].astext
         rows = (
@@ -89,7 +105,25 @@ class ImportStore:
             "unique_ens": retained_codes,
             "unique_items": retained_codes,
             "unique_jde": len(({key for _, key in rows} - {None, ""}) & new_jde),
+            "previous_items": len(rows),
         }
+
+    @staticmethod
+    async def verify_reprocessed_keys(conn, previous: dict, parsed: SourcePriceList) -> None:
+        saved = (
+            await conn.execute(
+                select(
+                    observations.c.sheet_name,
+                    observations.c.row_number,
+                    observations.c.source_item_key,
+                ).where(observations.c.price_list_id == previous["id"])
+            )
+        ).all()
+        current = {(row["sheet"], row["row"]): item_key(row) for row in parsed.rows}
+        if any(current.get((sheet, number)) != key for sheet, number, key in saved):
+            raise SourceFormatError(
+                "Новый профиль меняет ключи или теряет ранее принятые строки файла"
+            )
 
     async def accept(
         self, job: dict, source: dict, parsed: SourcePriceList, file: ImportFile, report: dict
@@ -98,18 +132,33 @@ class ImportStore:
         async with self.jobs.engine.begin() as conn:
             await self.lock_revision(conn, job, source)
             previous = await latest(conn, source["id"])
-            duplicate = await conn.scalar(
-                select(price_lists.c.id).where(
+            prior_sha = await conn.scalar(
+                select(price_lists.c.id)
+                .where(
                     price_lists.c.source_id == source["id"],
                     price_lists.c.sha256 == file.sha256,
                 )
+                .limit(1)
             )
-            if duplicate:
-                if previous["id"] != duplicate:
-                    raise SourceFormatError("Этот файл уже вытеснен более новой версией")
+            same_file = bool(previous and previous["sha256"] == file.sha256)
+            if prior_sha and not same_file:
+                raise SourceFormatError("Этот файл уже вытеснен более новой версией")
+            if (
+                same_file
+                and previous["summary"].get("import_profile_hash") == report["import_profile_hash"]
+            ):
                 await self.mark_unchanged(conn, job, previous, file.download, "unchanged_file")
                 return
-            retained = await self.retained_identity(conn, source, previous, parsed)
+            retained = await self.retained_identity(conn, previous, parsed)
+            if same_file:
+                await self.verify_reprocessed_keys(conn, previous, parsed)
+            elif previous and (old_key := previous["summary"].get("key_profile_hash")):
+                if old_key != report["key_profile_hash"] and retained.get(
+                    "unique_items"
+                ) != retained.get("previous_items"):
+                    raise SourceFormatError(
+                        "Новые правила ключей меняют существующий ассортимент источника"
+                    )
             verify_snapshot(parsed, source, previous, retained)
             price_id = uuid4()
             if previous:
@@ -120,6 +169,22 @@ class ImportStore:
                         is_current=False,
                     )
                 )
+            original = previous if same_file else {}
+            validator = {
+                "validator_url": original.get("validator_url"),
+                "etag": original.get("etag"),
+                "last_modified": original.get("last_modified"),
+            }
+            source_url = original.get(
+                "source_url", source["url"] if file.origin == "archive" else None
+            )
+            if file.download:
+                source_url = file.download.url
+                validator = {
+                    "validator_url": file.download.url,
+                    "etag": file.download.etag,
+                    "last_modified": file.download.last_modified,
+                }
             await conn.execute(
                 insert(price_lists).values(
                     id=price_id,
@@ -129,19 +194,13 @@ class ImportStore:
                     price_date=parsed.price_date,
                     filename=file.filename,
                     size=file.size,
-                    source_url=file.download.url
-                    if file.download
-                    else source["url"]
-                    if file.origin == "archive"
-                    else None,
-                    origin=file.origin,
-                    validator_url=file.download.url if file.download else None,
-                    received_at=file.received_at,
+                    source_url=source_url,
+                    origin=original.get("origin", file.origin),
+                    received_at=original.get("received_at", file.received_at),
                     is_current=True,
-                    etag=file.download.etag if file.download else None,
-                    last_modified=file.download.last_modified if file.download else None,
                     parser_version=parsed.parser_version,
                     summary={},
+                    **validator,
                 )
             )
             metrics = await self.publisher.publish(conn, source, parsed, price_id)
@@ -151,6 +210,7 @@ class ImportStore:
                 file.sha256,
                 parsed.price_date.isoformat() if parsed.price_date else "undated",
                 extension="html" if source["kind"] == "web" else "xlsx",
+                previous_path=previous["path"] if same_file else None,
             )
             summary = {
                 **metrics,
@@ -176,20 +236,21 @@ class ImportStore:
             )
             rows = (
                 await conn.execute(
-                    select(price_lists.c.id, price_lists.c.path)
+                    select(price_lists.c.path)
                     .where(
                         price_lists.c.source_id == source_id,
                         price_lists.c.path.is_not(None),
                     )
-                    .order_by(price_lists.c.accepted_at.desc(), price_lists.c.id.desc())
+                    .group_by(price_lists.c.path)
+                    .order_by(func.max(price_lists.c.accepted_at).desc(), price_lists.c.path)
                     .offset(2)
                 )
             ).all()
-            for ident, path in rows:
+            for (path,) in rows:
                 self.storage.path(path).unlink(missing_ok=True)
                 await conn.execute(
                     update(price_lists)
-                    .where(price_lists.c.id == ident)
+                    .where(price_lists.c.source_id == source_id, price_lists.c.path == path)
                     .values(
                         path=None,
                         removed_at=func.now(),
@@ -206,7 +267,7 @@ class ImportStore:
                             price_lists.c.path.is_not(None),
                         )
                         .group_by(price_lists.c.source_id)
-                        .having(func.count() > 2)
+                        .having(func.count(func.distinct(price_lists.c.path)) > 2)
                     )
                 ).scalars()
             )

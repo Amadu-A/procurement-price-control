@@ -1,24 +1,29 @@
 # tests/test_postgres.py
 """Сквозные операции HTTP над отдельной тестовой PostgreSQL."""
 
+import json
 import os
 import re
 from datetime import timedelta
 from decimal import Decimal
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from sqlalchemy import func, select, update
 
-from app.application.source_ports import SourceFormatError
-from app.infrastructure.database.schema import jobs, observations, offers, versions
+from app.application.source_ports import SourceDownload, SourceFormatError
+from app.infrastructure.database.jobs import Conflict
+from app.infrastructure.database.schema import jobs, observations, offers, price_lists, versions
 from app.main import create_app
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("PPC_TEST_POSTGRES_PORT"),
     reason="Нужна отдельная PostgreSQL procurement_quality с применёнными миграциями",
 )
+VALTEC_BOOK = Path("examples/Valtec_price.xlsx")
+VALTEC_PROFILE = Path("tests/fixtures/valtec_profile.json")
 
 
 @pytest.fixture
@@ -97,6 +102,286 @@ async def consume(container, job_id):
         await container.import_store.finish(job, error=str(error))
     await container.import_store.rotate(source["id"])
     return await container.jobs.get(job["id"])
+
+
+@pytest.mark.asyncio
+async def test_reprocess_current_xlsx_preserves_keys_prices_and_physical_files(flow, xlsx):
+    client, container = flow
+    supplier, source = await create_supplier(client)
+    identity = source["id"]
+    name = f"Номенклатура {identity}"
+
+    async def configure(field, key="item_code"):
+        return ok(
+            await client.patch(
+                f"/api/v1/sources/{identity}",
+                json={
+                    "name": source["name"],
+                    "config": {
+                        "key_field": key,
+                        "columns": {"category_1": "Категория 1"},
+                        "categories": {"mode": "columns", "columns": ["category_1"]},
+                        "pricing": {"purchase_price_field": field},
+                        "commercial": {"vat_mode": "included", "currency": "RUB"},
+                    },
+                },
+            )
+        )
+
+    def book(group="Раздел А", retail=794, wholesale=575.2):
+        return xlsx(
+            [
+                ["Код", "Артикул", "Номенклатура", "Категория 1", "Розничная цена", "Оптовая цена"],
+                ["0001", "ABC1", name, group, retail, wholesale],
+            ]
+        )
+
+    async def accept(payload):
+        return await consume(container, ok(await upload(client, identity, payload), 202)["id"])
+
+    await configure("wholesale_price")
+    initial = book()
+    first = await accept(initial)
+    assert first["status"] == "succeeded", first["error"]
+    second = await accept(initial)
+    assert second["progress"]["unchanged_file"] is True
+    await configure("retail_price")
+    retail = await accept(initial)
+    assert retail["status"] == "succeeded"
+    await configure("wholesale_price")
+    back = await accept(initial)
+    assert back["status"] == "succeeded"
+    assert (
+        first["progress"]["import_profile_hash"]
+        == back["progress"]["import_profile_hash"]
+        != retail["progress"]["import_profile_hash"]
+    )
+    stored = ok(await client.get("/api/v1/price-lists", params={"source_id": identity}))
+    assert len(stored) == 3 and all(r["retained"] for r in stored)
+    assert len(list((container.storage.root / "sources" / identity).glob("*.xlsx"))) == 1
+
+    await configure("wholesale_price", "article")
+    wrong = await accept(initial)
+    assert wrong["status"] == "failed" and "ключ" in wrong["error"]
+    assert (await container.import_store.previous(UUID(identity)))["id"] == UUID(stored[0]["id"])
+    await configure("wholesale_price")
+    changed_group = await accept(book(group="Раздел Б", retail=795))
+    assert changed_group["status"] == "succeeded"
+    assert changed_group["progress"]["new_versions"] == 0
+    changed_price = await accept(book(group="Раздел Б", retail=795, wholesale=580))
+    assert changed_price["status"] == "succeeded"
+    assert changed_price["progress"]["new_versions"] == 1
+    assert (await accept(initial))["status"] == "failed"
+    stored = ok(await client.get("/api/v1/price-lists", params={"source_id": identity}))
+    assert [r["retained"] for r in stored] == [True, True, False, False, False]
+    assert len(list((container.storage.root / "sources" / identity).glob("*.xlsx"))) == 2
+    suppliers = await container.catalog.supplier_list(supplier["name"])
+    assert len(next(r for r in suppliers if r["id"] == UUID(supplier["id"]))["files"]) == 2
+
+    async with container.engine.connect() as conn:
+        offer = (
+            await conn.execute(select(offers).where(offers.c.source_id == UUID(identity)))
+        ).one()
+        assert offer.source_item_key == "0001" and offer.source_group_path == "Раздел Б"
+        values = (
+            (
+                await conn.execute(
+                    select(versions.c.price_with_vat)
+                    .where(versions.c.offer_id == offer.id)
+                    .order_by(versions.c.created_at, versions.c.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert values == [Decimal("575.2"), Decimal(794), Decimal("575.2"), Decimal(580)]
+        payloads = (
+            (
+                await conn.execute(
+                    select(observations.c.original_payload)
+                    .join(price_lists, price_lists.c.id == observations.c.price_list_id)
+                    .where(observations.c.offer_id == offer.id)
+                    .order_by(price_lists.c.accepted_at)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(payloads) == 5
+        assert [row["_groups"] for row in payloads] == [["Раздел А"]] * 3 + [["Раздел Б"]] * 2
+        assert payloads[0]["retail_price"] == "794" and payloads[0]["wholesale_price"] == "575.2"
+
+
+@pytest.mark.parametrize("retained", [True, False])
+@pytest.mark.asyncio
+async def test_http_304_reuses_verified_xlsx_or_fetches_again(flow, xlsx, monkeypatch, retained):
+    client, container = flow
+    _, source = await create_supplier(client)
+    identity = source["id"]
+    url = "https://supplier.example/price.xlsx"
+    payload = xlsx(
+        [
+            ["Код", "Номенклатура", "Розничная цена", "Оптовая цена"],
+            ["001", f"Товар {identity}", 100, 80],
+        ]
+    )
+    calls = []
+
+    def download(source, target, conditional):
+        calls.append(conditional)
+        if conditional:
+            assert conditional.etag == '"test-etag"'
+            return SourceDownload(url, '"test-etag"', not_modified=True)
+        target.write_bytes(payload)
+        return SourceDownload(url, '"test-etag"')
+
+    monkeypatch.setattr(container.downloader, "download", download)
+
+    async def update(field):
+        ok(
+            await client.patch(
+                f"/api/v1/sources/{identity}",
+                json={
+                    "name": source["name"],
+                    "url": url,
+                    "enabled": True,
+                    "config": {"pricing": {"purchase_price_field": field}},
+                },
+            )
+        )
+        return await consume(
+            container, ok(await client.post(f"/api/v1/sources/{identity}/refresh"), 202)["id"]
+        )
+
+    first = await update("wholesale_price")
+    assert first["status"] == "succeeded"
+    prev = await container.import_store.previous(UUID(identity))
+    if not retained:
+        container.storage.path(prev["path"]).unlink()
+    second = await update("retail_price")
+    assert second["status"] == "succeeded" and second["progress"]["new_versions"] == 1
+    assert len(calls) == (2 if retained else 3)
+    if not retained:
+        assert calls[2] is None
+    third = await update("retail_price")
+    assert third["progress"]["not_modified"] is True and third["progress"]["new_versions"] == 0
+
+
+@pytest.mark.asyncio
+async def test_legacy_snapshot_reprocessed_once_and_stale_source_revision_rejected(flow, xlsx):
+    client, container = flow
+    _, source = await create_supplier(client)
+    identity = source["id"]
+    payload = xlsx([["Код", "Товар", "Цена"], ["1", f"Товар {identity}", 100]])
+
+    async def queue(data):
+        return ok(await upload(client, identity, data), 202)["id"]
+
+    first = await consume(container, await queue(payload))
+    assert first["status"] == "succeeded", first["error"]
+    assert await container.jobs.claim(first["id"]) is None
+    previous = await container.import_store.previous(UUID(identity))
+    legacy = dict(previous["summary"])
+    for field in ("import_profile_hash", "key_profile_hash", "source_revision"):
+        legacy.pop(field)
+    async with container.engine.begin() as conn:
+        await conn.execute(
+            update(price_lists).where(price_lists.c.id == previous["id"]).values(summary=legacy)
+        )
+    adopted = await consume(container, await queue(payload))
+    assert adopted["status"] == "succeeded" and adopted["progress"]["new_versions"] == 0
+    assert adopted["progress"]["import_profile_hash"] == first["progress"]["import_profile_hash"]
+    assert (await consume(container, await queue(payload)))["progress"]["unchanged_file"] is True
+
+    newer = xlsx([["Код", "Товар", "Цена"], ["1", f"Товар {identity}", 105]])
+    job, old_source = await container.jobs.claim(UUID(await queue(newer)))
+    ok(
+        await client.patch(
+            f"/api/v1/sources/{identity}", json={"name": source["name"], "full_catalog": False}
+        )
+    )
+    with pytest.raises(Conflict, match="изменились во время импорта") as error:
+        await container.import_price.execute(job, old_source, container.jobs.progress)
+    await container.import_store.finish(job, error=str(error.value))
+    assert await container.jobs.claim(job["id"]) is None
+    current = await container.import_store.previous(UUID(identity))
+    assert str(current["id"]) == adopted["progress"]["price_list_id"]
+    assert len(ok(await client.get("/api/v1/price-lists", params={"source_id": identity}))) == 2
+
+
+@pytest.mark.skipif(
+    not VALTEC_BOOK.is_file(), reason="Локальный коммерческий XLSX VALTEC отсутствует"
+)
+@pytest.mark.asyncio
+async def test_valtec_roundtrip_in_postgres(flow):
+    client, container = flow
+    supplier, source = await create_supplier(client, name="Веста Регионы")
+    identity = source["id"]
+    ok(
+        await client.patch(
+            f"/api/v1/sources/{identity}",
+            json={
+                "name": "Прайс-лист VALTEC",
+                "config": json.loads(VALTEC_PROFILE.read_text(encoding="utf-8")),
+            },
+        )
+    )
+    data = VALTEC_BOOK.read_bytes()
+    result = await consume(container, ok(await upload(client, identity, data), 202)["id"])
+    assert result["status"] == "succeeded", result["error"]
+    progress = result["progress"]
+    assert progress["new_products"] == progress["new_offers"] == progress["new_versions"] == 3446
+    assert progress["categorized_rows"] == 3446
+    repeat = await consume(container, ok(await upload(client, identity, data), 202)["id"])
+    assert repeat["progress"]["unchanged_file"] is True
+    assert all(
+        repeat["progress"][key] == 0 for key in ("new_products", "new_offers", "new_versions")
+    )
+    async with container.engine.connect() as conn:
+        snapshot = offers.join(versions, versions.c.id == offers.c.current_version_id).join(
+            observations, observations.c.offer_id == offers.c.id
+        )
+        scope = offers.c.source_id == UUID(identity)
+        verified = (
+            await conn.execute(
+                select(
+                    func.count(),
+                    func.count(func.distinct(offers.c.product_id)),
+                    func.count(offers.c.source_group_path),
+                    func.count(observations.c.original_payload["retail_price"].astext),
+                    func.count(observations.c.original_payload["wholesale_price"].astext),
+                    func.count(versions.c.price_with_vat),
+                )
+                .select_from(snapshot)
+                .where(scope)
+            )
+        ).one()
+        assert tuple(verified) == (3446,) * 6
+        sample = (
+            await conn.execute(
+                select(
+                    offers.c.source_group_path,
+                    offers.c.supplier_article,
+                    offers.c.mpn_raw,
+                    observations.c.original_payload,
+                    versions.c.price_with_vat,
+                    versions.c.vat_rate,
+                )
+                .select_from(snapshot)
+                .where(scope, offers.c.source_item_key == "AAM051004")
+            )
+        ).one()
+        assert sample.supplier_article == "VT.051.N.04" and sample.mpn_raw is None
+        assert sample.original_payload["_groups"] == sample.source_group_path.split(" / ")
+        assert sample.original_payload["_group_codes"] == ["A00000000", "AA0000001", "AA0000003"]
+        assert sample.original_payload["retail_price"] == "794"
+        assert sample.price_with_vat == Decimal("575.2") and sample.vat_rate is None
+    sources = ok(await client.get(f"/api/v1/suppliers/{supplier['id']}/sources"))
+    assert [row["id"] for row in sources] == [identity]
+    assert len(ok(await client.get("/api/v1/price-lists", params={"source_id": identity}))) == 1
+    report = Path(".tmp/reports/valtec_postgres.json")
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(json.dumps(progress, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 @pytest.mark.asyncio

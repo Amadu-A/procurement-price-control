@@ -159,10 +159,11 @@ price_lists = Table(
     Column("parser_version", String(100), nullable=False),
     Column("summary", JSONB, nullable=False),
     created(),
-    UniqueConstraint("source_id", "sha256"),
+    UniqueConstraint("job_id", name="uq_price_lists_job"),
     CheckConstraint("origin IN ('website', 'manual', 'archive')", name="ck_price_list_origin"),
 )
 Index("ix_prices_source_date", price_lists.c.source_id, price_lists.c.price_date)
+Index("ix_price_lists_source_sha", price_lists.c.source_id, price_lists.c.sha256)
 Index(
     "uq_prices_current",
     price_lists.c.source_id,

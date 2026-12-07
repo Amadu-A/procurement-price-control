@@ -35,6 +35,27 @@ SERVICE = re.compile(
     re.I,
 )
 DATE = re.compile(r"(?<!\d)(\d{2}[./-]\d{2}[./-]\d{4}|\d{4}-\d{2}-\d{2})(?!\d)")
+_MONTHS = {
+    name: n
+    for n, name in enumerate(
+        (
+            "января",
+            "февраля",
+            "марта",
+            "апреля",
+            "мая",
+            "июня",
+            "июля",
+            "августа",
+            "сентября",
+            "октября",
+            "ноября",
+            "декабря",
+        ),
+        start=1,
+    )
+}
+_RUSSIAN_DATE = re.compile(r"(?<!\d)(\d{1,2})\s+(" + "|".join(_MONTHS) + r")\s+(\d{4})(?!\d)", re.I)
 ON_REQUEST = {"по запросу", "цена по запросу", "уточняйте"}
 HYPERLINK = re.compile(r'^=HYPERLINK\(\s*"((?:[^"]|"")*)"\s*[,;]\s*"(?:[^"]|"")*"\s*\)$', re.I)
 
@@ -98,6 +119,11 @@ def dates(value) -> set[date]:
                 found.add(date.fromisoformat(match))
             else:
                 found.add(datetime.strptime(re.sub(r"[/-]", ".", match), "%d.%m.%Y").date())
+        except ValueError:
+            continue
+    for day, month, year in _RUSSIAN_DATE.findall(str(value)):
+        try:
+            found.add(date(int(year), _MONTHS[month.casefold()], int(day)))
         except ValueError:
             continue
     return found

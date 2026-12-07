@@ -42,8 +42,9 @@ class Storage:
         day: str,
         *,
         extension: str = "xlsx",
+        previous_path: str | None = None,
     ) -> str:
-        relative = f"sources/{source}/catalog_{day}_{sha[:20]}.{extension}"
+        relative = previous_path or f"sources/{source}/catalog_{day}_{sha[:20]}.{extension}"
         final = self.path(relative)
         final.parent.mkdir(parents=True, exist_ok=True)
         try:

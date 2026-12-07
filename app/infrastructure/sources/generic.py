@@ -1,49 +1,175 @@
 # app/infrastructure/sources/generic.py
-"""Адаптер структурированных книг XLSX и согласованных товарных страниц."""
+"""Потоковая обработка структурированных XLSX и согласованных карточек товаров."""
 
+from collections import Counter
 from collections.abc import Callable
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile
 
 from lxml import etree, html
 from openpyxl import load_workbook
+from openpyxl.utils.cell import coordinate_to_tuple
 from openpyxl.utils.exceptions import InvalidFileException
+from openpyxl.worksheet._read_only import ReadOnlyWorksheet
 
 from app.application.source_ports import SourceFormatError, SourcePriceList
 from app.domain.catalog import fingerprint, json_value, normalize_text, normalized
+from app.domain.xlsx_profile import (
+    KEY_FIELDS,
+    PRICE_FIELDS,
+    TARIFF_FIELDS,
+    TAX_FIELDS,
+    header_key,
+    normalize_unit,
+)
 from app.infrastructure.sources.santech.parser import SantechParser
-from app.infrastructure.sources.santech.rules import HEADERS, PRICES, dates, identifier, key, prices
+from app.infrastructure.sources.santech.rules import SERVICE, dates, identifier, prices
+from app.infrastructure.sources.xlsx_categories import Categories
+from app.infrastructure.sources.xlsx_structure import (
+    HEADER_ROWS,
+    Header,
+    SheetStructure,
+    find_header,
+    structure,
+)
 
-_HEADERS = {**HEADERS, "цена": "listed_price", "price": "listed_price", "код товара": "item_code"}
-_PRICE_NAMES = {*PRICES, "listed_price"}
-_KEYS = ("item_code", "sku", "ens_number", "jde_number", "article")
+XLSX_VERSION = "generic-xlsx-v2"
+WEB_VERSION = "generic-web-v1"
+_QUANTITIES = {
+    "pack_quantity",
+    "minimum_order_quantity",
+    "order_increment",
+    "available_quantity",
+    "price_quantity",
+    "vat_rate",
+}
+_ZERO_ALLOWED = {"available_quantity", "vat_rate"}
+_ID_FIELDS = {*KEY_FIELDS, "mpn"}
 
 
-def product_row(raw: dict, config: dict, sheet: str, number: int) -> dict:
+def primary_price(fields: set[str], config: dict) -> str | None:
+    chosen = (config.get("pricing") or {}).get("purchase_price_field")
+    if chosen:
+        if chosen not in fields:
+            raise SourceFormatError(f"Настроенная основная цена {chosen} не найдена")
+        return chosen
+    if "purchase_price" in fields and not fields & (TAX_FIELDS | {"listed_price"}):
+        return "purchase_price"
+    if fields & TARIFF_FIELDS:
+        raise SourceFormatError("Укажите основную закупочную цену в профиле источника")
+    if "listed_price" in fields and not fields & TAX_FIELDS:
+        return "listed_price"
+    # Традиционный прайс может содержать обе налоговые формы одной цены.
+    return None
+
+
+def product_row(
+    raw: dict,
+    config: dict,
+    sheet: str,
+    number: int,
+    chosen: str | None = None,
+) -> dict:
     values = {field: normalize_text(value) for field, value in raw.items()}
-    values.update(config.get("commercial", {}))
-    flags = {}
-    for field in _PRICE_NAMES:
-        values[field], flags[field] = prices(raw.get(field))
-    values["price_flags"] = flags
+    values.update(
+        {
+            key: value
+            for key, value in config.get("commercial", {}).items()
+            if values.get(key) is None and value is not None
+        }
+    )
     if values.get("name") is None:
-        raise SourceFormatError(f"Строка {number}: отсутствует наименование")
-    code = (
+        raise SourceFormatError(f"{sheet}:{number}: отсутствует наименование")
+    for field in _ID_FIELDS:
+        values[field] = raw.get(field)
+    identity_unit = values.get("unit")
+    for field in ("unit", "price_unit"):
+        if values.get(field):
+            values[field] = normalize_unit(values[field])
+    if values.get("vat_mode") and values["vat_mode"] not in {
+        "included",
+        "excluded",
+        "no_vat",
+        "unknown",
+    }:
+        raise SourceFormatError(f"{sheet}:{number}: некорректный режим НДС")
+    if values.get("currency"):
+        currency = str(values["currency"]).upper()
+        if len(currency) != 3 or not currency.isascii() or not currency.isalpha():
+            raise SourceFormatError(f"{sheet}:{number}: некорректная валюта")
+        values["currency"] = currency
+    for field in _QUANTITIES:
+        if values.get(field) is None:
+            continue
+        value, status = prices(values[field])
+        if (
+            value is None
+            or status != "numeric"
+            or (Decimal(value).is_zero() and field not in _ZERO_ALLOWED)
+        ):
+            if field == "available_quantity" and not config.get("columns", {}).get(field):
+                # Неоднозначное «Наличие» может быть текстовым статусом.
+                values[field] = None
+                continue
+            raise SourceFormatError(f"{sheet}:{number}: некорректное поле {field}")
+        values[field] = value
+    normalized_prices = {field: prices(raw[field]) for field in sorted(PRICE_FIELDS & raw.keys())}
+    if any(status == "invalid" for _, status in normalized_prices.values()):
+        raise SourceFormatError(f"{sheet}:{number}: некорректная цена")
+    values.update(
+        {
+            field: amount
+            for field, (amount, _) in normalized_prices.items()
+            if field in TARIFF_FIELDS
+        }
+    )
+    selected = (
+        {f: normalized_prices[f] for f in sorted(TAX_FIELDS & normalized_prices.keys())}
+        if chosen in TAX_FIELDS or chosen is None
+        else {"listed_price": normalized_prices.get(chosen, (None, "missing"))}
+    )
+    if chosen is None and "listed_price" in normalized_prices:
+        selected["listed_price"] = normalized_prices["listed_price"]
+    if not selected:
+        # Сохраняется прежний контракт плоских XLSX и HTML, включая пустую цену.
+        selected = {"listed_price": normalized_prices.get("listed_price", (None, "missing"))}
+    if selected.keys() & TAX_FIELDS and not values.get("vat_mode"):
+        if chosen in TAX_FIELDS or selected.get("price_with_vat", (None,))[0] is not None:
+            values["vat_mode"] = "excluded" if chosen == "price_without_vat" else "included"
+        elif selected.get("price_without_vat", (None,))[0] is not None:
+            values["vat_mode"] = "excluded"
+    if chosen in TARIFF_FIELDS:
+        dest = {"included": "price_with_vat", "excluded": "price_without_vat"}.get(
+            values.get("vat_mode")
+        )
+        if dest:
+            selected[dest] = selected.pop("listed_price")
+    for field in ("listed_price", *TAX_FIELDS):
+        values[field] = selected.get(field, (None, "missing"))[0]
+    values["price_flags"] = {field: status for field, (_, status) in selected.items()}
+    pricing = {
+        "purchase_price_field": chosen,
+        "vat_mode": values.get("vat_mode"),
+        "currency": values.get("currency"),
+    }
+    source_key = (
         values.get(config["key_field"])
         if config.get("key_field")
         else next(
-            (values[k] for k in _KEYS if values.get(k)),
+            (values[k] for k in KEY_FIELDS if values.get(k)),
             None,
         )
     )
-    source_key = code or fingerprint(
+    if config.get("key_field") and not source_key:
+        raise SourceFormatError(f"{sheet}:{number}: отсутствует настроенный ключ товара")
+    source_key = source_key or fingerprint(
         [
-            normalized(values.get(k))
+            normalized(identity_unit if k == "unit" else values.get(k))
             for k in ("name", "manufacturer", "mpn", "model", "technical_characteristics", "unit")
         ]
     )
-    if "invalid" in flags.values():
-        raise SourceFormatError(f"Строка {number}: некорректная цена")
     return {
         "sheet": sheet,
         "row": number,
@@ -51,6 +177,8 @@ def product_row(raw: dict, config: dict, sheet: str, number: int) -> dict:
         "values": values,
         "source_key": source_key,
         "primary": True,
+        "pricing": pricing,
+        "observed_prices": {field: status for field, (_, status) in normalized_prices.items()},
     }
 
 
@@ -63,93 +191,219 @@ class GenericParser(SantechParser):
     ) -> SourcePriceList:
         try:
             self.validate_zip(path)
-            book = load_workbook(path, read_only=True, keep_links=False)
-            try:
-                return self.read_book(book, config, checkpoint)
-            finally:
-                book.close()
-        except (BadZipFile, InvalidFileException, etree.LxmlError, KeyError, OSError) as error:
+            with ZipFile(path) as archive:
+                book = load_workbook(path, read_only=True, keep_links=False)
+                try:
+                    return self.read_book(book, archive, config, checkpoint)
+                finally:
+                    book.close()
+        except SourceFormatError:
+            raise
+        except (
+            BadZipFile,
+            InvalidFileException,
+            etree.LxmlError,
+            KeyError,
+            OSError,
+            ValueError,
+        ) as error:
             raise SourceFormatError("Не удалось прочитать Excel-прайс") from error
 
     def read_book(
-        self, book, config: dict, checkpoint: Callable[[int, int | None], None]
+        self,
+        book,
+        archive: ZipFile,
+        config: dict,
+        checkpoint: Callable[[int, int | None], None],
     ) -> SourcePriceList:
         if len(book.worksheets) > self.settings.upload_max_sheets:
             raise SourceFormatError("Превышен лимит листов")
-        sheets = [book[config["sheet"]]] if config.get("sheet") else book.worksheets
+        names = config.get("sheets") or ([config["sheet"]] if config.get("sheet") else [])
+        if names and set(names) - set(book.sheetnames):
+            raise SourceFormatError("Настроенный товарный лист Excel не найден")
+        sheets = [book[name] for name in names] if names else book.worksheets
         selected = []
-        aliases = {
-            **_HEADERS,
-            **{key(label): field for field, label in config.get("columns", {}).items()},
-        }
+        used_cells = 0
         for sheet in sheets:
-            found_dates = set()
-            for n, row in enumerate(sheet.iter_rows(max_row=128, max_col=256, values_only=True), 1):
-                columns = [
-                    (aliases.get(key(value)), i) for i, value in enumerate(row) if value is not None
-                ]
-                recognized = [(f, i) for f, i in columns if f]
-                fields = dict(recognized)
-                if (
-                    config.get("header_row") not in {None, n}
-                    or "name" not in fields
-                    or not fields.keys() & _PRICE_NAMES
-                ):
-                    for value in row:
+            shape = structure(archive, sheet, self.settings, checkpoint)
+            used_cells += shape.rows * shape.width
+            if used_cells > self.settings.upload_max_cells:
+                raise SourceFormatError("Превышен общий лимит ячеек Excel")
+            if not shape.width or not shape.rows:
+                if names:
+                    raise SourceFormatError(f"Лист {sheet.title}: пустой лист")
+                continue
+            raw_header = list(
+                sheet.iter_rows(
+                    max_row=min(shape.rows, HEADER_ROWS),
+                    max_col=shape.width,
+                    values_only=True,
+                )
+            )
+            normalized_header = [
+                [header_key(value) if value is not None else "" for value in row]
+                for row in raw_header
+            ]
+            header = find_header(normalized_header, shape.merges, config)
+            if header is None:
+                if names:
+                    raise SourceFormatError(f"Лист {sheet.title}: не найдена настроенная шапка")
+                continue
+            if config.get("key_field") and config["key_field"] not in header.fields:
+                raise SourceFormatError(f"Лист {sheet.title}: столбец ключа не найден")
+            if shape.rows - header.last > self.settings.upload_max_rows:
+                raise SourceFormatError(f"Лист {sheet.title}: превышен лимит товарной области")
+            selected.append((sheet, shape, header, raw_header))
+        if not selected:
+            raise SourceFormatError("Не найдены колонки названия товара и цены")
+        if not names and len({frozenset(header.fields) for _, _, header, _ in selected}) != 1:
+            raise SourceFormatError(
+                "Товарные листы имеют разный формат. Укажите список листов в профиле"
+            )
+        return self.read_selected(selected, config, checkpoint)
+
+    def read_selected(self, selected: list, config: dict, checkpoint: Callable) -> SourcePriceList:
+        rows, groups = [], []
+        signatures: dict[str, str] = {}
+        found_dates: set[date] = set()
+        counts: Counter = Counter()
+        completed = 0
+        row_total = sum(shape.rows - head.last for _, shape, head, _ in selected)
+        for sheet, shape, head, initial in selected:
+            if date_cell := config.get("date_cell"):
+                day_row, day_col = coordinate_to_tuple(date_cell.upper())
+                if day_row > head.last:
+                    raise SourceFormatError("Ячейка даты входит в товарную область")
+                if day_col <= shape.width:
+                    found_dates.update(dates(initial[day_row - 1][day_col - 1]))
+            else:
+                for raw_row in initial[: head.first - 1]:
+                    for value in raw_row:
                         if value is not None:
                             found_dates.update(dates(value))
-                    continue
-                if len(fields) != len(recognized):
-                    raise SourceFormatError("В прайсе есть неоднозначные заголовки")
-                if config.get("key_field") and config["key_field"] not in fields:
-                    raise SourceFormatError("Столбец ключа отсутствует в прайсе")
-                selected.append((sheet, n, fields, found_dates))
-                break
-        if len(selected) != 1:
-            raise SourceFormatError(
-                "Не удалось определить единственный лист с колонками названия и цены"
-            )
-        sheet, header, fields, found_dates = selected[0]
-        width = max(fields.values()) + 1
-        rows = []
-        signatures = {}
-        for n, cells in enumerate(sheet.iter_rows(min_row=header + 1, max_col=width), header + 1):
-            if n % 512 == 0:
-                checkpoint(n - header, sheet.max_row - header if sheet.max_row else None)
-            if (
-                n - header > self.settings.upload_max_rows
-                or n * width > self.settings.upload_max_cells
+            cats = Categories(config, head, shape)
+            chosen = primary_price(set(head.fields), config)
+
+            def row_checkpoint(number: int, offset: int = completed - head.last) -> None:
+                checkpoint(offset + number, row_total)
+
+            for item in self.read_rows_for_sheet(
+                sheet, shape, head, cats, chosen, config, counts, row_checkpoint
             ):
-                raise SourceFormatError("Превышен лимит строк или ячеек Excel")
-            if not any(cell.value is not None for cell in cells):
-                continue
-            if any(cells[i].data_type in {"f", "e"} for i in fields.values()):
-                raise SourceFormatError(f"Строка {n}: формула или ошибка в товарной колонке")
-            raw = {f: identifier(cells[i]) for f, i in fields.items()}
-            if aliases.get(key(raw.get("name"))) == "name":
-                continue
-            row = product_row(raw, config, sheet.title, n)
-            item_key = row["source_key"]
-            signature = fingerprint(row["values"])
-            if item_key in signatures and signatures[item_key] != signature:
-                raise SourceFormatError(f"Строка {n}: конфликт ключа товарной позиции")
-            row["primary"] = item_key not in signatures
-            signatures[item_key] = signature
-            rows.append(row)
+                key = item["source_key"]
+                values = item["values"]
+                signature = fingerprint({k: v for k, v in values.items() if k != "category_path"})
+                if key in signatures and signatures[key] != signature:
+                    raise SourceFormatError(
+                        f"{item['sheet']}:{item['row']}: конфликт ключа товарной позиции"
+                    )
+                item["primary"] = key not in signatures
+                signatures[key] = signature
+                rows.append(item)
+            completed += shape.rows - head.last
+            checkpoint(completed, row_total)
+            groups.extend(cats.groups)
         if not rows:
             raise SourceFormatError("В прайсе нет товарных строк")
+        result = {
+            **dict.fromkeys(
+                (
+                    "priced_rows",
+                    "retail_prices",
+                    "wholesale_prices",
+                    "purchase_prices",
+                    "categorized_rows",
+                    "service_rows",
+                    "repeated_header_rows",
+                ),
+                0,
+            ),
+            **counts,
+            "product_rows": len(rows),
+            "unique_items": len(signatures),
+            "repeat_rows": len(rows) - len(signatures),
+            "categories": len(groups),
+            "category_levels": dict(Counter(str(group["level"]) for group in groups)),
+            "max_category_depth": max((group["level"] for group in groups), default=0),
+            "errors": 0,
+        }
         return SourcePriceList(
             next(iter(found_dates)) if len(found_dates) == 1 else None,
             rows,
+            groups,
+            result,
             [],
-            {
-                "product_rows": len(rows),
-                "unique_items": len(signatures),
-                "errors": 0,
-                "priced_rows": sum("numeric" in r["values"]["price_flags"].values() for r in rows),
-            },
-            [],
-            "generic-xlsx-v1",
+            XLSX_VERSION,
+        )
+
+    def read_rows_for_sheet(
+        self,
+        sheet: ReadOnlyWorksheet,
+        shape: SheetStructure,
+        head: Header,
+        categories: Categories,
+        chosen: str | None,
+        config: dict,
+        counts: Counter,
+        checkpoint: Callable[[int], None],
+    ):
+        repeated_index = 0
+        for n, cells in enumerate(
+            sheet.iter_rows(
+                min_row=head.last + 1,
+                max_row=shape.rows,
+                max_col=shape.width,
+            ),
+            head.last + 1,
+        ):
+            if n % 256 == 0:
+                checkpoint(n)
+            present = [cell for cell in cells if cell.value is not None and str(cell.value).strip()]
+            if not present:
+                continue
+            if any(cell.data_type in {"f", "e"} for cell in present):
+                raise SourceFormatError(f"{sheet.title}:{n}: формула или ошибка в товарной области")
+            row_labels = tuple(
+                header_key(cell.value) if cell.value is not None else "" for cell in cells
+            )
+            if row_labels == head.original_rows[repeated_index]:
+                counts["repeated_header_rows"] += 1
+                repeated_index = (repeated_index + 1) % len(head.original_rows)
+                continue
+            repeated_index = 0
+            raw = {field: identifier(cells[i]) for field, i in head.fields.items()}
+            if categories.is_group(raw):
+                categories.push(raw, cells, sheet.title, n)
+                continue
+            if self.service_row(raw, present[0].value):
+                counts["service_rows"] += 1
+                continue
+            if not raw.get("name"):
+                raise SourceFormatError(f"{sheet.title}:{n}: не удалось распознать строку")
+            row = product_row(raw, config, sheet.title, n, chosen)
+            groups = categories.for_product(raw, sheet.title, n)
+            row["values"]["category_path"] = [group.name for group in groups]
+            if groups:
+                row["group_codes"] = [group.code for group in groups]
+                counts["categorized_rows"] += 1
+            counts["priced_rows"] += "numeric" in row["values"]["price_flags"].values()
+            for field, target in (
+                ("retail_price", "retail_prices"),
+                ("wholesale_price", "wholesale_prices"),
+                ("purchase_price", "purchase_prices"),
+            ):
+                counts[target] += row["observed_prices"].get(field) == "numeric"
+            yield row
+
+    @staticmethod
+    def service_row(raw: dict, leading: object) -> bool:
+        if any(raw.get(field) for field in _ID_FIELDS):
+            return False
+        marker = header_key(raw.get("name") or leading)
+        if marker in {"итого", "всего", "итог", "subtotal", "total"}:
+            return True
+        return bool(SERVICE.match(str(leading).strip())) and not any(
+            raw.get(field) for field in PRICE_FIELDS | {"unit", "brand", "manufacturer"}
         )
 
 
@@ -164,5 +418,5 @@ def parse_web(path: Path, config: dict) -> SourcePriceList:
         raise SourceFormatError("Не удалось разобрать настроенные поля карточки товара") from error
     if not raw.get("name") or not raw.get("listed_price"):
         raise SourceFormatError("В карточке товара отсутствует настроенное имя или цена")
-    row = product_row(raw, config, "HTML", 1)
-    return SourcePriceList(None, [row], [], {"product_rows": 1, "errors": 0}, [], "generic-web-v1")
+    row = product_row(raw, config, "HTML", 1, "listed_price")
+    return SourcePriceList(None, [row], [], {"product_rows": 1, "errors": 0}, [], WEB_VERSION)

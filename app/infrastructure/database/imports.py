@@ -169,6 +169,10 @@ class Publisher:
                         "original_payload": {
                             **row["raw"],
                             "_groups": row["values"].get("category_path", []),
+                            **(
+                                {"_group_codes": row["group_codes"]} if "group_codes" in row else {}
+                            ),
+                            **({"_pricing": row["pricing"]} if "pricing" in row else {}),
                         },
                         "is_primary": row["primary"],
                     }

@@ -24,7 +24,8 @@
       <span data-badge class="badge badge--{{ job.status }}">{{ 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
       {% if job.status == 'succeeded' %}<details class="record__details"><summary title="Показать результаты принятого прайса">Сводка</summary>
         {% if job.progress.unchanged_file or job.progress.not_modified %}<p>Прайс уже принят. Каталог не изменился.</p>
-        {% else %}<p>Товарных строк: {{ job.progress.product_rows|default('—') }} · Создано товаров: {{ job.progress.new_products|default('—') }} · Обновлено предложений: {{ job.progress.updated_offers|default('—') }} · Изменилось цен: {{ job.progress.changed_prices|default('—') }} · Цены без изменений: {{ job.progress.unchanged_prices|default('—') }} · Всего товаров поставщика: {{ job.progress.supplier_products|default('—') }}</p>{% endif %}
+        {% else %}<p>Товарных строк: {{ job.progress.product_rows|default('—') }} · Создано товаров: {{ job.progress.new_products|default('—') }} · Обновлено предложений: {{ job.progress.updated_offers|default('—') }} · Изменилось цен: {{ job.progress.changed_prices|default('—') }} · Цены без изменений: {{ job.progress.unchanged_prices|default('—') }} · Всего товаров поставщика: {{ job.progress.supplier_products|default('—') }}</p>
+        {% if job.progress.categorized_rows is defined %}<p>Категорий: {{ job.progress.categories }} · Товарных строк с категорией: {{ job.progress.categorized_rows }} · Розничных цен: {{ job.progress.retail_prices }} · Оптовых цен: {{ job.progress.wholesale_prices }}</p>{% endif %}{% endif %}
       </details>{% endif %}
     </article>
   {% else %}<p class="empty">Операций с прайсами пока нет.</p>{% endfor %}

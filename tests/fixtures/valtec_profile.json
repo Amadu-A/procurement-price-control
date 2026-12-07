@@ -1,0 +1,33 @@
+{
+  "sheet": "Лист_1",
+  "header_row": 3,
+  "header_end_row": 4,
+  "key_field": "item_code",
+  "columns": {
+    "item_code": "Код",
+    "article": "Артикул",
+    "name": "Номенклатура",
+    "unit": "Упак.",
+    "brand": "Марка (бренд)",
+    "retail_price": "Розничная цена",
+    "wholesale_price": "Оптовая цена"
+  },
+  "categories": {
+    "mode": "hierarchical_rows",
+    "name_field": "name",
+    "code_field": "item_code",
+    "level_method": "indent",
+    "indent_step": 2,
+    "group_row_rule": {
+      "required_fields": ["item_code", "name"],
+      "empty_fields": ["article", "unit", "brand", "retail_price", "wholesale_price"]
+    }
+  },
+  "pricing": {
+    "purchase_price_field": "wholesale_price"
+  },
+  "commercial": {
+    "currency": "RUB",
+    "vat_mode": "included"
+  }
+}

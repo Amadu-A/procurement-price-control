@@ -84,8 +84,8 @@ class Catalog:
                 .mappings()
                 .all()
             )
-            latest = func.row_number().over(
-                partition_by=sources.c.supplier_id,
+            same_file = func.row_number().over(
+                partition_by=(sources.c.supplier_id, price_lists.c.path),
                 order_by=(price_lists.c.accepted_at.desc(), price_lists.c.id),
             )
             files = (
@@ -94,7 +94,8 @@ class Catalog:
                     price_lists.c.filename,
                     price_lists.c.price_date,
                     sources.c.supplier_id,
-                    latest.label("rank"),
+                    price_lists.c.accepted_at,
+                    same_file.label("file_rank"),
                 )
                 .join(sources, sources.c.id == price_lists.c.source_id)
                 .where(
@@ -103,8 +104,17 @@ class Catalog:
                 )
                 .subquery()
             )
+            rank = func.row_number().over(
+                partition_by=files.c.supplier_id,
+                order_by=(files.c.accepted_at.desc(), files.c.id),
+            )
+            distinct_files = (
+                select(files, rank.label("rank")).where(files.c.file_rank == 1).subquery()
+            )
             snapshots = (
-                (await conn.execute(select(files).where(files.c.rank <= 2))).mappings().all()
+                (await conn.execute(select(distinct_files).where(distinct_files.c.rank <= 2)))
+                .mappings()
+                .all()
             )
             by_supplier = {}
             for row in sorted(snapshots, key=lambda r: r["rank"]):
@@ -469,7 +479,7 @@ class Catalog:
                             .select_from(price_lists)
                             .scalar_subquery()
                             .label("price_lists"),
-                            select(func.count())
+                            select(func.count(func.distinct(price_lists.c.path)))
                             .select_from(price_lists)
                             .where(price_lists.c.path.is_not(None))
                             .scalar_subquery()
