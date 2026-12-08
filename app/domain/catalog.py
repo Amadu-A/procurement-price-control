@@ -36,15 +36,3 @@ def normalize_text(value: Any) -> str | None:
 
 def normalized(value: Any) -> str:
     return (normalize_text(value) or "").casefold()
-
-
-def identity_key(source: Any, item_key: str, values: dict[str, Any]) -> str:
-    manufacturer, mpn = (normalized(values.get(key)) for key in ("manufacturer", "mpn"))
-    if manufacturer and mpn:
-        evidence = [manufacturer, mpn]
-        evidence.extend(
-            normalized(values.get(k))
-            for k in ("unit", "model", "series", "mark", "technical_characteristics")
-        )
-        return "mpn:" + fingerprint(evidence)
-    return "source:" + fingerprint([str(source), item_key])

@@ -25,23 +25,32 @@ document.querySelector("[data-logout]")?.addEventListener("click", async event =
     });
 });
 
+const historyMoney = new Intl.NumberFormat("ru-RU", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const historyDate = new Intl.DateTimeFormat("ru-RU");
+
 document.querySelectorAll("[data-history]").forEach(details => {
     details.addEventListener("toggle", async () => {
         if (!details.open || details.dataset.loaded) return;
+        details.dataset.loaded = "loading";
         const target = details.querySelector("[data-history-content]");
         try {
             const rows = await api("/api/v1/offers/" + details.dataset.history + "/history");
             const list = element("ul");
             for (const row of rows) {
-                const date = new Intl.DateTimeFormat("ru-RU").format(new Date(row.created_at));
-                list.append(element("li", date + " · " +
-                    (row.price_with_vat ?? row.price_without_vat ?? row.listed_price ?? "Цена не указана") +
-                    " " + (row.currency ?? "") + " · " +
-                    (row.source_type === "purchase_history" ? "История закупок 1С" : "Прайс")));
+                const quote = row.quote;
+                const date = historyDate.format(new Date(row.created_at));
+                const currency = quote.currency === "RUB" ? "₽" : (quote.currency || "");
+                const price = quote.amount == null ? quote.label : [quote.label, historyMoney.format(quote.amount), currency].filter(Boolean).join(" ");
+                const parts = ["Регистрация " + date, price];
+                if (quote.secondary != null) parts.push("Без НДС " + historyMoney.format(quote.secondary) + (currency ? " " + currency : ""));
+                if (quote.note) parts.push(quote.note);
+                if (row.source_type === "purchase_history") parts.push("История закупок 1С");
+                list.append(element("li", parts.join(" · ")));
             }
             target.replaceChildren(list);
             details.dataset.loaded = "true";
         } catch (error) {
+            delete details.dataset.loaded;
             target.textContent = error.message;
         }
     });

@@ -1,5 +1,16 @@
 <!-- app/presentation/templates/catalog.html -->
 {% extends "base.html" %}
+{% macro amount(value,currency) -%}{{ value|money }}{% if currency %} {{ '₽' if currency == 'RUB' else currency }}{% endif %}{%- endmacro %}
+{% macro display_quote(item) %}
+  {% if item.amount is not none %}
+    <div class="catalog-price-label">{{ item.label }}</div>
+    <div class="catalog-amount">{{ amount(item.amount,item.currency) }}</div>
+    {% if item.secondary is not none %}<div class="muted">Без НДС {{ amount(item.secondary,item.currency) }}</div>{% endif %}
+    {% if item.note %}<div class="muted">{{ item.note }}</div>{% endif %}
+    {% if item.unit %}<div class="muted">За {% if item.quantity is not none %}{{ '%g'|format(item.quantity) }} {% endif %}{{ item.unit }}</div>{% endif %}
+  {% else %}<span class="muted">{{ item.label }}</span>{% endif %}
+{% endmacro %}
+{% macro entry(title,value) %}{% if value is defined and value is not none and value != '' %}<div><dt>{{ title }}</dt><dd>{{ value }}</dd></div>{% endif %}{% endmacro %}
 {% block action %}<a class="button button--primary" href="/prices" title="Открыть раздел импорта и выбрать поставщика для загрузки">＋ Загрузить прайс</a>{% endblock %}
 {% block content %}
 <dl class="stats">
@@ -19,12 +30,25 @@
 </form>
 <section class="panel" aria-label="Товары">
   <table class="data-table">
-    <thead><tr><th scope="col">Наименование / артикул</th><th scope="col" class="data-table__end">Цена от</th></tr></thead>
+    <thead><tr><th scope="col">Наименование / артикул</th><th scope="col" class="data-table__end">Цена</th></tr></thead>
     <tbody>
     {% for row in data['items'] %}
     <tr>
-      <td><strong>{{ row.name }}</strong><div class="muted">{{ row.article ~ ' · ' if row.article else '' }}Поставщиков: {{ row.supplier_count }}</div></td>
-      <td class="data-table__end">{% if row.price_from is not none %}<strong>{{ row.price_from|money }} {{ '₽' if row.currency == 'RUB' else row.currency }}</strong>{% else %}<span>{{ 'По запросу' if row.on_request else 'Цена не указана' }}</span>{% endif %}<br>
+      <td><strong>{{ row.name }}</strong>
+        <div class="catalog-meta">{% for label,value in row.mpn|identifiers(row.articles) %}<span>{{ label }} <b>{{ value }}</b></span>{% endfor %}
+          {% if row.brand %}<span>Бренд <b>{{ row.brand }}</b></span>{% endif %}<span>Поставщиков {{ row.supplier_count }}</span></div></td>
+      <td class="data-table__end">
+        {% if row.price_from is not none and row.display_prices|length > 1 %}
+          <div class="catalog-amount">от {{ amount(row.price_from,row.currency) }}</div>
+          <div class="muted">{{ row.comparison_basis }} · за {{ '%g'|format(row.quote_quantity) }} {{ row.quote_unit }}</div>
+        {% elif row.display_prices %}
+          {% for item in row.display_prices %}
+            <div class="catalog-list-quote">
+              {% if item.amount is not none %}<strong class="catalog-amount">{{ amount(item.amount,item.currency) }}</strong>{% endif %}
+              <span class="catalog-price-label">{% if row.display_prices|length > 1 %}{{ item.supplier_name }} · {% endif %}{{ item.label }}</span>
+            </div>
+          {% endfor %}
+        {% else %}<span class="muted">Цена не указана</span>{% endif %}
         <a class="offer-link" href="/?{{ detail_filters }}&amp;product={{ row.id }}#offers" title="Посмотреть цены, источники и историю по товару">Предложения ›</a>
       </td>
     </tr>
@@ -42,15 +66,30 @@
 </section>
 {% if detail %}
 <aside class="panel drawer" id="offers" tabindex="-1" aria-label="Предложения товара">
-  <div class="page-header"><h2>{{ detail.name }}</h2><a class="button" href="/?{{ detail_filters }}" title="Закрыть предложения и сохранить фильтры">Закрыть</a></div>
+  <header class="catalog-detail-header"><h2>{{ detail.name }}</h2><a class="catalog-close" href="/?{{ detail_filters }}" aria-label="Закрыть предложения" title="Закрыть и сохранить фильтры">×</a></header>
+  <dl class="catalog-facts">
+    {% for title,value in detail.mpn|identifiers(articles) %}{{ entry(title,value) }}{% endfor %}
+    {{ entry('Бренд',detail.attributes.brand) }}{{ entry('Производитель',detail.manufacturer) }}
+    {{ entry('Модель',detail.attributes.model) }}{{ entry('Серия',detail.attributes.series) }}
+    {{ entry('Марка',detail.attributes.mark) }}{{ entry('Характеристики',detail.attributes.technical_characteristics) }}
+    {% for key,label in [('size','Размер'),('variant','Вариант'),('execution','Исполнение'),('configuration','Конфигурация'),('kit','Комплектация')] %}{{ entry(label,detail.attributes.get(key)) }}{% endfor %}
+    {{ entry('Единица измерения',detail.unit) }}
+  </dl>
+  <h3 class="catalog-offers-title">Предложения поставщиков</h3>
   {% for offer in selected %}
   <article class="drawer__offer">
-    <strong>{{ offer.supplier_name }}</strong> · {{ offer.source_name }}
-    <p>{{ offer.terms_price_with_vat|money }} {{ offer.terms_currency or '' }} с НДС · {{ offer.terms_price_without_vat|money }} без НДС</p>
-    <p class="muted">{{ offer.terms_price_unit or 'Единица не указана' }} · Упаковка: {{ offer.terms_pack_quantity or '—' }} · ЕНС: {{ offer.ens_number or '—' }} · JDE: {{ offer.jde_number or '—' }}</p>
-    <p class="muted">Проверка: {{ offer.last_checked_at.strftime('%d.%m.%Y') if offer.last_checked_at else '—' }} · {{ 'В текущем прайсе' if offer.is_available_in_source else 'Отсутствует в текущем прайсе' }}</p>
-    {% if offer.terms_payment_terms or offer.terms_delivery_terms %}<p>{{ offer.terms_payment_terms or '' }} {{ offer.terms_delivery_terms or '' }}</p>{% endif %}
-    <details data-history="{{ offer.id }}"><summary title="Показать прежние цены и даты их регистрации">История цен</summary><div data-history-content></div></details>
+    <header><h4>{{ offer.supplier_name }}</h4><div class="muted">{{ offer.source_name }}</div></header>
+    <div class="catalog-quote">{{ display_quote(offer.quote) }}</div>
+    <dl class="catalog-facts">
+      {{ entry('Артикул',offer.supplier_article) }}{{ entry('ЕНС',offer.ens_number) }}{{ entry('JDE',offer.jde_number) }}{{ entry('SKU',offer.sku) }}
+      {% if offer.terms_pack_quantity is not none %}{{ entry('Упаковка','%g'|format(offer.terms_pack_quantity)) }}{% endif %}
+      {{ entry('Категория',offer.source_group_path) }}
+      {% if offer.price_date %}{{ entry('Дата прайса',offer.price_date.strftime('%d.%m.%Y')) }}{% elif offer.published_on %}{{ entry('Дата публикации',offer.published_on.split('-')|reverse|join('.')) }}{% endif %}
+      {% if offer.last_checked_at %}{{ entry('Успешная проверка',offer.last_checked_at.strftime('%d.%m.%Y')) }}{% endif %}
+      {{ entry('Оплата',offer.terms_payment_terms) }}{{ entry('Доставка',offer.terms_delivery_terms) }}
+    </dl>
+    <p class="{{ 'catalog-available' if offer.is_available_in_source else 'muted' }}">{{ '✓ В текущем прайсе' if offer.is_available_in_source else 'Отсутствует в текущем прайсе' }}</p>
+    <details data-history="{{ offer.id }}"><summary title="Загрузить цены и даты регистрации версий">История цен</summary><div data-history-content aria-live="polite"></div></details>
   </article>
   {% else %}<p>Предложений пока нет.</p>{% endfor %}
 </aside>

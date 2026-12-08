@@ -53,9 +53,31 @@ details[open]>.card__summary::after{transform:rotate(90deg)}
 .record__icon{color:var(--green)}
 .record__details{grid-column:2/-1;font-size:.88rem}
 .drawer{position:fixed;inset:4rem 1rem 1rem auto;width:min(37rem,calc(100vw - 2rem));z-index:2;overflow:auto;padding:.85rem}
-.drawer__offer{border-top:1px solid var(--border);padding:.55rem 0}
 .empty{padding:.8rem}
 .table-scroll{overflow-x:auto}
 .settings div{display:grid;grid-template-columns:minmax(8rem,1fr) 1.5fr;border-bottom:1px solid var(--border);padding:.35rem}
 .settings dd{margin:0}
 @media(max-width:40rem){.card__summary,.card--agreement{grid-template-columns:1fr}.card__actions{justify-items:start}.record{grid-template-columns:1rem minmax(0,1fr) auto}.record [data-progress]{grid-column:2/-1}.record .badge{grid-row:1;grid-column:3}.data-table th,.data-table td{padding:.35rem}.data-table .data-table__end{min-width:7rem}}
+.catalog-meta{display:flex;flex-wrap:wrap;gap:.15rem .8rem;margin-top:.18rem;color:var(--muted);font-size:.83rem}
+.catalog-meta b{color:var(--text);font-weight:500}
+.catalog-price-label{font-size:.82rem;color:var(--muted)}
+.catalog-amount{color:var(--green);font-size:1.16rem;font-weight:650;font-variant-numeric:tabular-nums}
+.catalog-list-quote{display:flex;align-items:baseline;justify-content:flex-end;flex-wrap:wrap;gap:0 .5rem}
+@media(max-width:40rem){.catalog-list-quote{display:grid;gap:0}.catalog-list-quote+.catalog-list-quote{margin-top:.3rem}}
+.data-table__end .muted{font-size:.82rem}
+.catalog-detail-header{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}
+.catalog-detail-header h2{font-size:1.25rem;line-height:1.3}
+.catalog-close{flex:none;text-align:center;font-size:1.5rem;line-height:1.1;padding:.18rem .4rem;color:var(--muted)}
+.catalog-facts{margin:.75rem 0;display:grid;gap:.25rem;font-size:.9rem}
+.catalog-facts>div{display:grid;grid-template-columns:minmax(7rem,34%) 1fr;gap:.45rem}
+.catalog-facts dt{color:var(--muted)}
+.catalog-facts dd{margin:0;overflow-wrap:anywhere}
+.catalog-offers-title{font-size:1rem;margin:1rem 0 .5rem;color:var(--heading)}
+.drawer__offer{border:1px solid var(--border);border-radius:var(--radius);padding:.8rem 1rem;margin-bottom:.6rem}
+.drawer__offer h4{margin:0;font-size:1rem;color:var(--heading)}
+.catalog-quote{margin:.65rem 0}
+.catalog-quote .catalog-amount{font-size:1.45rem}
+.catalog-available{color:var(--green);font-size:.9rem}
+.drawer__offer details{border-top:1px solid var(--border);margin-top:.6rem;padding-top:.45rem;font-size:.88rem}
+.drawer__offer summary{cursor:pointer}
+.drawer__offer ul{list-style:none;padding:0;display:grid;gap:.3rem}

@@ -1,0 +1,620 @@
+# app/infrastructure/database/product_identity.py
+"""Планирование и атомарное применение идентичности товаров в существующем каталоге."""
+
+import asyncio
+from collections import Counter, defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from itertools import chain
+from time import perf_counter
+from typing import Any
+from uuid import UUID, uuid4
+
+from sqlalchemy import bindparam, func, insert, select, text, update
+from sqlalchemy.dialects.postgresql import insert as upsert
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from app.application.source_ports import SourceFormatError
+from app.application.timing import timed
+from app.domain.catalog import normalized
+from app.domain.product_identity import FIELDS, Evidence, conflict, group_products, known
+from app.infrastructure.database.jobs import Conflict, NotFound, log
+from app.infrastructure.database.schema import (
+    allocations,
+    candidates,
+    items,
+    manufacturers,
+    mappings,
+    products,
+    sessions,
+)
+
+type Key = tuple[UUID, str]
+_ZERO = UUID(int=0)
+_ATTRS = tuple(k for k in FIELDS if k not in {"name", "article", "mpn", "manufacturer", "unit"})
+_LOCK = 7142800650331
+
+
+def elapsed(start: float) -> float:
+    """Измеряет длительность законченного этапа в секундах."""
+    return round(perf_counter() - start, 3)
+
+
+async def catalog_lock(conn: AsyncConnection, *, shared: bool = False) -> None:
+    """Сериализует публикации и разрешает обычным закупочным операциям работать совместно."""
+    lock = func.pg_advisory_xact_lock_shared if shared else func.pg_advisory_xact_lock
+    await conn.execute(select(lock(_LOCK)))
+
+
+async def canonical_id(conn: AsyncConnection, ident: UUID) -> UUID:
+    """Находит действующую карточку по историческому UUID, обнаруживая испорченную ссылку."""
+    seen = set()
+    while ident not in seen:
+        seen.add(ident)
+        row = (
+            await conn.execute(
+                select(products.c.archived_at, products.c.attributes).where(products.c.id == ident)
+            )
+        ).first()
+        if row is None:
+            raise NotFound("Товар не найден")
+        if row.archived_at is None:
+            return ident
+        target = row.attributes.get("merged_into")
+        if not target:
+            raise NotFound("Товар архивирован")
+        ident = UUID(target)
+    raise Conflict("Обнаружен цикл ссылок архивированных карточек")
+
+
+@dataclass(slots=True)
+class Item:
+    product: UUID | None
+    offer: UUID | None
+    supplier: UUID | None
+    values: dict
+
+
+@dataclass(slots=True)
+class Plan:
+    targets: dict[Key, UUID] = field(default_factory=dict)
+    cards: dict[UUID, dict] = field(default_factory=dict)
+    redirects: dict[UUID, UUID] = field(default_factory=dict)
+    moves: dict[UUID, UUID] = field(default_factory=dict)
+    reasons: Counter = field(default_factory=Counter)
+    examples: list = field(default_factory=list)
+    comparisons: int = 0
+
+
+_LOAD = """
+SELECT o.id, o.product_id, o.supplier_id, o.source_id, o.source_item_key,
+       o.original_name, o.supplier_article, o.mpn_raw, o.original_brand, o.original_manufacturer,
+       i.facts
+FROM supplier_offers o
+LEFT JOIN LATERAL (
+    SELECT jsonb_strip_nulls(jsonb_build_object('unit',original_payload->'unit',
+              'model',original_payload->'model','series',original_payload->'series',
+              'mark',original_payload->'mark','technical_characteristics',original_payload->'technical_characteristics'))
+              || coalesce(original_payload->'_identity','{}'::jsonb) AS facts
+    FROM price_list_items WHERE offer_id=o.id AND is_primary AND price_list_id IS NOT NULL
+    ORDER BY id DESC LIMIT 1
+) i ON true
+"""
+
+
+def make_plan(
+    catalog: dict,
+    entries: dict[Key, Item],
+    incoming: list,
+    source: dict,
+    mapped: dict,
+    scoped: dict,
+    protected_candidates: set,
+    manufacturer_scopes: set,
+) -> Plan:
+    """Распределяет исходные предложения до записи, сохраняя старейшие пригодные UUID."""
+    for key, values, row in incoming:
+        previous = entries.get(key)
+        facts = known(values)
+        if previous:
+            a, b = Evidence.from_values(previous.values), Evidence.from_values(facts)
+            mismatch = conflict(a, b)
+            if mismatch or (
+                a.values.get("article")
+                and b.values.get("article")
+                and a.values["article"] != b.values["article"]
+                and not a.codes & b.codes
+            ):
+                raise SourceFormatError(
+                    f"Позиция {key[1]}: код повторно использован для другого товара"
+                )
+            facts = {**previous.values, **facts}
+            previous.values = facts
+        else:
+            entries[key] = Item(None, None, source["supplier_id"], facts)
+        row["_identity"] = facts
+
+    groups = group_products({k: Evidence.from_values(v.values, k[0]) for k, v in entries.items()})
+    plan = Plan(reasons=groups.reasons, comparisons=groups.comparisons)
+    memberships = defaultdict(set)
+    old_members = defaultdict(list)
+    for n, group in enumerate(groups.members):
+        for k in group:
+            if pid := entries[k].product:
+                memberships[pid].add(n)
+                old_members[pid].append(k)
+
+    rejected = set()
+    keepers = {}
+    for pid, numbers in memberships.items():
+        if len(numbers) > 1 and (pid in mapped or pid in scoped or pid in protected_candidates):
+            rejected.update(numbers)
+            plan.reasons["linked_split"] += 1
+        anchor = catalog[pid]["attributes"].get("identity_anchor")
+        preferred = (UUID(anchor[0]), anchor[1]) if anchor else None
+        key = preferred if preferred in old_members[pid] else min(old_members[pid])
+        keepers[pid] = key
+
+    for n, group in enumerate(groups.members):
+        if len(group) < 2:
+            continue
+        ids = {entries[k].product for k in group} - {None}
+        associations = {frozenset(mapped[p]) for p in ids if mapped.get(p)}
+        if len(associations) > 1:
+            rejected.add(n)
+            plan.reasons["onec_conflict"] += 1
+        makers = {normalized(entries[k].values.get("manufacturer")) for k in group} - {""}
+        for k in group:
+            entry = entries[k]
+            if entry.product and any(
+                (entry.supplier, maker) in manufacturer_scopes
+                and normalized(catalog[entry.product]["manufacturer"]) != maker
+                for maker in makers
+            ):
+                rejected.add(n)
+                plan.reasons["manufacturer_scope"] += 1
+                break
+        # Применимость проверяется внутри поставщика, которому принадлежит правило.
+        for pid in ids.intersection(scoped):
+            if any(
+                entries[k].supplier == scope[0]
+                and scope not in scoped.get(entries[k].product, set())
+                for scope in scoped[pid]
+                for k in group
+            ):
+                rejected.add(n)
+                plan.reasons["discount_scope"] += 1
+                break
+
+    # Конфликт при разделении старой карточки затрагивает все будущие группы её предложений.
+    pending = list(rejected)
+    while pending:
+        n = pending.pop()
+        for k in groups.members[n]:
+            related = memberships.get(entries[k].product, set()) - rejected
+            rejected.update(related)
+            pending.extend(related)
+
+    for n, group in enumerate(groups.members):
+        if n in rejected:
+            for k in group:
+                if entries[k].product:
+                    plan.targets[k] = entries[k].product
+                else:
+                    assign((k,), (), entries, catalog, plan)
+            continue
+        ids = {entries[k].product for k in group} - {None}
+        incumbents = sorted(
+            (p for p in ids if keepers[p] in group), key=lambda p: (catalog[p]["created_at"], p)
+        )
+        assign(
+            group,
+            incumbents,
+            entries,
+            catalog,
+            plan,
+            split=any(len(memberships[p]) > 1 for p in ids),
+        )
+    return plan
+
+
+def assign(
+    group: tuple,
+    incumbents: tuple | list,
+    entries: dict,
+    catalog: dict,
+    plan: Plan,
+    *,
+    split: bool = False,
+) -> None:
+    """Выбирает основную карточку и готовит переносы без изменения исходных строк."""
+    target = incumbents[0] if incumbents else uuid4()
+    base = catalog.get(target, {})
+    attrs = dict(base.get("attributes", {}))
+    ordered = sorted(group, key=lambda k: (entries[k].product != target, k))
+    values = {}
+    for k in ordered:
+        for name, value in entries[k].values.items():
+            values.setdefault(name, value)
+        plan.targets[k] = target
+        item = entries[k]
+        if item.offer and item.product != target:
+            plan.moves[item.offer] = target
+    card = {
+        key: (None if split else base.get(key)) or values.get(key)
+        for key in ("name", "mpn", "unit", "manufacturer")
+    }
+    for name in _ATTRS:
+        if split:
+            attrs.pop(name, None)
+        if values.get(name) and not attrs.get(name):
+            attrs[name] = values[name]
+    if len(group) > 1 or "identity_anchor" in attrs:
+        previous = attrs.get("identity_anchor")
+        if not previous or (UUID(previous[0]), previous[1]) not in group:
+            attrs["identity_anchor"] = [str(ordered[0][0]), ordered[0][1]]
+    card["attributes"] = attrs
+    if not base or any(base.get(k) != v for k, v in card.items()):
+        plan.cards[target] = card
+    for absorbed in incumbents[1:]:
+        plan.redirects[absorbed] = target
+        cross_supplier = len({entries[k].supplier for k in group}) > 1
+        if sum(e["cross_supplier"] == cross_supplier for e in plan.examples) < 30:
+            plan.examples.append(
+                {
+                    "cross_supplier": cross_supplier,
+                    "from": str(absorbed),
+                    "to": str(target),
+                    "offers": [
+                        {
+                            "supplier": str(entries[k].supplier),
+                            **{
+                                f: entries[k].values.get(f)
+                                for f in (
+                                    "name",
+                                    "article",
+                                    "mpn",
+                                    "brand",
+                                    "technical_characteristics",
+                                )
+                            },
+                        }
+                        for k in ordered[:6]
+                    ],
+                }
+            )
+
+
+class ProductIdentityRepository:
+    """Один планировщик для команды консолидации и транзакции импорта."""
+
+    def __init__(self, engine: AsyncEngine, batch_size: int):
+        self.engine = engine
+        self.batch_size = batch_size
+
+    @timed
+    async def plan(
+        self, conn: AsyncConnection, incoming: list | None = None, source: dict | None = None
+    ) -> tuple[Plan, dict]:
+        """Пакетно получает карточки, последние исходные признаки и защищённые связи."""
+        cards = {
+            r["id"]: dict(r)
+            for r in (
+                await conn.execute(
+                    select(products, manufacturers.c.name.label("manufacturer"))
+                    .outerjoin(manufacturers)
+                    .where(products.c.archived_at.is_(None))
+                )
+            ).mappings()
+        }
+        raw = (await conn.execute(text(_LOAD))).mappings().all()
+        mappings_by_product = defaultdict(set)
+        for pid, guid, characteristic in await conn.execute(
+            select(
+                mappings.c.product_id, mappings.c.onec_guid, mappings.c.onec_characteristic_guid
+            ).where(mappings.c.revoked_at.is_(None))
+        ):
+            mappings_by_product[pid].add((guid, characteristic))
+        scopes_by_product = defaultdict(set)
+        for pid, supplier, scope in await conn.execute(
+            text("""
+            SELECT s.product_id,a.supplier_id,(to_jsonb(s)-'id'-'product_id')::text
+            FROM discount_rule_scopes s JOIN discount_rules r ON r.id=s.rule_id
+            JOIN agreement_revisions v ON v.id=r.revision_id JOIN agreements a ON a.id=v.agreement_id
+            WHERE s.product_id IS NOT NULL""")
+        ):
+            scopes_by_product[pid].add((supplier, scope))
+        manufacturer_scopes = set(
+            (
+                await conn.execute(
+                    text("""
+            SELECT DISTINCT a.supplier_id,m.normalized_name FROM discount_rule_scopes s
+            JOIN manufacturers m ON m.id=s.manufacturer_id JOIN discount_rules r ON r.id=s.rule_id
+            JOIN agreement_revisions v ON v.id=r.revision_id JOIN agreements a ON a.id=v.agreement_id
+            """)
+                )
+            ).all()
+        )
+        referenced = set((await conn.execute(select(candidates.c.product_id).distinct())).scalars())
+
+        def compute() -> Plan:
+            entries = {}
+            populated = Counter(r["product_id"] for r in raw)
+            for r in raw:
+                pid = r["product_id"]
+                if pid not in cards:
+                    raise Conflict("Предложение ссылается на архивированный товар")
+                card = cards[pid]
+                base = {}
+                if populated[pid] == 1 and "identity_anchor" not in card["attributes"]:
+                    base = known({**card, **card["attributes"]})
+                vals = {
+                    **base,
+                    **(r["facts"] or {}),
+                    **known(
+                        {
+                            "name": r["original_name"],
+                            "article": r["supplier_article"],
+                            "mpn": r["mpn_raw"],
+                            "brand": r["original_brand"],
+                            "manufacturer": r["original_manufacturer"],
+                        }
+                    ),
+                }
+                entries[(r["source_id"], r["source_item_key"])] = Item(
+                    pid, r["id"], r["supplier_id"], vals
+                )
+            for pid in cards.keys() - populated.keys():
+                entries[_ZERO, str(pid)] = Item(
+                    pid, None, None, known({**cards[pid], **cards[pid]["attributes"]})
+                )
+            return make_plan(
+                cards,
+                entries,
+                incoming or [],
+                source or {},
+                mappings_by_product,
+                scopes_by_product,
+                referenced,
+                manufacturer_scopes,
+            )
+
+        return await asyncio.to_thread(compute), cards
+
+    async def apply(self, conn: AsyncConnection, plan: Plan, old: dict, actor: str) -> None:
+        """Переносит ссылки и архивирует карточки одной транзакцией, сохраняя версии и наблюдения."""
+        maker_values = {
+            normalized(c["manufacturer"]): c["manufacturer"]
+            for c in plan.cards.values()
+            if c["manufacturer"]
+        }
+        maker_ids = {}
+        for batch in batches(list(maker_values), self.batch_size):
+            await conn.execute(
+                upsert(manufacturers)
+                .values(
+                    [{"id": uuid4(), "name": maker_values[k], "normalized_name": k} for k in batch]
+                )
+                .on_conflict_do_nothing(index_elements=[manufacturers.c.normalized_name])
+            )
+            maker_ids.update(
+                (
+                    await conn.execute(
+                        select(manufacturers.c.normalized_name, manufacturers.c.id).where(
+                            manufacturers.c.normalized_name.in_(batch)
+                        )
+                    )
+                ).all()
+            )
+        new, changed = [], []
+        for pid, card in plan.cards.items():
+            values = {
+                "name": card["name"],
+                "mpn": card["mpn"],
+                "unit": card["unit"],
+                "attributes": card["attributes"],
+                "manufacturer_id": maker_ids.get(normalized(card["manufacturer"])),
+                "normalized_mpn": normalized(card["mpn"]) or None,
+            }
+            if pid in old:
+                changed.append({"pid": pid, **values})
+            else:
+                new.append({"id": pid, "identity_key": "product:" + pid.hex, **values})
+        for batch in batches(new, self.batch_size):
+            await conn.execute(insert(products), batch)
+        for batch in batches(changed, self.batch_size):
+            stmt = (
+                update(products)
+                .where(products.c.id == bindparam("pid"))
+                .values(
+                    **{k: bindparam("v_" + k) for k in batch[0] if k != "pid"},
+                    updated_at=func.now(),
+                )
+            )
+            await conn.execute(
+                stmt,
+                [{("v_" + k if k != "pid" else k): v for k, v in row.items()} for row in batch],
+            )
+        if plan.moves or plan.redirects:
+            await self.transfer(conn, plan, actor)
+
+    async def transfer(self, conn: AsyncConnection, plan: Plan, actor: str) -> None:
+        """Обновляет в том числе устаревшие ссылки и сбрасывает открытые расчёты."""
+        affected = set(chain(plan.redirects, plan.redirects.values(), plan.moves.values()))
+        preview_sessions = (
+            select(items.c.session_id)
+            .join(candidates, candidates.c.item_id == items.c.id)
+            .where(candidates.c.product_id.in_(affected))
+        )
+        draft_ids = list(
+            (
+                await conn.execute(
+                    select(sessions.c.id).where(
+                        sessions.c.id.in_(preview_sessions),
+                        sessions.c.status.in_(("draft", "previewed")),
+                    )
+                )
+            ).scalars()
+        )
+        if draft_ids:
+            await conn.execute(
+                update(sessions)
+                .where(sessions.c.id.in_(draft_ids))
+                .values(status="draft", preview=None, revision=sessions.c.revision + 1)
+            )
+            await conn.execute(
+                update(allocations)
+                .where(
+                    allocations.c.item_id.in_(
+                        select(items.c.id).where(items.c.session_id.in_(draft_ids))
+                    )
+                )
+                .values(calculation_snapshot=None)
+            )
+        for batch in batches(list(plan.moves.items()), self.batch_size):
+            params = {"old": [a for a, b in batch], "new": [b for a, b in batch]}
+            await conn.execute(
+                text("""UPDATE supplier_offers o SET product_id=x.target
+                FROM unnest(CAST(:old AS uuid[]),CAST(:new AS uuid[])) x(id,target) WHERE o.id=x.id"""),
+                params,
+            )
+            await conn.execute(
+                text("""UPDATE procurement_candidates c SET product_id=x.target
+                FROM offer_versions v JOIN unnest(CAST(:old AS uuid[]),CAST(:new AS uuid[])) x(id,target) ON x.id=v.offer_id
+                WHERE c.offer_version_id=v.id"""),
+                params,
+            )
+        # Дубликаты одной активной связи сохраняют UUID и свидетельства в отозванной записи.
+        for batch in batches(list(plan.redirects.items()), self.batch_size):
+            params = {"old": [a for a, b in batch], "new": [b for a, b in batch]}
+            cte = "WITH moved AS (SELECT * FROM unnest(CAST(:old AS uuid[]), CAST(:new AS uuid[])) m(id,target)) "
+            await conn.execute(
+                text(
+                    cte
+                    + """ , ranked AS (
+                SELECT p.id,row_number() OVER (PARTITION BY coalesce(m.target,p.product_id),p.onec_guid,p.onec_characteristic_guid
+                    ORDER BY (m.id IS NOT NULL),p.confirmed_at,p.id) AS n
+                FROM product_mappings p LEFT JOIN moved m ON p.product_id=m.id
+                WHERE p.revoked_at IS NULL AND (m.id IS NOT NULL OR p.product_id IN(SELECT target FROM moved)))
+                UPDATE product_mappings p SET revoked_at=now() FROM ranked r WHERE p.id=r.id AND r.n>1"""
+                ),
+                params,
+            )
+            for table in ("product_mappings", "discount_rule_scopes", "procurement_candidates"):
+                await conn.execute(
+                    text(
+                        cte
+                        + f"UPDATE {table} t SET product_id=m.target FROM moved m WHERE t.product_id=m.id"
+                    ),
+                    params,
+                )
+            await conn.execute(
+                text(
+                    cte
+                    + """UPDATE products p SET attributes=p.attributes || jsonb_build_object('merged_into',m.target),
+                 updated_at=now() FROM moved m WHERE p.archived_at IS NOT NULL AND p.attributes->>'merged_into'=m.id::text"""
+                ),
+                params,
+            )
+            await conn.execute(
+                text(
+                    cte
+                    + """UPDATE products p SET archived_at=now(),updated_at=now(),
+                attributes=p.attributes || jsonb_build_object('merged_into',m.target) FROM moved m WHERE p.id=m.id"""
+                ),
+                params,
+            )
+            await log(
+                conn,
+                "product_merge",
+                actor,
+                "succeeded",
+                details={"redirects": {str(a): str(b) for a, b in batch}},
+            )
+
+    @timed
+    async def run(self, *, apply: bool) -> dict:
+        """Проверяет план или применяет его и откатывает изменения при расхождении инвариантов."""
+        start = perf_counter()
+        async with self.engine.begin() as conn:
+            await catalog_lock(conn)
+            before = await integrity(conn)
+            plan, old = await self.plan(conn)
+            if apply:
+                await self.apply(conn, plan, old, "cli")
+            after = await integrity(conn)
+            stable = before.keys() - {"active_products", "archived_products", "multiple_suppliers"}
+            if any(before[k] != after[k] for k in stable):
+                raise Conflict("Нарушен инвариант сохранности каталога")
+            created = len(plan.cards.keys() - old.keys())
+            if apply and (
+                after["active_products"]
+                != before["active_products"] + created - len(plan.redirects)
+                or after["archived_products"] != before["archived_products"] + len(plan.redirects)
+            ):
+                raise Conflict("Число карточек расходится с результатом переноса")
+            return {
+                "mode": "apply" if apply else "diagnose",
+                "before": before,
+                "after": after,
+                "merged": len(plan.redirects),
+                "created": created,
+                "enriched": len(plan.cards) - created,
+                "comparisons": plan.comparisons,
+                "refusals": dict(plan.reasons),
+                "examples": plan.examples,
+                "seconds": elapsed(start),
+            }
+
+
+def batches[T](values: list[T], size: int) -> Iterator[list[T]]:
+    """Ограничивает размер запросов при пакетной записи и переносе ссылок."""
+    for index in range(0, len(values), size):
+        yield values[index : index + size]
+
+
+async def integrity(conn: AsyncConnection) -> dict[str, Any]:
+    """Проверяет ссылки, число записей и контрольную сумму текущих версий каждого предложения."""
+    row = (
+        (
+            await conn.execute(
+                text("""
+      SELECT (SELECT count(*) FROM products WHERE archived_at IS NULL) AS active_products,
+      (SELECT count(*) FROM products WHERE archived_at IS NOT NULL) AS archived_products,
+      (SELECT count(*) FROM suppliers) AS suppliers, count(*) AS offers,
+      count(*) FILTER(WHERE o.is_available_in_source) AS active_offers,
+      (SELECT count(*) FROM offer_versions) AS versions,(SELECT count(*) FROM price_list_items) AS observations,
+      (SELECT count(*) FROM price_lists) AS price_lists,(SELECT count(*) FROM product_mappings) AS mappings,
+      (SELECT count(*) FROM discount_rule_scopes) AS scopes,(SELECT count(*) FROM procurement_candidates) AS candidates,
+      (SELECT count(*) FROM order_plans) AS plans,
+      (SELECT coalesce(sum(hashtextextended(ROW(id,snapshot)::text,0)),0)::text FROM order_plans) AS plan_checksum,
+      (SELECT coalesce(sum(hashtextextended(ROW(id,snapshot)::text,0)),0)::text FROM order_plan_items) AS plan_items_checksum,
+      (SELECT count(*) FROM procurement_candidates c JOIN offer_versions v ON v.id=c.offer_version_id
+        JOIN supplier_offers o ON o.id=v.offer_id WHERE o.product_id<>c.product_id) AS invalid_candidates,
+      coalesce(sum(hashtextextended(ROW(o.id,o.current_version_id,v.value_hash,v.price_with_vat,v.price_without_vat,v.listed_price)::text,0)),0)::text AS current_prices_checksum,
+      count(*) FILTER(WHERE p.id IS NULL OR p.archived_at IS NOT NULL OR v.id IS NULL OR v.offer_id<>o.id) AS invalid_offers,
+      (SELECT count(*) FROM (SELECT product_id FROM supplier_offers WHERE is_available_in_source GROUP BY product_id HAVING count(DISTINCT supplier_id)>1) m) AS multiple_suppliers,
+      (SELECT count(*)-count(DISTINCT identity_key) FROM products) AS duplicate_product_keys,
+      (SELECT count(*) FROM products a LEFT JOIN products b ON b.id::text=a.attributes->>'merged_into'
+       WHERE a.attributes ? 'merged_into' AND (a.archived_at IS NULL OR b.id IS NULL OR b.archived_at IS NOT NULL)) AS invalid_aliases,
+      (SELECT count(*) FROM (SELECT product_id FROM product_mappings UNION ALL SELECT product_id FROM discount_rule_scopes WHERE product_id IS NOT NULL
+        UNION ALL SELECT product_id FROM procurement_candidates) r LEFT JOIN products t ON t.id=r.product_id WHERE t.id IS NULL OR t.archived_at IS NOT NULL) AS invalid_references
+      FROM supplier_offers o LEFT JOIN products p ON p.id=o.product_id LEFT JOIN offer_versions v ON v.id=o.current_version_id
+    """)
+            )
+        )
+        .mappings()
+        .one()
+    )
+    if any(
+        row[k]
+        for k in (
+            "invalid_offers",
+            "invalid_candidates",
+            "duplicate_product_keys",
+            "invalid_aliases",
+            "invalid_references",
+        )
+    ):
+        raise Conflict("Найдены повреждённые ссылки или идентификаторы каталога")
+    return dict(row)

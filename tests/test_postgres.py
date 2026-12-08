@@ -14,16 +14,24 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import func, insert, select, update
 
 from app.application.source_ports import SourceDownload, SourceFormatError
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.schema import (
+    allocations,
+    candidates,
+    items,
     jobs,
+    mappings,
     observations,
     offers,
     operations,
+    plans,
     price_lists,
+    products,
+    scopes,
+    sessions,
     sources,
     versions,
 )
@@ -831,11 +839,19 @@ async def test_valtec_roundtrip_in_postgres(flow):
             },
         )
     )
+    active = select(func.count()).select_from(products).where(products.c.archived_at.is_(None))
+    async with container.engine.connect() as conn:
+        before = await conn.scalar(active)
     data = VALTEC_BOOK.read_bytes()
     result = await consume(container, ok(await upload(client, identity, data), 202)["id"])
     assert result["status"] == "succeeded", result["error"]
     progress = result["progress"]
-    assert progress["new_products"] == progress["new_offers"] == progress["new_versions"] == 3446
+    assert progress["new_offers"] == progress["new_versions"] == 3446
+    async with container.engine.connect() as conn:
+        assert (
+            await conn.scalar(active)
+            == before + progress["new_products"] - progress["merged_products"]
+        )
     assert progress["categorized_rows"] == 3446
     repeat = await consume(container, ok(await upload(client, identity, data), 202)["id"])
     assert repeat["progress"]["unchanged_file"] is True
@@ -1209,3 +1225,251 @@ async def test_procurement_from_catalog_to_onec_round_trip(flow, xlsx):
             )
         )
         assert historical_value == 230
+
+
+@pytest.mark.asyncio
+async def test_consolidation_lock_alias_dependencies_and_rollback(flow, xlsx, monkeypatch):
+    """Два одновременных импорта и перенос старой карточки с действующими ссылками."""
+    client, container = flow
+    await container.identity.run(apply=True)
+    code = "Q-" + uuid4().hex[:12]
+    book = xlsx(
+        [
+            ["Код", "Наименование", "Артикул производителя", "Производитель", "Цена"],
+            ["001", "Насос циркуляционный", code, "Тестовый завод", 1026],
+        ]
+    )
+    pairs = [await create_supplier(client, name=label) for label in ("Производство", "Опт")]
+    tasks = [ok(await upload(client, source["id"], book), 202)["id"] for _, source in pairs]
+    results = await asyncio.gather(*(consume(container, task) for task in tasks))
+    assert all(r["status"] == "succeeded" for r in results)
+    assert sum(r["progress"]["new_products"] for r in results) == 1
+    listing = ok(await client.get("/api/v1/products", params={"q": code}))["items"]
+    assert len(listing) == 1 and listing[0]["supplier_count"] == 2
+    original = UUID(listing[0]["id"])
+    api = f"/api/v1/products/{original}/offers"
+    independent = ok(await client.get(api))
+    assert len(independent) == 2
+    second = next(o for o in independent if o["supplier_id"] == pairs[1][0]["id"])
+    spare, older_alias = uuid4(), uuid4()
+    session, item, candidate, allocation, order, guid, other = (uuid4() for _ in range(7))
+    frozen = {"product": str(spare), "price": "1026.00"}
+    # В отдельной тестовой базе воспроизводим две ещё не объединённые старые карточки.
+    async with container.engine.begin() as conn:
+        base = (
+            (await conn.execute(select(products).where(products.c.id == original))).mappings().one()
+        )
+        await conn.execute(
+            insert(products).values(
+                id=spare,
+                identity_key="legacy:" + spare.hex,
+                name=base["name"],
+                mpn=base["mpn"],
+                normalized_mpn=base["normalized_mpn"],
+                manufacturer_id=base["manufacturer_id"],
+                attributes=base["attributes"],
+            )
+        )
+        await conn.execute(
+            insert(products).values(
+                id=older_alias,
+                identity_key="legacy:" + older_alias.hex,
+                name=base["name"],
+                archived_at=func.now(),
+                attributes={"merged_into": str(spare)},
+            )
+        )
+        await conn.execute(
+            update(offers).where(offers.c.id == UUID(second["id"])).values(product_id=spare)
+        )
+        for pid, target in [(original, guid), (spare, other)]:
+            await conn.execute(
+                insert(mappings).values(
+                    id=uuid4(),
+                    product_id=pid,
+                    onec_guid=target,
+                    mapping_method="manual",
+                    confirmed_by="test",
+                    evidence={"code": code},
+                )
+            )
+        await conn.execute(
+            insert(sessions).values(
+                id=session,
+                external_need_id=session.hex,
+                external_revision="1",
+                comparison_currency="RUB",
+                tax_comparison_mode="gross",
+                status="previewed",
+                revision=3,
+                initiated_by="test",
+                preview={"old": True},
+                request_hash="f" * 64,
+            )
+        )
+        await conn.execute(
+            insert(items).values(
+                id=item,
+                session_id=session,
+                external_line_id="1",
+                original_name="Насос",
+                required_quantity=1,
+                already_ordered_quantity=0,
+                original_payload={},
+            )
+        )
+        version = UUID(second["current_version_id"])
+        await conn.execute(
+            insert(candidates).values(
+                id=candidate,
+                item_id=item,
+                product_id=spare,
+                offer_version_id=version,
+                match_method="manual",
+                match_status="exact",
+                evidence={},
+            )
+        )
+        await conn.execute(
+            insert(allocations).values(
+                id=allocation,
+                item_id=item,
+                candidate_id=candidate,
+                offer_version_id=version,
+                allocated_quantity=1,
+                excess_confirmed=False,
+                calculation_snapshot={"old": True},
+            )
+        )
+        await conn.execute(
+            insert(plans).values(
+                id=order,
+                session_id=session,
+                supplier_id=UUID(second["supplier_id"]),
+                calculation_revision=1,
+                grouping_key="prior",
+                idempotency_key=order.hex,
+                status="confirmed",
+                snapshot=frozen,
+            )
+        )
+    rule = {
+        "discount_type": "percentage",
+        "discount_value": "5",
+        "scopes": [{"product_id": str(spare)}],
+    }
+    ok(
+        await client.post(
+            "/api/v1/agreements",
+            json={
+                "supplier_id": second["supplier_id"],
+                "name": "Тест сохранности",
+                "rules": [rule],
+            },
+        ),
+        201,
+    )
+    rejected = await container.identity.run(apply=False)
+    assert rejected["refusals"]["onec_conflict"] >= 1
+    async with container.engine.begin() as conn:
+        await conn.execute(
+            update(mappings).where(mappings.c.product_id == spare).values(onec_guid=guid)
+        )
+    diagnostic = await container.identity.run(apply=False)
+    assert diagnostic["before"] == diagnostic["after"] and diagnostic["merged"] >= 1
+
+    async def fail_after_transfer(conn, plan, actor):
+        await transfer(conn, plan, actor)
+        raise RuntimeError("Контрольный откат")
+
+    transfer = container.identity.transfer
+    with monkeypatch.context() as patch:
+        patch.setattr(container.identity, "transfer", fail_after_transfer)
+        with pytest.raises(RuntimeError, match="Контрольный откат"):
+            await container.identity.run(apply=True)
+    assert (await container.catalog.product(spare))["id"] == spare
+    async with container.engine.connect() as conn:
+        assert (
+            await conn.scalar(select(sessions.c.status).where(sessions.c.id == session))
+            == "previewed"
+        )
+    applied = await container.identity.run(apply=True)
+    assert applied["before"] == diagnostic["before"]
+    assert (
+        applied["before"]["current_prices_checksum"] == applied["after"]["current_prices_checksum"]
+    )
+    for pid in (original, spare, older_alias):
+        assert (await container.catalog.product(pid))["id"] == original
+        assert sorted(
+            o["id"] for o in ok(await client.get(f"/api/v1/products/{pid}/offers"))
+        ) == sorted(o["id"] for o in independent)
+    async with container.engine.connect() as conn:
+        assert await conn.scalar(select(scopes.c.id).where(scopes.c.product_id == original))
+        assert (
+            await conn.scalar(
+                select(func.count()).select_from(mappings).where(mappings.c.product_id == original)
+            )
+            == 2
+        )
+        assert (
+            await conn.scalar(
+                select(func.count())
+                .select_from(mappings)
+                .where(mappings.c.product_id == original, mappings.c.revoked_at.is_(None))
+            )
+            == 1
+        )
+        assert (
+            await conn.scalar(select(candidates.c.product_id).where(candidates.c.id == candidate))
+            == original
+        )
+        state = (
+            await conn.execute(
+                select(sessions.c.status, sessions.c.preview, sessions.c.revision).where(
+                    sessions.c.id == session
+                )
+            )
+        ).one()
+        assert tuple(state) == ("draft", None, 4)
+        assert (
+            await conn.scalar(
+                select(allocations.c.calculation_snapshot).where(allocations.c.id == allocation)
+            )
+            is None
+        )
+        assert await conn.scalar(select(plans.c.snapshot).where(plans.c.id == order)) == frozen
+        assert await conn.scalar(
+            select(products.c.attributes["merged_into"].astext).where(products.c.id == older_alias)
+        ) == str(original)
+    repeated = await container.identity.run(apply=True)
+    assert repeated["merged"] == repeated["created"] == repeated["enriched"] == 0
+    assert repeated["before"] == repeated["after"] == applied["after"]
+
+
+@pytest.mark.asyncio
+async def test_incremental_import_splits_ambiguous_variant(flow, xlsx):
+    """Позднее появление второго размера оставляет предложение без размера отдельным."""
+    client, container = flow
+    code = "V-" + uuid4().hex[:12]
+    source_ids = []
+    for size in ("DN15", None, "DN20"):
+        _, source = await create_supplier(client)
+        source_ids.append(source["id"])
+        book = xlsx(
+            [
+                [
+                    "Код товара",
+                    "Наименование",
+                    "Артикул",
+                    "Бренд",
+                    "Технические характеристики",
+                    "Цена",
+                ],
+                ["0001", "Запорный клапан", code, "Марка", size, 200],
+            ]
+        )
+        result = await consume(container, ok(await upload(client, source["id"], book), 202)["id"])
+        assert result["status"] == "succeeded", result["error"]
+        found = ok(await client.get("/api/v1/products", params={"q": code}))["items"]
+        assert len(found) == (1 if len(source_ids) < 3 else 3)
+    assert sum(p["supplier_count"] for p in found) == 3

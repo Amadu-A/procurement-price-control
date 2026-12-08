@@ -1,7 +1,6 @@
 # app/infrastructure/database/imports.py
 """Пакетная публикация снимка и неизменяемая история цен."""
 
-from collections.abc import Iterator
 from decimal import Decimal, InvalidOperation
 from uuid import UUID, uuid4
 
@@ -10,14 +9,13 @@ from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.application.source_ports import SourceFormatError, SourcePriceList
-from app.domain.catalog import fingerprint, identity_key, normalized
+from app.domain.catalog import fingerprint, normalized
 from app.domain.completeness import issues
+from app.infrastructure.database.product_identity import ProductIdentityRepository, batches
 from app.infrastructure.database.schema import (
-    manufacturers,
     observations,
     offers,
     price_lists,
-    products,
     versions,
 )
 
@@ -51,11 +49,6 @@ _DECIMALS = {
     "available_quantity",
     "vat_rate",
 }
-
-
-def pages[T](data: list[T], size: int) -> Iterator[list[T]]:
-    for start in range(0, len(data), size):
-        yield data[start : start + size]
 
 
 def item_key(row: dict) -> str:
@@ -132,7 +125,8 @@ def verify_snapshot(
 
 
 class Publisher:
-    def __init__(self, batch_size: int) -> None:
+    def __init__(self, batch_size: int, identity: ProductIdentityRepository) -> None:
+        self.identity = identity
         self.batch_size = batch_size
 
     async def publish(
@@ -152,9 +146,14 @@ class Publisher:
             "changed_prices": 0,
             "unchanged_prices": 0,
         }
-        for batch in pages(primary, self.batch_size):
-            await self.apply_batch(conn, source, batch, links, totals)
-        for batch in pages(parsed.rows, self.batch_size):
+        incoming = [((source["id"], item_key(row)), row["values"], row) for row in primary]
+        plan, old = await self.identity.plan(conn, incoming, source)
+        await self.identity.apply(conn, plan, old, "import")
+        totals["new_products"] = len(plan.cards.keys() - old.keys())
+        totals["merged_products"] = len(plan.redirects)
+        for batch in batches(primary, self.batch_size):
+            await self.apply_batch(conn, source, batch, links, totals, plan.targets)
+        for batch in batches(parsed.rows, self.batch_size):
             await conn.execute(
                 insert(observations),
                 [
@@ -168,6 +167,7 @@ class Publisher:
                         "source_item_key": item_key(row),
                         "original_payload": {
                             **row["raw"],
+                            **({"_identity": row["_identity"]} if row.get("_identity") else {}),
                             "_groups": row["values"].get("category_path", []),
                             **(
                                 {"_group_codes": row["group_codes"]} if "group_codes" in row else {}
@@ -211,6 +211,7 @@ class Publisher:
         rows: list[dict],
         links: dict[str, tuple[UUID, UUID]],
         totals: dict,
+        targets: dict,
     ) -> None:
         existing = await conn.execute(
             select(
@@ -224,29 +225,13 @@ class Publisher:
             )
         )
         current = {r["source_item_key"]: r for r in existing.mappings()}
-        product_ids = await self.ensure_products(conn, source["id"], rows, current, totals)
         new_offers, new_versions, updates = [], [], []
         for row in rows:
             val = row["values"]
             key = item_key(row)
             old = current.get(key)
-            if old:
-                for field, old_name in (
-                    ("mpn", "mpn_raw"),
-                    ("manufacturer", "original_manufacturer"),
-                ):
-                    if (
-                        old[old_name]
-                        and val.get(field)
-                        and normalized(old[old_name]) != normalized(val[field])
-                    ):
-                        raise SourceFormatError(
-                            f"Позиция {key}: код повторно использован для другого товара"
-                        )
             ident = old["id"] if old else uuid4()
-            product_id = (
-                old["product_id"] if old else product_ids[identity_key(source["id"], key, val)]
-            )
+            product_id = targets[source["id"], key]
             offer_values = {
                 "id": ident,
                 "source_id": source["id"],
@@ -312,88 +297,6 @@ class Publisher:
         totals["new_offers"] += len(new_offers)
         totals["updated_offers"] += len(rows) - len(new_offers)
         totals["new_versions"] += len(new_versions)
-
-    async def ensure_products(
-        self,
-        conn: AsyncConnection,
-        source_id: UUID,
-        rows: list[dict],
-        current: dict,
-        totals: dict,
-    ) -> dict:
-        missing = {}
-        makers = {}
-        for row in rows:
-            if item_key(row) in current:
-                continue
-            val = row["values"]
-            identity = identity_key(source_id, item_key(row), val)
-            missing.setdefault(identity, val)
-            if val.get("manufacturer"):
-                makers.setdefault(normalized(val["manufacturer"]), val["manufacturer"])
-        if not missing:
-            return {}
-        maker_ids = {}
-        if makers:
-            await conn.execute(
-                upsert(manufacturers)
-                .values(
-                    [
-                        {"id": uuid4(), "normalized_name": norm, "name": name}
-                        for norm, name in sorted(makers.items())
-                    ]
-                )
-                .on_conflict_do_nothing(index_elements=[manufacturers.c.normalized_name])
-            )
-            maker_ids = dict(
-                (
-                    await conn.execute(
-                        select(
-                            manufacturers.c.normalized_name,
-                            manufacturers.c.id,
-                        ).where(manufacturers.c.normalized_name.in_(makers))
-                    )
-                )
-                .tuples()
-                .all()
-            )
-        result = await conn.execute(
-            upsert(products)
-            .values(
-                [
-                    {
-                        "id": uuid4(),
-                        "identity_key": identity,
-                        "name": val["name"],
-                        "mpn": val.get("mpn"),
-                        "normalized_mpn": normalized(val.get("mpn")) or None,
-                        "unit": val.get("unit"),
-                        "manufacturer_id": maker_ids.get(normalized(val.get("manufacturer"))),
-                        "attributes": {
-                            k: val[k]
-                            for k in ("brand", "model", "series", "technical_characteristics")
-                            if val.get(k)
-                        },
-                    }
-                    for identity, val in sorted(missing.items())
-                ]
-            )
-            .on_conflict_do_nothing(index_elements=[products.c.identity_key])
-            .returning(products.c.id)
-        )
-        totals["new_products"] += len(result.all())
-        return dict(
-            (
-                await conn.execute(
-                    select(
-                        products.c.identity_key,
-                        products.c.id,
-                    ).where(products.c.identity_key.in_(missing))
-                )
-            )
-            .tuples()
-            .all()
-        )
 
 
 async def latest(conn: AsyncConnection, source_id: UUID) -> dict | None:

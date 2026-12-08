@@ -14,7 +14,6 @@ from app.application.source_ports import (
     SourceDownload,
     SourceFormatError,
 )
-from app.domain.catalog import identity_key
 from app.domain.completeness import issues
 from app.infrastructure.sources import http
 from app.infrastructure.sources.generic import GenericParser
@@ -137,15 +136,6 @@ def test_rejects_malformed_and_unsafe_files(tmp_path, xlsx, settings, policy):
             path.write_bytes(xlsx([["N", "X"], ["Товар", 10]]))
     with pytest.raises(SourceFormatError):
         GenericParser(settings).parse_configured(path, {}, lambda *_: None)
-
-
-def test_maker_and_variation_are_part_of_identity():
-    fields = {"manufacturer": "Завод", "mpn": "010-02", "unit": "шт.", "model": "версия 1"}
-    identity = identity_key("supplier-a", "123", fields)
-    assert identity == identity_key("supplier-b", "xyz", {**fields, "manufacturer": "ЗАВОД"})
-    assert identity != identity_key("supplier-b", "xyz", {**fields, "manufacturer": "другой"})
-    assert identity != identity_key("supplier-b", "xyz", {**fields, "model": "версия 2"})
-    assert identity_key("supplier-a", "xyz", {}) != identity_key("supplier-b", "xyz", {})
 
 
 def test_completeness_rejects_large_changes_and_coverage_loss():

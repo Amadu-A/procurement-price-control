@@ -109,6 +109,9 @@ class ProductResult(ObjectResult):
 
 
 class CatalogItem(ProductResult):
+    brand: str | None = None
+    articles: list[str]
+    display_prices: list[dict]
     article: str | None
     supplier_count: int
     price_from: Decimal | None
@@ -129,6 +132,9 @@ class OfferResult(ObjectResult):
     supplier_name: str
     source_id: UUID
     source_name: str
+    terms_listed_price: Decimal | None
+    quote: dict
+    price_date: date | None
     terms_price_with_vat: Decimal | None
     terms_price_without_vat: Decimal | None
     is_available_in_source: bool

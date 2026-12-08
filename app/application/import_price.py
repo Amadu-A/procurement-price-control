@@ -18,6 +18,7 @@ from app.application.source_ports import (
     SourceFormatError,
     SourcePriceList,
 )
+from app.application.timing import timed
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +79,7 @@ class ImportPrice:
         )
         return download
 
+    @timed
     async def execute(self, job: dict, source: dict, progress: Callable) -> None:
         start = monotonic()
         path = self.staged(job["id"])

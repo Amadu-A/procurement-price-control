@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.domain.catalog import fingerprint, json_value
 from app.domain.pricing import applies
 from app.infrastructure.database.jobs import Conflict, NotFound, log
+from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.schema import (
     mappings,
     observations,
@@ -29,6 +30,7 @@ class OneCRepository:
     async def history(self, rows: list[dict], key: str, actor: str) -> dict:
         ident, signature = uuid4(), fingerprint(rows)
         async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
             first = await conn.scalar(
                 upsert(requests)
                 .values(

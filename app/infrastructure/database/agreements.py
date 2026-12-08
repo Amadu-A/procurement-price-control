@@ -8,6 +8,7 @@ from sqlalchemy import func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.infrastructure.database.jobs import Conflict, NotFound, log
+from app.infrastructure.database.product_identity import canonical_id, catalog_lock
 from app.infrastructure.database.schema import (
     agreement_revisions,
     agreements,
@@ -29,6 +30,7 @@ class AgreementRepository:
         ident: UUID | None = None,
     ) -> dict:
         async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
             if (
                 await conn.scalar(
                     select(suppliers.c.id)
@@ -111,9 +113,14 @@ class AgreementRepository:
                     )
                 )
                 if rule["scopes"]:
+                    prepared = []
+                    for scope in rule["scopes"]:
+                        if pid := scope.get("product_id"):
+                            scope = {**scope, "product_id": await canonical_id(conn, pid)}
+                        prepared.append({"id": uuid4(), "rule_id": rule_id, **scope})
                     await conn.execute(
                         insert(scopes),
-                        [{"id": uuid4(), "rule_id": rule_id, **scope} for scope in rule["scopes"]],
+                        prepared,
                     )
             await log(
                 conn,

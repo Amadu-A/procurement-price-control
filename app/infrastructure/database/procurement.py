@@ -15,6 +15,7 @@ from app.domain.catalog import fingerprint, json_value, normalized
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import like
 from app.infrastructure.database.jobs import Conflict, NotFound, log
+from app.infrastructure.database.product_identity import canonical_id, catalog_lock
 from app.infrastructure.database.schema import (
     allocations,
     candidates,
@@ -39,6 +40,7 @@ class ProcurementRepository:
 
     async def create(self, request: dict, actor: str) -> dict:
         async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
             await self.serialize_need(conn, request["external_need_id"])
             ident = uuid4()
             key = fingerprint(request)
@@ -169,6 +171,7 @@ class ProcurementRepository:
 
     async def match(self, ident: UUID, actor: str) -> dict:
         async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
             session = await self.session(conn, ident, lock=True)
             self.writable(session)
             all_lines = (
@@ -308,6 +311,7 @@ class ProcurementRepository:
         self, ident: UUID, revision: int, selections: list[dict], actor: str
     ) -> dict:
         async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
             session = await self.session(conn, ident, lock=True)
             self.writable(session, revision)
             ids = [entry["candidate_id"] for entry in selections]
@@ -444,6 +448,7 @@ class ProcurementRepository:
 
     async def preview(self, ident: UUID, revision: int, options: dict, actor: str) -> dict:
         async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
             session = await self.session(conn, ident, lock=True)
             self.writable(session, revision)
             data = await self.build_preview(conn, session, options)
@@ -462,6 +467,7 @@ class ProcurementRepository:
 
     async def confirm(self, ident: UUID, revision: int, submitted_hash: str, actor: str) -> dict:
         async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
             current = await self.session(conn, ident)
             await self.serialize_need(conn, current["external_need_id"])
             session = await self.session(conn, ident, lock=True)
@@ -561,6 +567,7 @@ class ProcurementRepository:
 
     async def acknowledge(self, ident: UUID, response: dict, actor: str) -> dict:
         async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
             session_id = await conn.scalar(select(plans.c.session_id).where(plans.c.id == ident))
             if session_id is None:
                 raise NotFound("План не найден")
@@ -632,6 +639,8 @@ class ProcurementRepository:
 
     async def confirm_mapping(self, data: dict, actor: str) -> dict:
         async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
+            data = {**data, "product_id": await canonical_id(conn, data["product_id"])}
             ident = await conn.scalar(
                 upsert(mappings)
                 .values(
@@ -681,6 +690,7 @@ class ProcurementRepository:
 
     async def register_mapper_job(self, session_id: UUID, key: str, mapper_id: UUID) -> None:
         async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
             await conn.execute(
                 upsert(requests)
                 .values(

@@ -316,6 +316,12 @@ observations = Table(
     UniqueConstraint("source_id", "external_id"),
 )
 Index("ix_items_price_list", observations.c.price_list_id)
+Index(
+    "ix_items_latest_primary_offer",
+    observations.c.offer_id,
+    observations.c.id.desc(),
+    postgresql_where=text("is_primary AND price_list_id IS NOT NULL"),
+)
 agreements = Table(
     "agreements",
     metadata,

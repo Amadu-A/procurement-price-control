@@ -13,6 +13,7 @@ from app.application.import_price import ImportFile
 from app.application.source_ports import SourceDownload, SourceFormatError, SourcePriceList
 from app.infrastructure.database.imports import Publisher, item_key, latest, verify_snapshot
 from app.infrastructure.database.jobs import Conflict, JobRepository
+from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.schema import observations, price_lists, sources
 from app.infrastructure.storage import Storage, digest
 
@@ -145,6 +146,7 @@ class ImportStore:
     ) -> None:
         start = monotonic()
         async with self.jobs.engine.begin() as conn:
+            await catalog_lock(conn)
             await self.lock_revision(conn, job, source)
             previous = await latest(conn, source["id"])
             prior_sha = await conn.scalar(
@@ -222,7 +224,8 @@ class ImportStore:
                 )
             )
             metrics = await self.publisher.publish(conn, source, parsed, price_id)
-            relative = self.storage.keep(
+            relative = await asyncio.to_thread(
+                self.storage.keep,
                 file.staged,
                 source["id"],
                 file.sha256,

@@ -4,7 +4,7 @@
 from datetime import timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, or_, select, update
+from sqlalchemy import case, func, insert, or_, select, true, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -15,7 +15,10 @@ from app.application.supplier_connections import (
     connection_columns,
     robots_policy,
 )
+from app.domain.catalog import normalized
+from app.domain.xlsx_profile import normalize_unit
 from app.infrastructure.database.jobs import Conflict, NotFound, log
+from app.infrastructure.database.product_identity import canonical_id, catalog_lock
 from app.infrastructure.database.schema import (
     agreements,
     jobs,
@@ -34,6 +37,46 @@ from app.infrastructure.database.schema import (
 
 def like(value: str) -> str:
     return "%" + value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def quote(row, prefix: str = "") -> dict:
+    """Представляет фактические денежные поля с исходной валютой и единицей."""
+    gross, net, listed = (
+        row.get(prefix + k) for k in ("price_with_vat", "price_without_vat", "listed_price")
+    )
+    currency = row.get(prefix + "currency")
+    label, amount = next(
+        (
+            (title, v)
+            for title, v in (
+                ("Цена с НДС", gross),
+                ("Цена без НДС", net),
+                ("Цена по прайсу", listed),
+            )
+            if v is not None
+        ),
+        (
+            "По запросу" if row.get(prefix + "price_status") == "on_request" else "Цена не указана",
+            None,
+        ),
+    )
+    notes = [] if currency else ["Валюта не указана"]
+    if label == "Цена по прайсу":
+        mode = row.get(prefix + "vat_mode")
+        if mode in (None, "unknown"):
+            notes = ["НДС не указан" if currency else "Валюта и НДС не указаны"]
+        elif mode in ("included", "excluded", "no_vat"):
+            notes.append("С НДС" if mode == "included" else "Без НДС")
+    note = " · ".join(notes)
+    return {
+        "label": label,
+        "amount": amount,
+        "secondary": net if gross is not None else None,
+        "currency": currency,
+        "note": note if amount is not None else "",
+        "unit": row.get(prefix + "price_unit"),
+        "quantity": row.get(prefix + "price_quantity"),
+    }
 
 
 class Catalog:
@@ -436,7 +479,15 @@ class Catalog:
                     or_(
                         *[
                             offers.c[field].ilike(term)
-                            for field in ("supplier_article", "ens_number", "jde_number", "sku")
+                            for field in (
+                                "supplier_article",
+                                "mpn_raw",
+                                "original_name",
+                                "original_brand",
+                                "ens_number",
+                                "jde_number",
+                                "sku",
+                            )
                         ]
                     ),
                 )
@@ -471,6 +522,7 @@ class Catalog:
                             products.c.id,
                             products.c.name,
                             products.c.mpn,
+                            products.c.attributes["brand"].astext.label("brand"),
                             products.c.unit,
                             manufacturers.c.name.label("manufacturer"),
                         )
@@ -503,14 +555,20 @@ class Catalog:
                         offers.c.product_id,
                         offers.c.supplier_id,
                         offers.c.supplier_article,
+                        suppliers.c.name.label("supplier_name"),
                         versions.c.price_status,
+                        versions.c.price_without_vat,
+                        versions.c.listed_price,
+                        versions.c.vat_mode,
                         versions.c.price_with_vat,
                         versions.c.currency,
                         versions.c.price_unit,
                         versions.c.price_quantity,
                     )
                     .join(versions, offers.c.current_version_id == versions.c.id)
+                    .join(suppliers, offers.c.supplier_id == suppliers.c.id)
                     .where(*filtered)
+                    .order_by(suppliers.c.name, offers.c.id)
                 )
             ).mappings()
             for result in matches:
@@ -526,60 +584,130 @@ class Catalog:
 
     @staticmethod
     def display_price(product: dict, current: list) -> dict:
-        bases = {
-            (r["currency"], r["price_unit"], r["price_quantity"])
+        """Сравнивает цены только на единой известной коммерческой базе."""
+        quotes = [{**quote(row), "supplier_name": row["supplier_name"]} for row in current]
+        common = {
+            (
+                r["currency"],
+                normalized(normalize_unit(r["price_unit"])) if r["price_unit"] else None,
+                r["price_quantity"],
+            )
             for r in current
-            if r["price_with_vat"] is not None and r["price_unit"] and r["currency"]
         }
-        price, currency = None, None
-        if len(bases) == 1 and all(r["price_with_vat"] is not None for r in current):
-            currency, unit, quantity = next(iter(bases))
-            if unit == product["unit"] and quantity == 1:
-                price = min(r["price_with_vat"] for r in current)
-        article = product["mpn"] or next(
-            iter(sorted({r["supplier_article"] for r in current if r["supplier_article"]})), None
+        minimum = currency = basis = None
+        if current and len(common) == 1 and all(next(iter(common))):
+            for key, label in (
+                ("price_with_vat", "С НДС"),
+                ("price_without_vat", "Без НДС"),
+                ("listed_price", "Без НДС"),
+            ):
+                if len({r.get("vat_mode") == "no_vat" for r in current}) != 1:
+                    continue
+                if key == "listed_price" and not all(
+                    r.get("vat_mode") == "no_vat" for r in current
+                ):
+                    continue
+                if all(r[key] is not None for r in current):
+                    minimum = min(r[key] for r in current)
+                    currency = current[0]["currency"]
+                    basis = label
+                    break
+        articles = list(
+            dict.fromkeys(r["supplier_article"] for r in current if r["supplier_article"])
         )
         return {
             **product,
-            "article": article,
+            "article": articles[0] if articles else None,
+            "articles": articles,
             "supplier_count": len({r["supplier_id"] for r in current}),
-            "price_from": price,
+            "price_from": minimum,
             "currency": currency,
+            "comparison_basis": basis,
+            "quote_unit": current[0]["price_unit"] if minimum is not None else None,
+            "quote_quantity": current[0]["price_quantity"] if minimum is not None else None,
+            "display_prices": quotes,
             "on_request": any(r["price_status"] == "on_request" for r in current),
         }
 
     async def product(self, ident: UUID) -> dict:
-        rows = await self.rows(select(products).where(products.c.id == ident))
-        if not rows:
-            raise NotFound("Товар не найден")
-        return rows[0]
+        """Разрешает исторический UUID и читает действующую общую карточку."""
+        async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
+            ident = await canonical_id(conn, ident)
+            return dict(
+                (
+                    await conn.execute(
+                        select(products, manufacturers.c.name.label("manufacturer"))
+                        .outerjoin(manufacturers)
+                        .where(products.c.id == ident)
+                    )
+                )
+                .mappings()
+                .one()
+            )
 
     async def product_offers(self, product_id: UUID) -> list[dict]:
+        """Возвращает каждое предложение и дату именно того прайса, в котором оно встречалось."""
         terms = versions.alias("terms")
-        return await self.rows(
+        last_list = (
             select(
-                offers,
-                suppliers.c.name.label("supplier_name"),
-                sources.c.name.label("source_name"),
-                sources.c.last_checked_at,
-                *[c.label(f"terms_{c.name}") for c in terms.c],
+                price_lists.c.price_date,
+                price_lists.c.summary["published_on"].astext.label("published_on"),
             )
-            .join(suppliers, offers.c.supplier_id == suppliers.c.id)
-            .join(sources, offers.c.source_id == sources.c.id)
-            .join(terms, offers.c.current_version_id == terms.c.id)
-            .where(offers.c.product_id == product_id)
-            .order_by(suppliers.c.name)
+            .join(observations, observations.c.price_list_id == price_lists.c.id)
+            .where(
+                observations.c.offer_id == offers.c.id,
+                observations.c.is_primary,
+                observations.c.price_list_id.is_not(None),
+            )
+            .order_by(observations.c.id.desc())
+            .limit(1)
+            .correlate(offers)
+            .lateral()
         )
+        async with self.engine.begin() as conn:
+            await catalog_lock(conn, shared=True)
+            ident = await canonical_id(conn, product_id)
+            rows = (
+                await conn.execute(
+                    select(
+                        offers,
+                        suppliers.c.name.label("supplier_name"),
+                        sources.c.name.label("source_name"),
+                        func.greatest(
+                            sources.c.last_checked_at,
+                            case(
+                                (sources.c.connection_ok.is_(True), sources.c.connection_checked_at)
+                            ),
+                        ).label("last_checked_at"),
+                        last_list.c.price_date,
+                        last_list.c.published_on,
+                        *[c.label(f"terms_{c.name}") for c in terms.c],
+                    )
+                    .join(suppliers, offers.c.supplier_id == suppliers.c.id)
+                    .join(sources, offers.c.source_id == sources.c.id)
+                    .join(terms, offers.c.current_version_id == terms.c.id)
+                    .outerjoin(last_list, true())
+                    .where(offers.c.product_id == ident)
+                    .order_by(
+                        offers.c.is_available_in_source.desc(),
+                        suppliers.c.name,
+                        sources.c.name,
+                        offers.c.id,
+                    )
+                )
+            ).mappings()
+            return [{**row, "quote": quote(row, "terms_")} for row in rows]
 
     async def history(self, offer_id: UUID) -> list[dict]:
-        return await self.rows(
+        """Читает зарегистрированные версии и их фактическую налоговую базу."""
+        rows = await self.rows(
             select(versions)
-            .where(
-                versions.c.offer_id == offer_id,
-            )
-            .order_by(versions.c.created_at.desc())
+            .where(versions.c.offer_id == offer_id)
+            .order_by(versions.c.created_at.desc(), versions.c.id)
             .limit(100)
         )
+        return [{**row, "quote": quote(row)} for row in rows]
 
     async def snapshots(self, source_id: UUID | None) -> list[dict]:
         stmt = select(

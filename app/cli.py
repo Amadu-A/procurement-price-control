@@ -45,7 +45,9 @@ async def execute(args) -> int:
         return 0
     container = Container(settings)
     try:
-        if args.command == "job":
+        if args.command == "merge-products":
+            output(await container.identity.run(apply=args.apply))
+        elif args.command == "job":
             output(await container.jobs.get(args.id))
         elif args.command == "report":
             output(
@@ -97,6 +99,9 @@ def main() -> int:
     modes = parser.add_subparsers(dest="command", required=True)
     for name in ("health", "broker", "bootstrap", "refresh-santech", "report"):
         modes.add_parser(name)
+    modes.add_parser("merge-products", help="Диагностика консолидации каталога").add_argument(
+        "--apply", action="store_true", help="Применить проверенный в транзакции план"
+    )
     modes.add_parser("job").add_argument("id", type=UUID)
     import_santech = modes.add_parser("import-santech")
     import_santech.add_argument("file", type=Path)

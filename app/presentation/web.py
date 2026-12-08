@@ -12,6 +12,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BeforeValidator
 
+from app.domain.catalog import normalized
 from app.presentation.catalog_api import c
 from app.presentation.security import login
 
@@ -38,11 +39,23 @@ def money(value) -> str:
     )
 
 
+def identifiers(mpn: str | None, articles: list) -> list[tuple[str, str]]:
+    """Объединяет подписи лишь для буквально совпадающих MPN и артикула."""
+    available = {normalized(value): value for value in articles if value}
+    pairs = []
+    if mpn:
+        same = available.pop(normalized(mpn), None)
+        pairs.append(("MPN / Артикул" if same else "MPN", mpn))
+    if available:
+        pairs.append(("Артикул", ", ".join(available.values())))
+    return pairs
+
+
 def number(value) -> str:
     return f"{value:,}".replace(",", " ")
 
 
-templates.env.filters.update(money=money, number=number)
+templates.env.filters.update(money=money, number=number, identifiers=identifiers)
 
 
 def page(request: Request, template: str, title: str, **context):
@@ -92,6 +105,7 @@ async def home(
         maker=maker,
         source=source,
         selected=selected,
+        articles=[offer["supplier_article"] for offer in selected if offer["supplier_article"]],
         detail=detail,
         pages=max(1, (result["total"] + 49) // 50),
         filters=urlencode(filters),

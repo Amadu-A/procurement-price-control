@@ -14,6 +14,7 @@ from app.infrastructure.database.imports import Publisher
 from app.infrastructure.database.jobs import JobRepository
 from app.infrastructure.database.onec import OneCRepository
 from app.infrastructure.database.procurement import ProcurementRepository
+from app.infrastructure.database.product_identity import ProductIdentityRepository
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
 from app.infrastructure.sources.browser import BrowserPublication
@@ -38,8 +39,9 @@ class Container:
         self.mapper = Mapper(settings)
         self.mapper_matching = MapperMatching(self.procurement, self.mapper)
         self.storage = Storage(settings.data_dir)
+        self.identity = ProductIdentityRepository(self.engine, settings.import_batch_size)
         self.import_store = ImportStore(
-            self.jobs, Publisher(settings.import_batch_size), self.storage
+            self.jobs, Publisher(settings.import_batch_size, self.identity), self.storage
         )
         santech = SantechParser(settings)
         generic = GenericParser(settings)
