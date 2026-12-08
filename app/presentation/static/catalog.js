@@ -96,7 +96,10 @@ export function initializeCatalog() {
         }
         const row = event.target.closest("[data-catalog] tr[data-product-id]");
         if (!row) {
-            close(false);
+            if (active) {
+                event.preventDefault();
+                close(false);
+            }
             return;
         }
         const control = event.target.closest("a,button,input,select,summary");

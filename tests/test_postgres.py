@@ -1688,6 +1688,7 @@ async def test_catalog_row_navigation_in_chromium(flow, xlsx):
                 (".catalog-name", "cross"),
                 ("td:first-child", "escape"),
                 (".offer-link", "outside"),
+                (".catalog-name", "navigation"),
             ):
                 target = row.locator(control)
                 target.scroll_into_view_if_needed()
@@ -1708,6 +1709,8 @@ async def test_catalog_row_navigation_in_chromium(flow, xlsx):
                     drawer.get_by_label("Закрыть предложения").click()
                 elif action == "escape":
                     page.keyboard.press("Escape")
+                elif action == "navigation":
+                    page.locator("a.sidebar__link--current").evaluate("link => link.click()")
                 else:
                     box = drawer.bounding_box()
                     page.mouse.click(max(1, box["x"] / 2), box["y"] + 4)
