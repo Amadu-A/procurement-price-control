@@ -30,3 +30,22 @@ def supplier_origin(value: str) -> tuple[str, str, int]:
         parts.hostname or "",
         parts.port or (443 if parts.scheme == "https" else 80),
     )
+
+
+def product_url(value: str | None) -> str | None:
+    """Проверяет адрес пользовательской ссылки товара без запросов сети."""
+    if not value or any(ord(c) < 33 or ord(c) == 127 or c == "\\" for c in value):
+        return None
+    try:
+        parts = urlsplit(value)
+        if (
+            parts.scheme in {"http", "https"}
+            and parts.hostname
+            and parts.username is None
+            and parts.password is None
+            and (parts.port is None or parts.port > 0)
+        ):
+            return value
+    except ValueError:
+        pass
+    return None

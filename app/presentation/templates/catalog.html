@@ -81,6 +81,9 @@
     <header><h4>{{ offer.supplier_name }}</h4><div class="muted">{{ offer.source_name }}</div></header>
     <div class="catalog-quote">{{ display_quote(offer.quote) }}</div>
     <dl class="catalog-facts">
+      {{ entry('Код для заказа',offer.raw_item_code) }}{{ entry('Регион цены',offer.price_region) }}
+      {% if offer.terms_available_quantity is not none %}{{ entry('В наличии','%g'|format(offer.terms_available_quantity)) }}{% elif offer.raw_available_quantity %}{{ entry('В наличии',('Более ' ~ offer.raw_available_quantity[1:]|trim) if offer.raw_available_quantity.startswith('>') else offer.raw_available_quantity) }}{% endif %}
+      {% if offer.terms_lead_time_days is not none %}{{ entry('Срок поставки',offer.terms_lead_time_days|days) }}{% else %}{{ entry('Срок поставки',offer.raw_lead_time_days) }}{% endif %}
       {{ entry('Артикул',offer.supplier_article) }}{{ entry('ЕНС',offer.ens_number) }}{{ entry('JDE',offer.jde_number) }}{{ entry('SKU',offer.sku) }}
       {% if offer.terms_pack_quantity is not none %}{{ entry('Упаковка','%g'|format(offer.terms_pack_quantity)) }}{% endif %}
       {{ entry('Категория',offer.source_group_path) }}
@@ -88,6 +91,7 @@
       {% if offer.last_checked_at %}{{ entry('Успешная проверка',offer.last_checked_at.strftime('%d.%m.%Y')) }}{% endif %}
       {{ entry('Оплата',offer.terms_payment_terms) }}{{ entry('Доставка',offer.terms_delivery_terms) }}
     </dl>
+    {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">Открыть товар на сайте</a>{% endif %}
     <p class="{{ 'catalog-available' if offer.is_available_in_source else 'muted' }}">{{ '✓ В текущем прайсе' if offer.is_available_in_source else 'Отсутствует в текущем прайсе' }}</p>
     <details data-history="{{ offer.id }}"><summary title="Загрузить цены и даты регистрации версий">История цен</summary><div data-history-content aria-live="polite"></div></details>
   </article>

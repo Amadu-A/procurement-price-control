@@ -2,10 +2,13 @@
 """Настройка источника и проверка тем же способом, которым получает прайс воркер."""
 
 import asyncio
+import hashlib
+import secrets
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from typing import Protocol
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -18,6 +21,8 @@ from app.application.source_ports import (
     SourceFormatError,
 )
 from app.application.supplier_enrichment import supplier_origin, supplier_url
+from app.application.supplier_profiles import source_profile, vi_cabinet
+from app.domain.catalog import fingerprint
 
 PRIMARY_SOURCE_NAME = "Основной прайс"
 _CONNECTION_FIELDS = (
@@ -101,6 +106,9 @@ class SupplierConnections:
         self.credentials = credentials
         self.directory = directory
         self.slots = asyncio.Semaphore(3)
+        self._cache_key = secrets.token_bytes(32)
+        self._checks: dict[str, asyncio.Task] = {}
+        self._recent: dict[str, tuple[float, SourceConnectionResult]] = {}
 
     async def primary(self, supplier_id: UUID | None, changes: dict) -> SourceChange:
         source = await self.repository.primary_source(supplier_id) if supplier_id else None
@@ -118,7 +126,9 @@ class SupplierConnections:
             updated.update(connection_columns(None))
         if check and updated["url"] and updated["enabled"] and updated.get("connection_ok") is None:
             updated.update(
-                connection_columns(await self.probe({**updated, "id": (current or {}).get("id")}))
+                connection_columns(
+                    await self.probe({**updated, "id": (current or {}).get("id")}, reuse=True)
+                )
             )
         elif not reset:
             for name in connection_columns(None):
@@ -191,7 +201,11 @@ class SupplierConnections:
                 config["robots_exempt_hosts"] = sorted(set(exempt))
         if config.get("respect_robots_txt") is not False:
             config.pop("robots_exempt_hosts", None)
-        values["config"] = config
+        values["config"] = (
+            source_profile(url, config)
+            if values["kind"] == "xlsx" and values["adapter"] == "generic"
+            else config
+        )
         if values["kind"] == "web":
             if not url or not {"name", "listed_price"} <= config.get("page_fields", {}).keys():
                 raise ConnectionSettingsError(
@@ -223,7 +237,42 @@ class SupplierConnections:
             raise ConnectionSettingsError("Введите логин и пароль поставщика")
         return self.credentials.encrypt(url, SourceCredentials(username, password))
 
-    async def probe(self, source: dict) -> SourceConnectionResult:
+    async def probe(self, source: dict, *, reuse: bool = False) -> SourceConnectionResult:
+        """Объединяет одновременные проверки кабинета и использует результат при сохранении формы."""
+        if not vi_cabinet(source.get("url")) or not source.get("auth_required"):
+            return await self._probe(source)
+        token = source.get("auth_credentials_encrypted")
+        if not token:
+            return await self._probe(source)
+        try:
+            creds = self.credentials.decrypt(source["url"], token)
+        except SourceAccessError as exc:
+            return SourceConnectionResult(False, exc.http_status, str(exc))
+        key = hashlib.blake2s(
+            fingerprint(
+                [source.get("id"), source["url"], source["config"], creds.username, creds.password]
+            ).encode(),
+            key=self._cache_key,
+        ).hexdigest()
+        now = monotonic()
+        self._recent = {k: v for k, v in self._recent.items() if v[0] > now}
+        if reuse and key in self._recent:
+            return self._recent[key][1]
+        if key not in self._checks:
+
+            async def run() -> SourceConnectionResult:
+                try:
+                    result = await self._probe(source)
+                    if len(self._recent) < 128:
+                        self._recent[key] = (monotonic() + 30, result)
+                    return result
+                finally:
+                    self._checks.pop(key, None)
+
+            self._checks[key] = asyncio.create_task(run())
+        return await asyncio.shield(self._checks[key])
+
+    async def _probe(self, source: dict) -> SourceConnectionResult:
         async with self.slots:
             return await asyncio.to_thread(self.fetch_for_check, source)
 

@@ -1473,3 +1473,97 @@ async def test_incremental_import_splits_ambiguous_variant(flow, xlsx):
         found = ok(await client.get("/api/v1/products", params={"q": code}))["items"]
         assert len(found) == (1 if len(source_ids) < 3 else 3)
     assert sum(p["supplier_count"] for p in found) == 3
+
+
+@pytest.mark.asyncio
+async def test_vi_offer_fields_versions_and_safe_links(flow, xlsx):
+    """Проверяет типы наличия, срок, обновление цены, ссылку и неизменный UUID."""
+    client, c = flow
+    _, source = await create_supplier(client, name="Остатки и сроки")
+    base = {
+        "columns": {
+            "item_code": "Код для заказа",
+            "available_quantity": "В наличии",
+            "lead_time_days": "Срок поставки, дни",
+            "info_url": "Посмотреть на сайте",
+        },
+        "key_field": "item_code",
+        "commercial": {"currency": "RUB", "vat_mode": "unknown"},
+    }
+    ok(await client.patch("/api/v1/sources/" + source["id"], json={"config": base}))
+    head = [
+        "Код для заказа",
+        "Наименование товара",
+        "Продажная цена",
+        "В наличии",
+        "Срок поставки, дни",
+        "Посмотреть на сайте",
+    ]
+    seen = None
+    for stock, days, price, link in [
+        (4, 1, 725, "https://shop.example/product/001"),
+        ("> 10", 2, 725, "https://shop.example/product/001"),
+        ("Под заказ", "Уточнить у менеджера", 780, "javascript:alert(0)"),
+    ]:
+        data = xlsx([head, ["001", "Испытательный ключ", price, stock, days, link]])
+        job = ok(await upload(client, source["id"], data), 202)
+        result = await consume(c, job["id"])
+        assert result["status"] == "succeeded", result["error"]
+        product = ok(
+            await client.get("/api/v1/products", params={"source": source["id"], "q": "001"})
+        )["items"][0]
+        offer = ok(await client.get("/api/v1/products/" + product["id"] + "/offers"))[0]
+        assert seen is None or seen == (product["id"], offer["id"])
+        seen = (product["id"], offer["id"])
+        assert offer["raw_item_code"] == "001" and offer["raw_available_quantity"] == str(stock)
+        assert offer["terms_lead_time_days"] == (days if isinstance(days, int) else None)
+        assert offer["product_url"] == (link if link.startswith("https:") else None)
+        assert Decimal(offer["terms_listed_price"]) == price
+        detail = (await client.get("/", params={"product": product["id"]})).text
+        assert "Код для заказа" in detail and "javascript:alert(0)" not in detail
+        assert ("Более 10" in detail) if stock == "> 10" else str(stock) in detail
+    history = ok(await client.get("/api/v1/offers/" + seen[1] + "/history"))
+    assert len(history) == 3
+
+
+@pytest.mark.skipif(
+    not os.getenv("PPC_TEST_VI_DATABASE") or not Path("examples/vi-ru.xlsx").is_file(),
+    reason="Нужна отдельная PostgreSQL и исходный большой прайс ВсеИнструменты.ру",
+)
+@pytest.mark.asyncio
+async def test_full_vi_publication_and_repeat(flow):
+    """Публикует весь коммерческий файл и проверяет каждую связь с текущей ценой."""
+    from sqlalchemy import text
+
+    from app.application.supplier_profiles import VI_PROFILE
+
+    client, c = flow
+    _, source = await create_supplier(client, name="Полный контроль ВсеИнструменты.ру")
+    ok(await client.patch("/api/v1/sources/" + source["id"], json={"config": VI_PROFILE}))
+    data = Path("examples/vi-ru.xlsx").read_bytes()
+
+    async def publish():
+        return await consume(c, ok(await upload(client, source["id"], data), 202)["id"])
+
+    first = await publish()
+    assert first["status"] == "succeeded", first["error"]
+    second = await publish()
+    assert second["status"] == "succeeded" and second["progress"]["unchanged_file"] is True
+    async with c.engine.connect() as db:
+        counts = (
+            await db.execute(
+                text("""
+            SELECT count(*),count(distinct o.source_item_key),count(distinct v.id),count(o.product_url),
+             count(i.original_payload->>'item_code'),count(o.source_group_path),count(v.listed_price),
+             count(v.available_quantity),count(v.lead_time_days),
+             count(*) FILTER(WHERE v.currency='RUB' AND v.vat_mode='unknown' AND o.mpn_raw IS NULL AND v.price_unit IS NULL)
+            FROM supplier_offers o JOIN offer_versions v ON v.id=o.current_version_id
+            JOIN price_list_items i ON i.offer_id=o.id AND i.offer_version_id=v.id
+            WHERE o.source_id=:sid"""),
+                {"sid": UUID(source["id"])},
+            )
+        ).one()
+    assert tuple(counts) == (114877,) * 7 + (43915, 113538, 114877)
+    Path(".tmp/reports/vi-postgres.json").write_text(
+        json.dumps(first["progress"], default=str, ensure_ascii=False, indent=2), encoding="utf8"
+    )

@@ -1,9 +1,10 @@
 # app/infrastructure/sources/xlsx_structure.py
 """Ограниченное чтение XML-структуры листов и распознавание объединённой шапки."""
 
+import posixpath
 from bisect import bisect_right
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from zipfile import ZipFile
 
 from lxml import etree
@@ -24,6 +25,7 @@ _ADDITIONAL = {
         "Код товара",
         "Код номенклатуры",
         "Код позиции",
+        "Код для заказа",
         "Item Code",
         "Product Code",
     ),
@@ -37,7 +39,15 @@ _ADDITIONAL = {
     "model": ("Model",),
     "series": ("Series",),
     "technical_characteristics": ("Specifications", "Размер/количество"),
-    "listed_price": ("Цена", "Цена за единицу", "Стоимость единицы", "Price", "Unit Price"),
+    "listed_price": (
+        "Продажная цена МСК, руб",
+        "Продажная цена",
+        "Цена",
+        "Цена за единицу",
+        "Стоимость единицы",
+        "Price",
+        "Unit Price",
+    ),
     "price_with_vat": ("Стоимость с НДС", "Цена включая НДС", "Цены с НДС", "Price incl VAT"),
     "price_without_vat": (
         "Стоимость без НДС",
@@ -54,12 +64,14 @@ _ADDITIONAL = {
     "pack_quantity": ("Количество в упаковке", "Кол-во в упаковке", "Pack Quantity"),
     "minimum_order_quantity": ("Минимальная партия", "Минимальный заказ", "MOQ"),
     "order_increment": ("Кратность заказа", "Order Increment"),
-    "available_quantity": ("Остаток", "Количество на складе", "Наличие", "Stock"),
+    "available_quantity": ("Остаток", "В наличии", "Количество на складе", "Наличие", "Stock"),
     "currency": ("Валюта", "Currency"),
     "vat_mode": ("Режим НДС", "VAT Mode"),
     "vat_rate": ("Ставка НДС", "VAT Rate"),
     "price_unit": ("Единица цены", "Price Unit"),
     "price_quantity": ("Количество для цены", "Price Quantity"),
+    "lead_time_days": ("Срок поставки, дни",),
+    "info_url": ("Посмотреть на сайте", "Ссылка на товар", "Product URL"),
 }
 ALIASES = {
     header_key(label): field
@@ -85,6 +97,7 @@ class SheetStructure:
     rows: int
     width: int
     merges: list[Merge]
+    hyperlinks: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +117,20 @@ def structure(
     """Читает действительные координаты, даже если декларация dimension неверна."""
     rows, width = 0, 0
     merges: list[Merge] = []
+    hyperlinks = {}
+    ids = {}
+    directory, filename = posixpath.split(sheet._worksheet_path)
+    rel_path = posixpath.join(directory, "_rels", filename + ".rels")
+    if rel_path in archive.namelist():
+        with archive.open(rel_path) as rels:
+            for _, rel in etree.iterparse(
+                rels, events=("end",), no_network=True, load_dtd=False, resolve_entities=False
+            ):
+                if (rel.get("Type") or "").endswith("/hyperlink") and rel.get(
+                    "TargetMode"
+                ) == "External":
+                    ids[rel.get("Id")] = rel.get("Target")
+                rel.clear()
     with archive.open(sheet._worksheet_path) as stream:
         for _, element in etree.iterparse(
             stream,
@@ -120,6 +147,12 @@ def structure(
                 rows = max(rows, int(element.get("r")))
                 if rows % 512 == 0:
                     checkpoint(0, None)
+            elif element.tag == _TAG + "hyperlink":
+                rid = element.get(
+                    "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+                )
+                if rid in ids and (ref := element.get("ref")) and ":" not in ref:
+                    hyperlinks[ref] = ids[rid]
             elif element.tag == _TAG + "mergeCell":
                 bounds = range_boundaries(element.get("ref", ""))
                 if not all(bounds) or bounds[0] > bounds[2] or bounds[1] > bounds[3]:
@@ -140,7 +173,7 @@ def structure(
             if parent is not None:
                 while element.getprevious() is not None:
                     del parent[0]
-    return SheetStructure(rows, width, merges)
+    return SheetStructure(rows, width, merges, hyperlinks)
 
 
 def resolve(parts: list[str], explicit: dict[str, str]) -> str | None:
@@ -170,13 +203,25 @@ def resolve(parts: list[str], explicit: dict[str, str]) -> str | None:
 
 
 def match_header(
-    grid: list[list[str]], first: int, last: int, explicit: dict[str, str]
+    grid: list[list[str]],
+    first: int,
+    last: int,
+    explicit: dict[str, str],
+    positions: dict[int, tuple[str, str]] | None = None,
 ) -> dict[str, int]:
     assigned: dict[str, int] = {}
     duplicates = set()
     for column, stack in enumerate(zip(*grid[first - 1 : last], strict=True)):
         parts = list(dict.fromkeys(part for part in stack if part))
-        if field := resolve(parts, explicit):
+        if positions and column in positions:
+            field, expected = positions[column]
+            if expected not in (*parts, " ".join(parts)):
+                if first == last and not any(header_key(v) in ALIASES for v in grid[first - 1]):
+                    return {}
+                raise SourceFormatError("Заголовок не соответствует настроенной позиции колонки")
+        else:
+            field = resolve(parts, explicit)
+        if field:
             if field in assigned:
                 duplicates.add(field)
             assigned[field] = column
@@ -219,7 +264,16 @@ def find_header(
     config: dict,
 ) -> Header | None:
     grid = header_grid(raw, merges)
-    explicit = {header_key(label): field for field, label in config.get("columns", {}).items()}
+    columns = config.get("columns", {})
+    positions = {
+        column_index_from_string(letter) - 1: (field, header_key(columns[field]))
+        for field, letter in config.get("column_positions", {}).items()
+    }
+    explicit = {
+        header_key(label): field
+        for field, label in columns.items()
+        if field not in config.get("column_positions", {})
+    }
     token_set = ALIASES.keys() | explicit.keys() | _DESCRIPTION | _HEADER_CONTEXT
 
     def header_tokens(n: int) -> set[str]:
@@ -250,7 +304,9 @@ def find_header(
                 if not following or not following <= token_set:
                     break
                 last += 1
-        fields = match_header(grid, first, last, explicit)
+        fields = match_header(grid, first, last, explicit, positions)
+        if fields and any(field not in fields for field, _ in positions.values()):
+            raise SourceFormatError("Настроенная позиция колонки находится за пределами шапки")
         if fields:
             return Header(first, last, fields, tuple(tuple(row) for row in raw[first - 1 : last]))
     return None

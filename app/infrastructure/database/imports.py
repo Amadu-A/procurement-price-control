@@ -2,6 +2,7 @@
 """Пакетная публикация снимка и неизменяемая история цен."""
 
 from decimal import Decimal, InvalidOperation
+from time import perf_counter
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, insert, select, update
@@ -147,8 +148,10 @@ class Publisher:
             "unchanged_prices": 0,
         }
         incoming = [((source["id"], item_key(row)), row["values"], row) for row in primary]
+        identity_start = perf_counter()
         plan, old = await self.identity.plan(conn, incoming, source)
         await self.identity.apply(conn, plan, old, "import")
+        totals["identity_seconds"] = round(perf_counter() - identity_start, 3)
         totals["new_products"] = len(plan.cards.keys() - old.keys())
         totals["merged_products"] = len(plan.redirects)
         for batch in batches(primary, self.batch_size):
@@ -252,7 +255,12 @@ class Publisher:
             if not old:
                 new_offers.append(offer_values)
             commercial = price_record(val, "web" if source["kind"] == "web" else "price_list")
-            signature = fingerprint(commercial)
+            descriptive = {
+                f: row["raw"][f]
+                for f in ("available_quantity", "lead_time_days")
+                if row["raw"].get(f) and commercial.get(f) is None
+            }
+            signature = fingerprint({**commercial, **descriptive})
             if old and old["value_hash"] == signature:
                 version_id = old["current_version_id"]
                 totals["unchanged_prices"] += 1

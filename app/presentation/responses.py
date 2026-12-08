@@ -127,6 +127,11 @@ class CatalogPage(Result):
 
 
 class OfferResult(ObjectResult):
+    product_url: str | None = None
+    raw_item_code: str | None = None
+    raw_available_quantity: str | None = None
+    raw_lead_time_days: str | None = None
+    price_region: str | None = None
     product_id: UUID
     supplier_id: UUID
     supplier_name: str

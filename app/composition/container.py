@@ -17,6 +17,7 @@ from app.infrastructure.database.procurement import ProcurementRepository
 from app.infrastructure.database.product_identity import ProductIdentityRepository
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
+from app.infrastructure.sources.auth.gate import LoginGate
 from app.infrastructure.sources.browser import BrowserPublication
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
 from app.infrastructure.sources.http import SupplierHTTP
@@ -52,6 +53,7 @@ class Container:
             cipher.decrypt,
             santech.validate_zip,
             renderer=BrowserPublication(settings.supplier_browser_url),
+            login_gate=LoginGate(self.storage.root / "login-locks"),
             pdf_pages=settings.price_pdf_max_pages,
         )
         self.connections = SupplierConnections(

@@ -11,6 +11,7 @@ from time import monotonic
 from urllib.request import urlopen
 from uuid import UUID, uuid4
 
+from app.application.supplier_profiles import vi_cabinet
 from app.composition.container import Container
 from app.infrastructure.messaging import check
 from app.infrastructure.storage import safe_name
@@ -35,6 +36,22 @@ async def wait(container: Container, ident: UUID, seconds: int) -> int:
         await asyncio.sleep(2)
 
 
+async def configure_supplier_profiles(container: Container) -> None:
+    """Применяет профиль к ранее созданной серии, не отправляя запрос входа при развёртывании."""
+    for ident in await container.catalog.supplier_source_ids("7722753969", "772301001"):
+        source = await container.catalog.get_source(ident)
+        if (
+            vi_cabinet(source.get("url"))
+            and source["kind"] == "xlsx"
+            and source["adapter"] == "generic"
+        ):
+            prepared = await container.connections.prepare(source, {})
+            if source["config"] != prepared.values["config"]:
+                await container.catalog.change_source(
+                    prepared, "bootstrap", supplier_id=source["supplier_id"]
+                )
+
+
 async def execute(args) -> int:
     settings = Settings()
     if args.command == "health":
@@ -45,6 +62,8 @@ async def execute(args) -> int:
         return 0
     container = Container(settings)
     try:
+        if args.command == "bootstrap":
+            await configure_supplier_profiles(container)
         if args.command == "merge-products":
             output(await container.identity.run(apply=args.apply))
         elif args.command == "job":

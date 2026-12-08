@@ -15,6 +15,7 @@ from app.application.supplier_connections import (
     connection_columns,
     robots_policy,
 )
+from app.application.supplier_enrichment import product_url
 from app.domain.catalog import normalized
 from app.domain.xlsx_profile import normalize_unit
 from app.infrastructure.database.jobs import Conflict, NotFound, log
@@ -218,6 +219,17 @@ class Catalog:
         if supplier_ids is not None:
             return await self.rows(stmt.where(sources.c.supplier_id.in_(supplier_ids)))
         return await self.rows(stmt.limit(300))
+
+    async def supplier_source_ids(self, inn: str, kpp: str) -> list[UUID]:
+        """Находит существующие серии по реквизитам конкретного поставщика."""
+        rows = await self.rows(
+            select(sources.c.id)
+            .join(suppliers, suppliers.c.id == sources.c.supplier_id)
+            .where(
+                suppliers.c.inn == inn, suppliers.c.kpp == kpp, suppliers.c.archived_at.is_(None)
+            )
+        )
+        return [r["id"] for r in rows]
 
     async def get_source(self, ident: UUID) -> dict:
         rows = await self.rows(select(sources).where(sources.c.id == ident))
@@ -480,6 +492,7 @@ class Catalog:
                         *[
                             offers.c[field].ilike(term)
                             for field in (
+                                "source_item_key",
                                 "supplier_article",
                                 "mpn_raw",
                                 "original_name",
@@ -653,6 +666,11 @@ class Catalog:
             select(
                 price_lists.c.price_date,
                 price_lists.c.summary["published_on"].astext.label("published_on"),
+                price_lists.c.summary["price_region"].astext.label("price_region"),
+                *[
+                    observations.c.original_payload[key].astext.label("raw_" + key)
+                    for key in ("item_code", "available_quantity", "lead_time_days")
+                ],
             )
             .join(observations, observations.c.price_list_id == price_lists.c.id)
             .where(
@@ -682,6 +700,10 @@ class Catalog:
                         ).label("last_checked_at"),
                         last_list.c.price_date,
                         last_list.c.published_on,
+                        last_list.c.price_region,
+                        last_list.c.raw_item_code,
+                        last_list.c.raw_available_quantity,
+                        last_list.c.raw_lead_time_days,
                         *[c.label(f"terms_{c.name}") for c in terms.c],
                     )
                     .join(suppliers, offers.c.supplier_id == suppliers.c.id)
@@ -697,7 +719,14 @@ class Catalog:
                     )
                 )
             ).mappings()
-            return [{**row, "quote": quote(row, "terms_")} for row in rows]
+            return [
+                {
+                    **row,
+                    "product_url": product_url(row["product_url"]),
+                    "quote": quote(row, "terms_"),
+                }
+                for row in rows
+            ]
 
     async def history(self, offer_id: UUID) -> list[dict]:
         """Читает зарегистрированные версии и их фактическую налоговую базу."""

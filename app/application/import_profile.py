@@ -4,7 +4,18 @@
 from app.domain.catalog import fingerprint
 from app.domain.xlsx_profile import KEY_FIELDS, header_key
 
-_LAYOUT = ("sheet", "sheets", "header_row", "header_end_row", "date_cell", "key_field")
+_LAYOUT = (
+    "sheet",
+    "sheets",
+    "header_row",
+    "header_end_row",
+    "date_cell",
+    "key_field",
+    "column_positions",
+    "ignored_columns",
+    "notes_sheet",
+    "price_region",
+)
 
 
 def import_hashes(source: dict, algorithm: str) -> dict[str, str]:
@@ -28,6 +39,8 @@ def import_hashes(source: dict, algorithm: str) -> dict[str, str]:
                 "key_field": profile.get("key_field"),
                 "columns": {key: columns[key] for key in key_fields if key in columns},
             }
+            if positions := config.get("column_positions"):
+                identity["positions"] = {k: positions[k] for k in key_fields if k in positions}
         if commercial := {k: v for k, v in config.get("commercial", {}).items() if v is not None}:
             profile["commercial"] = commercial
     return {
@@ -43,7 +56,11 @@ def effective_categories(config: dict) -> dict:
     if mode == "none":
         return {"mode": mode}
     if mode == "columns":
-        return {"mode": mode, "columns": config.get("columns") or []}
+        return {
+            "mode": mode,
+            "columns": config.get("columns") or [],
+            **({"skip_category_only": True} if config.get("skip_category_only") else {}),
+        }
     rule = config["group_row_rule"]
     method = config.get("level_method", "indent")
     return {

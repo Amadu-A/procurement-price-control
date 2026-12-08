@@ -1,6 +1,7 @@
 # app/infrastructure/sources/generic.py
 """Потоковая обработка структурированных XLSX и согласованных карточек товаров."""
 
+import re
 from collections import Counter
 from collections.abc import Callable
 from datetime import date
@@ -10,11 +11,12 @@ from zipfile import BadZipFile, ZipFile
 
 from lxml import etree, html
 from openpyxl import load_workbook
-from openpyxl.utils.cell import coordinate_to_tuple
+from openpyxl.utils.cell import column_index_from_string, coordinate_to_tuple, get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.worksheet._read_only import ReadOnlyWorksheet
 
 from app.application.source_ports import SourceFormatError, SourcePriceList
+from app.application.supplier_enrichment import product_url
 from app.domain.catalog import fingerprint, json_value, normalize_text, normalized
 from app.domain.xlsx_profile import (
     KEY_FIELDS,
@@ -36,7 +38,7 @@ from app.infrastructure.sources.xlsx_structure import (
     structure,
 )
 
-XLSX_VERSION = "generic-xlsx-v3"
+XLSX_VERSION = "generic-xlsx-v4"
 WEB_VERSION = "generic-web-v1"
 _QUANTITIES = {
     "pack_quantity",
@@ -85,6 +87,10 @@ def product_row(
         raise SourceFormatError(f"{sheet}:{number}: отсутствует наименование")
     for field in _ID_FIELDS:
         values[field] = raw.get(field)
+    # Исходное написание, включая ² и ½, требуется в предложении. Ключи нормализуются отдельно.
+    for field in ("name", "brand"):
+        if raw.get(field) is not None:
+            values[field] = raw[field]
     identity_unit = values.get("unit")
     for field in ("unit", "price_unit"):
         if values.get(field):
@@ -110,12 +116,30 @@ def product_row(
             or status != "numeric"
             or (Decimal(value).is_zero() and field not in _ZERO_ALLOWED)
         ):
-            if field == "available_quantity" and not config.get("columns", {}).get(field):
+            if field == "available_quantity" and (
+                not config.get("columns", {}).get(field)
+                or normalized(values[field]) == "под заказ"
+                or re.fullmatch(r">\s*\d+(?:[.,]\d+)?", str(values[field]))
+            ):
                 # Неоднозначное «Наличие» может быть текстовым статусом.
                 values[field] = None
                 continue
             raise SourceFormatError(f"{sheet}:{number}: некорректное поле {field}")
         values[field] = value
+    if raw.get("lead_time_days") is not None:
+        duration, status = prices(raw["lead_time_days"])
+        if (
+            status == "numeric"
+            and Decimal(duration) == int(Decimal(duration))
+            and 0 <= Decimal(duration) <= 2147483647
+        ):
+            values["lead_time_days"] = int(Decimal(duration))
+        elif not any(c.isalpha() for c in str(raw["lead_time_days"])):
+            raise SourceFormatError(f"{sheet}:{number}: некорректный срок поставки")
+        else:
+            values["lead_time_days"] = None
+    if raw.get("info_url"):
+        values["info_url"] = product_url(raw["info_url"])
     normalized_prices = {field: prices(raw[field]) for field in sorted(PRICE_FIELDS & raw.keys())}
     if any(status == "invalid" for _, status in normalized_prices.values()):
         raise SourceFormatError(f"{sheet}:{number}: некорректная цена")
@@ -222,7 +246,11 @@ class GenericParser(SantechParser):
         names = config.get("sheets") or ([config["sheet"]] if config.get("sheet") else [])
         if names and set(names) - set(book.sheetnames):
             raise SourceFormatError("Настроенный товарный лист Excel не найден")
-        sheets = [book[name] for name in names] if names else book.worksheets
+        sheets = (
+            [book[name] for name in names]
+            if names
+            else [s for s in book.worksheets if s.title != config.get("notes_sheet")]
+        )
         selected = []
         used_cells = 0
         for sheet in sheets:
@@ -261,7 +289,22 @@ class GenericParser(SantechParser):
             raise SourceFormatError(
                 "Товарные листы имеют разный формат. Укажите список листов в профиле"
             )
-        return self.read_selected(selected, config, checkpoint)
+        result = self.read_selected(selected, config, checkpoint)
+        if notes := config.get("notes_sheet"):
+            if notes not in book.sheetnames:
+                raise SourceFormatError("Настроенный лист пояснений не найден")
+            lines = [
+                str(cell.value).strip()
+                for row in book[notes].iter_rows(max_row=128, max_col=16)
+                for cell in row
+                if cell.value is not None and cell.data_type == "s"
+            ]
+            if sum(map(len, lines)) > 32000:
+                raise SourceFormatError("Превышен лимит пояснений прайса")
+            result.counts["commercial_notes"] = lines
+        if region := config.get("price_region"):
+            result.counts["price_region"] = region
+        return result
 
     def read_selected(self, selected: list, config: dict, checkpoint: Callable) -> SourcePriceList:
         rows, groups = [], []
@@ -322,7 +365,13 @@ class GenericParser(SantechParser):
             ):
                 key = item["source_key"]
                 values = item["values"]
-                signature = fingerprint({k: v for k, v in values.items() if k != "category_path"})
+                signature = fingerprint(
+                    {
+                        k: (normalize_text(v) if k in {"name", "brand"} else v)
+                        for k, v in values.items()
+                        if k != "category_path"
+                    }
+                )
                 if key in signatures and signatures[key] != signature:
                     raise SourceFormatError(
                         f"{item['sheet']}:{item['row']}: конфликт ключа товарной позиции"
@@ -379,6 +428,14 @@ class GenericParser(SantechParser):
         variant_grid: bool,
         sections: set[int],
     ):
+        ignored = {column_index_from_string(c) - 1 for c in config.get("ignored_columns", [])}
+        if ignored.intersection(head.fields.values()):
+            raise SourceFormatError("Служебная колонка содержит извлекаемое поле")
+        if config.get("column_positions") and config.get("columns", {}).keys() - head.fields.keys():
+            raise SourceFormatError("В шапке отсутствует обязательный настроенный столбец")
+        link_col = (
+            get_column_letter(head.fields["info_url"] + 1) if "info_url" in head.fields else None
+        )
         repeated_index = 0
         name_column = head.fields["name"]
         names = ColumnMerges(
@@ -397,7 +454,9 @@ class GenericParser(SantechParser):
             present = [cell for cell in cells if cell.value is not None and str(cell.value).strip()]
             if not present:
                 continue
-            if any(cell.data_type in {"f", "e"} for cell in present):
+            if any(
+                cell.data_type in {"f", "e"} for i, cell in enumerate(cells) if i not in ignored
+            ):
                 raise SourceFormatError(f"{sheet.title}:{n}: формула или ошибка в товарной области")
             row_labels = tuple(
                 header_key(cell.value) if cell.value is not None else "" for cell in cells
@@ -412,6 +471,16 @@ class GenericParser(SantechParser):
                     categories.section(str(present[0].value), sheet.title, n)
                 continue
             raw = {field: identifier(cells[i]) for field, i in head.fields.items()}
+            if link_col and (target := shape.hyperlinks.get(f"{link_col}{n}")):
+                raw["info_url"] = target
+            if (
+                categories.mode == "columns"
+                and categories.config.get("skip_category_only")
+                and any(raw.get(k) for k in categories.levels)
+                and not any(v for k, v in raw.items() if k not in categories.levels)
+            ):
+                counts["category_header_rows"] += 1
+                continue
             raw["name"] = names.value(name_column, n, raw.get("name"))
             if categories.is_group(raw):
                 categories.push(raw, cells, sheet.title, n)

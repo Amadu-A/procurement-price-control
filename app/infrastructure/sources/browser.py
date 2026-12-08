@@ -6,7 +6,7 @@ from base64 import b64decode
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -28,6 +28,101 @@ _FLAGS = [
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
 ]
 _CSP = "object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'self'"
+
+
+class CabinetNetwork:
+    """Передаёт только разрешённые запросы вкладки через проверенный HTTP-транспорт."""
+
+    def __init__(self, session, publication: str) -> None:
+        self.session = session
+        self.publication = publication
+        self.stage = "Открытие страницы кабинета"
+        self.error: SourceAccessError | None = None
+        self.remaining = 12_000_000
+        self.requests = 0
+
+    def timeout(self) -> int:
+        return max(1, int(self.session.time_left() * 1000))
+
+    def check(self) -> None:
+        if self.error:
+            raise self.error
+
+    def route(self, route) -> None:
+        request = route.request
+        dest = request.url
+        kind = request.resource_type
+        method = request.method
+        if (
+            self.error
+            or supplier_origin(dest) != self.session.origin
+            or method not in {"GET", "POST"}
+            or kind not in {"document", "script", "xhr", "fetch", "stylesheet"}
+            or (
+                method == "POST"
+                and (
+                    self.stage == "Открытие страницы кабинета"
+                    or not self.session.adapter.safe_post(dest)
+                )
+            )
+        ):
+            return route.abort()
+        if any(
+            secret and secret in unquote(urlsplit(dest).query)
+            for secret in (self.session.credentials.password, self.session.credentials.username)
+        ):
+            return route.abort()
+        try:
+            self.requests += 1
+            if self.requests > 80 or self.remaining <= 0:
+                raise SourceAccessError("Превышен лимит ресурсов кабинета")
+            prior = request.redirected_from
+            redirects = 0
+            while prior:
+                redirects += 1
+                prior = prior.redirected_from
+            if redirects > 5:
+                raise SourceAccessError("Превышен лимит перенаправлений кабинета")
+            payload = request.post_data_buffer if method == "POST" else None
+            if payload is not None and len(payload) > 65536:
+                raise SourceAccessError("Превышен лимит формы входа")
+            with self.session.response(
+                dest,
+                browser_method=method,
+                body=payload,
+                browser_headers=request.headers,
+                form_url=self.publication,
+            ) as (upstream, _):
+                status = upstream.status_code
+                if status in {301, 302, 303, 307, 308}:
+                    target = urljoin(dest, upstream.headers.get("location", ""))
+                    if (
+                        not upstream.headers.get("location")
+                        or supplier_origin(target) != self.session.origin
+                    ):
+                        raise SourceAccessError(
+                            "Перенаправление входа на посторонний хост запрещено", status
+                        )
+                    return route.fulfill(status=status, headers={"Location": target}, body=b"")
+                if status in (401, 403, 429) or (kind == "document" and status >= 400):
+                    raise SourceAccessError(f"Поставщик вернул HTTP {status}", status)
+                body = b"".join(self.session.chunks(upstream, min(4_000_000, self.remaining)))
+                self.remaining -= len(body)
+                headers = {
+                    "Content-Type": upstream.headers.get("content-type", "application/octet-stream")
+                }
+                if kind == "document":
+                    policy = "object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'self'; base-uri 'self'"
+                    upstream_policy = upstream.headers.get("content-security-policy")
+                    headers["Content-Security-Policy"] = policy + (
+                        ", " + upstream_policy if upstream_policy else ""
+                    )
+                if cookies := upstream.headers.get_list("set-cookie"):
+                    headers["Set-Cookie"] = "\n".join(cookies)
+                return route.fulfill(status=status, headers=headers, body=body)
+        except (SourceAccessError, SourceFormatError) as exc:
+            self.error = SourceAccessError(self.stage + " · " + str(exc), exc.http_status)
+        return route.abort()
 
 
 class BrowserPublication:
@@ -78,6 +173,29 @@ class BrowserPublication:
             finally:
                 with suppress(httpx.HTTPError):
                     grid.delete(f"/session/{ident}", timeout=3)
+
+    def authenticated_link(self, session, publication: str, before_submit) -> str:
+        """Создаёт закрытый контекст на время одного штатного входа в кабинет."""
+        state = CabinetNetwork(session, publication)
+        try:
+            with self.browser(session.time_left()) as browser:
+                context = browser.new_context(service_workers="block", accept_downloads=False)
+                try:
+                    context.route_web_socket("**/*", lambda socket: socket.close())
+                    context.route("**/*", state.route)
+                    page = context.new_page()
+                    page.goto(publication, wait_until="domcontentloaded", timeout=state.timeout())
+                    state.check()
+                    return session.adapter.discover(page, session, state, before_submit)
+                finally:
+                    context.close()
+        except (BrowserError, httpx.HTTPError, KeyError, ValueError) as exc:
+            state.check()
+            if isinstance(exc, (SourceAccessError, SourceFormatError)):
+                raise
+            if isinstance(exc, BrowserError) and "Timeout" in type(exc).__name__:
+                raise SourceAccessError("Истекло время этапа «" + state.stage + "»") from None
+            raise BrowserUnavailable("Chromium недоступен для входа в кабинет") from None
 
     def discover(
         self,

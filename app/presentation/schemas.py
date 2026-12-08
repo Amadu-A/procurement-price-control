@@ -86,6 +86,8 @@ class Commercial(Input):
     lead_time_days: int | None = Field(default=None, ge=0, le=3660)
 
 
+ColumnLetter = Annotated[str, StringConstraints(to_upper=True, pattern=r"^[A-Za-z]{1,3}$")]
+
 ColumnName = Literal[
     "name",
     "article",
@@ -123,6 +125,8 @@ ColumnName = Literal[
     "minimum_order_quantity",
     "order_increment",
     "available_quantity",
+    "lead_time_days",
+    "info_url",
     "currency",
     "vat_mode",
     "vat_rate",
@@ -149,6 +153,7 @@ class CategoryConfig(Input):
     level_method: Literal["indent", "column"] = "indent"
     indent_step: int = Field(default=1, ge=1, le=20)
     level_field: ColumnName = "category_level"
+    skip_category_only: bool = False
     columns: list[ColumnName] = Field(default_factory=list, max_length=16)
     group_row_rule: GroupRowRule | None = None
 
@@ -215,6 +220,10 @@ class SourceConfig(Input):
         | None
     ) = None
     columns: dict[ColumnName, Label] = Field(default_factory=dict)
+    column_positions: dict[ColumnName, ColumnLetter] = Field(default_factory=dict)
+    ignored_columns: list[ColumnLetter] = Field(default_factory=list, max_length=128)
+    notes_sheet: Label | None = None
+    price_region: Label | None = None
     key_field: ColumnName | None = None
     categories: CategoryConfig | None = None
     pricing: PricingConfig | None = None
@@ -233,7 +242,19 @@ class SourceConfig(Input):
             raise ValueError("Укажите sheet или sheets")
         if self.sheets and len(set(self.sheets)) != len(self.sheets):
             raise ValueError("Названия листов должны быть уникальны")
-        labels = [header_key(label) for label in self.columns.values()]
+        positions = list(self.column_positions.values()) + self.ignored_columns
+        if (
+            len(positions) != len(set(positions))
+            or self.column_positions.keys() - self.columns.keys()
+        ):
+            raise ValueError("Позиции должны быть уникальны и иметь ожидаемые заголовки")
+        if self.notes_sheet and self.notes_sheet in (self.sheets or [self.sheet]):
+            raise ValueError("Лист пояснений не может быть товарным")
+        labels = [
+            header_key(label) for k, label in self.columns.items() if k not in self.column_positions
+        ]
+        if any(not header_key(v) for v in self.columns.values()):
+            raise ValueError("Заголовок не может быть пустым")
         if "" in labels or len(set(labels)) != len(labels):
             raise ValueError("Явные заголовки должны иметь разные непустые названия")
         return self

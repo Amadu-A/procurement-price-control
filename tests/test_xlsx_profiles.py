@@ -247,3 +247,81 @@ def test_profile_schema_fails_early_and_hash_excludes_transport():
     b = import_hashes(source, "v2")
     assert b["import_profile_hash"] != a["import_profile_hash"]
     assert b["key_profile_hash"] == a["key_profile_hash"]
+
+
+def test_positions_formula_columns_stock_and_hyperlinks(tmp_path, settings):
+    from openpyxl import Workbook
+
+    from app.application.source_ports import SourceFormatError
+    from app.infrastructure.sources.generic import GenericParser
+    from app.presentation.schemas import SourceConfig
+
+    book = Workbook()
+    sheet = book.active
+    sheet.append(
+        [
+            "Рубрика",
+            "Рубрика",
+            "Код для заказа",
+            "Наименование товара",
+            "Продажная цена",
+            "В наличии",
+            "Срок поставки, дни",
+            "Посмотреть на сайте",
+            "Сумма",
+        ]
+    )
+    sheet.append(["Инструмент", None])
+    sheet.append(
+        [
+            "Инструмент",
+            "Насосы",
+            "0003",
+            "Насос",
+            "220",
+            "Под заказ",
+            "Уточнить у менеджера",
+            "Перейти",
+            "=A3+B3",
+        ]
+    )
+    sheet["H3"].hyperlink = "https://shop.example/products/003#item"
+    config = {
+        "columns": {"category": "Рубрика", "subcategory": "Рубрика"},
+        "column_positions": {"category": "A", "subcategory": "B"},
+        "header_row": 1,
+        "header_end_row": 1,
+        "ignored_columns": ["I"],
+        "key_field": "item_code",
+        "categories": {
+            "mode": "columns",
+            "columns": ["category", "subcategory"],
+            "skip_category_only": True,
+        },
+    }
+    SourceConfig.model_validate(config)
+    path = tmp_path / "test.xlsx"
+    parser = GenericParser(settings)
+
+    def parse():
+        book.save(path)
+        return parser.parse_configured(path, config, lambda *_: None)
+
+    item = parse().rows[0]
+    assert (
+        item["source_key"] == "0003" and item["values"]["info_url"] == sheet["H3"].hyperlink.target
+    )
+    assert item["values"]["category_path"] == ["Инструмент", "Насосы"]
+    assert item["values"]["available_quantity"] is None and item["values"]["lead_time_days"] is None
+    sheet["E3"] = "=1+2"
+    with pytest.raises(SourceFormatError, match="формула"):
+        parse()
+    sheet["E3"] = 230
+    sheet["B1"] = "Другая колонка"
+    with pytest.raises(SourceFormatError, match="позиции"):
+        parse()
+    sheet["B1"] = "Рубрика"
+    config["ignored_columns"] = ["E", "I"]
+    with pytest.raises(SourceFormatError, match="Служебная колонка"):
+        parse()
+    book.close()

@@ -39,6 +39,17 @@ def money(value) -> str:
     )
 
 
+def days(value: int) -> str:
+    """Форматирует подтверждённый срок поставки в календарных днях."""
+    n = int(value)
+    word = (
+        "дней"
+        if 11 <= n % 100 <= 14
+        else {1: "день", 2: "дня", 3: "дня", 4: "дня"}.get(n % 10, "дней")
+    )
+    return f"{n} {word}"
+
+
 def identifiers(mpn: str | None, articles: list) -> list[tuple[str, str]]:
     """Объединяет подписи лишь для буквально совпадающих MPN и артикула."""
     available = {normalized(value): value for value in articles if value}
@@ -55,7 +66,7 @@ def number(value) -> str:
     return f"{value:,}".replace(",", " ")
 
 
-templates.env.filters.update(money=money, number=number, identifiers=identifiers)
+templates.env.filters.update(money=money, number=number, days=days, identifiers=identifiers)
 
 
 def page(request: Request, template: str, title: str, **context):

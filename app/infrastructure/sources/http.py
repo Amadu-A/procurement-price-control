@@ -16,7 +16,7 @@ from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from urllib.parse import unquote, urldefrag, urljoin, urlsplit
+from urllib.parse import unquote, unquote_plus, urldefrag, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
@@ -33,6 +33,8 @@ from app.application.source_ports import (
 )
 from app.application.supplier_connections import robots_policy
 from app.application.supplier_enrichment import supplier_origin, supplier_url
+from app.application.supplier_profiles import VI_EXPORT, VI_HOST
+from app.infrastructure.sources.auth.registry import adapter_for
 from app.infrastructure.sources.http_auth import (
     challenge_present,
     document,
@@ -58,6 +60,19 @@ _HTML_BYTES = 2_000_000
 _REDIRECTIONS = {301, 302, 303, 307, 308}
 _WORKBOOK_MEMBERS = {"[Content_Types].xml", "xl/workbook.xml"}
 _SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+
+
+def public_access_log(record: logging.LogRecord) -> bool:
+    """Исключает адреса запросов кабинета и подписанные ссылки из access log HTTPX."""
+    return not (
+        isinstance(record.args, tuple)
+        and any(
+            isinstance(arg, httpx.URL) and arg.host in {VI_HOST, VI_EXPORT} for arg in record.args
+        )
+    )
+
+
+logging.getLogger("httpx").addFilter(public_access_log)
 
 
 def public_ip(host: str, port: int) -> str:
@@ -146,6 +161,7 @@ class DownloadSession:
         self.private = private
         self.credentials = credentials
         self.origin = supplier_origin(source["url"])
+        self.adapter = adapter_for(source["url"]) if credentials else None
         self.hosts = set(source["config"].get("allowed_hosts", []))
         self.source_id = source.get("id")
         self.exempt_hosts = robots_policy(source["config"])[1]
@@ -166,6 +182,23 @@ class DownloadSession:
             raise SourceAccessError("Хост источника или перенаправления не разрешён")
         return self.credentials is not None and supplier_origin(url) == self.origin
 
+    def export_cookies(self, url: str) -> str:
+        """Оставляет cookies разрешённого HTTPS-адреса, исключая реквизиты входа."""
+        secrets = (self.credentials.username, self.credentials.password)
+        if any(value and value in unquote_plus(url) for value in secrets):
+            raise SourceAccessError("Адрес выгрузки содержит учётные данные")
+        eligible = self.private.build_request("GET", url).headers.get("Cookie", "")
+        cookies = []
+        for item in eligible.split(";"):
+            name, sep, value = item.strip().partition("=")
+            if (
+                sep
+                and name.lower() not in {"password", "login", "username", "email"}
+                and not any(secret and secret in unquote_plus(value) for secret in secrets)
+            ):
+                cookies.append(name + "=" + value)
+        return "; ".join(cookies)
+
     @contextmanager
     def response(
         self,
@@ -176,9 +209,22 @@ class DownloadSession:
         form_url: str | None = None,
         robots: bool = False,
         head: bool = False,
+        browser_method: str | None = None,
+        body: bytes | None = None,
+        browser_headers: dict | None = None,
     ) -> Iterator[tuple[httpx.Response, str]]:
         for _ in range(6):
             trusted = self.permitted(url)
+            if self.adapter and (
+                urlsplit(url).scheme != "https" or urlsplit(url).hostname not in self.adapter.HOSTS
+            ):
+                raise SourceAccessError("Адрес вне разрешённых HTTPS-хостов кабинета")
+            if browser_method and (
+                not trusted
+                or browser_method not in {"GET", "POST"}
+                or (browser_method == "POST" and not (self.adapter and self.adapter.safe_post(url)))
+            ):
+                raise SourceAccessError("Запрос кабинета выходит за пределы разрешённого входа")
             if fields is not None and not trusted:
                 raise SourceAccessError("Авторизация на другом домене не поддерживается")
             if not robots:
@@ -193,16 +239,43 @@ class DownloadSession:
                     headers["If-None-Match"] = conditional.etag
                 if conditional.last_modified:
                     headers["If-Modified-Since"] = conditional.last_modified
-            client = self.private if trusted else self.public
+            if browser_headers and trusted:
+                headers.update(
+                    {
+                        k: v
+                        for k, v in browser_headers.items()
+                        if k.lower()
+                        in {
+                            "accept",
+                            "content-type",
+                            "x-csrf-token",
+                            "x-xsrf-token",
+                            "x-requested-with",
+                            "authorization",
+                        }
+                    }
+                )
+            if browser_method == "POST":
+                headers["Origin"] = f"https://{self.origin[1]}"
+                headers["Referer"] = form_url or headers["Origin"] + "/"
+            if self.adapter and not trusted:
+                headers["Cookie"] = self.export_cookies(url)
+            client = self.private if trusted or self.adapter else self.public
             try:
                 with client.stream(
-                    "HEAD" if head else "POST" if fields is not None else "GET",
+                    browser_method or ("HEAD" if head else "POST" if fields is not None else "GET"),
                     url,
                     headers=headers,
                     data=fields,
+                    content=body,
                     auth=self.basic if trusted else None,
                     timeout=self.time_left(),
                 ) as response:
+                    if browser_method and response.status_code in _REDIRECTIONS:
+                        yield response, url
+                        return
+                    if self.adapter and urlsplit(url).hostname not in self.adapter.HOSTS:
+                        raise SourceAccessError("Перенаправление кабинета вне разрешённых доменов")
                     if response.status_code in _REDIRECTIONS:
                         location = response.headers.get("location")
                         if not location:
@@ -213,7 +286,12 @@ class DownloadSession:
                             fields = None
                         url = urldefrag(urljoin(url, location))[0]
                         continue
-                    if response.status_code == 401 and trusted and self.basic is None:
+                    if (
+                        response.status_code == 401
+                        and trusted
+                        and self.basic is None
+                        and not self.adapter
+                    ):
                         challenge = response.headers.get("www-authenticate", "")
                         if re.search(r"(?:^|,)\s*basic\b", challenge, re.I):
                             self.basic = httpx.BasicAuth(
@@ -262,7 +340,11 @@ class DownloadSession:
                 if response.status_code in {404, 410}:
                     self.robots[origin] = None
                     return
-                require_ok(response)
+                if response.status_code != 200:
+                    raise SourceAccessError(
+                        f"Чтение robots.txt ({host}): HTTP {response.status_code}",
+                        response.status_code,
+                    )
                 body = b"".join(self.chunks(response, 512_000))
             rules = RobotFileParser()
             rules.parse(body.decode("utf-8", errors="replace").splitlines())
@@ -288,6 +370,7 @@ class SupplierHTTP:
         *,
         renderer=None,
         pdf_pages: int = 200,
+        login_gate=None,
     ) -> None:
         self.timeout = timeout
         self.max_bytes = max_bytes
@@ -295,6 +378,7 @@ class SupplierHTTP:
         self.validate_zip = validate_zip
         self.renderer = renderer
         self.pdf_pages = pdf_pages
+        self.login_gate = login_gate
 
     def download(self, source: dict, path: Path, previous: SourceDownload | None) -> SourceDownload:
         url = source["url"]
@@ -311,7 +395,37 @@ class SupplierHTTP:
             TemporaryDirectory() as directory,
         ):
             session = DownloadSession(source, credentials, self.timeout, public, private)
+            if session.adapter:
+                return self.cabinet_price(session, source, path, previous)
             return self.resolve_price(session, source, path, previous, Path(directory))
+
+    def cabinet_price(
+        self, session: DownloadSession, source: dict, path: Path, previous: SourceDownload | None
+    ) -> SourceDownload:
+        """Проверяет политику сайта до ввода реквизитов и фактический XLSX после входа."""
+        url = source["url"]
+        session.check_robots(url)
+        if not self.renderer or not self.login_gate:
+            raise BrowserUnavailable("Браузер кабинета недоступен")
+        with self.login_gate.session(url) as attempt:
+            target = self.renderer.authenticated_link(session, url, attempt)
+            try:
+                result = self.fetch(session, target, path, previous, "xlsx")
+            except (SourceAccessError, SourceFormatError) as err:
+                raise type(err)("Скачивание прайса: " + str(err), err.http_status) from None
+            if isinstance(result, Publication) or (
+                not result.not_modified and not (result.filename or "").lower().endswith(".xlsx")
+            ):
+                path.unlink(missing_ok=True)
+                raise SourceFormatError("Скачивание прайса: кабинет не вернул файл XLSX", 200)
+            if urlsplit(result.url).query:
+                result = replace(
+                    result,
+                    url=urlsplit(result.url)._replace(query="", fragment="").geturl(),
+                    etag=None,
+                    last_modified=None,
+                )
+            return result
 
     def resolve_price(self, session, source, path, previous, directory) -> SourceDownload:
         rules = source["config"].get("auth_form") or {}
