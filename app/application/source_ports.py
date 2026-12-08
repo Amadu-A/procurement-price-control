@@ -22,6 +22,10 @@ class SourceAccessError(ValueError):
         self.http_status = http_status
 
 
+class BrowserUnavailable(SourceAccessError):
+    """Браузер недоступен для чтения динамической публикации."""
+
+
 @dataclass(frozen=True, slots=True)
 class SourceCredentials:
     username: str = field(repr=False)

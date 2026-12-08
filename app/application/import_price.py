@@ -73,8 +73,9 @@ class ImportPrice:
                 source, SourceConnectionResult(False, error.http_status, str(error))
             )
             raise
-        if not download.not_modified:
-            await self.record_connection(source, SourceConnectionResult(True, 200))
+        await self.record_connection(
+            source, SourceConnectionResult(True, 304 if download.not_modified else 200)
+        )
         return download
 
     async def execute(self, job: dict, source: dict, progress: Callable) -> None:

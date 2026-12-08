@@ -81,7 +81,7 @@
   <div class="form__actions supplier-form__actions">
     {% if not row %}<button class="button" type="button" data-cancel-new-supplier>Отмена</button>{% endif %}
     {% if source and source.enabled %}
-    <button class="button" type="button" data-refresh-supplier {% if not source.connection_ok %}disabled{% endif %}
+    <button class="button" type="button" data-refresh-supplier {% if not source.url %}disabled{% endif %}
         title="Скачать и обработать актуальный прайс">Обновить цены</button>
     {% endif %}
     <button class="button button--primary" type="submit">{{ 'Сохранить' if row else 'Добавить поставщика' }}</button>
@@ -102,7 +102,7 @@
   {{ connection_fields(source, source.id if source else supplier.id ~ '-extra') }}
   <div class="form__actions supplier-form__actions">
     {% if source and source.enabled %}
-    <button class="button" type="button" data-refresh-supplier {% if not source.connection_ok %}disabled{% endif %}
+    <button class="button" type="button" data-refresh-supplier {% if not source.url %}disabled{% endif %}
         title="Скачать и обработать актуальный прайс">Обновить цены</button>
     {% endif %}
     <button class="button" type="submit">{{ 'Сохранить источник' if source else 'Добавить источник' }}</button>
@@ -116,10 +116,13 @@
   <summary>Расширенные настройки · {{ source.name }}</summary>
   <form class="form" data-json="/api/v1/sources/{{ source.id }}" data-method="PATCH">
     <label>Название источника<input name="name" required maxlength="240" value="{{ source.name }}"></label>
+    <label><input type="checkbox" name="respect_robots_txt" {% if source.config.get('respect_robots_txt', true) %}checked{% endif %}>
+      Учитывать robots.txt
+    </label>
     <label><input type="checkbox" name="full_catalog" {% if source.full_catalog %}checked{% endif %}>
       Источник содержит полный каталог серии
     </label>
-    <label>Профиль парсера (JSON)<textarea name="config" data-parse="json" rows="6">{{ source.config | tojson(indent=2) }}</textarea></label>
+    <label>Профиль парсера (JSON)<textarea name="config" data-parse="json" rows="6">{{ dict(source.config.items() | rejectattr('0', 'equalto', 'respect_robots_txt')) | tojson(indent=2) }}</textarea></label>
     <button class="button" type="submit">Сохранить профиль</button>
     <output data-message aria-live="polite"></output>
   </form>

@@ -73,7 +73,7 @@ function initializeEditor(form) {
         const ready = Boolean(url && fields.price_url.validity.valid
             && (!needCredentials || fields.auth_username.value.trim() && fields.auth_password.value));
         indicator.disabled = !ready;
-        if (refresh) refresh.disabled = !savedOnline || changed();
+        if (refresh) refresh.disabled = !enabled || !url || changed();
         return ready;
     }
 

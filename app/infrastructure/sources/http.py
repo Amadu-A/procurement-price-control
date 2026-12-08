@@ -2,6 +2,7 @@
 """Получение прайсов из разрешённых публичных источников и сессий поставщика."""
 
 import ipaddress
+import logging
 import re
 import shutil
 import socket
@@ -17,17 +18,20 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
+from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 
 import httpx
 from lxml import etree
 
 from app.application.source_ports import (
+    BrowserUnavailable,
     SourceAccessError,
     SourceCredentials,
     SourceDownload,
     SourceFormatError,
 )
+from app.application.supplier_connections import robots_policy
 from app.application.supplier_enrichment import supplier_origin, supplier_url
 from app.infrastructure.sources.http_auth import (
     challenge_present,
@@ -36,9 +40,16 @@ from app.infrastructure.sources.http_auth import (
     login_present,
 )
 from app.infrastructure.sources.price_formats import file_format, inspect_document
-from app.infrastructure.sources.publication import PriceLinkMissing, latest, listing
+from app.infrastructure.sources.publication import (
+    Candidate,
+    PriceLinkMissing,
+    PriceSeries,
+    Section,
+    latest,
+    listing,
+)
 from app.infrastructure.sources.publication import find_link as find_link
-from app.infrastructure.sources.santech.rules import LINK_TEXT
+from app.infrastructure.sources.santech.rules import LINK_TEXT, dates
 from app.infrastructure.storage import safe_name
 
 _AGENT = "ProcurementPriceControl/1.0"
@@ -136,6 +147,9 @@ class DownloadSession:
         self.credentials = credentials
         self.origin = supplier_origin(source["url"])
         self.hosts = set(source["config"].get("allowed_hosts", []))
+        self.source_id = source.get("id")
+        self.exempt_hosts = robots_policy(source["config"])[1]
+        self.logged_exceptions = set()
         self.robots = {}
         self.basic = None
         self.timeout = timeout
@@ -234,6 +248,14 @@ class DownloadSession:
         return None
 
     def check_robots(self, url: str) -> None:
+        host = urlsplit(url).hostname
+        if host in self.exempt_hosts:
+            if host not in self.logged_exceptions:
+                logging.getLogger(__name__).warning(
+                    "Применено исключение robots.txt: источник=%s хост=%s", self.source_id, host
+                )
+                self.logged_exceptions.add(host)
+            return
         origin = supplier_origin(url)
         if origin not in self.robots:
             with self.response(urljoin(url, "/robots.txt"), robots=True) as (response, _):
@@ -302,62 +324,86 @@ class SupplierHTTP:
             signed_in = True
         else:
             signed_in = False
-        rule = (
-            LINK_TEXT if source["adapter"] == "santech" else source["config"].get("link_text", "")
+        rule = source["config"].get("link_text") or (
+            LINK_TEXT if source["adapter"] == "santech" else ""
         )
-        pending = deque([source["url"]])
+        series = PriceSeries(source.get("name", ""), rule, source.get("full_catalog", False))
+        pending = deque([Section(source["url"])])
         seen = set()
         files = []
         published_on = None
         while pending or files:
             selected = not pending
+            section = Section(source["url"])
+            target = path
             if selected:
                 chosen = latest(files, session.modified)
                 url, published_on = chosen.url, chosen.day
+                if chosen.download and chosen.download.not_modified:
+                    return replace(chosen.download, published_on=published_on)
                 if chosen.local_file:
                     with chosen.local_file.open("rb") as stream:
                         extension = file_format(stream.read(65536))
                     filename = self.validate_file(chosen.local_file, extension, chosen.filename)
                     shutil.copyfile(chosen.local_file, path)
-                    return SourceDownload(url, filename=filename, published_on=published_on)
+                    return replace(
+                        chosen.download or SourceDownload(url),
+                        filename=filename,
+                        published_on=published_on,
+                    )
                 files.clear()
             else:
-                url = pending.popleft()
+                section = pending.popleft()
+                url = section.url
+                if url != source["url"]:
+                    target = directory / uuid4().hex
             if url in seen:
                 continue
-            if len(seen) >= 8:
+            if not selected and len(seen) >= 8:
                 raise SourceFormatError(
                     "Превышен предел поиска страниц прайса. Укажите страницу публикации", 200
                 )
             seen.add(url)
-            result = self.fetch(session, url, path, previous, source["kind"])
+            result = self.fetch(session, url, target, previous, source["kind"])
             if isinstance(result, SourceDownload):
+                if target != path:
+                    label = f"{section.label} {result.filename or unquote(urlsplit(result.url).path.rsplit('/', 1)[-1])}"
+                    rank = series.rank(label)
+                    if rank is not None and series.identifies(label):
+                        files.append(
+                            Candidate(
+                                result.url,
+                                max(dates(section.label), default=None),
+                                (*rank, 1, 0, 1),
+                                local_file=target,
+                                filename=result.filename,
+                                download=result,
+                            )
+                        )
+                    continue
                 return replace(result, published_on=published_on)
             page = document(result.body)
             if source["kind"] == "xlsx":
-                links = listing(page, result.file.url, rule, hosts=session.hosts)
-                password_page = login_present(page) or challenge_present(page)
-                dynamic = page.xpath("//script[@src or text()] | //*[@onclick]")
-                if (
-                    self.renderer
-                    and dynamic
-                    and (not links.files or self.renderer.dynamic_listing(page))
-                ):
-                    if (
-                        not password_page
-                        or links.files
-                        or links.pages
-                        or self.renderer.dynamic_listing(page)
-                    ):
-                        links = self.renderer.discover(
-                            session, result, rule, links, directory, self.max_bytes
-                        )
+                links = self.publication_links(
+                    session, result, page, replace(series, section=section.label), directory
+                )
                 files.extend(links.files)
-                if not links.files:
-                    for address in links.pages:
-                        if address not in seen and address not in pending and len(pending) < 7:
-                            pending.append(address)
-                if files or pending:
+                for child in links.pages:
+                    if (
+                        (child.thematic or not files)
+                        and child.url not in seen
+                        and all(other.url != child.url for other in pending)
+                    ):
+                        if len(seen) + len(pending) >= 8:
+                            raise SourceFormatError(
+                                "Превышен предел поиска страниц прайса. Укажите страницу публикации",
+                                200,
+                            )
+                        pending.append(child)
+                gated = (login_present(page) or challenge_present(page)) and not (
+                    links.files or any(child.thematic for child in links.pages)
+                )
+                if (files or pending) and not gated:
                     continue
             if login_present(page) or challenge_present(page):
                 if signed_in:
@@ -367,7 +413,9 @@ class SupplierHTTP:
                 self.sign_in(session, result, rules)
                 signed_in = True
                 seen.clear()
-                pending.append(source["url"])
+                files.clear()
+                pending.clear()
+                pending.append(Section(source["url"]))
                 continue
             if source["kind"] == "web":
                 path.write_bytes(result.body)
@@ -375,6 +423,27 @@ class SupplierHTTP:
             if selected:
                 raise SourceFormatError("Вместо файла получена HTML-страница", 200)
         raise PriceLinkMissing("Ссылка на прайс не найдена", 200)
+
+    def publication_links(self, session, result, page, series, directory):
+        links = listing(page, result.file.url, series, hosts=session.hosts)
+        if not self.renderer or not page.xpath("//script[@src or text()] | //*[@onclick]"):
+            return links
+        dynamic = self.renderer.dynamic_listing(page)
+        if not dynamic and (
+            links.files or ((login_present(page) or challenge_present(page)) and not links.pages)
+        ):
+            return links
+        try:
+            return self.renderer.discover(session, result, series, links, directory, self.max_bytes)
+        except BrowserUnavailable:
+            fallback = listing(page, result.file.url, series, hosts=session.hosts, actions=True)
+            if (
+                self.renderer.scripted_listing(page)
+                or not (links.files or links.pages)
+                or (fallback.files and latest(fallback.files, session.modified).action)
+            ):
+                raise
+            return links
 
     def sign_in(self, session, publication: Publication, rules: dict) -> None:
         if not session.credentials or not session.permitted(publication.file.url):

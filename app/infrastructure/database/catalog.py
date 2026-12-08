@@ -13,6 +13,7 @@ from app.application.supplier_connections import (
     PRIMARY_SOURCE_NAME,
     SourceChange,
     connection_columns,
+    robots_policy,
 )
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.schema import (
@@ -257,6 +258,7 @@ class Catalog:
 
     async def write_source(self, conn, supplier_id, code, change: SourceChange, actor: str) -> dict:
         values = dict(change.values)
+        previous_policy = robots_policy({})
         if change.source_id is None:
             ident = uuid4()
             if hours := values.get("refresh_interval_hours"):
@@ -286,6 +288,7 @@ class Catalog:
                 raise NotFound("Источник не найден")
             if row["revision"] != change.revision:
                 raise Conflict("Настройки источника изменились. Откройте карточку заново")
+            previous_policy = robots_policy(row["config"])
             values = {key: value for key, value in values.items() if row[key] != value}
             if "refresh_interval_hours" in values:
                 hours = values["refresh_interval_hours"]
@@ -296,6 +299,21 @@ class Catalog:
                 values.update(revision=sources.c.revision + 1, updated_at=func.now())
             statement = update(sources).where(sources.c.id == change.source_id).values(**values)
         row = (await conn.execute(statement.returning(sources))).mappings().one()
+        policy = robots_policy(row["config"])
+        if policy != previous_policy:
+            await log(
+                conn,
+                "source_robots_policy",
+                actor,
+                "succeeded",
+                source_id=row["id"],
+                supplier_id=supplier_id,
+                details={
+                    "respect_robots_txt": policy[0],
+                    "robots_exempt_hosts": list(policy[1]),
+                    "previous_exempt_hosts": list(previous_policy[1]),
+                },
+            )
         await log(
             conn, "source_update", actor, "succeeded", source_id=row["id"], supplier_id=supplier_id
         )

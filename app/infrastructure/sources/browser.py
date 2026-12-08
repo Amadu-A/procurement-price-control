@@ -13,7 +13,7 @@ import httpx
 from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import sync_playwright
 
-from app.application.source_ports import SourceAccessError, SourceFormatError
+from app.application.source_ports import BrowserUnavailable, SourceAccessError, SourceFormatError
 from app.application.supplier_enrichment import supplier_origin
 from app.infrastructure.sources.http_auth import document
 from app.infrastructure.sources.publication import FORMATS, Candidate, Listing, latest, listing
@@ -34,8 +34,8 @@ class BrowserPublication:
     def __init__(self, grid: str):
         self.grid = grid.rstrip("/")
 
-    @staticmethod
-    def dynamic_listing(page) -> bool:
+    @classmethod
+    def dynamic_listing(cls, page) -> bool:
         for node in page.xpath("//button | //*[@role='button' or @onclick]"):
             label = (node.get("aria-label", "") + node.text_content()).lower()
             if any(word in label for word in ("прайс", "скачать", "download", "price")):
@@ -44,6 +44,11 @@ class BrowserPublication:
             "//*[@data-price-list or @id='__NEXT_DATA__' or @id='__nuxt' or @id='app' or @id='root']"
         ):
             return True
+        return cls.scripted_listing(page)
+
+    @staticmethod
+    def scripted_listing(page) -> bool:
+        """Определяет, что сам список файлов загружается или создаётся скриптом."""
         for script in page.xpath("//script"):
             code = (script.text or "")[:65536]
             if re.search(r"price|прайс|\.xlsx|\.csv", code, re.I) and re.search(
@@ -75,26 +80,38 @@ class BrowserPublication:
                     grid.delete(f"/session/{ident}", timeout=3)
 
     def discover(
-        self, session, publication, rule: str, initial: Listing, directory, max_bytes
+        self,
+        session,
+        publication,
+        series,
+        initial: Listing,
+        directory,
+        max_bytes,
     ) -> Listing:
         try:
             with self.browser(session.time_left()) as browser:
                 context = browser.new_context(service_workers="block", accept_downloads=False)
                 try:
                     return self.read_page(
-                        context, session, publication, rule, initial, directory, max_bytes
+                        context,
+                        session,
+                        publication,
+                        series,
+                        initial,
+                        directory,
+                        max_bytes,
                     )
                 finally:
                     context.close()
         except (BrowserError, httpx.HTTPError, KeyError, ValueError) as error:
             if isinstance(error, (SourceAccessError, SourceFormatError)):
                 raise
-            raise SourceAccessError(
-                "Не удалось открыть динамический прайс в браузере поставщика"
+            raise BrowserUnavailable(
+                "Chromium недоступен для чтения динамической публикации. Повторите обновление"
             ) from None
 
     @staticmethod
-    def read_page(context, session, publication, rule, initial, directory, max_bytes):
+    def read_page(context, session, publication, series, initial, directory, max_bytes):
         base = publication.file.url
         resources = 0
         remaining = 6_000_000
@@ -163,7 +180,13 @@ class BrowserPublication:
             html = page.content()
             if len(html) > 2_000_000:
                 raise SourceFormatError("Динамическая страница превышает допустимый размер", 200)
-            return listing(document(html.encode()), base, rule, actions=True, hosts=session.hosts)
+            return listing(
+                document(html.encode()),
+                base,
+                series,
+                actions=True,
+                hosts=session.hosts,
+            )
 
         until = monotonic() + min(5, session.time_left())
         last, stable = None, 0
@@ -200,16 +223,17 @@ class BrowserPublication:
                             base, selected.day, selected.priority, local_file=target, filename=name
                         )
                     ],
-                    [],
+                    links.pages,
                 )
             if not found and (
                 urls := [i for i in rendered().files if i.url and i.url not in old_urls]
             ):
-                return Listing(urls, [])
+                return Listing(urls, links.pages)
         if not found:
             raise SourceFormatError("Кнопка прайса не предоставила адрес файла", 200)
         return Listing(
-            [Candidate(url, selected.day, selected.priority) for url in dict.fromkeys(found)], []
+            [Candidate(url, selected.day, selected.priority) for url in dict.fromkeys(found)],
+            links.pages,
         )
 
 

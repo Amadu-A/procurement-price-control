@@ -9,7 +9,12 @@ import httpx
 import pytest
 from openpyxl import Workbook
 
-from app.application.source_ports import SourceDownload, SourceFormatError
+from app.application.source_ports import (
+    BrowserUnavailable,
+    SourceAccessError,
+    SourceDownload,
+    SourceFormatError,
+)
 from app.composition.container import Container
 from app.infrastructure.sources import http
 from app.infrastructure.sources.browser import BrowserPublication
@@ -133,6 +138,155 @@ def test_follow_sections_compare_files_using_server_dates(tmp_path, monkeypatch)
     assert result.filename == "new.csv" and transfers == ["/docs.csv"]
 
 
+def test_nested_current_full_series_beats_partial_and_other_series(tmp_path, monkeypatch):
+    pages = {
+        "/prices": """<div>Полный оптовый прайс 01.12.2026 <a href='/old.csv'>Скачать</a></div>
+            <a href='/editions'>Оптовые прайс-листы</a>
+            <a href='/retail'>Розничные прайсы</a>
+            <a href='/promo'>Акционные прайсы</a>""",
+        "/editions": """<a href='/prices'>Прайсы</a>
+            <div>Полный прайс от 05.12.2026 <a href='/current.csv'>Скачать</a></div>
+            <div>Прайс новинок 08.12.2026 <a href='/partial.csv'>Скачать</a></div>""",
+    }
+
+    def respond(req):
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if req.url.path in pages:
+            return httpx.Response(200, text=pages[req.url.path])
+        assert req.url.path == "/current.csv"
+        return httpx.Response(200, content=b"Product Name,Price\nPipe,15\n")
+
+    mock_site(monkeypatch, respond)
+    source = {**SOURCE, "name": "Оптовый прайс", "full_catalog": True}
+    result = http.SupplierHTTP(5, 20000).download(source, tmp_path / "file", None)
+    assert result.filename == "current.csv" and result.published_on.isoformat() == "2026-12-05"
+    pages["/prices"] = "<div>Частичный прайс от 08.12.2026 <a href='/partial.csv'>Скачать</a></div>"
+    with pytest.raises(SourceFormatError, match="не найдена"):
+        http.SupplierHTTP(5, 20000).download(source, tmp_path / "file", None)
+
+
+def test_robots_exception_scoped_by_source_host_and_redirect(tmp_path, monkeypatch, caplog):
+    csv = b"Product Name,Price\nValve,1\n"
+    redirects = []
+    blocked = False
+    visited = []
+
+    def respond(req):
+        visited.append((req.url.host, req.url.path))
+        if req.url.path == "/robots.txt":
+            return httpx.Response(200, text="User-agent: *\nDisallow: /files/\n")
+        if req.url.path == "/prices":
+            return httpx.Response(200, text='<a href="/files/data.csv">Прайс</a>')
+        if redirects:
+            return httpx.Response(302, headers={"Location": redirects[0]})
+        return httpx.Response(403 if blocked else 200, content=csv)
+
+    mock_site(monkeypatch, respond)
+    client = http.SupplierHTTP(5, 20000)
+    path = tmp_path / "file"
+    with pytest.raises(SourceAccessError, match="robots.txt"):
+        client.download(SOURCE, path, None)
+    exempt = {
+        **SOURCE,
+        "id": "test-source",
+        "config": {
+            "allowed_hosts": ["supplier.example", "cdn.example"],
+            "respect_robots_txt": False,
+            "robots_exempt_hosts": ["supplier.example", "unlisted.example"],
+        },
+    }
+    visited.clear()
+    assert client.download(exempt, path, None).filename == "data.csv"
+    assert all(p != "/robots.txt" for _, p in visited)
+    assert "test-source" in caplog.text and "supplier.example" in caplog.text
+    blocked = True
+    with pytest.raises(SourceAccessError, match="403"):
+        client.download(exempt, path, None)
+    redirects.append("https://cdn.example/files/data.csv")
+    with pytest.raises(SourceAccessError, match="robots.txt"):
+        client.download(exempt, path, None)
+    assert ("cdn.example", "/robots.txt") in visited and (
+        "cdn.example",
+        "/files/data.csv",
+    ) not in visited
+    redirects[0] = "https://unlisted.example/files/data.csv"
+    with pytest.raises(SourceAccessError, match="не разрешён"):
+        client.download(exempt, path, None)
+    assert all(host != "unlisted.example" for host, _ in visited)
+    with pytest.raises(SourceAccessError, match="robots.txt"):
+        client.download(SOURCE, path, None)
+
+
+def test_static_and_direct_http_survive_unavailable_chromium(tmp_path, monkeypatch):
+    body = "<main id='app'><a href='/ordinary.csv'>Прайс</a></main><script src='/app.js'></script>"
+
+    def respond(req):
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if req.url.path == "/prices":
+            return httpx.Response(200, text=body)
+        assert req.url.path == "/ordinary.csv"
+        return httpx.Response(200, content=b"Product Name,Price\nValve,12\n")
+
+    def unavailable(_timeout):
+        raise httpx.ConnectError("grid unavailable")
+
+    mock_site(monkeypatch, respond)
+    browser = BrowserPublication("http://grid.invalid")
+    monkeypatch.setattr(browser, "browser", unavailable)
+    client = http.SupplierHTTP(5, 20000, renderer=browser)
+    for url in (SOURCE["url"], BASE + "/ordinary.csv"):
+        assert (
+            client.download({**SOURCE, "url": url}, tmp_path / "file", None).filename
+            == "ordinary.csv"
+        )
+    body = """<div>Прайс 01.12.2026 <a href='/old.csv'>Скачать</a></div>
+        <div>Прайс 08.12.2026 <button onclick='getLatest()'>Скачать</button></div>"""
+    with pytest.raises(BrowserUnavailable, match="Chromium"):
+        client.download(SOURCE, tmp_path / "file", None)
+    body = """<a href='/old.csv'>Архивный прайс</a>
+        <script>fetch('/prices/current').then(r => r.text()).then(s => document.body.innerHTML = s)</script>"""
+    with pytest.raises(BrowserUnavailable, match="Chromium"):
+        client.download(SOURCE, tmp_path / "file", None)
+
+
+def test_newer_section_requires_access_even_when_an_archive_is_public(tmp_path, monkeypatch):
+    def respond(req):
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if req.url.path == "/prices":
+            return httpx.Response(
+                200,
+                text="<a href='/old.csv'>Прайс 01.12.2026</a><a href='/current'>Действующие прайсы</a>",
+            )
+        assert req.url.path == "/current"
+        return httpx.Response(200, text='<form><input type="password"></form>')
+
+    mock_site(monkeypatch, respond)
+    with pytest.raises(SourceAccessError, match="авторизация"):
+        http.SupplierHTTP(5, 20000).download(SOURCE, tmp_path / "file", None)
+
+
+def test_opaque_section_file_must_match_configured_series(tmp_path, monkeypatch):
+    def respond(req):
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if req.url.path == "/prices":
+            return httpx.Response(200, text="<a href='/documents'>Документы</a>")
+        assert req.url.path == "/documents"
+        return httpx.Response(
+            200,
+            content=b"Product Name,Price\nOther,10\n",
+            headers={"Content-Disposition": 'attachment; filename="unrelated.csv"'},
+        )
+
+    mock_site(monkeypatch, respond)
+    source = {**SOURCE, "config": {**SOURCE["config"], "link_text": "Оптовый прайс"}}
+    with pytest.raises(SourceFormatError, match="не найдена"):
+        http.SupplierHTTP(5, 20000).download(source, tmp_path / "file", None)
+
+
 @pytest.mark.parametrize("extension", ["xls", "csv", "pdf", "scan"])
 def test_real_format_returns_same_keys_prices_and_source_bytes(extension, tmp_path, settings):
     if extension == "scan" and not shutil.which("tesseract"):
@@ -235,7 +389,9 @@ def test_render_click_and_select_newest_in_real_chromium(tmp_path, monkeypatch):
     def respond(req):
         assert req.url.host == "supplier.example"
         if req.url.path == "/robots.txt":
-            return httpx.Response(404)
+            return httpx.Response(
+                200, text="User-agent: *\nDisallow: /publications\nDisallow: /files/\n"
+            )
         if req.url.path == "/prices":
             return httpx.Response(
                 200,
@@ -257,7 +413,18 @@ def test_render_click_and_select_newest_in_real_chromium(tmp_path, monkeypatch):
     client = http.SupplierHTTP(
         15, 100000, renderer=BrowserPublication(os.environ["PPC_TEST_GRID_URL"])
     )
+    with pytest.raises(SourceFormatError, match="не найдена"):
+        client.download(SOURCE, tmp_path / "file", None)
+    assert files == []
+    source = {
+        **SOURCE,
+        "config": {
+            **SOURCE["config"],
+            "respect_robots_txt": False,
+            "robots_exempt_hosts": ["supplier.example"],
+        },
+    }
     result = client.download(
-        SOURCE, tmp_path / "file", SourceDownload(BASE + "/files/1.csv", '"old"')
+        source, tmp_path / "file", SourceDownload(BASE + "/files/1.csv", '"old"')
     )
     assert result.url == BASE + "/files/8.csv" and files == ["/files/8.csv"]

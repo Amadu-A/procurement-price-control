@@ -20,7 +20,15 @@ from app.application.source_ports import (
 from app.application.supplier_enrichment import supplier_origin, supplier_url
 
 PRIMARY_SOURCE_NAME = "Основной прайс"
-_CONNECTION_FIELDS = ("url", "auth_required", "auth_credentials_encrypted", "kind", "adapter")
+_CONNECTION_FIELDS = (
+    "url",
+    "auth_required",
+    "auth_credentials_encrypted",
+    "kind",
+    "adapter",
+    "full_catalog",
+    "name",
+)
 _CONNECTION_CONFIG_FIELDS = ("allowed_hosts", "link_text", "auth_form", "page_fields")
 
 
@@ -62,10 +70,22 @@ def connection_columns(result: SourceConnectionResult | None) -> dict:
 
 
 def same_connection(previous: dict, proposed: dict) -> bool:
-    return all(previous.get(field) == proposed.get(field) for field in _CONNECTION_FIELDS) and all(
-        previous["config"].get(field) == proposed["config"].get(field)
-        for field in _CONNECTION_CONFIG_FIELDS
+    return (
+        robots_policy(previous["config"]) == robots_policy(proposed["config"])
+        and all(previous.get(field) == proposed.get(field) for field in _CONNECTION_FIELDS)
+        and all(
+            previous["config"].get(field) == proposed["config"].get(field)
+            for field in _CONNECTION_CONFIG_FIELDS
+        )
     )
+
+
+def robots_policy(config: dict) -> tuple[bool, tuple[str, ...]]:
+    """Ограничивает сохранённое исключение точными хостами данного источника."""
+    if config.get("respect_robots_txt") is not False:
+        return True, ()
+    allowed = set(config.get("allowed_hosts", []))
+    return False, tuple(sorted(allowed.intersection(config.get("robots_exempt_hosts") or [])))
 
 
 class SupplierConnections:
@@ -97,7 +117,9 @@ class SupplierConnections:
         if reset:
             updated.update(connection_columns(None))
         if check and updated["url"] and updated["enabled"] and updated.get("connection_ok") is None:
-            updated.update(connection_columns(await self.probe(updated)))
+            updated.update(
+                connection_columns(await self.probe({**updated, "id": (current or {}).get("id")}))
+            )
         elif not reset:
             for name in connection_columns(None):
                 updated.pop(name)
@@ -110,7 +132,7 @@ class SupplierConnections:
         proposed = self.settings(current, changes)
         if not proposed["url"]:
             raise ConnectionSettingsError("Укажите адрес прайс-листа")
-        result = await self.probe(proposed)
+        result = await self.probe({**proposed, "id": source_id})
         if current and same_connection(current, proposed):
             await self.repository.record_connection(current, result)
         return result
@@ -152,6 +174,23 @@ class SupplierConnections:
             hosts = config.get("allowed_hosts", [])
             if host not in hosts:
                 config["allowed_hosts"] = [*hosts, host]
+        if "respect_robots_txt" in changes:
+            config["respect_robots_txt"] = changes["respect_robots_txt"]
+        if config.get("respect_robots_txt") is False:
+            if not url:
+                raise ConnectionSettingsError("Для исключения robots.txt укажите адрес публикации")
+            old_url = (current or {}).get("url")
+            if old_url and urlsplit(old_url).hostname != host:
+                config["respect_robots_txt"] = True
+            else:
+                exempt = config.get("robots_exempt_hosts", [host])
+                if not exempt or not set(exempt) <= set(config["allowed_hosts"]):
+                    raise ConnectionSettingsError(
+                        "Исключение robots.txt требует разрешённых хостов источника"
+                    )
+                config["robots_exempt_hosts"] = sorted(set(exempt))
+        if config.get("respect_robots_txt") is not False:
+            config.pop("robots_exempt_hosts", None)
         values["config"] = config
         if values["kind"] == "web":
             if not url or not {"name", "listed_price"} <= config.get("page_fields", {}).keys():

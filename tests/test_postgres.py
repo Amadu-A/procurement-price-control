@@ -2,6 +2,7 @@
 """Сквозные операции HTTP над отдельной тестовой PostgreSQL."""
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,7 @@ from app.infrastructure.database.schema import (
     jobs,
     observations,
     offers,
+    operations,
     price_lists,
     sources,
     versions,
@@ -123,13 +125,13 @@ async def test_schedule_downloads_new_publication_into_same_series(flow, monkeyp
 
     def respond(request):
         if request.url.path == "/robots.txt":
-            return httpx.Response(404)
+            return httpx.Response(200, text="User-agent: *\nDisallow: /prices-\n")
         if request.url.path == "/publication":
             return httpx.Response(
                 200,
                 text="".join(
                     f"<div>Прайс от {n} декабря 2026 года <a href='/prices-{n}.csv'>скачать</a></div>"
-                    for n in {day, 3}
+                    for n in {day, min(day, 3)}
                 ),
             )
         assert request.url.path == f"/prices-{day}.csv"
@@ -146,6 +148,22 @@ async def test_schedule_downloads_new_publication_into_same_series(flow, monkeyp
     path = f"/api/v1/suppliers/{supplier['id']}/sources"
     source = ok(await client.get(path))[0]
     ident = UUID(source["id"])
+    endpoint = f"/api/v1/sources/{ident}"
+    assert source["connection_ok"] is False and "robots.txt" in source["connection_error"]
+    before_schedule = source["next_refresh_at"]
+    source = ok(await client.patch(endpoint, json={"respect_robots_txt": False}))
+    assert source["config"]["robots_exempt_hosts"] == ["supplier.example"]
+    assert source["next_refresh_at"] == before_schedule
+    assert ok(await client.post("/api/v1/sources/check", json={"source_id": str(ident)}))["ok"]
+    async with container.engine.connect() as conn:
+        details = await conn.scalar(
+            select(operations.c.details).where(
+                operations.c.source_id == ident, operations.c.action == "source_robots_policy"
+            )
+        )
+    assert details["respect_robots_txt"] is False and details["robots_exempt_hosts"] == [
+        "supplier.example"
+    ]
     assert source["next_refresh_at"] and source["url"] == data["url"]
     assert not await container.jobs.schedule_due()
     manual = ok(await client.post(f"/api/v1/sources/{ident}/refresh"), 202)
@@ -171,8 +189,20 @@ async def test_schedule_downloads_new_publication_into_same_series(flow, monkeyp
     assert (await client.get(f"/api/v1/price-lists/{current['id']}/file")).content.endswith(
         b";80\n"
     )
+    day = 1
+    stale_job = ok(await client.post(endpoint + "/refresh"), 202)
+    failed = await consume(container, stale_job["id"])
+    assert failed["status"] == "failed" and "Дата публикации" in failed["error"]
+    snapshots_after = ok(await client.get("/api/v1/price-lists", params={"source_id": str(ident)}))
+    assert [r["id"] for r in snapshots_after] == [r["id"] for r in snapshots]
+    for snapshot in snapshots_after:
+        assert (await client.get(f"/api/v1/price-lists/{snapshot['id']}/file")).is_success
     source = ok(await client.patch(f"/api/v1/sources/{ident}", json={"refresh_interval_hours": 0}))
     assert source["next_refresh_at"] is None and source["url"] == data["url"]
+    changed = ok(await client.patch(endpoint, json={"url": "https://other.example/prices"}))
+    assert (
+        changed["config"]["respect_robots_txt"] and "robots_exempt_hosts" not in changed["config"]
+    )
 
 
 @pytest.mark.parametrize("extension", ["xls", "pdf"])
@@ -204,7 +234,7 @@ async def test_upload_and_download_original_new_formats(flow, extension):
 )
 @pytest.mark.asyncio
 async def test_current_web_valtec_matches_original_rows(flow):
-    """Сверяет каждое наблюдение с отдельным чтением ячеек коммерческого оригинала."""
+    """Сверяет каждое наблюдение с отдельным чтением ячеек публичного оригинала."""
     from zipfile import ZipFile
 
     from lxml import etree
@@ -215,7 +245,7 @@ async def test_current_web_valtec_matches_original_rows(flow):
 
     source_file = Path(os.environ["PPC_TEST_VALTEC_PUBLICATION_FILE"])
     client, container = flow
-    _, source = await create_supplier(client)
+    _, source = await create_supplier(client, name="Публичный каталог VALTEC")
     accepted = ok(await upload(client, source["id"], source_file.read_bytes()), 202)
     job = await consume(container, accepted["id"])
     assert job["status"] == "succeeded", job["error"]
@@ -228,12 +258,21 @@ async def test_current_web_valtec_matches_original_rows(flow):
                     observations.c.row_number,
                     observations.c.original_payload,
                     versions.c.listed_price,
+                    observations.c.source_item_key,
+                    offers.c.product_id,
+                    offers.c.id.label("offer_id"),
+                    offers.c.source_group_path,
+                    observations.c.is_primary,
+                    versions.c.price_with_vat,
+                    versions.c.price_without_vat,
                 )
                 .join(versions, versions.c.id == observations.c.offer_version_id)
+                .join(offers, offers.c.id == observations.c.offer_id)
                 .where(observations.c.price_list_id == snapshot)
             )
         ).all()
-    values = {(s, n): (p, amount) for s, n, p, amount in observed}
+    values = {(row.sheet_name, row.row_number): row for row in observed}
+    keys_by_variant = {}
     book = load_workbook(source_file, read_only=True)
     expected = 0
     try:
@@ -254,7 +293,22 @@ async def test_current_web_valtec_matches_original_rows(flow):
                     if not name or price is None or article == "Артикул":
                         continue
                     expected += 1
-                    original, stored_price = values[(sheet.title, n)]
+                    observation = values[(sheet.title, n)]
+                    original, stored_price = observation.original_payload, observation.listed_price
+                    if observation.is_primary:
+                        assert observation.source_group_path == " / ".join(original["_groups"])
+                    assert (
+                        observation.price_with_vat is None and observation.price_without_vat is None
+                    )
+                    if article:
+                        variant = (
+                            str(article).strip().casefold(),
+                            str(size or "").strip().casefold(),
+                        )
+                        assert (
+                            keys_by_variant.setdefault(variant, observation.source_item_key)
+                            == observation.source_item_key
+                        )
                     assert (original["technical_characteristics"] or "") == (
                         "" if size is None else str(size).strip()
                     )
@@ -268,6 +322,50 @@ async def test_current_web_valtec_matches_original_rows(flow):
     finally:
         book.close()
     assert len(observed) == expected == job["progress"]["product_rows"]
+    assert len(set(keys_by_variant.values())) == len(keys_by_variant)
+    assert len({a for a, _ in keys_by_variant}) < len(keys_by_variant)
+    repeated = await consume(
+        container, ok(await upload(client, source["id"], source_file.read_bytes()), 202)["id"]
+    )
+    assert repeated["progress"]["unchanged_file"]
+    async with container.engine.connect() as conn:
+        metrics = (
+            (
+                await conn.execute(
+                    select(
+                        func.count(func.distinct(observations.c.source_item_key)).label(
+                            "unique_keys"
+                        ),
+                        func.count(func.distinct(offers.c.product_id)).label("products"),
+                        func.count(func.distinct(offers.c.id)).label("offers"),
+                        func.count(observations.c.id).label("observations"),
+                    )
+                    .select_from(offers.join(observations, offers.c.id == observations.c.offer_id))
+                    .where(offers.c.source_id == UUID(source["id"]))
+                )
+            )
+            .mappings()
+            .one()
+        )
+    assert (
+        metrics["observations"] == expected and metrics["offers"] == job["progress"]["unique_items"]
+    )
+    assert metrics["products"] == len({row.product_id for row in observed})
+    report = Path(".tmp/reports/stabilization-valtec.json")
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(
+        json.dumps(
+            {
+                "sha256": hashlib.sha256(source_file.read_bytes()).hexdigest(),
+                "rows": expected,
+                "sheets": len({r.sheet_name for r in observed}),
+                **metrics,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 @pytest.mark.asyncio
@@ -419,6 +517,26 @@ async def test_connected_supplier_preview_refresh_and_encrypted_credentials(
     row = await container.catalog.get_source(UUID(identity))
     assert row["last_checked_at"] == before_failure and row["auth_credentials_encrypted"] == token
     assert row["enabled"] and row["connection_ok"] is False and "403" in row["connection_error"]
+    from lxml import html
+
+    settings_page = html.fromstring((await client.get("/suppliers")).content)
+    assert settings_page.xpath(
+        f"//*[@data-source-id='{identity}']/ancestor::form//button[@data-refresh-supplier and not(@disabled)]"
+    )
+    prices_page = html.fromstring((await client.get("/prices")).content)
+    assert prices_page.xpath(f"//option[@value='{identity}' and @data-online='yes']")
+    denied = False
+    retry = await consume(container, ok(await client.post(source_url + "/refresh"), 202)["id"])
+    assert retry["status"] == "succeeded" and retry["progress"]["not_modified"]
+    restored = await container.catalog.get_source(UUID(identity))
+    assert restored["connection_ok"] and restored["connection_http_status"] == 304
+    assert (
+        restored["connection_error"] is None
+        and restored["connection_checked_at"] > row["connection_checked_at"]
+    )
+    assert retry["progress"]["price_list_id"] == accepted["progress"]["price_list_id"]
+    assert retry["progress"]["price_date"] == accepted["progress"]["price_date"]
+    assert retry["progress"]["new_versions"] == 0
     assert len(ok(await client.get("/api/v1/price-lists", params={"source_id": identity}))) == 1
     async with container.engine.connect() as conn:
         assert (
@@ -438,6 +556,57 @@ async def test_connected_supplier_preview_refresh_and_encrypted_credentials(
     assert (await container.catalog.get_source(UUID(identity)))[
         "auth_credentials_encrypted"
     ] is None
+
+
+@pytest.mark.asyncio
+async def test_variant_identity_stable_after_reorder_price_change_and_repeat(flow, xlsx):
+    client, container = flow
+    _, source = await create_supplier(client)
+    ident = source["id"]
+    head = ["Артикул", "Наименование", "Размер/количество", "Цена за единицу"]
+    rows = [
+        ["VT.01", "Кран", "15 мм", 10],
+        ["VT.01", "Кран", "20 мм", 20],
+        [None, "Труба без артикула", "25 мм", 30],
+    ]
+
+    async def import_rows(records):
+        job = await consume(
+            container, ok(await upload(client, ident, xlsx([head, *records])), 202)["id"]
+        )
+        assert job["status"] == "succeeded", job["error"]
+        async with container.engine.connect() as conn:
+            ids = (
+                await conn.execute(
+                    select(
+                        observations.c.original_payload["technical_characteristics"].astext,
+                        offers.c.source_item_key,
+                        offers.c.id,
+                        offers.c.product_id,
+                    )
+                    .join_from(observations, offers, observations.c.offer_id == offers.c.id)
+                    .where(observations.c.price_list_id == UUID(job["progress"]["price_list_id"]))
+                )
+            ).all()
+        return job["progress"], {
+            variant: (key, offer, product) for variant, key, offer, product in ids
+        }
+
+    first, ids = await import_rows(rows)
+    assert len({item[2] for item in ids.values()}) == 3
+    rows[0][-1] = 11
+    changed, reordered = await import_rows(list(reversed(rows)))
+    assert reordered == ids and changed["new_products"] == changed["new_offers"] == 0
+    assert changed["new_versions"] == 1 and changed["price_list_id"] != first["price_list_id"]
+    async with container.engine.connect() as conn:
+        assert (
+            await conn.scalar(
+                select(func.count())
+                .select_from(observations)
+                .where(observations.c.source_id == UUID(ident))
+            )
+            == 6
+        )
 
 
 @pytest.mark.asyncio

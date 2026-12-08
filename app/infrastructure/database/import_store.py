@@ -57,7 +57,10 @@ class ImportStore:
             await self.mark_unchanged(conn, job, previous, download, reason)
 
     async def mark_unchanged(self, conn, job, previous, download, reason) -> None:
+        snapshot = dict(previous["summary"])
         if download:
+            if download.published_on:
+                snapshot["latest_published_on"] = self.publication_date(previous, download)
             await conn.execute(
                 update(price_lists)
                 .where(price_lists.c.id == previous["id"])
@@ -65,13 +68,25 @@ class ImportStore:
                     etag=download.etag,
                     last_modified=download.last_modified,
                     validator_url=download.url,
+                    summary=snapshot,
                 )
             )
-        summary = {**previous["summary"], reason: True}
+        summary = {**snapshot, reason: True}
         summary.update(
             new_products=0, new_versions=0, new_offers=0, updated_offers=0, changed_prices=0
         )
         await self.jobs.finish(conn, job, summary=summary)
+
+    @staticmethod
+    def publication_date(previous, download: SourceDownload | None) -> str | None:
+        summary = previous["summary"] if previous else {}
+        accepted = summary.get("latest_published_on") or summary.get("published_on")
+        if download and download.published_on:
+            published = download.published_on.isoformat()
+            if accepted and published < accepted:
+                raise SourceFormatError("Дата публикации прайса раньше действующей версии")
+            return published
+        return accepted
 
     async def lock_revision(self, conn, job, source) -> None:
         revision = await self.jobs.lock_source(conn, source["id"])
@@ -141,6 +156,9 @@ class ImportStore:
                 .limit(1)
             )
             same_file = bool(previous and previous["sha256"] == file.sha256)
+            report["latest_published_on"] = self.publication_date(previous, file.download)
+            if same_file and not report.get("published_on"):
+                report["published_on"] = previous["summary"].get("published_on")
             if prior_sha and not same_file:
                 raise SourceFormatError("Этот файл уже вытеснен более новой версией")
             if (
