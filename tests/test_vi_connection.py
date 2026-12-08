@@ -74,6 +74,20 @@ def test_cabinet_registry_and_single_login_gate(tmp_path):
             send()
 
 
+def test_cabinet_http_refusal_sanitizes_resource():
+    adapter = adapter_for(URL)
+    assert adapter is not None
+    sensitive = "/auth/login/private-session?ticket=private-ticket#private-fragment"
+    error = adapter.http_failure(403, "POST", "https://" + VI_HOST + sensitive, "fetch")
+    assert error.http_status == 403
+    assert str(error) == (
+        f"Поставщик вернул HTTP 403 · POST https://{VI_HOST}/auth/login/… · тип ресурса fetch"
+    )
+    for authority in ["foreign.example", VI_HOST + ":8443", "operator:password@" + VI_HOST]:
+        error = adapter.http_failure(401, "GET", "https://" + authority + sensitive, "document")
+        assert str(error) == "Поставщик вернул HTTP 401 · GET адрес скрыт · тип ресурса document"
+
+
 def test_prelogin_denial_does_not_start_browser(monkeypatch, tmp_path):
     calls = []
 
@@ -147,7 +161,9 @@ async def test_parallel_checks_and_save_reuse_result(tmp_path, settings, monkeyp
         "captcha",
         "page403",
         "form403",
+        "asset403",
         "export403",
+        "export_redirect403",
         "html",
         "other_host",
         "secret_url",
@@ -181,13 +197,19 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
             assert CREDS.password not in req.headers.get("cookie", "")
             if scenario not in {"already", "exempt"}:
                 assert "price-session=authorized" in req.headers.get("cookie", "")
-            if scenario == "export403":
+            if scenario == "export_redirect403" and req.url.path == "/b2b_export/price/":
+                return httpx.Response(
+                    302, headers={"Location": "/b2b_export/price/download?ticket=private-qa-ticket"}
+                )
+            if scenario in {"export403", "export_redirect403"}:
                 return httpx.Response(403)
             if scenario == "html":
                 return httpx.Response(
                     200, text="<html>Вход</html>", headers={"Content-Type": "text/html"}
                 )
             return httpx.Response(200, content=original)
+        if scenario == "asset403" and req.url.path == "/assets/login.js":
+            return httpx.Response(403)
         if req.url.path == VI_PATH:
             if scenario in {"page403", "cabinet_denied"}:
                 return httpx.Response(403)
@@ -198,6 +220,13 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
                 if scenario == "captcha"
                 else HTML
             )
+            if scenario == "asset403":
+                body = body.replace(
+                    "<script>",
+                    '<script src="/assets/login.js?ticket=private-qa-ticket"></script><script>',
+                )
+            elif scenario == "form403":
+                body = body.replace("'/auth/login'", "'/auth/login?ticket=private-qa-ticket'")
             return httpx.Response(
                 200,
                 text=body,
@@ -263,14 +292,40 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
             "page403": "Открытие страницы кабинета.*403",
             "cabinet_denied": "Открытие страницы кабинета.*403",
             "form403": "403",
+            "asset403": "Открытие страницы кабинета.*403",
             "export403": "Скачивание прайса.*403",
+            "export_redirect403": "Скачивание прайса.*403",
             "html": "XLSX",
             "other_host": "Ссылка кабинета",
             "secret_url": "Адрес выгрузки содержит учётные данные",
         }[scenario]
-        with pytest.raises((SourceAccessError, SourceFormatError), match=message):
+        with pytest.raises((SourceAccessError, SourceFormatError), match=message) as failure:
             client.download(source, dst, None)
         assert not dst.exists()
+        expected_request = {
+            "page403": ("GET", URL, "document"),
+            "cabinet_denied": ("GET", URL, "document"),
+            "asset403": ("GET", f"https://{VI_HOST}/assets/login.js", "script"),
+            "form403": ("POST", f"https://{VI_HOST}/auth/login", "fetch"),
+            "export403": ("GET", f"https://{VI_EXPORT}/b2b_export/price/", "download"),
+            "export_redirect403": (
+                "GET",
+                f"https://{VI_EXPORT}/b2b_export/price/download",
+                "download",
+            ),
+        }.get(scenario)
+        if expected_request:
+            method, address, resource = expected_request
+            assert failure.value.http_status == 403
+            assert str(failure.value).endswith(
+                f"HTTP 403 · {method} {address} · тип ресурса {resource}"
+            )
+            assert not any(
+                s in str(failure.value)
+                for s in (CREDS.username, CREDS.password, "private-qa-ticket")
+            )
+        if scenario in {"page403", "cabinet_denied", "asset403"}:
+            assert not posts and all(host != VI_EXPORT for host, _ in seen)
     assert all(posts.count(p) == 1 for p in posts)
     assert CREDS.password not in caplog.text and CREDS.username not in caplog.text
     assert "private-qa-ticket" not in caplog.text

@@ -6,7 +6,7 @@ from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
 from app.application.source_ports import SourceAccessError, SourceFormatError
-from app.application.supplier_profiles import VI_EXPORT, VI_HOST, vi_cabinet
+from app.application.supplier_profiles import VI_EXPORT, VI_HOST, VI_PATH, vi_cabinet
 
 HOSTS = frozenset({VI_HOST, VI_EXPORT})
 EXPORT_PATH = "/b2b_export/price/"
@@ -17,6 +17,46 @@ _UNRELATED = re.compile(
     r"(?:^|/)(?:orders?|cart|basket|checkout|register|registration|reset|recover|logout|settings|profile|change-password)(?:/|$)",
     re.I,
 )
+
+# Только названия публичных маршрутов можно сохранять в журнале и карточке источника.
+_PUBLIC_SEGMENTS = frozenset(
+    {
+        *VI_PATH.split("/"),
+        *EXPORT_PATH.split("/"),
+        "robots.txt",
+        "api",
+        "v1",
+        "v2",
+        "auth",
+        "authentication",
+        "authorization",
+        "login",
+        "sign-in",
+        "signin",
+        "password",
+        "download",
+        "static",
+        "assets",
+        "js",
+        "css",
+        "login.js",
+        "app.js",
+        "main.js",
+        "app.css",
+    }
+)
+
+
+def http_failure(status: int, method: str, url: str, resource_type: str) -> SourceAccessError:
+    """Описывает фактический отказ. Подписанные параметры и динамические части пути скрыты."""
+    loc = urlsplit(url)
+    address = "адрес скрыт"
+    if loc.scheme == "https" and loc.netloc.lower().removesuffix(":443") in HOSTS:
+        path = "/".join(p if p in _PUBLIC_SEGMENTS else "…" for p in loc.path.split("/", 12))
+        address = f"https://{loc.hostname}{path or '/'}"
+    return SourceAccessError(
+        f"Поставщик вернул HTTP {status} · {method} {address} · тип ресурса {resource_type}", status
+    )
 
 
 def safe_post(url: str) -> bool:

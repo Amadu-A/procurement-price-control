@@ -586,6 +586,8 @@ class SupplierHTTP:
                 ):
                     raise SourceAccessError("HTTP 304 без ранее принятого файла", 304)
                 return SourceDownload(origin, previous.etag, previous.last_modified, True)
+            if session.adapter and response.status_code != 200:
+                raise session.adapter.http_failure(response.status_code, "GET", origin, "download")
             require_ok(response)
             file = SourceDownload(
                 origin, response.headers.get("etag"), response.headers.get("last-modified")

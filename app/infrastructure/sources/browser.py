@@ -92,7 +92,7 @@ class CabinetNetwork:
                 body=payload,
                 browser_headers=request.headers,
                 form_url=self.publication,
-            ) as (upstream, _):
+            ) as (upstream, response_url):
                 status = upstream.status_code
                 if status in {301, 302, 303, 307, 308}:
                     target = urljoin(dest, upstream.headers.get("location", ""))
@@ -105,7 +105,7 @@ class CabinetNetwork:
                         )
                     return route.fulfill(status=status, headers={"Location": target}, body=b"")
                 if status in (401, 403, 429) or (kind == "document" and status >= 400):
-                    raise SourceAccessError(f"Поставщик вернул HTTP {status}", status)
+                    raise self.session.adapter.http_failure(status, method, response_url, kind)
                 body = b"".join(self.session.chunks(upstream, min(4_000_000, self.remaining)))
                 self.remaining -= len(body)
                 headers = {
