@@ -65,8 +65,12 @@ details[open]>.card__summary::after{transform:rotate(90deg)}
 .catalog-list-quote{display:flex;align-items:baseline;justify-content:flex-end;flex-wrap:wrap;gap:0 .5rem}
 @media(max-width:40rem){.catalog-list-quote{display:grid;gap:0}.catalog-list-quote+.catalog-list-quote{margin-top:.3rem}}
 .data-table__end .muted{font-size:.82rem}
-.catalog-detail-header{display:flex;align-items:flex-start;justify-content:space-between;gap:1rem}
-.catalog-detail-header h2{font-size:1.25rem;line-height:1.3}
+.data-table tr[data-product-id]{cursor:pointer}
+.data-table tr[data-product-id]:hover,.data-table tr[data-product-id]:focus-within{background:var(--bg)}
+.catalog-name{color:inherit;text-decoration:none;overflow-wrap:anywhere}
+.catalog-name:hover,.catalog-name:focus-visible{text-decoration:underline}
+.catalog-detail-header{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:.65rem}
+.catalog-detail-header h2{font-size:1.25rem;line-height:1.3;min-width:0;overflow-wrap:anywhere;margin:0}
 .catalog-close{flex:none;text-align:center;font-size:1.5rem;line-height:1.1;padding:.18rem .4rem;color:var(--muted)}
 .catalog-facts{margin:.75rem 0;display:grid;gap:.25rem;font-size:.9rem}
 .catalog-facts>div{display:grid;grid-template-columns:minmax(7rem,34%) 1fr;gap:.45rem}

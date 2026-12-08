@@ -140,6 +140,8 @@ async def test_parallel_checks_and_save_reuse_result(tmp_path, settings, monkeyp
     [
         "ok",
         "already",
+        "exempt",
+        "cabinet_denied",
         "password",
         "factor",
         "captcha",
@@ -153,6 +155,12 @@ async def test_parallel_checks_and_save_reuse_result(tmp_path, settings, monkeyp
 )
 def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
     caplog.set_level(logging.INFO, logger="httpx")
+    scoped = scenario in {"exempt", "cabinet_denied"}
+    source = SOURCE
+    if scoped:
+        settings_service = SupplierConnections(None, None, None, tmp_path)
+        source = {**SOURCE, **settings_service.settings(SOURCE, {})}
+        assert set(source["config"]["robots_exempt_hosts"]) == {VI_HOST, VI_EXPORT}
     original = xlsx([["Код", "Товар", "Цена"], ["001", "Насос", 100]])
     posts = []
     seen = []
@@ -161,6 +169,9 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
         assert req.url.host in {VI_HOST, VI_EXPORT}
         seen.append((req.url.host, req.url.path))
         if req.url.path == "/robots.txt":
+            assert not scoped, (
+                "Оба явно согласованных хоста должны пропускать только чтение robots.txt"
+            )
             return httpx.Response(404)
         if req.url.host == VI_EXPORT:
             assert "authorization" not in req.headers
@@ -168,7 +179,7 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
             assert b"qa-only" not in req.content
             assert "host-only" not in req.headers.get("cookie", "")
             assert CREDS.password not in req.headers.get("cookie", "")
-            if scenario != "already":
+            if scenario not in {"already", "exempt"}:
                 assert "price-session=authorized" in req.headers.get("cookie", "")
             if scenario == "export403":
                 return httpx.Response(403)
@@ -178,11 +189,11 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
                 )
             return httpx.Response(200, content=original)
         if req.url.path == VI_PATH:
-            if scenario == "page403":
+            if scenario in {"page403", "cabinet_denied"}:
                 return httpx.Response(403)
             body = (
                 LINK
-                if scenario == "already"
+                if scenario in {"already", "exempt"}
                 else '<p data-sitekey="qa">CAPTCHA</p>'
                 if scenario == "captcha"
                 else HTML
@@ -239,8 +250,8 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
         login_gate=LoginGate(tmp_path / "lock"),
     )
     dst = tmp_path / "book.xlsx"
-    if scenario in {"ok", "already"}:
-        downloaded = client.download(SOURCE, dst, None)
+    if scenario in {"ok", "already", "exempt"}:
+        downloaded = client.download(source, dst, None)
         assert downloaded.filename.endswith(".xlsx") and dst.read_bytes() == original
         assert "ticket" not in downloaded.url
         assert len(posts) == (2 if scenario == "ok" else 0)
@@ -250,6 +261,7 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
             "factor": "второй фактор",
             "captcha": "CAPTCHA",
             "page403": "Открытие страницы кабинета.*403",
+            "cabinet_denied": "Открытие страницы кабинета.*403",
             "form403": "403",
             "export403": "Скачивание прайса.*403",
             "html": "XLSX",
@@ -257,8 +269,39 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
             "secret_url": "Адрес выгрузки содержит учётные данные",
         }[scenario]
         with pytest.raises((SourceAccessError, SourceFormatError), match=message):
-            client.download(SOURCE, dst, None)
+            client.download(source, dst, None)
         assert not dst.exists()
     assert all(posts.count(p) == 1 for p in posts)
     assert CREDS.password not in caplog.text and CREDS.username not in caplog.text
     assert "private-qa-ticket" not in caplog.text
+
+
+def test_general_supplier_policy_is_scoped_and_overridable(tmp_path):
+    checks = SupplierConnections(None, None, None, tmp_path)
+    cfg = checks.settings(
+        None,
+        {
+            "url": "https://shop.example/price",
+            "enabled": True,
+            "config": {"allowed_hosts": ["cdn.example"]},
+        },
+    )
+    assert cfg["config"]["robots_exempt_hosts"] == ["cdn.example", "shop.example"]
+    narrowed = checks.settings(
+        cfg, {"config": {**cfg["config"], "robots_exempt_hosts": ["shop.example"]}}
+    )
+    assert narrowed["config"]["robots_exempt_hosts"] == ["shop.example"]
+    assert cfg["config"]["respect_robots_txt"] is False
+    strict = checks.settings(cfg, {"respect_robots_txt": True})
+    assert "robots_exempt_hosts" not in strict["config"]
+    assert (
+        checks.settings(strict, {"config": {"link_text": "Скачать"}})["config"][
+            "respect_robots_txt"
+        ]
+        is True
+    )
+    changed = checks.settings(cfg, {"url": "https://second.example/latest"})
+    assert (
+        changed["config"]["respect_robots_txt"] is True
+        and "robots_exempt_hosts" not in changed["config"]
+    )

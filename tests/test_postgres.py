@@ -149,7 +149,11 @@ async def test_schedule_downloads_new_publication_into_same_series(flow, monkeyp
         )
 
     monkeypatch.setattr(http, "PinnedTransport", lambda: httpx.MockTransport(respond))
-    data = {"url": "https://supplier.example/publication", "refresh_interval_hours": 6}
+    data = {
+        "url": "https://supplier.example/publication",
+        "refresh_interval_hours": 6,
+        "respect_robots_txt": True,
+    }
     supplier = ok(
         await client.post("/api/v1/suppliers", json={"name": "Расписание", "connection": data}), 201
     )
@@ -1524,6 +1528,214 @@ async def test_vi_offer_fields_versions_and_safe_links(flow, xlsx):
         assert ("Более 10" in detail) if stock == "> 10" else str(stock) in detail
     history = ok(await client.get("/api/v1/offers/" + seen[1] + "/history"))
     assert len(history) == 3
+
+
+@pytest.mark.asyncio
+async def test_whole_card_under_supplier_and_source_filters(flow, xlsx, monkeypatch):
+    """Фильтр отбирает карточки, но все их действующие поставщики участвуют в счётчике и ценах."""
+    client, container = flow
+    code = "FX-" + uuid4().hex[:12]
+    pairs = []
+    for n in range(1, 4):
+        book = xlsx(
+            [
+                ["Код", "Наименование", "Артикул", "Бренд", "Цена", "Посмотреть на сайте"],
+                [
+                    f"vendor-{n}-{code}",
+                    "Испытательный вентиль",
+                    code,
+                    "Тестовый бренд",
+                    95,
+                    "https://shop.example/item/1",
+                ],
+            ]
+        )
+        supplier, source = await create_supplier(client, name="Контроль фильтров " + str(n))
+        pairs.append((supplier["id"], source["id"]))
+        job = ok(await upload(client, source["id"], book), 202)
+        assert (await consume(container, job["id"]))["status"] == "succeeded"
+        for flt in ({}, {"supplier": supplier["id"]}, {"source": pairs[0][1]}):
+            page = ok(await client.get("/api/v1/products", params={"q": code, **flt}))
+            assert len(page["items"]) == 1
+            card = page["items"][0]
+            assert card["supplier_count"] == n and card["articles"] == [code]
+            assert card["price_from"] is None and len(card["display_prices"]) == n
+    cross_search = ok(
+        await client.get(
+            "/api/v1/products", params={"q": "vendor-1-" + code, "supplier": pairs[-1][0]}
+        )
+    )
+    assert [p["id"] for p in cross_search["items"]] == [card["id"]]
+    api = "/api/v1/products/" + card["id"] + "/offers"
+    before = ok(await client.get(api))
+    retry = ok(await upload(client, source["id"], book), 202)
+    assert (await consume(container, retry["id"]))["progress"]["unchanged_file"]
+    assert {o["id"] for o in before} == {o["id"] for o in ok(await client.get(api))}
+    read_product = container.catalog._product
+
+    async def change_during_read(connection, ident):
+        product_row = await read_product(connection, ident)
+        async with container.engine.begin() as conn:
+            await conn.execute(
+                update(offers)
+                .where(offers.c.id == UUID(before[0]["id"]))
+                .values(is_available_in_source=False)
+            )
+        return product_row
+
+    with monkeypatch.context() as patch:
+        patch.setattr(container.catalog, "_product", change_during_read)
+        view = await container.catalog.search(
+            code, None, None, None, 1, 50, selected_product=UUID(card["id"])
+        )
+    assert (
+        view["items"][0]["supplier_count"]
+        == sum(o["is_available_in_source"] for o in view["selection"]["selected"])
+        == 3
+    )
+    page = ok(
+        await client.get(
+            "/api/v1/products", params={"q": code, "supplier": before[1]["supplier_id"]}
+        )
+    )
+    assert page["items"][0]["supplier_count"] == 2
+    assert (
+        len({o["supplier_id"] for o in ok(await client.get(api)) if o["is_available_in_source"]})
+        == 2
+    )
+    assert (
+        ok(
+            await client.get(
+                "/api/v1/products", params={"q": code, "supplier": before[0]["supplier_id"]}
+            )
+        )["total"]
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(not os.getenv("PPC_TEST_GRID_URL"), reason="Нужен Chromium проекта")
+async def test_catalog_row_navigation_in_chromium(flow, xlsx):
+    """Проверяет реальные HTML и JS, включая закрытие при задержанном ответе сервера."""
+    from urllib.parse import urlsplit
+
+    from playwright.sync_api import expect
+
+    from app.infrastructure.sources.browser import BrowserPublication
+
+    client, container = flow
+    code = "UI-" + uuid4().hex[:9]
+    supplier, source = await create_supplier(client)
+    name = "Проверочный " + "длинныйартикул" * 15
+    _, second = await create_supplier(client, name="Второй поставщик интерфейса")
+    for current, link in ((source, None), (second, "https://shop.example/items/2")):
+        data = xlsx(
+            [
+                ["Код", "Наименование", "Артикул", "Бренд", "Цена", "Посмотреть на сайте"],
+                ["A", name, code, "Тестовый бренд", 50, link],
+            ]
+        )
+        job = ok(await upload(client, current["id"], data), 202)
+        assert (await consume(container, job["id"]))["status"] == "succeeded"
+
+    async def set_available(value):
+        async with container.engine.begin() as db:
+            await db.execute(
+                update(offers)
+                .where(offers.c.source_id == UUID(second["id"]))
+                .values(is_available_in_source=value)
+            )
+
+    await set_available(False)
+    url = "http://catalog.test/?q=" + code + "&supplier=" + supplier["id"] + "&p=1"
+    loop = asyncio.get_running_loop()
+
+    def run_browser():
+        calls = []
+        waiting = []
+        hold = False
+
+        def serve(route):
+            parts = urlsplit(route.request.url)
+            assert parts.hostname == "catalog.test"
+            calls.append(parts.path)
+            if hold and parts.path.endswith("/drawer"):
+                waiting.append(route)
+                return
+            resp = asyncio.run_coroutine_threadsafe(
+                client.get(parts.path, params=parts.query), loop
+            ).result(15)
+            route.fulfill(
+                status=resp.status_code,
+                headers={
+                    k: v
+                    for k, v in resp.headers.items()
+                    if k in {"content-type", "content-security-policy", "cache-control", "etag"}
+                },
+                body=resp.content,
+            )
+
+        with BrowserPublication(os.environ["PPC_TEST_GRID_URL"]).browser(30) as browser:
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.route("**/*", serve)
+            page.goto(url)
+            page.evaluate("document.body.style.minHeight='200vh';window.scrollTo(0,120)")
+            row = page.locator("tr[data-product-id]")
+            drawer = page.locator("#offers")
+            expect(row).to_contain_text("Поставщиков 1")
+            asyncio.run_coroutine_threadsafe(set_available(True), loop).result(15)
+            for control, action in (
+                (".catalog-name", "cross"),
+                ("td:first-child", "escape"),
+                (".offer-link", "outside"),
+            ):
+                target = row.locator(control)
+                target.scroll_into_view_if_needed()
+                scroll = page.evaluate("window.scrollY")
+                if control == "td:first-child":
+                    target.click(position={"x": 2, "y": 2})
+                else:
+                    target.click()
+                expect(drawer.get_by_text("Источник: прайс-лист поставщика")).to_be_visible()
+                expect(row).to_contain_text("Поставщиков 2")
+                expect(drawer.locator(".drawer__offer")).to_have_count(2)
+                expect(drawer.get_by_role("link", name="Открыть товар на сайте")).to_have_count(1)
+                assert drawer.evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+                drawer.locator("summary").first.click()
+                expect(drawer.locator("[data-history-content] li").first).to_be_visible()
+                requests = len(calls)
+                if action == "cross":
+                    drawer.get_by_label("Закрыть предложения").click()
+                elif action == "escape":
+                    page.keyboard.press("Escape")
+                else:
+                    box = drawer.bounding_box()
+                    page.mouse.click(max(1, box["x"] / 2), box["y"] + 4)
+                expect(drawer, action).to_have_count(0)
+                page.wait_for_url(url)
+                assert calls[requests:] == [], (action, calls[requests:])
+                assert calls.count("/") == 1
+                assert page.evaluate("window.scrollY") == scroll, action
+            hold = True
+            row.locator(".catalog-name").focus()
+            page.keyboard.press("Enter")
+            expect(drawer.get_by_role("status")).to_be_visible()
+            page.keyboard.press("Escape")
+            expect(drawer).to_have_count(0)
+            page.wait_for_url(url)
+            assert waiting
+            waiting[0].abort()
+            assert not drawer.count() and calls.count("/") == 1
+            hold = False
+            row.locator(".offer-link").click()
+            expect(drawer.get_by_text("Источник: прайс-лист поставщика")).to_be_visible()
+            page.go_back()
+            expect(drawer).to_have_count(0)
+            page.go_forward()
+            expect(drawer.get_by_text("Источник: прайс-лист поставщика")).to_be_visible()
+            assert calls.count("/") == 1
+
+    await asyncio.to_thread(run_browser)
 
 
 @pytest.mark.skipif(

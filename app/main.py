@@ -61,6 +61,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if request.url.path not in {"/docs", "/redoc", "/docs/oauth2-redirect"}:
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+                + ("; img-src 'self' data:" if request.url.path == "/" else "")
             )
         return response
 

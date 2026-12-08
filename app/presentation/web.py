@@ -1,6 +1,7 @@
 # app/presentation/web.py
 """Серверные страницы для каталога и рабочих операций."""
 
+from base64 import b64encode
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
@@ -8,7 +9,7 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 from fastapi import APIRouter, Form, HTTPException, Query, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BeforeValidator
 
@@ -18,6 +19,10 @@ from app.presentation.security import login
 
 WEB = Path(__file__).parent
 templates = Jinja2Templates(directory=WEB / "templates")
+# Chromium обновляет значок вкладки при каждой записи History API.
+CATALOG_ICON = "data:image/svg+xml;base64," + b64encode(
+    (WEB / "static/favicon.svg").read_bytes()
+).decode("ascii")
 FilterId = Annotated[UUID | None, BeforeValidator(lambda value: value or None)]
 router = APIRouter(include_in_schema=False)
 
@@ -94,9 +99,10 @@ async def home(
     product: UUID | None = None,
 ):
     catalog = c(request).catalog
-    result = await catalog.search(q.strip(), supplier, maker, source, p, 50)
-    detail = await catalog.product(product) if product else None
-    selected = await catalog.product_offers(product) if product else []
+    result = await catalog.search(
+        q.strip(), supplier, maker, source, p, 50, selected_product=product
+    )
+    selection = result.pop("selection", {"detail": None, "selected": []})
     filters = {
         k: v
         for k, v in {"q": q, "supplier": supplier, "maker": maker, "source": source}.items()
@@ -107,6 +113,7 @@ async def home(
         "catalog",
         "База цен",
         data=result,
+        favicon=CATALOG_ICON,
         totals=await catalog.totals(),
         suppliers=await catalog.supplier_list(),
         sources=await catalog.source_list(),
@@ -115,12 +122,48 @@ async def home(
         supplier=supplier,
         maker=maker,
         source=source,
-        selected=selected,
-        articles=[offer["supplier_article"] for offer in selected if offer["supplier_article"]],
-        detail=detail,
+        **drawer_context(selection),
         pages=max(1, (result["total"] + 49) // 50),
         filters=urlencode(filters),
         detail_filters=urlencode({**filters, "p": p}),
+    )
+
+
+def drawer_context(selection: dict) -> dict:
+    """Показывает в заголовке артикулы действующих предложений общей карточки."""
+    return {
+        **selection,
+        "articles": [
+            o["supplier_article"]
+            for o in selection["selected"]
+            if o["is_available_in_source"] and o["supplier_article"]
+        ],
+    }
+
+
+@router.get("/catalog/products/{product_id}/drawer", response_class=HTMLResponse)
+async def product_drawer(
+    request: Request,
+    product_id: UUID,
+    supplier: FilterId = None,
+    source: FilterId = None,
+    maker: FilterId = None,
+):
+    """Возвращает только боковую карточку, без повторного поиска товаров."""
+    selection = await c(request).catalog.product_detail(product_id)
+    visible = (not maker or selection["detail"]["manufacturer_id"] == maker) and (
+        not (supplier or source)
+        or any(
+            o["is_available_in_source"]
+            and (not supplier or o["supplier_id"] == supplier)
+            and (not source or o["source_id"] == source)
+            for o in selection["selected"]
+        )
+    )
+    return templates.TemplateResponse(
+        request=request,
+        name="product_drawer.html",
+        context={**drawer_context(selection), "close_url": "/", "visible": visible},
     )
 
 

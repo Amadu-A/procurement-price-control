@@ -234,7 +234,10 @@ def test_identity_of_three_original_workbooks(settings):
                 key = (label, row.get("source_key") or row["values"]["ens_number"])
                 pool[key] = Evidence.from_values(row["values"], label)
         del book
-    for label, expected in (("archive", selected - {"2102"}), ("public", {"vt.277.n.04"})):
+    for label, expected in (
+        ("archive", selected - {"2102"}),
+        ("public", {"vt.051.n.05", "vt.054.n.05", "vt.277.n.04"}),
+    ):
         records = {k: v for k, v in pool.items() if k[0] in (label, "santech")}
         grouped = group_products(records)
         cross = {k for group in grouped.members if len({k[0] for k in group}) > 1 for k in group}
@@ -246,3 +249,44 @@ def test_identity_of_three_original_workbooks(settings):
             if any(records[k].values.get("article") == "2102" for k in group)
         ]
         assert len(negative) >= 2 and all(len({k[0] for k in g}) == 1 for g in negative)
+
+
+def test_scoped_brand_and_full_variant_evidence():
+    """Полный код, вид изделия и диаметр подтверждают строку без явного бренда."""
+    x = {
+        "article": CODE,
+        "name": "Кран водоразборный со съемным штуцером",
+        "technical_characteristics": '3/4"',
+    }
+    y = {
+        "article": CODE,
+        "name": "Кран шаровой водоразборный латунь со штуцером R3/4″",
+        "brand": "Марка",
+    }
+    z = {"name": "Водоразборный кран со штуцером 3/4 Марка " + CODE, "brand": "Марка"}
+    for a, b, c in permutations((x, y, z)):
+        assert groups(a, b, c).members == [(0, 1, 2)]
+    for variant in ("1/2", "1/2 × 3/4", "1 3/4", "3/4 мм"):
+        assert groups(x, {**z, "name": z["name"].replace("3/4", variant)}).members == [(0,), (1,)]
+    assert groups(
+        {**x, "name": x["name"] + " правый"}, {**z, "name": z["name"] + " левый"}
+    ).members == [(0,), (1,)]
+    branded = {**x, "category_path": ["Бренд: Марка"]}
+    assert groups(branded, {**z, "name": z["name"].replace("3/4", "1/2")}).members == [(0,), (1,)]
+    assert groups(
+        {**branded, "name": x["name"] + " угловой"}, {**z, "name": z["name"] + " прямой"}
+    ).members == [(0,), (1,)]
+    assert groups(x, {**z, "name": "Фильтр сетчатый 3/4 " + CODE}).members == [(0,), (1,)]
+    assert groups(x, {**z, "name": z["name"].replace("со штуцером", "без штуцера")}).members == [
+        (0,),
+        (1,),
+    ]
+    assert (
+        Evidence.from_values({"category_path": ["Бренд: Завод А", "Муфты"]}).values["brand"]
+        == "завод а"
+    )
+    assert "brand" not in Evidence.from_values({"category_path": ["Завод А рекомендует"]}).values
+    assert groups(
+        {"article": CODE, "category_path": ["Марка (бренд): Завод А"]},
+        {"article": CODE, "brand": "Завод А"},
+    ).members == [(0, 1)]

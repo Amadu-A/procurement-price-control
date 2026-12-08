@@ -116,7 +116,7 @@
   <summary>Расширенные настройки · {{ source.name }}</summary>
   <form class="form" data-json="/api/v1/sources/{{ source.id }}" data-method="PATCH">
     <label>Название источника<input name="name" required maxlength="240" value="{{ source.name }}"></label>
-    <label><input type="checkbox" name="respect_robots_txt" {% if source.config.get('respect_robots_txt', true) %}checked{% endif %}>
+    <label><input type="checkbox" name="respect_robots_txt" {% if source.config.get('respect_robots_txt', false) %}checked{% endif %}>
       Учитывать robots.txt
     </label>
     <label><input type="checkbox" name="full_catalog" {% if source.full_catalog %}checked{% endif %}>

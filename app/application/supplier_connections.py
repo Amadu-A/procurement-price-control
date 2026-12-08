@@ -184,6 +184,17 @@ class SupplierConnections:
             hosts = config.get("allowed_hosts", [])
             if host not in hosts:
                 config["allowed_hosts"] = [*hosts, host]
+        if values["kind"] == "xlsx" and values["adapter"] == "generic":
+            config = source_profile(url, config)
+        previous_config = (current or {}).get("config", {})
+        if "config" in changes:
+            for field in ("respect_robots_txt", "robots_exempt_hosts"):
+                if field in previous_config:
+                    config.setdefault(field, previous_config[field])
+        if url:
+            config.setdefault("respect_robots_txt", False)
+        elif "respect_robots_txt" not in changes:
+            config.pop("respect_robots_txt", None)
         if "respect_robots_txt" in changes:
             config["respect_robots_txt"] = changes["respect_robots_txt"]
         if config.get("respect_robots_txt") is False:
@@ -193,7 +204,7 @@ class SupplierConnections:
             if old_url and urlsplit(old_url).hostname != host:
                 config["respect_robots_txt"] = True
             else:
-                exempt = config.get("robots_exempt_hosts", [host])
+                exempt = config.get("robots_exempt_hosts", config["allowed_hosts"])
                 if not exempt or not set(exempt) <= set(config["allowed_hosts"]):
                     raise ConnectionSettingsError(
                         "Исключение robots.txt требует разрешённых хостов источника"
@@ -201,11 +212,7 @@ class SupplierConnections:
                 config["robots_exempt_hosts"] = sorted(set(exempt))
         if config.get("respect_robots_txt") is not False:
             config.pop("robots_exempt_hosts", None)
-        values["config"] = (
-            source_profile(url, config)
-            if values["kind"] == "xlsx" and values["adapter"] == "generic"
-            else config
-        )
+        values["config"] = config
         if values["kind"] == "web":
             if not url or not {"name", "listed_price"} <= config.get("page_fields", {}).keys():
                 raise ConnectionSettingsError(

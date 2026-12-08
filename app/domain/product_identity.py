@@ -52,15 +52,33 @@ _GENERIC = {
     "труба",
 }
 _END = None
+# Для сопоставления свободного текста используем только полностью определённый дюймовый размер.
+_INCH = re.compile(
+    r'(?<![\w./])(?:[rg]\s*)?((?:\d+[ -])?\d+\s*/\s*\d+|\d+)(?:\s*(["″]|дюйм\w*)|(?=\s|[,;)]|$)(?!\s*(?:мм|см|м|mm|cm|m)\b))(?![\w/])'
+)
+_SINGLE_INCH = re.compile(r'((?:\d+[ -])?\d+\s*/\s*\d+|\d+)\s*(?:["″]|дюйм\w*)')
+_EXECUTION = (
+    re.compile(r"\b(прав|лев)(?:ый|ая|ое|ого|ой|ые)\b"),
+    re.compile(r"\b(прям|углов)(?:ой|ый|ая|ое|ого|ые)\b"),
+    re.compile(r"\b(несъ[её]мн|съ[её]мн)(?:ый|ая|ое|ого|ой|ым)\b"),
+)
+_BRAND_SECTION = re.compile(r"^\s*(?:бренд|марка(?:\s*\(бренд\))?)\s*:\s*(.+?)\s*$", re.I)
 
 
 def known(values: Mapping) -> dict[str, str]:
     """Отбирает исходные непустые значения без подмены колонок."""
-    return {
+    result = {
         key: str(values[key]).strip()
         for key in FIELDS
         if values.get(key) is not None and normalized(values[key]) not in _EMPTY
     }
+    if "brand" not in result:
+        for section in reversed(values.get("category_path") or []):
+            match = _BRAND_SECTION.fullmatch(section) if isinstance(section, str) else None
+            if match and normalized(match[1]) not in _EMPTY:
+                result["brand"] = match[1].strip()
+                break
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +192,40 @@ class CodeIndex:
         return found
 
 
+def size_in_field(values: Mapping) -> str | None:
+    value = values.get("technical_characteristics", "").replace("′′", '"').replace("⁄", "/")
+    match = _SINGLE_INCH.fullmatch(value)
+    return match[1].replace(" ", "") if match else None
+
+
+def sizes_in_title(title: str) -> set[str]:
+    title = title.replace("⁄", "/").replace("′′", '"')
+    return {m[1].replace(" ", "") for m in _INCH.finditer(title) if m[2] or "/" in m[1]}
+
+
+def matching_variant(spec: Mapping, other: Mapping, code: str, brands: set[str]) -> bool:
+    """Сверяет одиночный типоразмер с названием второго предложения и описанием изделия."""
+    size = size_in_field(spec)
+    if not size:
+        return False
+    title = meaningful(spec.get("name", ""), code, brands)
+    other_title = meaningful(other.get("name", ""), code, brands)
+    if (
+        not title
+        or not other_title
+        or _REFERENCE.search(title)
+        or _REFERENCE.search(other_title)
+        or bool(re.search(r"\b(?:набор|комплект)\b", title))
+        != bool(re.search(r"\b(?:набор|комплект)\b", other_title))
+        or re.search(r"\bбез\b|\d\s*[xх×]\s*\d", other_title)
+    ):
+        return False
+    if sizes_in_title(other_title) != {size}:
+        return False
+    words = set(re.findall(r"[^\W\d_]{4,}", title)) - _GENERIC
+    return len(words.intersection(re.findall(r"[^\W\d_]{4,}", other_title))) >= 2
+
+
 def decision(a: Evidence, b: Evidence, code: str, strong: bool) -> str:
     """Применяет матрицу к двум предложениям с общим полным кодом."""
     if reason := conflict(a, b):
@@ -188,6 +240,15 @@ def decision(a: Evidence, b: Evidence, code: str, strong: bool) -> str:
         ):
             return "source_variants"
     if strong:
+        for spec, name in ((left, bn), (right, an)):
+            if size := size_in_field(spec):
+                named_sizes = sizes_in_title(remove_literal(name, code))
+                if named_sizes and named_sizes != {size}:
+                    return "size"
+        for pattern in _EXECUTION:
+            first, second = set(pattern.findall(an)), set(pattern.findall(bn))
+            if first and second and first.isdisjoint(second):
+                return "execution"
         same_origin = any(
             left.get(k) and left[k] == right.get(k) for k in ("brand", "manufacturer")
         )
@@ -206,6 +267,18 @@ def decision(a: Evidence, b: Evidence, code: str, strong: bool) -> str:
             and left.get("article")
             and right.get("article")
             and left["article"] != right["article"]
+        ):
+            return "match"
+        if (
+            a.source != b.source
+            and len(code) >= 5
+            and any(c.isalpha() for c in code)
+            and any(c.isdigit() for c in code)
+            and (left.get("article") == code or right.get("article") == code)
+            and (
+                matching_variant(left, right, code, brands)
+                or matching_variant(right, left, code, brands)
+            )
         ):
             return "match"
     if not left.get("brand") or not right.get("brand") or not strong:

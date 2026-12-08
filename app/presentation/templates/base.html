@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf }}">
   <title>{{ title }} · Контроль закупочных цен</title>
-  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="icon" type="image/svg+xml" href="{{ favicon|default('/static/favicon.svg') }}">
   <link rel="stylesheet" href="/static/style.css">
   <script type="module" src="/static/actions.js"></script>
 </head>

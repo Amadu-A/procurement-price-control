@@ -23,6 +23,7 @@ class Input(BaseModel):
 
 
 class ConnectionInput(Input):
+    respect_robots_txt: bool | None = None
     refresh_interval_hours: int | None = Field(default=None, ge=0, le=720)
     url: str | None = Field(default=None, max_length=1500)
     auth_required: bool | None = None
@@ -203,7 +204,7 @@ class AuthFormConfig(Input):
 
 class SourceConfig(Input):
     allowed_hosts: list[str] = Field(default_factory=list, max_length=15)
-    respect_robots_txt: bool = True
+    respect_robots_txt: bool = False
     robots_exempt_hosts: list[str] | None = Field(default=None, max_length=15)
     link_text: str = Field(default="", max_length=200)
     sheet: str | None = Field(default=None, max_length=31)
@@ -262,7 +263,6 @@ class SourceConfig(Input):
 
 class SourceSettings(ConnectionInput):
     name: Label | None = None
-    respect_robots_txt: bool | None = None
     enabled: bool | None = None
     full_catalog: bool | None = None
     config: SourceConfig | None = None

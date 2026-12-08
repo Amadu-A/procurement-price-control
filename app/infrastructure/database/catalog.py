@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import case, func, insert, or_, select, true, update
 from sqlalchemy.dialects.postgresql import insert as upsert
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.application.source_ports import SourceConnectionResult
 from app.application.supplier_connections import (
@@ -19,7 +19,7 @@ from app.application.supplier_enrichment import product_url
 from app.domain.catalog import normalized
 from app.domain.xlsx_profile import normalize_unit
 from app.infrastructure.database.jobs import Conflict, NotFound, log
-from app.infrastructure.database.product_identity import canonical_id, catalog_lock
+from app.infrastructure.database.product_identity import canonical_id
 from app.infrastructure.database.schema import (
     agreements,
     jobs,
@@ -33,6 +33,17 @@ from app.infrastructure.database.schema import (
     sources,
     suppliers,
     versions,
+)
+
+_QUOTE_COLUMNS = (
+    "price_status",
+    "price_without_vat",
+    "listed_price",
+    "vat_mode",
+    "price_with_vat",
+    "currency",
+    "price_unit",
+    "price_quantity",
 )
 
 
@@ -83,6 +94,7 @@ def quote(row, prefix: str = "") -> dict:
 class Catalog:
     def __init__(self, engine: AsyncEngine) -> None:
         self.engine = engine
+        self.reader = engine.execution_options(isolation_level="REPEATABLE READ")
 
     async def supplier_list(self, query: str = "") -> list[dict]:
         counts = (
@@ -220,14 +232,12 @@ class Catalog:
             return await self.rows(stmt.where(sources.c.supplier_id.in_(supplier_ids)))
         return await self.rows(stmt.limit(300))
 
-    async def supplier_source_ids(self, inn: str, kpp: str) -> list[UUID]:
-        """Находит существующие серии по реквизитам конкретного поставщика."""
+    async def online_source_ids(self) -> list[UUID]:
+        """Перечисляет адресные источники действующих поставщиков для настройки профилей."""
         rows = await self.rows(
             select(sources.c.id)
             .join(suppliers, suppliers.c.id == sources.c.supplier_id)
-            .where(
-                suppliers.c.inn == inn, suppliers.c.kpp == kpp, suppliers.c.archived_at.is_(None)
-            )
+            .where(sources.c.url.is_not(None), suppliers.c.archived_at.is_(None))
         )
         return [r["id"] for r in rows]
 
@@ -468,20 +478,23 @@ class Catalog:
         source: UUID | None,
         page: int,
         size: int,
+        *,
+        selected_product: UUID | None = None,
     ) -> dict:
         filters = [products.c.archived_at.is_(None)]
         offer_filters = [
             offers.c.product_id == products.c.id,
             offers.c.is_available_in_source.is_(True),
         ]
+        membership = list(offer_filters)
         if supplier:
-            offer_filters.append(offers.c.supplier_id == supplier)
+            membership.append(offers.c.supplier_id == supplier)
         if source:
-            offer_filters.append(offers.c.source_id == source)
+            membership.append(offers.c.source_id == source)
         if maker:
             filters.append(products.c.manufacturer_id == maker)
         if supplier or source:
-            filters.append(select(offers.c.id).where(*offer_filters).exists())
+            filters.append(select(offers.c.id).where(*membership).exists())
         if q:
             term = like(q)
             identity_match = (
@@ -526,7 +539,7 @@ class Catalog:
                     else False,
                 )
             )
-        async with self.engine.connect() as conn:
+        async with self.reader.connect() as conn:
             total = await conn.scalar(select(func.count()).select_from(products).where(*filters))
             rows = (
                 (
@@ -551,16 +564,10 @@ class Catalog:
                 .mappings()
                 .all()
             )
-            if not rows:
-                return {"items": [], "total": total, "page": page, "size": size}
-            filtered = [
+            current_offers = [
                 offers.c.product_id.in_([r["id"] for r in rows]),
                 offers.c.is_available_in_source.is_(True),
             ]
-            if supplier:
-                filtered.append(offers.c.supplier_id == supplier)
-            if source:
-                filtered.append(offers.c.source_id == source)
             grouped = {}
             matches = (
                 await conn.execute(
@@ -569,24 +576,17 @@ class Catalog:
                         offers.c.supplier_id,
                         offers.c.supplier_article,
                         suppliers.c.name.label("supplier_name"),
-                        versions.c.price_status,
-                        versions.c.price_without_vat,
-                        versions.c.listed_price,
-                        versions.c.vat_mode,
-                        versions.c.price_with_vat,
-                        versions.c.currency,
-                        versions.c.price_unit,
-                        versions.c.price_quantity,
+                        *(versions.c[field] for field in _QUOTE_COLUMNS),
                     )
                     .join(versions, offers.c.current_version_id == versions.c.id)
                     .join(suppliers, offers.c.supplier_id == suppliers.c.id)
-                    .where(*filtered)
+                    .where(*current_offers)
                     .order_by(suppliers.c.name, offers.c.id)
                 )
             ).mappings()
             for result in matches:
                 grouped.setdefault(result["product_id"], []).append(result)
-            return {
+            result = {
                 "items": [
                     self.display_price(dict(row), grouped.get(row["id"], [])) for row in rows
                 ],
@@ -594,6 +594,9 @@ class Catalog:
                 "page": page,
                 "size": size,
             }
+            if selected_product is not None:
+                result["selection"] = await self._selection(conn, selected_product)
+            return result
 
     @staticmethod
     def display_price(product: dict, current: list) -> dict:
@@ -644,23 +647,49 @@ class Catalog:
 
     async def product(self, ident: UUID) -> dict:
         """Разрешает исторический UUID и читает действующую общую карточку."""
-        async with self.engine.begin() as conn:
-            await catalog_lock(conn, shared=True)
-            ident = await canonical_id(conn, ident)
-            return dict(
-                (
-                    await conn.execute(
-                        select(products, manufacturers.c.name.label("manufacturer"))
-                        .outerjoin(manufacturers)
-                        .where(products.c.id == ident)
-                    )
-                )
-                .mappings()
-                .one()
-            )
+        async with self.reader.connect() as conn:
+            return await self._product(conn, await canonical_id(conn, ident))
 
     async def product_offers(self, product_id: UUID) -> list[dict]:
-        """Возвращает каждое предложение и дату именно того прайса, в котором оно встречалось."""
+        """Читает предложения действующей карточки в одном снимке с разрешением UUID."""
+        async with self.reader.connect() as conn:
+            return await self._offers(conn, await canonical_id(conn, product_id))
+
+    async def product_detail(self, ident: UUID) -> dict:
+        """Возвращает карточку и её предложения в одном снимке PostgreSQL."""
+        async with self.reader.connect() as conn:
+            return await self._selection(conn, ident)
+
+    async def _selection(self, conn: AsyncConnection, ident: UUID) -> dict:
+        canonical = await canonical_id(conn, ident)
+        detail = await self._product(conn, canonical)
+        selected = await self._offers(conn, canonical)
+        current = [
+            {**offer, **{key: offer["terms_" + key] for key in _QUOTE_COLUMNS}}
+            for offer in selected
+            if offer["is_available_in_source"]
+        ]
+        summary = self.display_price(
+            {**detail, "brand": detail["attributes"].get("brand")}, current
+        )
+        return {"detail": detail, "selected": selected, "summary": summary}
+
+    @staticmethod
+    async def _product(conn: AsyncConnection, ident: UUID) -> dict:
+        return dict(
+            (
+                await conn.execute(
+                    select(products, manufacturers.c.name.label("manufacturer"))
+                    .outerjoin(manufacturers)
+                    .where(products.c.id == ident)
+                )
+            )
+            .mappings()
+            .one()
+        )
+
+    @staticmethod
+    async def _offers(conn: AsyncConnection, ident: UUID) -> list[dict]:
         terms = versions.alias("terms")
         last_list = (
             select(
@@ -683,50 +712,45 @@ class Catalog:
             .correlate(offers)
             .lateral()
         )
-        async with self.engine.begin() as conn:
-            await catalog_lock(conn, shared=True)
-            ident = await canonical_id(conn, product_id)
-            rows = (
-                await conn.execute(
-                    select(
-                        offers,
-                        suppliers.c.name.label("supplier_name"),
-                        sources.c.name.label("source_name"),
-                        func.greatest(
-                            sources.c.last_checked_at,
-                            case(
-                                (sources.c.connection_ok.is_(True), sources.c.connection_checked_at)
-                            ),
-                        ).label("last_checked_at"),
-                        last_list.c.price_date,
-                        last_list.c.published_on,
-                        last_list.c.price_region,
-                        last_list.c.raw_item_code,
-                        last_list.c.raw_available_quantity,
-                        last_list.c.raw_lead_time_days,
-                        *[c.label(f"terms_{c.name}") for c in terms.c],
-                    )
-                    .join(suppliers, offers.c.supplier_id == suppliers.c.id)
-                    .join(sources, offers.c.source_id == sources.c.id)
-                    .join(terms, offers.c.current_version_id == terms.c.id)
-                    .outerjoin(last_list, true())
-                    .where(offers.c.product_id == ident)
-                    .order_by(
-                        offers.c.is_available_in_source.desc(),
-                        suppliers.c.name,
-                        sources.c.name,
-                        offers.c.id,
-                    )
+        rows = (
+            await conn.execute(
+                select(
+                    offers,
+                    suppliers.c.name.label("supplier_name"),
+                    sources.c.name.label("source_name"),
+                    func.greatest(
+                        sources.c.last_checked_at,
+                        case((sources.c.connection_ok.is_(True), sources.c.connection_checked_at)),
+                    ).label("last_checked_at"),
+                    last_list.c.price_date,
+                    last_list.c.published_on,
+                    last_list.c.price_region,
+                    last_list.c.raw_item_code,
+                    last_list.c.raw_available_quantity,
+                    last_list.c.raw_lead_time_days,
+                    *[c.label(f"terms_{c.name}") for c in terms.c],
                 )
-            ).mappings()
-            return [
-                {
-                    **row,
-                    "product_url": product_url(row["product_url"]),
-                    "quote": quote(row, "terms_"),
-                }
-                for row in rows
-            ]
+                .join(suppliers, offers.c.supplier_id == suppliers.c.id)
+                .join(sources, offers.c.source_id == sources.c.id)
+                .join(terms, offers.c.current_version_id == terms.c.id)
+                .outerjoin(last_list, true())
+                .where(offers.c.product_id == ident)
+                .order_by(
+                    offers.c.is_available_in_source.desc(),
+                    suppliers.c.name,
+                    sources.c.name,
+                    offers.c.id,
+                )
+            )
+        ).mappings()
+        return [
+            {
+                **row,
+                "product_url": product_url(row["product_url"]),
+                "quote": quote(row, "terms_"),
+            }
+            for row in rows
+        ]
 
     async def history(self, offer_id: UUID) -> list[dict]:
         """Читает зарегистрированные версии и их фактическую налоговую базу."""

@@ -94,7 +94,8 @@ FROM supplier_offers o
 LEFT JOIN LATERAL (
     SELECT jsonb_strip_nulls(jsonb_build_object('unit',original_payload->'unit',
               'model',original_payload->'model','series',original_payload->'series',
-              'mark',original_payload->'mark','technical_characteristics',original_payload->'technical_characteristics'))
+              'mark',original_payload->'mark','technical_characteristics',original_payload->'technical_characteristics',
+              'category_path',CASE WHEN o.original_brand IS NULL THEN original_payload->'_groups' END))
               || coalesce(original_payload->'_identity','{}'::jsonb) AS facts
     FROM price_list_items WHERE offer_id=o.id AND is_primary AND price_list_id IS NOT NULL
     ORDER BY id DESC LIMIT 1
@@ -362,7 +363,7 @@ class ProductIdentityRepository:
                     ),
                 }
                 entries[(r["source_id"], r["source_item_key"])] = Item(
-                    pid, r["id"], r["supplier_id"], vals
+                    pid, r["id"], r["supplier_id"], known(vals)
                 )
             for pid in cards.keys() - populated.keys():
                 entries[_ZERO, str(pid)] = Item(

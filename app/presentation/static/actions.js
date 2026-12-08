@@ -1,5 +1,6 @@
 // app/presentation/static/actions.js
 import {api, element, formValues, message, withFeedback} from "./api.js";
+import {initializeCatalog} from "./catalog.js";
 import {initializePrices} from "./prices.js";
 import {initializeProcurement} from "./procurement.js";
 import {initializeSuppliers} from "./suppliers.js";
@@ -28,33 +29,32 @@ document.querySelector("[data-logout]")?.addEventListener("click", async event =
 const historyMoney = new Intl.NumberFormat("ru-RU", {minimumFractionDigits: 2, maximumFractionDigits: 2});
 const historyDate = new Intl.DateTimeFormat("ru-RU");
 
-document.querySelectorAll("[data-history]").forEach(details => {
-    details.addEventListener("toggle", async () => {
-        if (!details.open || details.dataset.loaded) return;
-        details.dataset.loaded = "loading";
-        const target = details.querySelector("[data-history-content]");
-        try {
-            const rows = await api("/api/v1/offers/" + details.dataset.history + "/history");
-            const list = element("ul");
-            for (const row of rows) {
-                const quote = row.quote;
-                const date = historyDate.format(new Date(row.created_at));
-                const currency = quote.currency === "RUB" ? "₽" : (quote.currency || "");
-                const price = quote.amount == null ? quote.label : [quote.label, historyMoney.format(quote.amount), currency].filter(Boolean).join(" ");
-                const parts = ["Регистрация " + date, price];
-                if (quote.secondary != null) parts.push("Без НДС " + historyMoney.format(quote.secondary) + (currency ? " " + currency : ""));
-                if (quote.note) parts.push(quote.note);
-                if (row.source_type === "purchase_history") parts.push("История закупок 1С");
-                list.append(element("li", parts.join(" · ")));
-            }
-            target.replaceChildren(list);
-            details.dataset.loaded = "true";
-        } catch (error) {
-            delete details.dataset.loaded;
-            target.textContent = error.message;
+document.addEventListener("toggle", async event => {
+    const details = event.target;
+    if (!details.matches("details[data-history]") || !details.open || details.dataset.loaded) return;
+    details.dataset.loaded = "loading";
+    const target = details.querySelector("[data-history-content]");
+    try {
+        const rows = await api("/api/v1/offers/" + details.dataset.history + "/history");
+        const list = element("ul");
+        for (const row of rows) {
+            const quote = row.quote;
+            const date = historyDate.format(new Date(row.created_at));
+            const currency = quote.currency === "RUB" ? "₽" : (quote.currency || "");
+            const price = quote.amount == null ? quote.label : [quote.label, historyMoney.format(quote.amount), currency].filter(Boolean).join(" ");
+            const parts = ["Регистрация " + date, price];
+            if (quote.secondary != null) parts.push("Без НДС " + historyMoney.format(quote.secondary) + (currency ? " " + currency : ""));
+            if (quote.note) parts.push(quote.note);
+            if (row.source_type === "purchase_history") parts.push("История закупок 1С");
+            list.append(element("li", parts.join(" · ")));
         }
-    });
-});
+        target.replaceChildren(list);
+        details.dataset.loaded = "true";
+    } catch (error) {
+        delete details.dataset.loaded;
+        target.textContent = error.message;
+    }
+}, true);
 
 const agreementForm = document.querySelector("[data-agreement-form]");
 document.querySelector("[data-agreement-new]")?.addEventListener("click", () => {
@@ -132,6 +132,7 @@ search?.addEventListener("submit", event => {
     find(false, event.submitter);
 });
 document.querySelector("[data-mapper-search]")?.addEventListener("click", event => find(true, event.currentTarget));
+initializeCatalog();
 initializeSuppliers();
 initializePrices();
 initializeProcurement();
