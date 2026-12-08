@@ -116,6 +116,161 @@ async def consume(container, job_id):
 
 
 @pytest.mark.asyncio
+async def test_schedule_downloads_new_publication_into_same_series(flow, monkeypatch):
+    client, container = flow
+    day = 3
+    downloads = []
+
+    def respond(request):
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if request.url.path == "/publication":
+            return httpx.Response(
+                200,
+                text="".join(
+                    f"<div>Прайс от {n} декабря 2026 года <a href='/prices-{n}.csv'>скачать</a></div>"
+                    for n in {day, 3}
+                ),
+            )
+        assert request.url.path == f"/prices-{day}.csv"
+        downloads.append(day)
+        return httpx.Response(
+            200, content=f"SKU;Product Name;Price\n0007;Test valve;{day}0\n".encode()
+        )
+
+    monkeypatch.setattr(http, "PinnedTransport", lambda: httpx.MockTransport(respond))
+    data = {"url": "https://supplier.example/publication", "refresh_interval_hours": 6}
+    supplier = ok(
+        await client.post("/api/v1/suppliers", json={"name": "Расписание", "connection": data}), 201
+    )
+    path = f"/api/v1/suppliers/{supplier['id']}/sources"
+    source = ok(await client.get(path))[0]
+    ident = UUID(source["id"])
+    assert source["next_refresh_at"] and source["url"] == data["url"]
+    assert not await container.jobs.schedule_due()
+    manual = ok(await client.post(f"/api/v1/sources/{ident}/refresh"), 202)
+    assert (await consume(container, manual["id"]))["status"] == "succeeded"
+    day = 8
+    async with container.engine.begin() as conn:
+        await conn.execute(
+            update(sources)
+            .where(sources.c.id == ident)
+            .values(next_refresh_at=func.now() - timedelta(minutes=1))
+        )
+    assert (
+        sum(await asyncio.gather(container.jobs.schedule_due(), container.jobs.schedule_due())) == 1
+    )
+    async with container.engine.connect() as conn:
+        job = await conn.scalar(
+            select(jobs.c.id).where(jobs.c.source_id == ident, jobs.c.actor == "scheduler")
+        )
+    assert (await consume(container, str(job)))["status"] == "succeeded"
+    snapshots = ok(await client.get("/api/v1/price-lists", params={"source_id": str(ident)}))
+    current = next(row for row in snapshots if row["is_current"])
+    assert downloads == [3, 3, 8] and len(snapshots) == 2 and current["filename"] == "prices-8.csv"
+    assert (await client.get(f"/api/v1/price-lists/{current['id']}/file")).content.endswith(
+        b";80\n"
+    )
+    source = ok(await client.patch(f"/api/v1/sources/{ident}", json={"refresh_interval_hours": 0}))
+    assert source["next_refresh_at"] is None and source["url"] == data["url"]
+
+
+@pytest.mark.parametrize("extension", ["xls", "pdf"])
+@pytest.mark.asyncio
+async def test_upload_and_download_original_new_formats(flow, extension):
+    client, container = flow
+    _, source = await create_supplier(client)
+    body = Path("tests/fixtures", f"price.{extension}").read_bytes()
+    accepted = ok(
+        await client.post(
+            "/api/v1/price-lists/upload",
+            data={"source_id": source["id"]},
+            files={"file": (f"price.{extension}", body, "application/octet-stream")},
+        ),
+        202,
+    )
+    job = await consume(container, accepted["id"])
+    assert job["status"] == "succeeded", job["error"]
+    assert job["progress"]["product_rows"] == 2
+    price_id = job["progress"]["price_list_id"]
+    stored = await container.catalog.filespec(UUID(price_id))
+    assert stored["path"].endswith("." + extension)
+    assert (await client.get(f"/api/v1/price-lists/{price_id}/file")).content == body
+
+
+@pytest.mark.skipif(
+    not os.getenv("PPC_TEST_VALTEC_PUBLICATION_FILE"),
+    reason="Нужна контрольная публичная книга VALTEC",
+)
+@pytest.mark.asyncio
+async def test_current_web_valtec_matches_original_rows(flow):
+    """Сверяет каждое наблюдение с отдельным чтением ячеек коммерческого оригинала."""
+    from zipfile import ZipFile
+
+    from lxml import etree
+    from openpyxl import load_workbook
+    from openpyxl.utils.cell import range_boundaries
+
+    from app.infrastructure.sources.santech.rules import prices
+
+    source_file = Path(os.environ["PPC_TEST_VALTEC_PUBLICATION_FILE"])
+    client, container = flow
+    _, source = await create_supplier(client)
+    accepted = ok(await upload(client, source["id"], source_file.read_bytes()), 202)
+    job = await consume(container, accepted["id"])
+    assert job["status"] == "succeeded", job["error"]
+    snapshot = UUID(job["progress"]["price_list_id"])
+    async with container.engine.connect() as conn:
+        observed = (
+            await conn.execute(
+                select(
+                    observations.c.sheet_name,
+                    observations.c.row_number,
+                    observations.c.original_payload,
+                    versions.c.listed_price,
+                )
+                .join(versions, versions.c.id == observations.c.offer_version_id)
+                .where(observations.c.price_list_id == snapshot)
+            )
+        ).all()
+    values = {(s, n): (p, amount) for s, n, p, amount in observed}
+    book = load_workbook(source_file, read_only=True)
+    expected = 0
+    try:
+        with ZipFile(source_file) as zipped:
+            for sheet in book.worksheets:
+                structure = etree.fromstring(zipped.read(sheet._worksheet_path))
+                spans = {}
+                for ref in structure.xpath('//*[local-name()="mergeCell"]/@ref'):
+                    x0, y0, x1, y1 = range_boundaries(ref)
+                    if x0 == x1 == 3:
+                        spans[y0] = y1
+                end = 0
+                for n, (_caption, article, name, size, price) in enumerate(sheet.values, 1):
+                    if n in spans:
+                        end, anchor = spans[n], name
+                    if n <= end:
+                        name = name or anchor
+                    if not name or price is None or article == "Артикул":
+                        continue
+                    expected += 1
+                    original, stored_price = values[(sheet.title, n)]
+                    assert (original["technical_characteristics"] or "") == (
+                        "" if size is None else str(size).strip()
+                    )
+                    assert original["name"] == str(name).strip()
+                    assert (original["article"] or None) == (
+                        str(article).strip() if article is not None else None
+                    )
+                    assert prices(original["listed_price"]) == prices(price)
+                    amount, status = prices(price)
+                    assert stored_price == (Decimal(amount) if status == "numeric" else None)
+    finally:
+        book.close()
+    assert len(observed) == expected == job["progress"]["product_rows"]
+
+
+@pytest.mark.asyncio
 async def test_supplier_form_creates_immutable_codes_and_manual_main(flow):
     client, _ = flow
     data = {

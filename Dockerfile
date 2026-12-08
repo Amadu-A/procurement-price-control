@@ -4,6 +4,8 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONPYCACHEPREFIX=/app/.tmp/pycache TMPDIR=/app/.tmp/temp \
     PATH="/app/.venv/bin:$PATH"
 COPY --from=ghcr.io/astral-sh/uv:0.12.23 /uv /usr/local/bin/uv
+RUN apt-get update && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-rus \
+    && rm -rf /var/lib/apt/lists/*
 COPY --chown=11001:11001 pyproject.toml uv.lock ./
 RUN uv sync --locked --no-install-project --no-dev
 COPY --chown=11001:11001 app app

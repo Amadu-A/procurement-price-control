@@ -1,6 +1,7 @@
 # app/infrastructure/database/catalog.py
 """Чтение каталога и управление поставщиками и источниками."""
 
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, insert, or_, select, update
@@ -255,9 +256,11 @@ class Catalog:
         )
 
     async def write_source(self, conn, supplier_id, code, change: SourceChange, actor: str) -> dict:
-        values = change.values
+        values = dict(change.values)
         if change.source_id is None:
             ident = uuid4()
+            if hours := values.get("refresh_interval_hours"):
+                values["next_refresh_at"] = func.now() + timedelta(hours=hours)
             statement = insert(sources).values(
                 id=ident,
                 supplier_id=supplier_id,
@@ -284,6 +287,9 @@ class Catalog:
             if row["revision"] != change.revision:
                 raise Conflict("Настройки источника изменились. Откройте карточку заново")
             values = {key: value for key, value in values.items() if row[key] != value}
+            if "refresh_interval_hours" in values:
+                hours = values["refresh_interval_hours"]
+                values["next_refresh_at"] = func.now() + timedelta(hours=hours) if hours else None
             if not values:
                 return self.public_source(row)
             if any(not key.startswith("connection_") for key in values):

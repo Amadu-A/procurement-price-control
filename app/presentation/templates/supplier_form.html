@@ -29,7 +29,7 @@
   <label for="price-url-{{ key }}">Адрес прайс-листа на сайте</label>
   <div class="supplier-form__address">
     <input id="price-url-{{ key }}" name="price_url" type="url" maxlength="1500"
-        value="{{ source.url or '' if source else '' }}" placeholder="https://supplier.ru/price.xlsx"
+        value="{{ source.url or '' if source else '' }}" placeholder="https://supplier.ru/prices"
         aria-describedby="price-status-{{ key }}">
     <button class="supplier-form__indicator" type="button" data-check-connection
         title="Проверить подключение" aria-label="Проверить подключение"
@@ -61,6 +61,15 @@
     </div>
   </fieldset>
 </section>
+<label>Автоматическое обновление
+  <select name="refresh_interval_hours" {% if not source or not source.url %}disabled{% endif %}>
+    {% set hours = source.refresh_interval_hours if source else 0 %}
+    {% for value, label in [(0, 'Выключено'), (1, 'Каждый час'), (6, 'Каждые 6 часов'), (12, 'Каждые 12 часов'), (24, 'Раз в сутки'), (168, 'Раз в неделю')] %}
+    <option value="{{ value }}" {% if hours == value %}selected{% endif %}>{{ label }}</option>
+    {% endfor %}
+    {% if hours and hours not in [1,6,12,24,168] %}<option value="{{ hours }}" selected>Каждые {{ hours }} ч</option>{% endif %}
+  </select>
+</label>
 {% endmacro %}
 
 {% macro supplier_editor(row=none, source=none) %}

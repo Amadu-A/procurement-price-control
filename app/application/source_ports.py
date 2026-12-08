@@ -34,6 +34,8 @@ class SourceConnectionResult:
     http_status: int | None = None
     error: str | None = None
     checked_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    filename: str | None = None
+    published_on: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +44,8 @@ class SourceDownload:
     etag: str | None = None
     last_modified: str | None = None
     not_modified: bool = False
+    filename: str | None = None
+    published_on: date | None = None
 
 
 @dataclass(frozen=True, slots=True)

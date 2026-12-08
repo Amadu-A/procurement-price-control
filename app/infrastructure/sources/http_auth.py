@@ -34,7 +34,16 @@ class LoginForm:
 
 def document(body: bytes):
     try:
-        return html.document_fromstring(body, parser=html.HTMLParser(no_network=True))
+        encoding = None
+        if not re.search(rb"<meta[^>]*charset\s*=|<\?xml[^>]*encoding\s*=", body[:8192], re.I):
+            try:
+                body.decode("utf-8")
+                encoding = "utf-8"
+            except UnicodeDecodeError:
+                encoding = "windows-1251"
+        return html.document_fromstring(
+            body, parser=html.HTMLParser(no_network=True, encoding=encoding)
+        )
     except (etree.LxmlError, ValueError) as error:
         raise SourceFormatError("Не удалось прочитать страницу публикации", 200) from error
 

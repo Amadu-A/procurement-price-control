@@ -68,6 +68,8 @@ class SourceResult(ObjectResult):
     connection_http_status: int | None = None
     connection_ok: bool | None = None
     connection_error: str | None = None
+    refresh_interval_hours: int = 0
+    next_refresh_at: datetime | None = None
 
 
 class ConnectionResult(BaseModel):
@@ -75,6 +77,8 @@ class ConnectionResult(BaseModel):
     http_status: int | None
     error: str | None
     checked_at: datetime
+    filename: str | None = None
+    published_on: date | None = None
 
 
 class PriceListResult(ObjectResult):

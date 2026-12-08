@@ -59,7 +59,7 @@ fi
 "${compose[@]}" run --rm --no-deps procurement-api python -m app.cli broker
 "${compose[@]}" up -d --wait postgres
 "${compose[@]}" run --rm --no-deps procurement-api alembic upgrade head
-"${compose[@]}" up -d --wait procurement-api procurement-worker
+"${compose[@]}" up -d --wait procurement-browser procurement-api procurement-worker
 if "$internal"; then
     printf 'API доступен внутри проекта. Для публикации укажите согласованный IP и порт.\n'
 else

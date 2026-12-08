@@ -36,7 +36,7 @@ export function initializePrices() {
         form.addEventListener("submit", event => {
             event.preventDefault();
             withFeedback(event.submitter, form, async () => {
-                if (!file.files.length) throw new Error("Выберите файл XLSX.");
+                if (!file.files.length) throw new Error("Выберите прайс XLSX, XLS, CSV или PDF.");
                 await api("/api/v1/price-lists/upload", "POST", new FormData(form));
                 location.reload();
             });

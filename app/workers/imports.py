@@ -52,6 +52,7 @@ async def dispatch(container: Container, channel) -> None:
         await container.jobs.dispatch(send)
         now = asyncio.get_running_loop().time()
         if now - last_cleanup >= 60:
+            await container.jobs.schedule_due()
             for source_id in await container.import_store.sources_to_rotate():
                 await container.import_store.rotate(source_id)
             last_cleanup = now

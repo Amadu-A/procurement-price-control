@@ -8,6 +8,7 @@ dependencies = [
   "cryptography>=46,<53", "defusedxml>=0.7,<1", "fastapi>=0.115,<1", "httpx>=0.28,<1",
   "itsdangerous>=2.2,<3", "jinja2>=3.1,<4", "lxml>=6,<7",
   "openpyxl>=3.1,<4", "pydantic-settings>=2.7,<3",
+  "pdfplumber>=0.11,<0.12", "playwright>=1.50,<2", "xlrd>=2.0.2,<3",
   "python-multipart>=0.0.20,<1", "sqlalchemy[asyncio]>=2.0,<2.1",
   "uvicorn>=0.34,<1",
 ]

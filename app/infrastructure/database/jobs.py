@@ -122,18 +122,8 @@ class JobRepository:
                     )
                 return active
             ident = job_id or uuid4()
-            await conn.execute(
-                insert(jobs).values(
-                    id=ident,
-                    source_id=source_id,
-                    actor=actor,
-                    filename=filename,
-                    kind="upload" if filename else "refresh",
-                    status="queued",
-                    received_at=received_at,
-                    request_sha256=request_sha256,
-                    progress={"stage": "Ожидает обработки"},
-                )
+            await self.queue_job(
+                conn, ident, source_id, actor, filename, received_at, request_sha256
             )
             if idempotency_key:
                 await conn.execute(
@@ -144,9 +134,68 @@ class JobRepository:
                         result_id=ident,
                     )
                 )
-            await conn.execute(insert(outbox).values(job_id=ident))
-            await log(conn, "price_import", actor, "queued", job_id=ident, source_id=source_id)
             return ident
+
+    @staticmethod
+    async def queue_job(
+        conn, ident, source_id, actor, filename=None, received_at=None, request_sha256=None
+    ):
+        await conn.execute(
+            insert(jobs).values(
+                id=ident,
+                source_id=source_id,
+                actor=actor,
+                filename=filename,
+                kind="upload" if filename else "refresh",
+                status="queued",
+                received_at=received_at,
+                request_sha256=request_sha256,
+                progress={"stage": "Ожидает обработки"},
+            )
+        )
+        await conn.execute(insert(outbox).values(job_id=ident))
+        if not filename:
+            await conn.execute(
+                update(sources)
+                .where(sources.c.id == source_id, sources.c.next_refresh_at.is_not(None))
+                .values(
+                    next_refresh_at=func.now()
+                    + sources.c.refresh_interval_hours * timedelta(hours=1)
+                )
+            )
+        await log(conn, "price_import", actor, "queued", job_id=ident, source_id=source_id)
+
+    async def schedule_due(self) -> int:
+        active = (
+            select(jobs.c.id)
+            .where(jobs.c.source_id == sources.c.id, jobs.c.status.in_(("queued", "running")))
+            .exists()
+        )
+        async with self.engine.begin() as conn:
+            due = (
+                (
+                    await conn.execute(
+                        select(sources.c.id)
+                        .where(sources.c.next_refresh_at <= func.now(), ~active)
+                        .order_by(sources.c.next_refresh_at)
+                        .limit(10)
+                        .with_for_update(skip_locked=True)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            queued = 0
+            for ident in due:
+                if await conn.scalar(
+                    select(jobs.c.id).where(
+                        jobs.c.source_id == ident, jobs.c.status.in_(("queued", "running"))
+                    )
+                ):
+                    continue
+                await self.queue_job(conn, uuid4(), ident, "scheduler")
+                queued += 1
+            return queued
 
     async def claim(self, job_id: UUID) -> tuple[dict, dict] | None:
         token = uuid4()

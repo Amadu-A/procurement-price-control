@@ -55,6 +55,8 @@ class Settings(BaseSettings):
     upload_max_rows: int = Field(gt=0)
     upload_max_cells: int = Field(gt=0)
     http_timeout_seconds: int = Field(gt=0, le=120)
+    supplier_browser_url: str
+    price_pdf_max_pages: int = Field(ge=1, le=1000)
     job_timeout_seconds: int = Field(ge=60)
     staging_retention_hours: int = Field(ge=1)
 

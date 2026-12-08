@@ -93,12 +93,24 @@ sources = Table(
     Column("connection_http_status", Integer),
     Column("connection_ok", Boolean),
     Column("connection_error", Text),
+    Column("refresh_interval_hours", Integer, nullable=False, server_default="0"),
+    Column("next_refresh_at", DateTime(timezone=True)),
     Column("revision", Integer, nullable=False, server_default="1"),
     created(),
     updated(),
     UniqueConstraint("supplier_id", "code"),
     UniqueConstraint("id", "supplier_id"),
     CheckConstraint("kind IN ('xlsx', 'web')", name="ck_source_kind"),
+    CheckConstraint(
+        "(refresh_interval_hours = 0 AND next_refresh_at IS NULL) OR "
+        "(refresh_interval_hours BETWEEN 1 AND 720 AND next_refresh_at IS NOT NULL AND enabled AND url IS NOT NULL)",
+        name="ck_source_refresh_schedule",
+    ),
+)
+Index(
+    "ix_source_next_refresh",
+    sources.c.next_refresh_at,
+    postgresql_where=sources.c.next_refresh_at.is_not(None),
 )
 jobs = Table(
     "processing_jobs",

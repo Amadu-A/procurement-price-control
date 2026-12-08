@@ -29,13 +29,14 @@ from app.infrastructure.sources.santech.rules import SERVICE, dates, identifier,
 from app.infrastructure.sources.xlsx_categories import Categories
 from app.infrastructure.sources.xlsx_structure import (
     HEADER_ROWS,
+    ColumnMerges,
     Header,
     SheetStructure,
     find_header,
     structure,
 )
 
-XLSX_VERSION = "generic-xlsx-v2"
+XLSX_VERSION = "generic-xlsx-v3"
 WEB_VERSION = "generic-web-v1"
 _QUANTITIES = {
     "pack_quantity",
@@ -282,13 +283,42 @@ class GenericParser(SantechParser):
                         if value is not None:
                             found_dates.update(dates(value))
             cats = Categories(config, head, shape)
+            variant_grid = {
+                "article",
+                "technical_characteristics",
+                "listed_price",
+            } <= head.fields.keys() and any(
+                "размер количество" in line for line in head.original_rows
+            )
+            sections = (
+                {
+                    m.top
+                    for m in shape.merges
+                    if m.left == 1 and m.right == shape.width and m.top == m.bottom
+                }
+                if variant_grid
+                else set()
+            )
+            if sections and not config.get("categories"):
+                for idx, line in enumerate(initial[: head.first - 1], 1):
+                    if idx in sections and line[0]:
+                        cats.section(str(line[0]), sheet.title, idx)
             chosen = primary_price(set(head.fields), config)
 
             def row_checkpoint(number: int, offset: int = completed - head.last) -> None:
                 checkpoint(offset + number, row_total)
 
             for item in self.read_rows_for_sheet(
-                sheet, shape, head, cats, chosen, config, counts, row_checkpoint
+                sheet,
+                shape,
+                head,
+                cats,
+                chosen,
+                config,
+                counts,
+                row_checkpoint,
+                variant_grid,
+                sections,
             ):
                 key = item["source_key"]
                 values = item["values"]
@@ -346,8 +376,14 @@ class GenericParser(SantechParser):
         config: dict,
         counts: Counter,
         checkpoint: Callable[[int], None],
+        variant_grid: bool,
+        sections: set[int],
     ):
         repeated_index = 0
+        name_column = head.fields["name"]
+        names = ColumnMerges(
+            [m for m in shape.merges if m.left == m.right], [name_column], head.last
+        )
         for n, cells in enumerate(
             sheet.iter_rows(
                 min_row=head.last + 1,
@@ -371,7 +407,12 @@ class GenericParser(SantechParser):
                 repeated_index = (repeated_index + 1) % len(head.original_rows)
                 continue
             repeated_index = 0
+            if n in sections and len(present) == 1:
+                if not config.get("categories"):
+                    categories.section(str(present[0].value), sheet.title, n)
+                continue
             raw = {field: identifier(cells[i]) for field, i in head.fields.items()}
+            raw["name"] = names.value(name_column, n, raw.get("name"))
             if categories.is_group(raw):
                 categories.push(raw, cells, sheet.title, n)
                 continue
@@ -381,6 +422,14 @@ class GenericParser(SantechParser):
             if not raw.get("name"):
                 raise SourceFormatError(f"{sheet.title}:{n}: не удалось распознать строку")
             row = product_row(raw, config, sheet.title, n, chosen)
+            if variant_grid and not config.get("key_field") and raw.get("article"):
+                row["source_key"] = fingerprint(
+                    [
+                        "article_variant",
+                        normalized(raw["article"]),
+                        normalized(raw.get("technical_characteristics")),
+                    ]
+                )
             groups = categories.for_product(raw, sheet.title, n)
             row["values"]["category_path"] = [group.name for group in groups]
             if groups:

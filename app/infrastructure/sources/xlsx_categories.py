@@ -74,6 +74,8 @@ class Categories:
         self.remember(self.stack, sheet, row, unique=False)
 
     def for_product(self, raw: dict[str, str | None], sheet: str, row: int) -> list[Category]:
+        if self.mode == "sections":
+            return self.stack.copy()
         if self.mode == "hierarchical_rows":
             if not self.stack:
                 raise SourceFormatError(f"{sheet}:{row}: товар до первой категории")
@@ -89,6 +91,12 @@ class Categories:
         for n in range(1, len(result) + 1):
             self.remember(result[:n], sheet, row, unique=True)
         return result
+
+    def section(self, name: str, sheet: str, row: int) -> None:
+        self.mode = "sections"
+        level = 2 if self.stack else 1
+        self.stack[level - 1 :] = [Category(name.strip(), None, level)]
+        self.remember(self.stack, sheet, row, unique=True)
 
     def remember(self, path: list[Category], sheet: str, row: int, *, unique: bool) -> None:
         names = [node.name for node in path]

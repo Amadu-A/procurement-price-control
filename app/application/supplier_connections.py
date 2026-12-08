@@ -125,6 +125,7 @@ class SupplierConnections:
             "kind": "xlsx",
             "adapter": "generic",
             "auth_required": False,
+            "refresh_interval_hours": 0,
             **connection_columns(None),
         }
         editable = defaults.keys() | {"auth_credentials_encrypted"}
@@ -142,6 +143,10 @@ class SupplierConnections:
             raise ConnectionSettingsError("Укажите корректный адрес прайс-листа")
         if values["enabled"] and not url:
             raise ConnectionSettingsError("Для интернет-обновления укажите адрес прайс-листа")
+        if not url or not values["enabled"]:
+            if changes.get("refresh_interval_hours"):
+                raise ConnectionSettingsError("Для расписания нужен подключённый адрес прайса")
+            values["refresh_interval_hours"] = 0
         if url:
             host = urlsplit(url).hostname
             hosts = config.get("allowed_hosts", [])
@@ -192,4 +197,6 @@ class SupplierConnections:
             return SourceConnectionResult(False, getattr(error, "http_status", None), str(error))
         if download.not_modified:
             return SourceConnectionResult(False, 304, "Первичная проверка требует HTTP 200")
-        return SourceConnectionResult(True, 200)
+        return SourceConnectionResult(
+            True, 200, filename=download.filename, published_on=download.published_on
+        )

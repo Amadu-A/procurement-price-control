@@ -209,7 +209,9 @@ class ImportStore:
                 source["id"],
                 file.sha256,
                 parsed.price_date.isoformat() if parsed.price_date else "undated",
-                extension="html" if source["kind"] == "web" else "xlsx",
+                extension="html"
+                if source["kind"] == "web"
+                else parsed.counts.get("file_format", "xlsx"),
                 previous_path=previous["path"] if same_file else None,
             )
             summary = {

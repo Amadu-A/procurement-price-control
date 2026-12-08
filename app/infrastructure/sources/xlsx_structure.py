@@ -36,8 +36,8 @@ _ADDITIONAL = {
     "unit": ("Ед.", "Единица", "Unit", "UOM"),
     "model": ("Model",),
     "series": ("Series",),
-    "technical_characteristics": ("Specifications",),
-    "listed_price": ("Цена", "Стоимость единицы", "Price", "Unit Price"),
+    "technical_characteristics": ("Specifications", "Размер/количество"),
+    "listed_price": ("Цена", "Цена за единицу", "Стоимость единицы", "Price", "Unit Price"),
     "price_with_vat": ("Стоимость с НДС", "Цена включая НДС", "Цены с НДС", "Price incl VAT"),
     "price_without_vat": (
         "Стоимость без НДС",

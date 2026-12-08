@@ -38,6 +38,8 @@ x-runtime: &runtime
     UPLOAD_MAX_ROWS: ${UPLOAD_MAX_ROWS}
     UPLOAD_MAX_CELLS: ${UPLOAD_MAX_CELLS}
     HTTP_TIMEOUT_SECONDS: ${HTTP_TIMEOUT_SECONDS}
+    SUPPLIER_BROWSER_URL: ${SUPPLIER_BROWSER_URL}
+    PRICE_PDF_MAX_PAGES: ${PRICE_PDF_MAX_PAGES}
     JOB_TIMEOUT_SECONDS: ${JOB_TIMEOUT_SECONDS}
     STAGING_RETENTION_HOURS: ${STAGING_RETENTION_HOURS}
   volumes:
@@ -45,6 +47,28 @@ x-runtime: &runtime
   networks: [private, ai-shared]
 
 services:
+  procurement-browser:
+    image: selenium/standalone-chromium:4.54.0-20261124
+    restart: unless-stopped
+    shm_size: 512m
+    mem_limit: 1536m
+    cpus: 2
+    environment:
+      SE_NODE_GRID_URL: ${SUPPLIER_BROWSER_URL}
+      SE_NODE_MAX_SESSIONS: "1"
+      SE_SESSION_REQUEST_TIMEOUT: "12"
+      SE_NODE_SESSION_TIMEOUT: "55"
+      SE_START_VNC: "false"
+      SE_START_NO_VNC: "false"
+      SE_ENABLE_TRACING: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:4444/status | jq -e 'any(.value.nodes[]?; .availability == \"UP\")' >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    networks: [private]
+
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped

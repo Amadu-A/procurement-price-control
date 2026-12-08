@@ -3,14 +3,19 @@
 
 import ipaddress
 import re
+import shutil
 import socket
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from email.message import Message
+from email.utils import parsedate_to_datetime
 from itertools import chain
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 from zipfile import BadZipFile, ZipFile
 
@@ -30,19 +35,18 @@ from app.infrastructure.sources.http_auth import (
     login_form,
     login_present,
 )
-from app.infrastructure.sources.santech.rules import LINK_TEXT, key
+from app.infrastructure.sources.price_formats import file_format, inspect_document
+from app.infrastructure.sources.publication import PriceLinkMissing, latest, listing
+from app.infrastructure.sources.publication import find_link as find_link
+from app.infrastructure.sources.santech.rules import LINK_TEXT
+from app.infrastructure.storage import safe_name
 
 _AGENT = "ProcurementPriceControl/1.0"
 _HTML_TYPES = {"text/html", "application/xhtml+xml"}
 _HTML_BYTES = 2_000_000
 _REDIRECTIONS = {301, 302, 303, 307, 308}
-_PRICE_LINK = re.compile(r"\b(?:прайс|прайс[а-я]+|price\s+list|xlsx)\b", re.I)
 _WORKBOOK_MEMBERS = {"[Content_Types].xml", "xl/workbook.xml"}
 _SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-
-
-class PriceLinkMissing(SourceFormatError):
-    """На странице публикации нет ссылки на подходящий файл."""
 
 
 def public_ip(host: str, port: int) -> str:
@@ -62,30 +66,6 @@ def public_ip(host: str, port: int) -> str:
     ):
         raise SourceAccessError("Адрес назначения не является публичным")
     return str(sorted(addresses, key=lambda addr: (addr.version, int(addr)))[0])
-
-
-def find_link(body: bytes, url: str, text_rule: str, *, require_xlsx_suffix: bool = False) -> str:
-    links = set()
-    for anchor in document(body).xpath("//a[@href]"):
-        address = supplier_url(urldefrag(urljoin(url, anchor.get("href")))[0])
-        label = key(anchor.text_content())
-        if not address or (text_rule and key(text_rule) not in label):
-            continue
-        suffix = urlsplit(address).path.lower().endswith(".xlsx")
-        if require_xlsx_suffix and not suffix:
-            continue
-        if (
-            text_rule
-            or suffix
-            or anchor.get("download", "").lower().endswith(".xlsx")
-            or _PRICE_LINK.search(label)
-        ):
-            links.add(address)
-    if not links:
-        raise PriceLinkMissing("Ссылка на прайс не найдена", 200)
-    if len(links) != 1:
-        raise SourceFormatError("Найдены разные ссылки на прайс", 200)
-    return links.pop()
 
 
 class PinnedTransport(httpx.BaseTransport):
@@ -181,6 +161,7 @@ class DownloadSession:
         fields: dict | None = None,
         form_url: str | None = None,
         robots: bool = False,
+        head: bool = False,
     ) -> Iterator[tuple[httpx.Response, str]]:
         for _ in range(6):
             trusted = self.permitted(url)
@@ -201,7 +182,7 @@ class DownloadSession:
             client = self.private if trusted else self.public
             try:
                 with client.stream(
-                    "POST" if fields is not None else "GET",
+                    "HEAD" if head else "POST" if fields is not None else "GET",
                     url,
                     headers=headers,
                     data=fields,
@@ -242,6 +223,16 @@ class DownloadSession:
             self.time_left()
             yield chunk
 
+    def modified(self, url: str):
+        with self.response(url, head=True) as (response, _):
+            value = response.headers.get("last-modified")
+            if value and response.status_code == 200:
+                try:
+                    return parsedate_to_datetime(value).timestamp()
+                except (ValueError, OverflowError, OSError):
+                    pass
+        return None
+
     def check_robots(self, url: str) -> None:
         origin = supplier_origin(url)
         if origin not in self.robots:
@@ -272,11 +263,16 @@ class SupplierHTTP:
         max_bytes: int,
         decrypt: Callable[[str, str], SourceCredentials] | None = None,
         validate_zip: Callable[[Path], None] | None = None,
+        *,
+        renderer=None,
+        pdf_pages: int = 200,
     ) -> None:
         self.timeout = timeout
         self.max_bytes = max_bytes
         self.decrypt = decrypt
         self.validate_zip = validate_zip
+        self.renderer = renderer
+        self.pdf_pages = pdf_pages
 
     def download(self, source: dict, path: Path, previous: SourceDownload | None) -> SourceDownload:
         url = source["url"]
@@ -290,12 +286,13 @@ class SupplierHTTP:
         with (
             httpx.Client(transport=PinnedTransport(), trust_env=False) as public,
             httpx.Client(transport=PinnedTransport(), trust_env=False) as private,
+            TemporaryDirectory() as directory,
         ):
             session = DownloadSession(source, credentials, self.timeout, public, private)
-            return self.resolve_price(session, source, path, previous)
+            return self.resolve_price(session, source, path, previous, Path(directory))
 
-    def resolve_price(self, session, source, path, previous) -> SourceDownload:
-        rules = source["config"].get("auth_form", {})
+    def resolve_price(self, session, source, path, previous, directory) -> SourceDownload:
+        rules = source["config"].get("auth_form") or {}
         if session.credentials and rules.get("login_path"):
             login_url = urljoin(source["url"], rules["login_path"])
             with session.response(login_url) as (response, origin):
@@ -305,29 +302,62 @@ class SupplierHTTP:
             signed_in = True
         else:
             signed_in = False
-        url = source["url"]
-        first_page = True
         rule = (
             LINK_TEXT if source["adapter"] == "santech" else source["config"].get("link_text", "")
         )
-        for _ in range(4):
+        pending = deque([source["url"]])
+        seen = set()
+        files = []
+        published_on = None
+        while pending or files:
+            selected = not pending
+            if selected:
+                chosen = latest(files, session.modified)
+                url, published_on = chosen.url, chosen.day
+                if chosen.local_file:
+                    with chosen.local_file.open("rb") as stream:
+                        extension = file_format(stream.read(65536))
+                    filename = self.validate_file(chosen.local_file, extension, chosen.filename)
+                    shutil.copyfile(chosen.local_file, path)
+                    return SourceDownload(url, filename=filename, published_on=published_on)
+                files.clear()
+            else:
+                url = pending.popleft()
+            if url in seen:
+                continue
+            if len(seen) >= 8:
+                raise SourceFormatError(
+                    "Превышен предел поиска страниц прайса. Укажите страницу публикации", 200
+                )
+            seen.add(url)
             result = self.fetch(session, url, path, previous, source["kind"])
             if isinstance(result, SourceDownload):
-                return result
+                return replace(result, published_on=published_on)
             page = document(result.body)
-            if source["kind"] == "xlsx" and first_page:
-                try:
-                    next_url = find_link(
-                        result.body,
-                        result.file.url,
-                        rule,
-                        require_xlsx_suffix=source["adapter"] == "santech",
-                    )
-                except PriceLinkMissing:
-                    pass
-                else:
-                    url = next_url
-                    first_page = False
+            if source["kind"] == "xlsx":
+                links = listing(page, result.file.url, rule, hosts=session.hosts)
+                password_page = login_present(page) or challenge_present(page)
+                dynamic = page.xpath("//script[@src or text()] | //*[@onclick]")
+                if (
+                    self.renderer
+                    and dynamic
+                    and (not links.files or self.renderer.dynamic_listing(page))
+                ):
+                    if (
+                        not password_page
+                        or links.files
+                        or links.pages
+                        or self.renderer.dynamic_listing(page)
+                    ):
+                        links = self.renderer.discover(
+                            session, result, rule, links, directory, self.max_bytes
+                        )
+                files.extend(links.files)
+                if not links.files:
+                    for address in links.pages:
+                        if address not in seen and address not in pending and len(pending) < 7:
+                            pending.append(address)
+                if files or pending:
                     continue
             if login_present(page) or challenge_present(page):
                 if signed_in:
@@ -336,14 +366,15 @@ class SupplierHTTP:
                     )
                 self.sign_in(session, result, rules)
                 signed_in = True
+                seen.clear()
+                pending.append(source["url"])
                 continue
             if source["kind"] == "web":
                 path.write_bytes(result.body)
                 return result.file
-            if not first_page:
+            if selected:
                 raise SourceFormatError("Вместо файла получена HTML-страница", 200)
-            raise PriceLinkMissing("Ссылка на прайс не найдена", 200)
-        raise SourceAccessError("Не удалось найти прайс после авторизации")
+        raise PriceLinkMissing("Ссылка на прайс не найдена", 200)
 
     def sign_in(self, session, publication: Publication, rules: dict) -> None:
         if not session.credentials or not session.permitted(publication.file.url):
@@ -379,14 +410,9 @@ class SupplierHTTP:
             content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             chunks = session.chunks(response, self.max_bytes)
             head = next(chunks, b"")
-            if kind == "xlsx" and head.startswith(b"PK\x03\x04"):
-                with path.open("wb") as stream:
-                    stream.write(head)
-                    for chunk in chunks:
-                        stream.write(chunk)
-                self.check_workbook(path)
-                return file
-            if content_type in _HTML_TYPES or head.lstrip(b"\xef\xbb\xbf \r\n\t").startswith(b"<"):
+            if head.lstrip(b"\xef\xbb\xbf \r\n\t").startswith(b"<") or (
+                content_type in _HTML_TYPES and not head.startswith((b"PK", b"%PDF-", b"\xd0\xcf"))
+            ):
                 body = bytearray()
                 limit = self.max_bytes if kind == "web" else _HTML_BYTES
                 for part in chain((head,), chunks):
@@ -394,9 +420,38 @@ class SupplierHTTP:
                         raise SourceAccessError("Ответ поставщика превышает допустимый размер", 200)
                     body.extend(part)
                 return Publication(bytes(body), file)
-            raise SourceFormatError(
-                "Получен неподдерживаемый Content-Type или формат прайс-листа", 200
-            )
+            try:
+                extension = file_format(head) if kind == "xlsx" else None
+            except SourceFormatError:
+                extension = None
+            if not extension:
+                raise SourceFormatError(
+                    "Получен неподдерживаемый Content-Type или формат прайс-листа", 200
+                )
+            try:
+                with path.open("wb") as stream:
+                    stream.write(head)
+                    for chunk in chunks:
+                        stream.write(chunk)
+                attachment = Message()
+                attachment["Content-Disposition"] = response.headers.get("content-disposition", "")
+                filename = attachment.get_filename() or unquote(
+                    urlsplit(origin).path.rsplit("/", 1)[-1]
+                )
+                filename = self.validate_file(path, extension, filename)
+            except (SourceFormatError, SourceAccessError):
+                path.unlink(missing_ok=True)
+                raise
+            return replace(file, filename=filename)
+
+    def validate_file(self, path, extension, name):
+        if extension == "xlsx":
+            self.check_workbook(path)
+        else:
+            inspect_document(path, extension, self.pdf_pages)
+        if not name.lower().endswith("." + extension):
+            name = (name or "price") + "." + extension
+        return safe_name(name)
 
     def check_workbook(self, path: Path) -> None:
         try:

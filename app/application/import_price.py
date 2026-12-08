@@ -108,7 +108,12 @@ class ImportPrice:
                         raise SourceFormatError(
                             "Файл недоступен для переобработки после изменения профиля"
                         )
-            filename = self.safe_name(unquote(urlsplit(download.url).path.rsplit("/", 1)[-1]))
+            original_name = download.filename or unquote(
+                urlsplit(download.url).path.rsplit("/", 1)[-1]
+            )
+            if download.not_modified and previous:
+                original_name = previous.get("filename") or original_name
+            filename = self.safe_name(original_name)
         download_seconds = monotonic() - start
         if not path.is_file():
             raise SourceFormatError("Временный файл не найден")
@@ -158,6 +163,9 @@ class ImportPrice:
             {
                 **hashes,
                 "source_revision": source["revision"],
+                "published_on": download.published_on.isoformat()
+                if download and download.published_on
+                else None,
                 "download_seconds": round(download_seconds, 3),
                 "parse_seconds": round(monotonic() - parse_start, 3),
             },

@@ -64,6 +64,7 @@ function initializeEditor(form) {
         auth.hidden = !flag.checked;
         auth.disabled = !flag.checked;
         const url = fields.price_url.value.trim();
+        fields.refresh_interval_hours.disabled = !url;
         const needCredentials = Boolean(url && flag.checked && !storedCredentials());
         fields.auth_username.required = needCredentials;
         fields.auth_password.required = needCredentials;
@@ -91,8 +92,9 @@ function initializeEditor(form) {
                 section.dataset.savedOnline = savedOnline ? "yes" : "no";
                 updateBadge(card);
             }
-            show(result.ok ? "ready" : "error",
-                result.ok ? "Подключение доступно · HTTP " + result.http_status : result.error);
+            const details = ["Подключение доступно", "HTTP " + result.http_status, result.filename];
+            if (result.published_on) details.push(result.published_on.split("-").reverse().join("."));
+            show(result.ok ? "ready" : "error", result.ok ? details.filter(Boolean).join(" · ") : result.error);
         } catch (error) {
             if (attempt !== sequence) return;
             show("error", error.message);
@@ -136,6 +138,7 @@ function initializeEditor(form) {
         event.preventDefault();
         withFeedback(event.submitter, form, async () => {
             const connection = connectionData(form);
+            connection.refresh_interval_hours = connection.url ? Number(fields.refresh_interval_hours.value) : 0;
             let data;
             if (form.hasAttribute("data-supplier-editor")) {
                 data = {connection};

@@ -23,6 +23,7 @@ class Input(BaseModel):
 
 
 class ConnectionInput(Input):
+    refresh_interval_hours: int | None = Field(default=None, ge=0, le=720)
     url: str | None = Field(default=None, max_length=1500)
     auth_required: bool | None = None
     auth_username: SecretStr | None = Field(default=None, min_length=1, max_length=256)

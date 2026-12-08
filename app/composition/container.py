@@ -16,8 +16,10 @@ from app.infrastructure.database.onec import OneCRepository
 from app.infrastructure.database.procurement import ProcurementRepository
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
+from app.infrastructure.sources.browser import BrowserPublication
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
 from app.infrastructure.sources.http import SupplierHTTP
+from app.infrastructure.sources.price_formats import tabular_price
 from app.infrastructure.sources.santech.parser import VERSION as SANTECH_VERSION
 from app.infrastructure.sources.santech.parser import SantechParser
 from app.infrastructure.storage import Storage, digest, safe_name
@@ -47,6 +49,8 @@ class Container:
             settings.upload_max_bytes,
             cipher.decrypt,
             santech.validate_zip,
+            renderer=BrowserPublication(settings.supplier_browser_url),
+            pdf_pages=settings.price_pdf_max_pages,
         )
         self.connections = SupplierConnections(
             self.catalog, self.downloader, cipher, Path(".tmp/temp/supplier-connections")
@@ -55,9 +59,13 @@ class Container:
         def parse(path, source, checkpoint):
             if source["kind"] == "web":
                 return parse_web(path, source["config"])
-            if source["adapter"] == "santech":
-                return santech.parse(path, checkpoint)
-            return generic.parse_configured(path, source["config"], checkpoint)
+            with tabular_price(path, settings, source["config"], checkpoint) as (table, extension):
+                if source["adapter"] == "santech":
+                    parsed = santech.parse(table, checkpoint)
+                else:
+                    parsed = generic.parse_configured(table, source["config"], checkpoint)
+                parsed.counts["file_format"] = extension
+                return parsed
 
         def algorithm(source: dict) -> str:
             if source["kind"] == "web":
