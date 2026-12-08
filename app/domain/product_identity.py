@@ -53,10 +53,11 @@ _GENERIC = {
 }
 _END = None
 # Для сопоставления свободного текста используем только полностью определённый дюймовый размер.
+_INCH_VALUE = r"(?:\d+[\s‐‑–-])?\d+\s*/\s*\d+|\d+"
 _INCH = re.compile(
-    r'(?<![\w./])(?:[rg]\s*)?((?:\d+[ -])?\d+\s*/\s*\d+|\d+)(?:\s*(["″]|дюйм\w*)|(?=\s|[,;)]|$)(?!\s*(?:мм|см|м|mm|cm|m)\b))(?![\w/])'
+    rf'(?<![\w./])(?:[rg]\s*)?({_INCH_VALUE})(?:\s*(["″]|дюйм\w*)|(?=\s|[,;)]|$)(?!\s*(?:мм|см|м|mm|cm|m)\b))(?![\w/])'
 )
-_SINGLE_INCH = re.compile(r'((?:\d+[ -])?\d+\s*/\s*\d+|\d+)\s*(?:["″]|дюйм\w*)')
+_SINGLE_INCH = re.compile(rf'({_INCH_VALUE})\s*(?:["″]|дюйм\w*)')
 _EXECUTION = (
     re.compile(r"\b(прав|лев)(?:ый|ая|ое|ого|ой|ые)\b"),
     re.compile(r"\b(прям|углов)(?:ой|ый|ая|ое|ого|ые)\b"),
@@ -192,15 +193,20 @@ class CodeIndex:
         return found
 
 
+def inch_size(value: str) -> str:
+    """Сохраняет целую часть смешанной дроби при разных обозначениях в каталогах."""
+    return re.sub(r"[\s‐‑–-]+", " ", re.sub(r"\s*/\s*", "/", value))
+
+
 def size_in_field(values: Mapping) -> str | None:
     value = values.get("technical_characteristics", "").replace("′′", '"').replace("⁄", "/")
     match = _SINGLE_INCH.fullmatch(value)
-    return match[1].replace(" ", "") if match else None
+    return inch_size(match[1]) if match else None
 
 
 def sizes_in_title(title: str) -> set[str]:
     title = title.replace("⁄", "/").replace("′′", '"')
-    return {m[1].replace(" ", "") for m in _INCH.finditer(title) if m[2] or "/" in m[1]}
+    return {inch_size(m[1]) for m in _INCH.finditer(title) if m[2] or "/" in m[1]}
 
 
 def matching_variant(spec: Mapping, other: Mapping, code: str, brands: set[str]) -> bool:

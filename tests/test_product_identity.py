@@ -290,3 +290,17 @@ def test_scoped_brand_and_full_variant_evidence():
         {"article": CODE, "category_path": ["Марка (бренд): Завод А"]},
         {"article": CODE, "brand": "Завод А"},
     ).members == [(0, 1)]
+
+
+@pytest.mark.parametrize("written", ('1 1/2"', "1-1/2", "1‑1/2″", "1–1/2"))
+def test_mixed_inch_notation_preserves_the_whole_number(written):
+    first = {
+        "article": CODE,
+        "name": "Кран шаровой",
+        "brand": "Завод",
+        "technical_characteristics": '1 1/2"',
+    }
+    second = {"name": f"Кран шаровой {written} Завод {CODE}", "brand": "Завод"}
+    assert groups(first, second).members == [(0, 1)]
+    for size in ('11/2"', '1/2"', '2 1/2"'):
+        assert groups({**first, "technical_characteristics": size}, second).members == [(0,), (1,)]
