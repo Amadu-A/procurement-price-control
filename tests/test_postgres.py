@@ -1854,6 +1854,16 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
         assert result["status"] == "succeeded", result["error"]
         return result["progress"]
 
+    publisher = container.import_store.publisher
+    publisher.batch_size = 1
+    read_versions = publisher.saved_versions
+    source_reads = []
+
+    async def counted(conn, source_id, keys=None):
+        source_reads.append((source_id, keys))
+        return await read_versions(conn, source_id, keys)
+
+    monkeypatch.setattr(publisher, "saved_versions", counted)
     first = await refresh()
     assert first["new_offers"] == 2 and first["priced_rows"] == 1
     assert (await refresh())["unchanged_file"] is True
@@ -1901,4 +1911,5 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
             .limit(1)
         )
         assert raw["products"]["prices"]["basePrice"] == 999 and raw["quote_region_id"] == MOSCOW
+    assert source_reads == [(ident, None), (ident, None)]
     assert "Официальный API (OpenAPI)" in (await client.get("/suppliers")).text

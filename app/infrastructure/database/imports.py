@@ -4,6 +4,7 @@
 from decimal import Decimal, InvalidOperation
 from itertools import batched
 from time import perf_counter
+from typing import NamedTuple
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, insert, select, update
@@ -127,6 +128,12 @@ def verify_snapshot(
         raise SourceFormatError(". ".join(reasons))
 
 
+class SavedVersion(NamedTuple):
+    offer_id: UUID
+    version_id: UUID | None
+    value_hash: str | None
+
+
 class Publisher:
     def __init__(self, batch_size: int, identity: ProductIdentityRepository) -> None:
         self.identity = identity
@@ -160,9 +167,14 @@ class Publisher:
         totals["new_products"] = len(plan.cards.keys() - old.keys())
         totals["merged_products"] = len(plan.redirects)
         facts = {key[1]: context["_identity"] for key, _, context in incoming}
-        del incoming
+        targets = plan.targets
+        del incoming, plan, old
+        saved = (
+            await self.saved_versions(conn, source["id"]) if source["kind"] == "openapi" else None
+        )
         for batch in batched((r for r in parsed.rows if r["primary"]), self.batch_size):
-            await self.apply_batch(conn, source, batch, links, totals, plan.targets)
+            await self.apply_batch(conn, source, batch, links, totals, targets, saved)
+        del saved, targets
         for batch in batched(parsed.rows, self.batch_size):
             await conn.execute(
                 insert(observations),
@@ -214,6 +226,29 @@ class Publisher:
         )
         return {**parsed.counts, **totals}
 
+    @staticmethod
+    async def saved_versions(
+        conn: AsyncConnection, source_id: UUID, keys: list[str] | None = None
+    ) -> dict[str, SavedVersion]:
+        """Читает прежние версии серии до записи первого пакета большого каталога."""
+        query = (
+            select(
+                offers.c.source_item_key,
+                offers.c.id,
+                offers.c.current_version_id,
+                versions.c.value_hash,
+            )
+            .outerjoin(versions, offers.c.current_version_id == versions.c.id)
+            .where(offers.c.source_id == source_id)
+        )
+        if keys is not None:
+            query = query.where(offers.c.source_item_key.in_(keys))
+        async with conn.stream(query.execution_options(yield_per=4096)) as stream:
+            return {
+                key: SavedVersion(offer, version, digest)
+                async for key, offer, version, digest in stream
+            }
+
     async def apply_batch(
         self,
         conn: AsyncConnection,
@@ -222,25 +257,16 @@ class Publisher:
         links: dict[str, tuple[UUID, UUID]],
         totals: dict,
         targets: dict,
+        current: dict[str, SavedVersion] | None,
     ) -> None:
-        existing = await conn.execute(
-            select(
-                offers,
-                versions.c.value_hash,
-            )
-            .outerjoin(versions, offers.c.current_version_id == versions.c.id)
-            .where(
-                offers.c.source_id == source["id"],
-                offers.c.source_item_key.in_([item_key(r) for r in rows]),
-            )
-        )
-        current = {r["source_item_key"]: r for r in existing.mappings()}
+        if current is None:
+            current = await self.saved_versions(conn, source["id"], [item_key(row) for row in rows])
         new_offers, new_versions, updates = [], [], []
         for row in rows:
             val = row["values"]
             key = item_key(row)
             old = current.get(key)
-            ident = old["id"] if old else uuid4()
+            ident = old.offer_id if old else uuid4()
             product_id = targets[source["id"], key]
             offer_values = {
                 "id": ident,
@@ -268,8 +294,8 @@ class Publisher:
                 if row["raw"].get(f) and commercial.get(f) is None
             }
             signature = fingerprint({**commercial, **descriptive})
-            if old and old["value_hash"] == signature:
-                version_id = old["current_version_id"]
+            if old and old.value_hash == signature:
+                version_id = old.version_id
                 totals["unchanged_prices"] += 1
             else:
                 version_id = uuid4()
