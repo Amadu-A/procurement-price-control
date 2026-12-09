@@ -35,6 +35,7 @@ from app.application.supplier_connections import robots_policy
 from app.application.supplier_enrichment import supplier_origin, supplier_url
 from app.application.supplier_profiles import VI_EXPORT, VI_HOST
 from app.infrastructure.sources.auth.registry import adapter_for
+from app.infrastructure.sources.auth.vseinstrumenti import ASSET_HOST
 from app.infrastructure.sources.http_auth import (
     challenge_present,
     document,
@@ -67,7 +68,8 @@ def public_access_log(record: logging.LogRecord) -> bool:
     return not (
         isinstance(record.args, tuple)
         and any(
-            isinstance(arg, httpx.URL) and arg.host in {VI_HOST, VI_EXPORT} for arg in record.args
+            isinstance(arg, httpx.URL) and arg.host in {VI_HOST, VI_EXPORT, ASSET_HOST}
+            for arg in record.args
         )
     )
 
@@ -156,7 +158,10 @@ class DownloadSession:
         timeout: int,
         public: httpx.Client,
         private: httpx.Client,
+        *,
+        allow_url: Callable[[str], bool] | None = None,
     ) -> None:
+        self.allow_url = allow_url
         self.public = public
         self.private = private
         self.credentials = credentials
@@ -178,7 +183,11 @@ class DownloadSession:
         return min(left, self.timeout)
 
     def permitted(self, url: str) -> bool:
-        if not supplier_url(url) or urlsplit(url).hostname not in self.hosts:
+        if (
+            not supplier_url(url)
+            or urlsplit(url).hostname not in self.hosts
+            or (self.allow_url is not None and not self.allow_url(url))
+        ):
             raise SourceAccessError("Хост источника или перенаправления не разрешён")
         return self.credentials is not None and supplier_origin(url) == self.origin
 
@@ -407,8 +416,36 @@ class SupplierHTTP:
         session.check_robots(url)
         if not self.renderer or not self.login_gate:
             raise BrowserUnavailable("Браузер кабинета недоступен")
+        adapter = session.adapter
+
+        def allow_asset(target: str) -> bool:
+            return adapter.asset_url(target) and not any(
+                value and value in unquote_plus(target)
+                for value in (session.credentials.username, session.credentials.password)
+            )
+
+        # Для статики отдельные cookies, строгий robots.txt и только проверенный HTTPS-хост.
+        assets = DownloadSession(
+            {
+                "id": source.get("id"),
+                "url": f"https://{adapter.ASSET_HOST}/",
+                "config": {"allowed_hosts": [adapter.ASSET_HOST]},
+            },
+            None,
+            session.timeout,
+            session.public,
+            session.public,
+            allow_url=allow_asset,
+        )
+        assets.deadline = session.deadline
         with self.login_gate.session(url) as attempt:
-            target = self.renderer.authenticated_link(session, url, attempt)
+            target = self.renderer.authenticated_link(
+                session,
+                assets=assets,
+                login_url=adapter.LOGIN_URL,
+                publication=url,
+                before_submit=attempt,
+            )
             try:
                 result = self.fetch(session, target, path, previous, "xlsx")
             except (SourceAccessError, SourceFormatError) as err:

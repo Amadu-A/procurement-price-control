@@ -33,10 +33,14 @@ _CSP = "object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'non
 class CabinetNetwork:
     """Передаёт только разрешённые запросы вкладки через проверенный HTTP-транспорт."""
 
-    def __init__(self, session, publication: str) -> None:
+    def __init__(self, session, assets, login_url: str, publication: str) -> None:
         self.session = session
+        self.assets = assets
+        self.login_url = login_url
         self.publication = publication
-        self.stage = "Открытие страницы кабинета"
+        self.stage = "Открытие главной страницы"
+        self.login_active = False
+        self.authenticated = False
         self.error: SourceAccessError | None = None
         self.remaining = 12_000_000
         self.requests = 0
@@ -53,22 +57,29 @@ class CabinetNetwork:
         dest = request.url
         kind = request.resource_type
         method = request.method
+        asset = (
+            method == "GET"
+            and kind in {"script", "stylesheet"}
+            and self.session.adapter.asset_url(dest)
+            and urlsplit(dest).path != "/robots.txt"
+        )
+        if not self.authenticated and self.session.adapter.vi_cabinet(dest):
+            if kind == "document" and not self.error:
+                self.error = SourceAccessError("Переход к прайсу до подтверждения входа остановлен")
+            return route.abort()
         if (
             self.error
-            or supplier_origin(dest) != self.session.origin
+            or (not asset and supplier_origin(dest) != self.session.origin)
             or method not in {"GET", "POST"}
             or kind not in {"document", "script", "xhr", "fetch", "stylesheet"}
             or (
                 method == "POST"
-                and (
-                    self.stage == "Открытие страницы кабинета"
-                    or not self.session.adapter.safe_post(dest)
-                )
+                and (not self.login_active or not self.session.adapter.safe_post(dest))
             )
         ):
             return route.abort()
         if any(
-            secret and secret in unquote(urlsplit(dest).query)
+            secret and secret in unquote(dest if asset else urlsplit(dest).query)
             for secret in (self.session.credentials.password, self.session.credentials.username)
         ):
             return route.abort()
@@ -86,13 +97,18 @@ class CabinetNetwork:
             payload = request.post_data_buffer if method == "POST" else None
             if payload is not None and len(payload) > 65536:
                 raise SourceAccessError("Превышен лимит формы входа")
-            with self.session.response(
-                dest,
-                browser_method=method,
-                body=payload,
-                browser_headers=request.headers,
-                form_url=self.publication,
-            ) as (upstream, response_url):
+            response = (
+                self.assets.response(dest)
+                if asset
+                else self.session.response(
+                    dest,
+                    browser_method=method,
+                    body=payload,
+                    browser_headers=request.headers,
+                    form_url=self.login_url,
+                )
+            )
+            with response as (upstream, response_url):
                 status = upstream.status_code
                 if status in {301, 302, 303, 307, 308}:
                     target = urljoin(dest, upstream.headers.get("location", ""))
@@ -103,6 +119,10 @@ class CabinetNetwork:
                         raise SourceAccessError(
                             "Перенаправление входа на посторонний хост запрещено", status
                         )
+                    if not self.authenticated and self.session.adapter.vi_cabinet(target):
+                        raise SourceAccessError(
+                            "Переход к прайсу до подтверждения входа остановлен", status
+                        )
                     return route.fulfill(status=status, headers={"Location": target}, body=b"")
                 if status in (401, 403, 429) or (kind == "document" and status >= 400):
                     raise self.session.adapter.http_failure(status, method, response_url, kind)
@@ -111,6 +131,15 @@ class CabinetNetwork:
                 headers = {
                     "Content-Type": upstream.headers.get("content-type", "application/octet-stream")
                 }
+                if asset:
+                    for key in (
+                        "access-control-allow-origin",
+                        "cross-origin-resource-policy",
+                        "x-content-type-options",
+                    ):
+                        if key in upstream.headers:
+                            headers[key] = upstream.headers[key]
+                    return route.fulfill(status=status, headers=headers, body=body)
                 if kind == "document":
                     policy = "object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'self'; base-uri 'self'"
                     upstream_policy = upstream.headers.get("content-security-policy")
@@ -174,9 +203,11 @@ class BrowserPublication:
                 with suppress(httpx.HTTPError):
                     grid.delete(f"/session/{ident}", timeout=3)
 
-    def authenticated_link(self, session, publication: str, before_submit) -> str:
+    def authenticated_link(
+        self, session, *, assets, login_url: str, publication: str, before_submit
+    ) -> str:
         """Создаёт закрытый контекст на время одного штатного входа в кабинет."""
-        state = CabinetNetwork(session, publication)
+        state = CabinetNetwork(session, assets, login_url, publication)
         try:
             with self.browser(session.time_left()) as browser:
                 context = browser.new_context(service_workers="block", accept_downloads=False)
@@ -184,7 +215,7 @@ class BrowserPublication:
                     context.route_web_socket("**/*", lambda socket: socket.close())
                     context.route("**/*", state.route)
                     page = context.new_page()
-                    page.goto(publication, wait_until="domcontentloaded", timeout=state.timeout())
+                    page.goto(login_url, wait_until="domcontentloaded", timeout=state.timeout())
                     state.check()
                     return session.adapter.discover(page, session, state, before_submit)
                 finally:

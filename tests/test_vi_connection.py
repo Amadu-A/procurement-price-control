@@ -24,6 +24,8 @@ from app.infrastructure.sources.auth.gate import LoginGate
 from app.infrastructure.sources.auth.registry import adapter_for
 from app.infrastructure.sources.browser import BrowserPublication
 
+HOME = f"https://{VI_HOST}/"
+CDN = "cdn.vseinstrumenti.ru"
 URL = "https://" + VI_HOST + VI_PATH
 SOURCE = {
     "id": "test-source",
@@ -37,23 +39,32 @@ SOURCE = {
 CREDS = SourceCredentials("user@example.test", "qa-only-password")
 GRID = os.getenv("PPC_TEST_GRID_URL")
 
-HTML = """<html><meta charset="utf-8"><main><button id="open">Вход или регистрация</button></main>
+# Разметка имитирует подтверждённые подписи и публичную кнопку сайта; данные только тестовые.
+HTML = """<html><meta charset="utf-8"><header>
+<button data-qa="login-and-registration"><div>Войти</div></button>
+</header><main></main><footer><label>Email<input type="email" id="newsletter"></label></footer>
 <script>
 const main=document.querySelector('main');
-document.querySelector('#open').onclick=()=>{
-main.innerHTML='<input name="login"><button id="next">Продолжить</button>';
+const entry=document.querySelector('[data-qa="login-and-registration"]');
+entry.onclick=()=>{
+main.innerHTML='<section><h2>Вход или регистрация</h2><label>Email/телефон<input></label><button id="next">Продолжить</button></section>';
 document.querySelector('#next').onclick=async()=>{
 const reply=await fetch('/auth/login',{method:'POST',body:main.querySelector('input').value});
 if (!reply.ok)return;
 main.innerHTML=await reply.text();
 const method=document.querySelector('#method');
 if(method) method.onclick=()=>{
-main.innerHTML='<input type="password"><button id="enter">Войти</button>';
+main.innerHTML='<section><label>Пароль<input type="password"></label><button id="enter">Войти</button></section>';
 document.querySelector('#enter').onclick=async()=>{
 const res=await fetch('/auth/password',{method:'POST',body:main.querySelector('input').value});
-if(res.ok)main.innerHTML=await res.text();
+if(res.ok){
+main.innerHTML=await res.text();
+if(main.querySelector('button[data-test-session]'))entry.remove();
+}
 };};};};
 </script></html>"""
+SIGNED_IN = "<button data-test-session>Выйти</button>"
+CODE_FORM = '<h2>Введите код из письма</h2><input autocomplete="one-time-code">'
 LINK = '<a data-qa="download-file" href="https://export.vseinstrumenti.ru/b2b_export/price/">Скачать прайс-лист</a><button>Добавить в заказ</button>'
 
 
@@ -160,6 +171,14 @@ async def test_parallel_checks_and_save_reuse_result(tmp_path, settings, monkeyp
         "factor",
         "captcha",
         "page403",
+        "unconfirmed",
+        "after_password_otp",
+        "public_price_link",
+        "early_redirect",
+        "cdn",
+        "cdn_robots_denied",
+        "cdn_redirect",
+        "cdn_private_redirect",
         "form403",
         "asset403",
         "export403",
@@ -182,8 +201,32 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
     seen = []
 
     def upstream(req):
-        assert req.url.host in {VI_HOST, VI_EXPORT}
+        assert req.url.host in {VI_HOST, VI_EXPORT, CDN}
         seen.append((req.url.host, req.url.path))
+        if req.url.host == CDN:
+            assert (
+                req.method == "GET"
+                and not req.headers.get("authorization")
+                and not req.headers.get("cookie")
+            )
+            assert CREDS.password not in str(req.url) and CREDS.username not in str(req.url)
+            if req.url.path == "/robots.txt":
+                return httpx.Response(403 if scenario == "cdn_robots_denied" else 404)
+            assert req.url.path == "/assets/site.js"
+            if scenario == "cdn_private_redirect":
+                return httpx.Response(302, headers={"Location": f"/assets/{CREDS.password}.js"})
+            if scenario == "cdn_redirect":
+                return httpx.Response(
+                    302, headers={"location": "http://" + CDN + "/assets/site.js"}
+                )
+            return httpx.Response(
+                200,
+                text="window.siteReady=true",
+                headers={
+                    "Content-Type": "application/javascript",
+                    "Access-Control-Allow-Origin": "*",
+                },
+            )
         if req.url.path == "/robots.txt":
             assert not scoped, (
                 "Оба явно согласованных хоста должны пропускать только чтение robots.txt"
@@ -211,15 +254,46 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
         if scenario == "asset403" and req.url.path == "/assets/login.js":
             return httpx.Response(403)
         if req.url.path == VI_PATH:
-            if scenario in {"page403", "cabinet_denied"}:
+            assert (VI_HOST, "/") in seen
+            assert "price-session=authorized" in req.headers.get("cookie", "")
+            if scenario == "cabinet_denied":
                 return httpx.Response(403)
-            body = (
-                LINK
-                if scenario in {"already", "exempt"}
-                else '<p data-sitekey="qa">CAPTCHA</p>'
-                if scenario == "captcha"
-                else HTML
+            href = LINK.replace('price/"', 'price/?ticket=private-qa-ticket"')
+            if scenario == "other_host":
+                href = LINK.replace(VI_EXPORT, "foreign.example")
+            if scenario == "secret_url":
+                href = LINK.replace('price/"', "price/?ticket=" + CREDS.password + '"')
+            decoy = '<a href="/cart/">Скачать прайс-лист</a>'
+            return httpx.Response(
+                200, text=decoy + href, headers={"Content-Type": "text/html; charset=utf-8"}
             )
+        if req.url.path == "/":
+            if scenario == "early_redirect":
+                return httpx.Response(302, headers={"Location": VI_PATH})
+            if scenario == "page403":
+                return httpx.Response(403)
+            already = scenario in {"already", "exempt"}
+            body = SIGNED_IN if already else HTML
+            if scenario == "captcha":
+                body = '<p data-sitekey="qa">CAPTCHA</p>'
+            if scenario == "unconfirmed":
+                body = body.replace(
+                    "<header>", '<header><a href="/user/dashboard/">Мой кабинет</a>'
+                )
+                body = body.replace(
+                    "if(main.querySelector('button[data-test-session]'))entry.remove();",
+                    "entry.remove();",
+                )
+            if scenario == "public_price_link":
+                body = body.replace("<main>", LINK + "<main>")
+                body = body.replace(
+                    "const main=", "fetch('/user/price-list/').catch(()=>{}); const main="
+                )
+            if scenario in {"cdn", "cdn_robots_denied", "cdn_redirect", "cdn_private_redirect"}:
+                body = body.replace(
+                    "<script>", f'<script src="https://{CDN}/assets/site.js"></script><script>'
+                )
+                body = body.replace("entry.onclick=", "if(window.siteReady) entry.onclick=")
             if scenario == "asset403":
                 body = body.replace(
                     "<script>",
@@ -232,32 +306,36 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
                 text=body,
                 headers={
                     "Content-Type": "text/html; charset=utf-8",
-                    "Set-Cookie": "host-only=sample; Secure; Path=/",
+                    "Set-Cookie": (
+                        "price-session=authorized; Domain=.vseinstrumenti.ru; Secure; Path=/"
+                        if already
+                        else "host-only=sample; Secure; Path=/"
+                    ),
                 },
             )
         assert req.method == "POST" and req.url.path in {"/auth/login", "/auth/password"}
+        assert req.headers["referer"] == HOME
         posts.append(req.url.path)
         if req.url.path == "/auth/login":
             assert req.content.decode() == CREDS.username
             if scenario == "form403":
                 return httpx.Response(403)
             body = (
-                '<input autocomplete="one-time-code">'
+                CODE_FORM
                 if scenario == "factor"
-                else '<button id="method">Войти по паролю</button>'
+                else CODE_FORM + '<button id="method">Войти по паролю</button>'
             )
             return httpx.Response(200, text=body)
         assert req.content.decode() == CREDS.password
         if scenario == "password":
             return httpx.Response(200, text="<p>Неверный пароль</p>")
-        if scenario == "other_host":
-            return httpx.Response(200, text=LINK.replace(VI_EXPORT, "foreign.example"))
-        href = LINK.replace('price/"', 'price/?ticket=private-qa-ticket"')
-        if scenario == "secret_url":
-            href = LINK.replace('price/"', "price/?ticket=" + CREDS.password + '"')
+        if scenario == "after_password_otp":
+            return httpx.Response(200, text=CODE_FORM)
+        if scenario == "unconfirmed":
+            return httpx.Response(200, text='<a href="/user/price-list/">Прайс-лист</a>')
         return httpx.Response(
             200,
-            text=href,
+            text=SIGNED_IN,
             headers=[
                 (
                     "Set-Cookie",
@@ -279,20 +357,31 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
         login_gate=LoginGate(tmp_path / "lock"),
     )
     dst = tmp_path / "book.xlsx"
-    if scenario in {"ok", "already", "exempt"}:
+    if scenario in {"ok", "already", "exempt", "public_price_link", "cdn"}:
         downloaded = client.download(source, dst, None)
         assert downloaded.filename.endswith(".xlsx") and dst.read_bytes() == original
         assert "ticket" not in downloaded.url
-        assert len(posts) == (2 if scenario == "ok" else 0)
+        assert len(posts) == (0 if scenario in {"already", "exempt"} else 2)
+        journey = [(h, p) for h, p in seen if p != "/robots.txt" and h != CDN]
+        expected = [(VI_HOST, "/")]
+        if posts:
+            expected.extend([(VI_HOST, "/auth/login"), (VI_HOST, "/auth/password")])
+        assert journey == expected + [(VI_HOST, VI_PATH), (VI_EXPORT, "/b2b_export/price/")]
     else:
         message = {
             "password": "отклонил пароль",
             "factor": "второй фактор",
             "captcha": "CAPTCHA",
-            "page403": "Открытие страницы кабинета.*403",
-            "cabinet_denied": "Открытие страницы кабинета.*403",
+            "page403": "Открытие главной страницы.*403",
+            "unconfirmed": "Подтверждение входа",
+            "after_password_otp": "второй фактор",
+            "cdn_robots_denied": "robots.txt.*403",
+            "cdn_redirect": "Хост источника",
+            "cdn_private_redirect": "Хост источника",
+            "early_redirect": "до подтверждения входа",
+            "cabinet_denied": "Открытие раздела прайс-листа.*403",
             "form403": "403",
-            "asset403": "Открытие страницы кабинета.*403",
+            "asset403": "Открытие главной страницы.*403",
             "export403": "Скачивание прайса.*403",
             "export_redirect403": "Скачивание прайса.*403",
             "html": "XLSX",
@@ -303,7 +392,7 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
             client.download(source, dst, None)
         assert not dst.exists()
         expected_request = {
-            "page403": ("GET", URL, "document"),
+            "page403": ("GET", HOME, "document"),
             "cabinet_denied": ("GET", URL, "document"),
             "asset403": ("GET", f"https://{VI_HOST}/assets/login.js", "script"),
             "form403": ("POST", f"https://{VI_HOST}/auth/login", "fetch"),
@@ -324,8 +413,35 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
                 s in str(failure.value)
                 for s in (CREDS.username, CREDS.password, "private-qa-ticket")
             )
-        if scenario in {"page403", "cabinet_denied", "asset403"}:
-            assert not posts and all(host != VI_EXPORT for host, _ in seen)
+        if scenario in {
+            "page403",
+            "asset403",
+            "captcha",
+            "early_redirect",
+            "cdn_robots_denied",
+            "cdn_redirect",
+            "cdn_private_redirect",
+        }:
+            assert not posts
+        if scenario in {
+            "page403",
+            "asset403",
+            "form403",
+            "captcha",
+            "password",
+            "factor",
+            "early_redirect",
+            "cdn_private_redirect",
+            "unconfirmed",
+            "after_password_otp",
+            "cdn_robots_denied",
+            "cdn_redirect",
+        }:
+            assert (VI_HOST, VI_PATH) not in seen and all(host != VI_EXPORT for host, _ in seen)
+        if scenario == "cabinet_denied":
+            assert posts == ["/auth/login", "/auth/password"] and all(
+                host != VI_EXPORT for host, _ in seen
+            )
     assert all(posts.count(p) == 1 for p in posts)
     assert CREDS.password not in caplog.text and CREDS.username not in caplog.text
     assert "private-qa-ticket" not in caplog.text

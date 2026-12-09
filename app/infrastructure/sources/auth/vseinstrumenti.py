@@ -8,6 +8,8 @@ from urllib.parse import urljoin, urlsplit
 from app.application.source_ports import SourceAccessError, SourceFormatError
 from app.application.supplier_profiles import VI_EXPORT, VI_HOST, VI_PATH, vi_cabinet
 
+LOGIN_URL = f"https://{VI_HOST}/"
+ASSET_HOST = "cdn.vseinstrumenti.ru"
 HOSTS = frozenset({VI_HOST, VI_EXPORT})
 EXPORT_PATH = "/b2b_export/price/"
 _AUTH_PATH = re.compile(
@@ -51,11 +53,23 @@ def http_failure(status: int, method: str, url: str, resource_type: str) -> Sour
     """Описывает фактический отказ. Подписанные параметры и динамические части пути скрыты."""
     loc = urlsplit(url)
     address = "адрес скрыт"
-    if loc.scheme == "https" and loc.netloc.lower().removesuffix(":443") in HOSTS:
+    if loc.scheme == "https" and loc.netloc.lower().removesuffix(":443") in HOSTS | {ASSET_HOST}:
         path = "/".join(p if p in _PUBLIC_SEGMENTS else "…" for p in loc.path.split("/", 12))
         address = f"https://{loc.hostname}{path or '/'}"
     return SourceAccessError(
         f"Поставщик вернул HTTP {status} · {method} {address} · тип ресурса {resource_type}", status
+    )
+
+
+def asset_url(url: str) -> bool:
+    """Разрешает только публичные файлы интерфейса и правила их CDN."""
+    loc = urlsplit(url)
+    return (
+        loc.scheme == "https"
+        and loc.netloc.lower() in {ASSET_HOST, ASSET_HOST + ":443"}
+        and not loc.fragment
+        and not loc.query
+        and (loc.path == "/robots.txt" or loc.path.endswith((".js", ".mjs", ".css")))
     )
 
 
@@ -67,15 +81,6 @@ def safe_post(url: str) -> bool:
         and loc.hostname == VI_HOST
         and bool(_AUTH_PATH.search(loc.path))
         and not _UNRELATED.search(loc.path)
-    )
-
-
-def price_link(page):
-    """Использует стабильный атрибут скачивания, сохраняя резерв по доступному имени."""
-    return (
-        page.locator('a[data-qa="download-file"]')
-        .or_(page.get_by_role("link", name=re.compile(r"^Скачать прайс[- ]лист$", re.I)))
-        .first
     )
 
 
@@ -102,6 +107,10 @@ def discover(page, session, state, before_submit) -> str:
             ):
                 raise SourceAccessError("Вход остановлен: поставщик требует CAPTCHA")
             for n, control in enumerate(controls):
+                if control.count() > 1:
+                    raise SourceAccessError(
+                        f"На этапе «{state.stage}» найдено несколько элементов формы"
+                    )
                 if control.is_visible():
                     return n
             page.wait_for_timeout(100)
@@ -110,56 +119,99 @@ def discover(page, session, state, before_submit) -> str:
             raise SourceAccessError("Поставщик требует второй фактор, вход по паролю недоступен")
         raise SourceAccessError("Кабинет: не подтверждён этап «" + state.stage + "»")
 
+    def action_in(container, caption):
+        return container.get_by_text(caption, exact=True).filter(visible=True).first
+
     creds = session.credentials
-    login = page.locator(
-        'input[autocomplete="username"]:visible,input[type="email"]:visible,input[type="tel"]:visible,input[name="login"]:visible,input[name="username"]:visible'
-    ).first
-    password = page.locator('input[type="password"]:visible').first
-    otp = page.locator(
-        'input[autocomplete="one-time-code"]:visible,input[name="otp"]:visible'
-    ).first
-    btn = action(r"^(?:Вход или регистрация|Войти в кабинет|Войти|Вход)$")
-    choose = action(r"^(?:Войти по паролю|Вход по паролю)$")
-    error = page.get_by_text(
-        re.compile("неверн.{0,18}пароль|неправильн.{0,18}пароль|некорректн.{0,16}пароль", re.I)
-    ).first
-    link = price_link(page)
-    first = wait_for(link, login, btn, otp)
-    if first:
-        if first == 3:
-            raise SourceAccessError("Поставщик требует второй фактор")
+    entry = page.locator('button[data-qa="login-and-registration"]:visible')
+    title = page.get_by_text("Вход или регистрация", exact=True).filter(visible=True).first
+    # Область формы задают её видимый заголовок, поле и кнопка продолжения.
+    identity_form = title.locator(
+        "xpath=ancestor::*[.//input[not(@type='hidden')] and .//*[normalize-space(text())='Продолжить']][1]"
+    )
+    next_button = action_in(identity_form, "Продолжить")
+    email_phone = re.compile(r"^Email\s*/\s*телефон$", re.I)
+    login = (
+        identity_form.get_by_label(email_phone)
+        .or_(identity_form.get_by_role("textbox"))
+        .filter(visible=True)
+    )
+    password = page.locator('input[type="password"]:visible')
+    otp = (
+        page.locator('input[autocomplete="one-time-code"]:visible')
+        .or_(
+            page.get_by_text(
+                re.compile(
+                    r"введите\s+код|код\s+(?:из|отправлен|подтверждения)|отправили.{0,24}код", re.I
+                )
+            ).filter(visible=True)
+        )
+        .first
+    )
+    choose = action_in(page, "Войти по паролю")
+    error = (
+        page.get_by_text(
+            re.compile("неверн.{0,18}пароль|неправильн.{0,18}пароль|некорректн.{0,16}пароль", re.I)
+        )
+        .filter(visible=True)
+        .first
+    )
+
+    def signed_in(control):
+        return (
+            page.locator("body")
+            .filter(has=control)
+            .filter(has_not=entry)
+            .filter(has_not=title)
+            .filter(has_not=password)
+            .filter(has_not=otp)
+        )
+
+    logout = action(r"^Выйти$")
+    dashboard = page.locator('header a[href="/user/dashboard/"]:visible')
+    first = wait_for(entry, signed_in(logout))
+    if first == 0:
+        # Ссылка, доступная гостю до входа, не подтверждает смену сессии.
+        account = signed_in(logout if dashboard.count() else logout.or_(dashboard))
         state.stage = "Открытие формы входа"
-        if first == 2:
-            btn.click(timeout=state.timeout())
+        state.login_active = True
+        entry.click(timeout=state.timeout())
+        wait_for(title)
         wait_for(login)
-        before_submit()
         state.stage = "Отправка логина"
+        before_submit()
         login.fill(creds.username, timeout=state.timeout())
-        action(r"^Продолжить$").click(timeout=state.timeout())
+        next_button.click(timeout=state.timeout())
+
+        state.stage = "Ожидание формы ввода кода"
+        wait_for(otp)
         state.stage = "Выбор входа по паролю"
-        mode = wait_for(choose, password)
-        if mode == 0:
-            choose.click(timeout=state.timeout())
+        wait_for(choose)
+        choose.click(timeout=state.timeout())
         wait_for(password)
         state.stage = "Отправка пароля"
         password.fill(creds.password, timeout=state.timeout())
-        action(r"^Войти$").click(timeout=state.timeout())
+        password_form = password.locator(
+            "xpath=ancestor::*[.//*[normalize-space(text())='Войти']][1]"
+        )
+        action_in(password_form, "Войти").click(timeout=state.timeout())
         state.stage = "Подтверждение входа"
-        account = page.get_by_role(
-            "link", name=re.compile(r"^(?:Личный кабинет|Прайс-лист|Мой профиль)$", re.I)
-        ).first
-        exit_control = action(r"^Выйти$")
-        result = wait_for(link, account, exit_control, error, otp)
-        if result == 3:
+        result = wait_for(error, otp, account)
+        if result == 0:
             raise SourceAccessError("Поставщик отклонил пароль")
-        if result == 4:
+        if result == 1:
             raise SourceAccessError("После ввода пароля поставщик требует второй фактор")
-        if not vi_cabinet(page.url) or not link.is_visible():
-            state.stage = "Переход в кабинет"
-            page.goto(state.publication, wait_until="domcontentloaded", timeout=state.timeout())
-            wait_for(link)
+
+    state.login_active = False
+    state.authenticated = True
+    state.stage = "Открытие раздела прайс-листа"
+    page.goto(state.publication, wait_until="domcontentloaded", timeout=state.timeout())
+    state.check()
     if not vi_cabinet(page.url):
         raise SourceAccessError("Авторизованная страница прайс-листа не подтверждена")
+    state.stage = "Поиск ссылки скачивания"
+    link = page.locator('a[data-qa="download-file"][href]:visible')
+    wait_for(link)
     target = urljoin(page.url, link.get_attribute("href", timeout=state.timeout()) or "")
     parsed = urlsplit(target)
     if (
