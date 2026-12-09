@@ -7,6 +7,7 @@ import os
 from contextlib import contextmanager
 from itertools import pairwise
 from secrets import token_urlsafe
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -28,6 +29,20 @@ from app.infrastructure.sources.browser import BrowserPublication
 
 HOME = f"https://{VI_HOST}/"
 CDN = "cdn.vseinstrumenti.ru"
+CAPTCHA = "smartcaptcha.yandexcloud.net"
+LOADER_HOST = "smartcaptcha.cloud.yandex.ru"
+FRAME_PATH = "/backend.0123456789abcdef.html"
+FRAME_URL = f"https://{CAPTCHA}{FRAME_PATH}?hl=ru&host={VI_HOST}&href={quote(HOME, safe='')}"
+WIDGET_CASES = {
+    "smartcaptcha",
+    "blocked_smartcaptcha",
+    "widget403",
+    "widget_redirect",
+    "widget_foreign_request",
+    "widget_secret",
+    "widget_visible",
+    "widget_xfo",
+}
 URL = "https://" + VI_HOST + VI_PATH
 SOURCE = {
     "id": "test-source",
@@ -110,6 +125,32 @@ def test_cabinet_http_refusal_sanitizes_resource():
         assert str(error) == "Поставщик вернул HTTP 401 · GET адрес скрыт · тип ресурса document"
 
 
+def test_widget_allows_only_public_embedding_parameters():
+    adapter = adapter_for(URL)
+    assert adapter.captcha_document(FRAME_URL)
+    for host in (CAPTCHA, LOADER_HOST):
+        assert adapter.captcha_loader(f"https://{host}/captcha.js")
+        assert adapter.captcha_loader(
+            f"https://{host}/captcha.js?render=onload&onload=fixtureReady"
+        )
+        for suffix in ("/other.js", "/captcha.js?ticket=private", "/captcha.js?onload=bad()"):
+            assert not adapter.captcha_loader("https://" + host + suffix)
+    assert adapter.captcha_document(
+        f"https://{CAPTCHA}{FRAME_PATH}?hl=ru&host={VI_HOST}&href={quote(URL, safe='')}&test=false"
+    )
+    for address in [
+        FRAME_URL.replace("https:", "http:", 1),
+        FRAME_URL.replace(CAPTCHA, "other.example"),
+        FRAME_URL.replace(CAPTCHA, CAPTCHA + ":8040"),
+        FRAME_URL.replace(FRAME_PATH, "/other.html"),
+        FRAME_URL + "&ticket=private-qa-ticket",
+        FRAME_URL + "&hl=ru",
+        FRAME_URL.replace(quote(HOME, safe=""), quote(URL + "?session=private-qa-ticket", safe="")),
+        FRAME_URL + "&test=true",
+    ]:
+        assert not adapter.captcha_document(address)
+
+
 def test_prelogin_denial_does_not_start_browser(monkeypatch, tmp_path):
     calls = []
 
@@ -182,6 +223,13 @@ async def test_parallel_checks_and_save_reuse_result(tmp_path, settings, monkeyp
         "factor",
         "captcha",
         "blocked_smartcaptcha",
+        "smartcaptcha",
+        "widget403",
+        "widget_redirect",
+        "widget_foreign_request",
+        "widget_secret",
+        "widget_visible",
+        "widget_xfo",
         "page403",
         "unconfirmed",
         "after_password_otp",
@@ -259,8 +307,73 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
     seen = []
 
     def upstream(req):
-        assert req.url.host in {VI_HOST, VI_EXPORT, CDN}
+        assert req.url.host in {VI_HOST, VI_EXPORT, CDN, CAPTCHA, LOADER_HOST}
         seen.append((req.url.host, req.url.path))
+        if req.url.host == LOADER_HOST:
+            assert scenario == "smartcaptcha" and req.method == "GET"
+            assert not any(
+                req.headers.get(k) for k in ("authorization", "cookie", "referer", "x-csrf-token")
+            )
+            if req.url.path == "/robots.txt":
+                return httpx.Response(404)
+            assert req.url.path == "/captcha.js"
+            return httpx.Response(
+                200,
+                text="window.fixtureLoaderReady=true",
+                headers={"Content-Type": "application/javascript"},
+            )
+        if req.url.host == CAPTCHA:
+            assert scenario in WIDGET_CASES and scenario not in {
+                "blocked_smartcaptcha",
+                "widget_secret",
+            }
+            assert not req.headers.get("authorization") and not req.headers.get("x-csrf-token")
+            assert "host-only" not in req.headers.get("cookie", "")
+            assert "price-session" not in req.headers.get("cookie", "")
+            assert CREDS.username not in str(req.url) and CREDS.password not in str(req.url)
+            if req.url.path == "/robots.txt":
+                return httpx.Response(404)
+            if req.url.path == FRAME_PATH:
+                assert req.method == "GET"
+                assert req.headers.get("referer") == (None if scenario == "smartcaptcha" else HOME)
+                if scenario == "widget403":
+                    return httpx.Response(403)
+                if scenario == "widget_redirect":
+                    return httpx.Response(302, headers={"Location": HOME + "auth/login"})
+                return httpx.Response(
+                    200,
+                    text='<script src="/render.js"></script>',
+                    headers={
+                        "Content-Type": "text/html",
+                        "Set-Cookie": "widget-only=1; Secure; Path=/",
+                        "Content-Security-Policy": "script-src 'self'",
+                        **({"X-Frame-Options": "DENY"} if scenario == "widget_xfo" else {}),
+                    },
+                )
+            assert req.headers.get("referer") == f"https://{CAPTCHA}/"
+            assert "widget-only=1" in req.headers.get("cookie", "")
+            if req.url.path == "/render.js":
+                destination = (
+                    HOME + "auth/login"
+                    if scenario == "widget_foreign_request"
+                    else "/fixture/rendered"
+                )
+                # Сигнал готовности тестового DOM. Содержимое и протокол CAPTCHA не моделируются.
+                js = f"""(async () => {{
+                    if (window.origin !== "https://{CAPTCHA}") return;
+                    try {{ void parent.document.body; return; }} catch (e) {{}}
+                    const r = await fetch("{destination}", {{method:"POST", body:"rendered"}});
+                    if (r.ok) parent.postMessage("fixture-rendered", "{HOME.rstrip("/")}");
+                }})();"""
+                if scenario == "widget_foreign_request":
+                    js = f'new Image().src="{HOME}fixture/outside-frame";' + js
+                return httpx.Response(
+                    200, text=js, headers={"Content-Type": "application/javascript"}
+                )
+            assert req.url.path == "/fixture/rendered" and req.method == "POST"
+            assert req.content == b"rendered" and req.headers["origin"] == f"https://{CAPTCHA}"
+            return httpx.Response(204)
+        assert "widget-only" not in req.headers.get("cookie", "")
         if req.url.host == CDN:
             assert (
                 req.method == "GET"
@@ -332,11 +445,36 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
                 return httpx.Response(403)
             already = scenario in {"already", "exempt"}
             body = SIGNED_IN if already else HTML
-            if scenario == "blocked_smartcaptcha":
+            if scenario in WIDGET_CASES:
+                address = FRAME_URL
+                if scenario == "widget_secret":
+                    address += "&sitekey=" + quote(quote(CREDS.username, safe=""), safe="")
+                if scenario == "smartcaptcha":
+                    address += "&sitekey=fixture-public-key&theme=light&test=false&webview=false&hideChallengeContainer=false"
+                    body = body.replace(
+                        "<script>",
+                        f'<script src="https://{LOADER_HOST}/captcha.js?render=onload&amp;onload=fixtureReady"></script><script>',
+                    )
+                    body = body.replace(
+                        "entry.onclick=()=>{",
+                        "entry.onclick=()=>{ if (!window.fixtureLoaderReady) return;",
+                    )
+                hidden = "" if scenario == "widget_visible" else "hidden"
                 body = body.replace(
                     '<input type="hidden" name="smart-token">',
-                    '<div hidden><iframe src="https://smartcaptcha.yandexcloud.net/fixture.html?fixture=private-qa-ticket"></iframe></div>',
+                    f'<div {hidden}><iframe title="SmartCaptcha backend" src="{address}"></iframe></div>',
                 )
+                body = body.replace(
+                    "entry.onclick=",
+                    f"""
+                    window.addEventListener("message", ev => {{
+                        if (ev.origin === "https://{CAPTCHA}" && ev.source === document.querySelector("iframe")?.contentWindow
+                            && ev.data === "fixture-rendered") document.querySelector("#next").disabled=false;
+                    }});
+                    fetch("https://{CAPTCHA}/outside-frame").catch(()=>{{}});
+                    entry.onclick=""",
+                )
+                body = body.replace('id="next"', 'id="next" disabled')
             if scenario == "captcha":
                 body = '<p data-sitekey="qa">CAPTCHA</p>'
             if scenario == "unconfirmed":
@@ -369,6 +507,12 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
                 text=body,
                 headers={
                     "Content-Type": "text/html; charset=utf-8",
+                    **({"Referrer-Policy": "no-referrer"} if scenario == "smartcaptcha" else {}),
+                    **(
+                        {"Content-Security-Policy": "frame-src 'none'"}
+                        if scenario == "blocked_smartcaptcha"
+                        else {}
+                    ),
                     "Set-Cookie": (
                         "price-session=authorized; Domain=.vseinstrumenti.ru; Secure; Path=/"
                         if already
@@ -421,12 +565,22 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
         login_gate=LoginGate(tmp_path / "lock"),
     )
     dst = tmp_path / "book.xlsx"
-    if scenario in {"ok", "already", "exempt", "public_price_link", "cdn"}:
+    if scenario in {"ok", "already", "exempt", "public_price_link", "cdn", "smartcaptcha"}:
         downloaded = client.download(source, dst, None)
         assert downloaded.filename.endswith(".xlsx") and dst.read_bytes() == original
         assert "ticket" not in downloaded.url
         assert len(posts) == (0 if scenario in {"already", "exempt"} else 2)
-        journey = [(h, p) for h, p in seen if p != "/robots.txt" and h != CDN]
+        if scenario == "smartcaptcha":
+            assert [p for h, p in seen if h == LOADER_HOST] == ["/robots.txt", "/captcha.js"]
+            assert [p for h, p in seen if h == CAPTCHA] == [
+                "/robots.txt",
+                FRAME_PATH,
+                "/render.js",
+                "/fixture/rendered",
+            ]
+        journey = [
+            (h, p) for h, p in seen if p != "/robots.txt" and h not in {CDN, CAPTCHA, LOADER_HOST}
+        ]
         expected = [(VI_HOST, "/")]
         if posts:
             expected.extend([(VI_HOST, "/auth/login"), (VI_HOST, "/auth/password")])
@@ -437,6 +591,12 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
             "factor": "второй фактор",
             "captcha": "CAPTCHA",
             "blocked_smartcaptcha": "Политика безопасности страницы заблокировала iframe SmartCaptcha",
+            "widget403": "Загрузка SmartCaptcha.*HTTP 403",
+            "widget_redirect": "Перенаправление ресурса SmartCaptcha",
+            "widget_foreign_request": "SmartCaptcha вне разрешённой области",
+            "widget_secret": "Реквизиты кабинета запрещено передавать виджету",
+            "widget_visible": "CAPTCHA",
+            "widget_xfo": "Браузер заблокировал встраивание SmartCaptcha",
             "page403": "Открытие главной страницы.*403",
             "unconfirmed": "Подтверждение входа",
             "after_password_otp": "второй фактор",
@@ -468,6 +628,12 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
                 "download",
             ),
         }.get(scenario)
+        if scenario in WIDGET_CASES:
+            assert not posts
+            assert (VI_HOST, VI_PATH) not in seen and all(host != VI_EXPORT for host, _ in seen)
+            assert CREDS.password not in str(failure.value)
+        if scenario == "widget403":
+            assert failure.value.http_status == 403 and HOME not in str(failure.value)
         if scenario == "blocked_smartcaptcha":
             assert failure.value.http_status is None
             assert "private-qa-ticket" not in str(failure.value)
@@ -515,6 +681,7 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
     assert all(posts.count(p) == 1 for p in posts)
     assert CREDS.password not in caplog.text and CREDS.username not in caplog.text
     assert "private-qa-ticket" not in caplog.text
+    assert "fixture-public-key" not in caplog.text
 
 
 def test_general_supplier_policy_is_scoped_and_overridable(tmp_path):

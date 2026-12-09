@@ -35,7 +35,7 @@ from app.application.supplier_connections import robots_policy
 from app.application.supplier_enrichment import supplier_origin, supplier_url
 from app.application.supplier_profiles import VI_EXPORT, VI_HOST
 from app.infrastructure.sources.auth.registry import adapter_for
-from app.infrastructure.sources.auth.vseinstrumenti import ASSET_HOST
+from app.infrastructure.sources.auth.vseinstrumenti import ASSET_HOST, CAPTCHA_HOSTS
 from app.infrastructure.sources.http_auth import (
     challenge_present,
     document,
@@ -68,7 +68,8 @@ def public_access_log(record: logging.LogRecord) -> bool:
     return not (
         isinstance(record.args, tuple)
         and any(
-            isinstance(arg, httpx.URL) and arg.host in {VI_HOST, VI_EXPORT, ASSET_HOST}
+            isinstance(arg, httpx.URL)
+            and arg.host in {VI_HOST, VI_EXPORT, ASSET_HOST, *CAPTCHA_HOSTS}
             for arg in record.args
         )
     )
@@ -221,6 +222,7 @@ class DownloadSession:
         browser_method: str | None = None,
         body: bytes | None = None,
         browser_headers: dict | None = None,
+        embedded: bool = False,
     ) -> Iterator[tuple[httpx.Response, str]]:
         for _ in range(6):
             trusted = self.permitted(url)
@@ -228,7 +230,20 @@ class DownloadSession:
                 urlsplit(url).scheme != "https" or urlsplit(url).hostname not in self.adapter.HOSTS
             ):
                 raise SourceAccessError("Адрес вне разрешённых HTTPS-хостов кабинета")
-            if browser_method and (
+            if embedded:
+                # Этот режим не имеет доступа к приватному клиенту кабинета.
+                if (
+                    self.credentials is not None
+                    or self.allow_url is None
+                    or self.origin != supplier_origin(url)
+                    or self.origin[1] not in CAPTCHA_HOSTS
+                    or self.hosts != {self.origin[1]}
+                    or browser_method not in {"GET", "POST"}
+                ):
+                    raise SourceAccessError(
+                        "Запрос iframe выходит за пределы его изолированной сессии"
+                    )
+            elif browser_method and (
                 not trusted
                 or browser_method not in {"GET", "POST"}
                 or (browser_method == "POST" and not (self.adapter and self.adapter.safe_post(url)))
@@ -264,7 +279,15 @@ class DownloadSession:
                         }
                     }
                 )
-            if browser_method == "POST":
+            if embedded:
+                headers.update(
+                    {
+                        k: v
+                        for k, v in (browser_headers or {}).items()
+                        if k.lower() in {"accept", "content-type", "referer", "origin"}
+                    }
+                )
+            if browser_method == "POST" and not embedded:
                 headers["Origin"] = f"https://{self.origin[1]}"
                 headers["Referer"] = form_url or headers["Origin"] + "/"
             if self.adapter and not trusted:
@@ -419,9 +442,8 @@ class SupplierHTTP:
         adapter = session.adapter
 
         def allow_asset(target: str) -> bool:
-            return adapter.asset_url(target) and not any(
-                value and value in unquote_plus(target)
-                for value in (session.credentials.username, session.credentials.password)
+            return adapter.asset_url(target) and not adapter.contains_credentials(
+                target, session.credentials
             )
 
         # Для статики отдельные cookies, строгий robots.txt и только проверенный HTTPS-хост.
@@ -438,10 +460,30 @@ class SupplierHTTP:
             allow_url=allow_asset,
         )
         assets.deadline = session.deadline
-        with self.login_gate.session(url) as attempt:
+        with (
+            self.login_gate.session(url) as attempt,
+            httpx.Client(transport=PinnedTransport(), trust_env=False) as captcha_client,
+        ):
+            # Cookies виджета живут в отдельном клиенте только в течение этой попытки.
+            captcha_sessions = {}
+            for host in adapter.CAPTCHA_HOSTS:
+                captcha = DownloadSession(
+                    {"url": f"https://{host}/", "config": {"allowed_hosts": [host]}},
+                    None,
+                    session.timeout,
+                    captcha_client,
+                    captcha_client,
+                    allow_url=lambda dest: (
+                        adapter.captcha_url(dest)
+                        and not adapter.contains_credentials(dest, session.credentials)
+                    ),
+                )
+                captcha.deadline = session.deadline
+                captcha_sessions[host] = captcha
             target = self.renderer.authenticated_link(
                 session,
                 assets=assets,
+                captcha_sessions=captcha_sessions,
                 login_url=adapter.LOGIN_URL,
                 publication=url,
                 before_submit=attempt,

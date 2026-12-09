@@ -30,12 +30,34 @@ _FLAGS = [
 _CSP = "object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'self'"
 
 
+def browser_response_headers(upstream) -> dict[str, str]:
+    """Передаёт Chromium тип содержимого и политики сервера для этого ресурса."""
+    names = (
+        "content-type",
+        "content-security-policy",
+        "content-security-policy-report-only",
+        "x-frame-options",
+        "permissions-policy",
+        "referrer-policy",
+        "cross-origin-opener-policy",
+        "cross-origin-resource-policy",
+        "cross-origin-embedder-policy",
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "x-content-type-options",
+    )
+    headers = {name: upstream.headers[name] for name in names if name in upstream.headers}
+    headers.setdefault("content-type", "application/octet-stream")
+    return headers
+
+
 class CabinetNetwork:
     """Передаёт только разрешённые запросы вкладки через проверенный HTTP-транспорт."""
 
-    def __init__(self, session, assets, login_url: str, publication: str) -> None:
+    def __init__(self, session, assets, captcha_sessions, login_url: str, publication: str) -> None:
         self.session = session
         self.assets = assets
+        self.captcha_sessions = captcha_sessions
         self.login_url = login_url
         self.publication = publication
         self.stage = "Открытие главной страницы"
@@ -52,8 +74,134 @@ class CabinetNetwork:
         if self.error:
             raise self.error
 
-    def route(self, route) -> None:
+    def request_body(self, request) -> bytes | None:
+        self.requests += 1
+        if self.requests > 80 or self.remaining <= 0:
+            raise SourceAccessError("Превышен лимит ресурсов кабинета")
+        prior = request.redirected_from
+        redirects = 0
+        while prior:
+            redirects += 1
+            prior = prior.redirected_from
+        if redirects > 5:
+            raise SourceAccessError("Превышен лимит перенаправлений кабинета")
+        body = request.post_data_buffer if request.method == "POST" else None
+        if body is not None and len(body) > 65536:
+            raise SourceAccessError("Превышен лимит тела запроса кабинета")
+        return body
+
+    def read_body(self, upstream) -> bytes:
+        body = b"".join(self.session.chunks(upstream, min(4_000_000, self.remaining)))
+        self.remaining -= len(body)
+        return body
+
+    def route_captcha(self, route, frame, main_frame) -> None:
+        """Изолирует загрузчик страницы, прямой iframe и его собственные запросы."""
         request = route.request
+        adapter = self.session.adapter
+        kind = request.resource_type
+        if self.authenticated or supplier_origin(main_frame.url) != self.session.origin:
+            return route.abort()
+        loader = frame == main_frame
+        if loader:
+            if (
+                kind != "script"
+                or request.method != "GET"
+                or not adapter.captcha_loader(request.url)
+            ):
+                return route.abort()
+        elif frame.parent_frame != main_frame:
+            return route.abort()
+        elif kind == "document":
+            if request.method != "GET" or not adapter.captcha_url(request.url):
+                return route.abort()
+            if not adapter.captcha_document(request.url):
+                raise SourceAccessError("Адрес документа iframe SmartCaptcha не разрешён")
+        elif not adapter.captcha_document(frame.url):
+            return route.abort()
+        if (
+            not adapter.captcha_url(request.url)
+            or (
+                not loader
+                and kind != "document"
+                and supplier_origin(request.url) != supplier_origin(frame.url)
+            )
+            or kind not in {"document", "script", "stylesheet", "image", "font", "xhr", "fetch"}
+            or request.method not in {"GET", "POST"}
+            or (request.method == "POST" and kind not in {"xhr", "fetch"})
+        ):
+            raise SourceAccessError("Ресурс iframe SmartCaptcha вне разрешённой области")
+        payload = self.request_body(request)
+        headers = {
+            k: v for k, v in request.headers.items() if k.lower() in {"accept", "content-type"}
+        }
+        if any(
+            adapter.contains_credentials(value, self.session.credentials)
+            for value in [
+                request.url,
+                (payload or b"").decode("utf-8", "replace"),
+                *headers.values(),
+            ]
+        ):
+            raise SourceAccessError("Реквизиты кабинета запрещено передавать виджету")
+        host = urlsplit(request.url).hostname
+        expected_referrer = self.login_url if loader or kind == "document" else f"https://{host}/"
+        referrer = request.headers.get("referer")
+        # Сохраняем политику referrer браузера, передавая не больше исходного origin.
+        if referrer and supplier_origin(referrer) == supplier_origin(expected_referrer):
+            headers["referer"] = expected_referrer
+        if request.headers.get("origin") in {expected_referrer.rstrip("/"), "null"}:
+            headers["origin"] = request.headers["origin"]
+        with self.captcha_sessions[host].response(
+            request.url,
+            browser_method=request.method,
+            body=payload,
+            browser_headers=headers,
+            embedded=True,
+        ) as (upstream, _):
+            return self.fulfill_captcha(route, upstream)
+
+    def fulfill_captcha(self, route, upstream) -> None:
+        """Сохраняет ограничения ответа поставщика и изолирует документ виджета."""
+        kind = route.request.resource_type
+        status = upstream.status_code
+        if 300 <= status < 400:
+            raise SourceAccessError("Перенаправление ресурса SmartCaptcha остановлено", status)
+        if status >= 400:
+            raise SourceAccessError(
+                f"SmartCaptcha вернула HTTP {status} · тип ресурса {kind}", status
+            )
+        mime = upstream.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if kind == "document" and mime not in {"text/html", "application/xhtml+xml"}:
+            raise SourceAccessError("Узел SmartCaptcha не вернул HTML виджета", status)
+        if kind == "script" and not mime.endswith(("javascript", "ecmascript")):
+            raise SourceAccessError("Узел SmartCaptcha не вернул JavaScript виджета", status)
+        headers = browser_response_headers(upstream)
+        if kind == "document":
+            policy = _CSP + "; sandbox allow-scripts allow-same-origin; connect-src 'self'"
+            original = headers.get("content-security-policy")
+            headers["content-security-policy"] = policy + (", " + original if original else "")
+        if cookies := upstream.headers.get_list("set-cookie"):
+            headers["Set-Cookie"] = "\n".join(cookies)
+        return route.fulfill(status=status, headers=headers, body=self.read_body(upstream))
+
+    def route(self, route, main_frame) -> None:
+        request = route.request
+        if self.error:
+            return route.abort()
+        try:
+            frame = request.frame
+        except BrowserError:
+            # Без известного инициатора запрос не получает сессию поставщика.
+            return route.abort()
+        if frame != main_frame or self.session.adapter.captcha_url(request.url):
+            try:
+                return self.route_captcha(route, frame, main_frame)
+            except (SourceAccessError, SourceFormatError) as exc:
+                self.error = SourceAccessError(
+                    self.stage + " · Загрузка SmartCaptcha · " + str(exc), exc.http_status
+                )
+                return route.abort()
         dest = request.url
         kind = request.resource_type
         method = request.method
@@ -68,8 +216,7 @@ class CabinetNetwork:
                 self.error = SourceAccessError("Переход к прайсу до подтверждения входа остановлен")
             return route.abort()
         if (
-            self.error
-            or (not asset and supplier_origin(dest) != self.session.origin)
+            (not asset and supplier_origin(dest) != self.session.origin)
             or method not in {"GET", "POST"}
             or kind not in {"document", "script", "xhr", "fetch", "stylesheet"}
             or (
@@ -84,19 +231,7 @@ class CabinetNetwork:
         ):
             return route.abort()
         try:
-            self.requests += 1
-            if self.requests > 80 or self.remaining <= 0:
-                raise SourceAccessError("Превышен лимит ресурсов кабинета")
-            prior = request.redirected_from
-            redirects = 0
-            while prior:
-                redirects += 1
-                prior = prior.redirected_from
-            if redirects > 5:
-                raise SourceAccessError("Превышен лимит перенаправлений кабинета")
-            payload = request.post_data_buffer if method == "POST" else None
-            if payload is not None and len(payload) > 65536:
-                raise SourceAccessError("Превышен лимит формы входа")
+            payload = self.request_body(request)
             response = (
                 self.assets.response(dest)
                 if asset
@@ -126,24 +261,19 @@ class CabinetNetwork:
                     return route.fulfill(status=status, headers={"Location": target}, body=b"")
                 if status in (401, 403, 429) or (kind == "document" and status >= 400):
                     raise self.session.adapter.http_failure(status, method, response_url, kind)
-                body = b"".join(self.session.chunks(upstream, min(4_000_000, self.remaining)))
-                self.remaining -= len(body)
-                headers = {
-                    "Content-Type": upstream.headers.get("content-type", "application/octet-stream")
-                }
+                body = self.read_body(upstream)
+                headers = browser_response_headers(upstream)
                 if asset:
-                    for key in (
-                        "access-control-allow-origin",
-                        "cross-origin-resource-policy",
-                        "x-content-type-options",
-                    ):
-                        if key in upstream.headers:
-                            headers[key] = upstream.headers[key]
                     return route.fulfill(status=status, headers=headers, body=body)
                 if kind == "document":
-                    policy = "object-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'self'; base-uri 'self'"
-                    upstream_policy = upstream.headers.get("content-security-policy")
-                    headers["Content-Security-Policy"] = policy + (
+                    embed = (
+                        "'none'"
+                        if self.authenticated
+                        else self.session.adapter.CAPTCHA_FRAME_SOURCES
+                    )
+                    policy = f"object-src 'none'; frame-src {embed}; worker-src 'none'; form-action 'self'; base-uri 'self'"
+                    upstream_policy = headers.get("content-security-policy")
+                    headers["content-security-policy"] = policy + (
                         ", " + upstream_policy if upstream_policy else ""
                     )
                 if cookies := upstream.headers.get_list("set-cookie"):
@@ -204,17 +334,17 @@ class BrowserPublication:
                     grid.delete(f"/session/{ident}", timeout=3)
 
     def authenticated_link(
-        self, session, *, assets, login_url: str, publication: str, before_submit
+        self, session, *, assets, captcha_sessions, login_url: str, publication: str, before_submit
     ) -> str:
         """Создаёт закрытый контекст на время одного штатного входа в кабинет."""
-        state = CabinetNetwork(session, assets, login_url, publication)
+        state = CabinetNetwork(session, assets, captcha_sessions, login_url, publication)
         try:
             with self.browser(session.time_left()) as browser:
                 context = browser.new_context(service_workers="block", accept_downloads=False)
                 try:
                     context.route_web_socket("**/*", lambda socket: socket.close())
-                    context.route("**/*", state.route)
                     page = context.new_page()
+                    context.route("**/*", lambda route: state.route(route, page.main_frame))
                     page.goto(login_url, wait_until="domcontentloaded", timeout=state.timeout())
                     state.check()
                     return session.adapter.discover(page, session, state, before_submit)

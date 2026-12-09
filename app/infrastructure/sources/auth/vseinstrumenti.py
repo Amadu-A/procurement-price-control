@@ -5,13 +5,28 @@ import re
 from contextlib import contextmanager
 from math import ceil
 from time import monotonic
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, unquote, unquote_plus, urljoin, urlsplit
 
 from app.application.source_ports import SourceAccessError, SourceFormatError
+from app.application.supplier_enrichment import supplier_url
 from app.application.supplier_profiles import VI_EXPORT, VI_HOST, VI_PATH, vi_cabinet
 
 LOGIN_URL = f"https://{VI_HOST}/"
 ASSET_HOST = "cdn.vseinstrumenti.ru"
+CAPTCHA_HOST = "smartcaptcha.yandexcloud.net"
+CAPTCHA_HOSTS = frozenset({CAPTCHA_HOST, "smartcaptcha.cloud.yandex.ru"})
+CAPTCHA_FRAME_SOURCES = " ".join(f"https://{host}" for host in sorted(CAPTCHA_HOSTS))
+_CAPTCHA_DOCUMENT = re.compile(r"/backend(?:\.[A-Za-z0-9_-]{1,64})?\.html")
+_CAPTCHA_OPTIONS = {
+    "sitekey",
+    "theme",
+    "hl",
+    "host",
+    "href",
+    "test",
+    "webview",
+    "hideChallengeContainer",
+}
 HOSTS = frozenset({VI_HOST, VI_EXPORT})
 EXPORT_PATH = "/b2b_export/price/"
 _ACTION_INTERVAL_SECONDS = 3.0
@@ -76,6 +91,78 @@ def asset_url(url: str) -> bool:
     )
 
 
+def captcha_url(url: str) -> bool:
+    """Принимает только штатный HTTPS-узел iframe, без пользовательской части и иных портов."""
+    if not supplier_url(url):
+        return False
+    parts = urlsplit(url)
+    return parts.scheme == "https" and parts.hostname in CAPTCHA_HOSTS
+
+
+def captcha_loader(url: str) -> bool:
+    """Страница кабинета может подключить только публичный загрузчик виджета."""
+    if not captcha_url(url):
+        return False
+    parts = urlsplit(url)
+    if parts.path != "/captcha.js":
+        return False
+    try:
+        pairs = parse_qsl(
+            parts.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2
+        )
+    except ValueError:
+        return False
+    options = dict(pairs)
+    return (
+        len(pairs) == len(options)
+        and options.keys() <= {"render", "onload"}
+        and options.get("render", "onload") == "onload"
+        and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]{0,127}", options.get("onload", "_")) is not None
+    )
+
+
+def captcha_document(url: str) -> bool:
+    """Версия статического документа меняется вместе с публикацией виджета."""
+    if not captcha_url(url):
+        return False
+    parts = urlsplit(url)
+    if not _CAPTCHA_DOCUMENT.fullmatch(parts.path):
+        return False
+    try:
+        pairs = parse_qsl(
+            parts.query,
+            keep_blank_values=True,
+            strict_parsing=True,
+            max_num_fields=len(_CAPTCHA_OPTIONS),
+        )
+    except ValueError:
+        return False
+    options = dict(pairs)
+    # Во внешний iframe попадают лишь публичные адреса кабинета без параметров сессии.
+    return (
+        len(pairs) == len(options)
+        and options.keys() <= _CAPTCHA_OPTIONS
+        and options.get("host", VI_HOST) == VI_HOST
+        and options.get("href", LOGIN_URL) in {LOGIN_URL, f"https://{VI_HOST}{VI_PATH}"}
+        and options.get("test", "false") == "false"
+    )
+
+
+def contains_credentials(value: str, credentials) -> bool:
+    """Проверяет также URL, закодированный внутри параметра адреса iframe."""
+    for _ in range(3):
+        if any(
+            secret and (secret in value or secret in unquote_plus(value))
+            for secret in (credentials.username, credentials.password)
+        ):
+            return True
+        decoded = unquote(value)
+        if decoded == value:
+            break
+        value = decoded
+    return False
+
+
 def safe_post(url: str) -> bool:
     """Разрешает POST формы входа исключительно на исходном HTTPS-сервере."""
     loc = urlsplit(url)
@@ -89,7 +176,6 @@ def safe_post(url: str) -> bool:
 
 def observe_auth_policy(page, state) -> None:
     """Отличает блокировку iframe защиты браузером от HTTP-отказа поставщика."""
-    origin = "https://smartcaptcha.yandexcloud.net"
 
     def on_issue(event):
         details = event["issue"]["details"].get("contentSecurityPolicyIssueDetails", {})
@@ -99,12 +185,25 @@ def observe_auth_policy(page, state) -> None:
             and not state.authenticated
             and details.get("violatedDirective", "").partition(" ")[0] == "frame-src"
             and details.get("isReportOnly") is False
-            and (address == origin or address.startswith(origin + "/"))
+            and captcha_url(address)
         ):
             state.error = SourceAccessError(
                 state.stage + " · Политика безопасности страницы заблокировала iframe SmartCaptcha"
             )
 
+    def failed(request):
+        if (
+            state.error is None
+            and not state.authenticated
+            and request.resource_type == "document"
+            and captcha_document(request.url)
+            and request.failure == "net::ERR_BLOCKED_BY_RESPONSE"
+        ):
+            state.error = SourceAccessError(
+                state.stage + " · Браузер заблокировал встраивание SmartCaptcha"
+            )
+
+    page.on("requestfailed", failed)
     # При блокировке до запроса Chromium сообщает о нарушении CSP через Audits.
     cdp = page.context.new_cdp_session(page)
     cdp.on("Audits.issueAdded", on_issue)
