@@ -2,6 +2,7 @@
 """Пакетная публикация снимка и неизменяемая история цен."""
 
 from decimal import Decimal, InvalidOperation
+from itertools import batched
 from time import perf_counter
 from uuid import UUID, uuid4
 
@@ -12,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from app.application.source_ports import SourceFormatError, SourcePriceList
 from app.domain.catalog import fingerprint, normalized
 from app.domain.completeness import issues
-from app.infrastructure.database.product_identity import ProductIdentityRepository, batches
+from app.domain.product_identity import known
+from app.infrastructure.database.product_identity import ProductIdentityRepository
 from app.infrastructure.database.schema import (
     observations,
     offers,
@@ -137,7 +139,6 @@ class Publisher:
         parsed: SourcePriceList,
         price_id: UUID,
     ) -> dict:
-        primary = [row for row in parsed.rows if row["primary"]]
         links: dict[str, tuple[UUID, UUID]] = {}
         totals = {
             "new_products": 0,
@@ -147,16 +148,22 @@ class Publisher:
             "changed_prices": 0,
             "unchanged_prices": 0,
         }
-        incoming = [((source["id"], item_key(row)), row["values"], row) for row in primary]
+        incoming = [
+            ((source["id"], item_key(row)), known(row["values"]), {})
+            for row in parsed.rows
+            if row["primary"]
+        ]
         identity_start = perf_counter()
         plan, old = await self.identity.plan(conn, incoming, source)
         await self.identity.apply(conn, plan, old, "import")
         totals["identity_seconds"] = round(perf_counter() - identity_start, 3)
         totals["new_products"] = len(plan.cards.keys() - old.keys())
         totals["merged_products"] = len(plan.redirects)
-        for batch in batches(primary, self.batch_size):
+        facts = {key[1]: context["_identity"] for key, _, context in incoming}
+        del incoming
+        for batch in batched((r for r in parsed.rows if r["primary"]), self.batch_size):
             await self.apply_batch(conn, source, batch, links, totals, plan.targets)
-        for batch in batches(parsed.rows, self.batch_size):
+        for batch in batched(parsed.rows, self.batch_size):
             await conn.execute(
                 insert(observations),
                 [
@@ -170,7 +177,7 @@ class Publisher:
                         "source_item_key": item_key(row),
                         "original_payload": {
                             **row["raw"],
-                            **({"_identity": row["_identity"]} if row.get("_identity") else {}),
+                            **({"_identity": facts[item_key(row)]} if row["primary"] else {}),
                             "_groups": row["values"].get("category_path", []),
                             **(
                                 {"_group_codes": row["group_codes"]} if "group_codes" in row else {}

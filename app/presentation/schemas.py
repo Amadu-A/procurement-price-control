@@ -203,6 +203,10 @@ class AuthFormConfig(Input):
 
 
 class SourceConfig(Input):
+    region_id: UUID | None = None
+    quote_skus: list[Annotated[str, StringConstraints(pattern=r"^[0-9]{1,18}$")]] | None = Field(
+        default=None, max_length=20
+    )
     allowed_hosts: list[str] = Field(default_factory=list, max_length=15)
     respect_robots_txt: bool = False
     robots_exempt_hosts: list[str] | None = Field(default=None, max_length=15)
@@ -270,8 +274,14 @@ class SourceSettings(ConnectionInput):
 
 class SourceCreate(SourceSettings):
     code: Code | None = None
-    adapter: Literal["generic"] = "generic"
-    kind: Literal["xlsx", "web"] = "xlsx"
+    adapter: Literal["generic", "vi_openapi"] = "generic"
+    kind: Literal["xlsx", "web", "openapi"] = "xlsx"
+
+    @model_validator(mode="after")
+    def adapter_kind(self):
+        if (self.kind == "openapi") != (self.adapter == "vi_openapi"):
+            raise ValueError("Способ подключения не соответствует типу источника")
+        return self
 
 
 class JobAccepted(BaseModel):

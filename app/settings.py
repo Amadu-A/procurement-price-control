@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     operator_password: SecretStr
     session_secret: SecretStr
     supplier_credentials_key: SecretStr = SecretStr("")
+    vi_openapi_token: SecretStr = SecretStr("")
+    vi_catalog_timeout_seconds: int = Field(default=7200, ge=900, le=21600)
     session_https_only: bool
     app_public_origin: str
     onec_api_key: SecretStr

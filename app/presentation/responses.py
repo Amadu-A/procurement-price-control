@@ -51,7 +51,7 @@ class SourceResult(ObjectResult):
     code: str
     name: str
     enabled: bool
-    kind: Literal["xlsx", "web"]
+    kind: Literal["xlsx", "web", "openapi"]
     adapter: str
     url: str | None = None
     full_catalog: bool

@@ -17,18 +17,24 @@
 {% endmacro %}
 
 {% macro connection_fields(source, key) %}
+{% set api = source and source.kind == 'openapi' %}
 {% set required = source and source.auth_required %}
 {% set saved = source and source.password_saved %}
 {% set state = 'ready' if source and source.connection_ok else 'error' if source and source.connection_ok is sameas false else 'idle' %}
 <section class="supplier-form__connection" data-connection
     data-connection-state="{{ state }}" data-source-id="{{ source.id if source else '' }}"
+    data-openapi="{{ 'yes' if api else 'no' }}"
     data-password-saved="{{ 'yes' if saved else 'no' }}"
     data-source-enabled="{{ 'yes' if source and source.enabled else 'no' }}"
     data-http-status="{{ source.connection_http_status or '' if source else '' }}">
   <h3>Подключение обновления цен</h3>
-  <label for="price-url-{{ key }}">Адрес прайс-листа на сайте</label>
+  {% if api %}
+  <p><strong>Официальный API (OpenAPI)</strong></p>
+  <p>Токен {{ 'настроен' if source.token_configured else 'отсутствует' }} · Регион цен: {{ 'Москва' if source.config.region_id == '0c5b2444-70a0-4932-980c-b4dc0d3f02b5' else source.config.region_id }}</p>
+  {% endif %}
+  <label for="price-url-{{ key }}">{{ 'Адрес API' if api else 'Адрес прайс-листа на сайте' }}</label>
   <div class="supplier-form__address">
-    <input id="price-url-{{ key }}" name="price_url" type="url" maxlength="1500"
+    <input id="price-url-{{ key }}" name="price_url" type="url" {% if api %}readonly{% endif %} maxlength="1500"
         value="{{ source.url or '' if source else '' }}" placeholder="https://supplier.ru/prices"
         aria-describedby="price-status-{{ key }}">
     <button class="supplier-form__indicator" type="button" data-check-connection
@@ -44,6 +50,10 @@
       {{ source.connection_error }}
     {%- endif -%}
   </p>
+  {% if api %}
+  <p>Импорт каталога · {{ source.last_error or ('принят ' ~ source.last_checked_at.strftime('%d.%m.%Y %H:%M UTC') if source.last_checked_at else 'ожидает обновления') }} · <a href="/prices">История прайсов</a></p>
+  <p>Договорные цены и остатки запрашиваются для SKU, указанных в профиле источника.</p>
+  {% else %}
   <label><input type="checkbox" name="auth_required" {% if required %}checked{% endif %}> Нужна авторизация</label>
   <fieldset class="supplier-form__pair supplier-form__auth" data-auth-fields {% if not required %}hidden disabled{% endif %}>
     <legend class="sr-only">Учётные данные поставщика</legend>
@@ -60,6 +70,7 @@
           title="Показать пароль" aria-label="Показать пароль" aria-pressed="false"></button>
     </div>
   </fieldset>
+  {% endif %}
 </section>
 <label>Автоматическое обновление
   <select name="refresh_interval_hours" {% if not source or not source.url %}disabled{% endif %}>
@@ -116,13 +127,15 @@
   <summary>Расширенные настройки · {{ source.name }}</summary>
   <form class="form" data-json="/api/v1/sources/{{ source.id }}" data-method="PATCH">
     <label>Название источника<input name="name" required maxlength="240" value="{{ source.name }}"></label>
+    {% if source.kind != 'openapi' %}
     <label><input type="checkbox" name="respect_robots_txt" {% if source.config.get('respect_robots_txt', false) %}checked{% endif %}>
       Учитывать robots.txt
     </label>
     <label><input type="checkbox" name="full_catalog" {% if source.full_catalog %}checked{% endif %}>
       Источник содержит полный каталог серии
     </label>
-    <label>Профиль парсера (JSON)<textarea name="config" data-parse="json" rows="6">{{ dict(source.config.items() | rejectattr('0', 'equalto', 'respect_robots_txt')) | tojson(indent=2) }}</textarea></label>
+    {% endif %}
+    <label>{{ 'Регион ФИАС и SKU для договорных цен (JSON)' if source.kind == 'openapi' else 'Профиль парсера (JSON)' }}<textarea name="config" data-parse="json" rows="6">{{ dict(source.config.items() | rejectattr('0', 'equalto', 'respect_robots_txt')) | tojson(indent=2) }}</textarea></label>
     <button class="button" type="submit">Сохранить профиль</button>
     <output data-message aria-live="polite"></output>
   </form>

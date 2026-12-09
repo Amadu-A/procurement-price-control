@@ -74,7 +74,12 @@ class ImportStore:
             )
         summary = {**snapshot, reason: True}
         summary.update(
-            new_products=0, new_versions=0, new_offers=0, updated_offers=0, changed_prices=0
+            new_products=0,
+            new_versions=0,
+            new_offers=0,
+            updated_offers=0,
+            changed_prices=0,
+            merged_products=0,
         )
         await self.jobs.finish(conn, job, summary=summary)
 
@@ -114,8 +119,11 @@ class ImportStore:
             .tuples()
             .all()
         )
-        incoming = {item_key(row) for row in parsed.rows}
-        new_jde = {row["values"].get("jde_number") for row in parsed.rows} - {None, ""}
+        incoming, new_jde = set(), set()
+        for row in parsed.rows:
+            incoming.add(item_key(row))
+            if jde_number := row["values"].get("jde_number"):
+                new_jde.add(jde_number)
         retained_codes = len({key for key, _ in rows} & incoming)
         return {
             "unique_ens": retained_codes,

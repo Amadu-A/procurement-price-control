@@ -43,9 +43,10 @@ async def log(connection: AsyncConnection, action: str, actor: str, result: str,
 
 
 class JobRepository:
-    def __init__(self, engine: AsyncEngine, timeout: int) -> None:
+    def __init__(self, engine: AsyncEngine, timeout: int, vi_timeout: int | None = None) -> None:
         self.engine = engine
         self.timeout = timeout
+        self.vi_timeout = vi_timeout or timeout
 
     async def enqueue(
         self,
@@ -204,6 +205,8 @@ class JobRepository:
             if source_id is None:
                 return None
             await self.lock_source(conn, source_id)
+            kind = await conn.scalar(select(sources.c.kind).where(sources.c.id == source_id))
+            timeout = self.vi_timeout if kind == "openapi" else self.timeout
             job = (
                 (
                     await conn.execute(
@@ -216,7 +219,7 @@ class JobRepository:
                             status="running",
                             attempts=jobs.c.attempts + 1,
                             started_at=func.coalesce(jobs.c.started_at, func.now()),
-                            lease_until=now() + timedelta(seconds=self.timeout + 60),
+                            lease_until=now() + timedelta(seconds=timeout + 60),
                             lease_token=token,
                         )
                         .returning(jobs)

@@ -1,0 +1,193 @@
+# tests/test_vi_openapi.py
+"""Контракт двух методов OpenAPI и безопасный разбор реальной структуры YML."""
+
+import io
+from uuid import uuid4
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from app.application.source_ports import SourceAccessError, SourceDownload, SourceFormatError
+from app.application.vi_openapi import BASE, MOSCOW
+from app.infrastructure.sources.vseinstrumenti.catalog_parser import (
+    MEMBER,
+    inspect_catalog,
+    parse_catalog,
+)
+from app.infrastructure.sources.vseinstrumenti.openapi import OpenAPI
+
+SOURCE = {
+    "kind": "openapi",
+    "adapter": "vi_openapi",
+    "url": BASE,
+    "config": {"region_id": MOSCOW, "quote_skus": ["15637706"]},
+}
+XML = b"""<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE yml_catalog SYSTEM "shops.dtd">
+<yml_catalog date="2026-12-09 11:15:00"><shop>
+<categories><category id="1">Tools</category><category id="2" parentId="1">Parts</category></categories>
+<offers><offer id="111" available="true"><sku>15637706</sku><name>Widget VT.051.N.05</name><model>VT.051.N.05</model>
+<vendor>Fixture</vendor><categoryId>2</categoryId><currencyId>RUR</currencyId><price>999</price></offer>
+<offer id="222"><sku>0002</sku><name>Second</name><price>12</price></offer></offers></shop></yml_catalog>"""
+
+
+def archive(xml=XML, member=MEMBER):
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w", ZIP_DEFLATED) as z:
+        z.writestr(ZipInfo(member, (2026, 12, 9, 11, 15, 0)), xml, compress_type=ZIP_DEFLATED)
+    return buffer.getvalue()
+
+
+def quoted(price=850, stock=7):
+    return {
+        "sku": 15637706,
+        "name": "Widget VT.051.N.05",
+        "productCode": "VT.051.N.05",
+        "brandName": "Fixture",
+        "unit": "piece",
+        "prices": {"price": price, "basePrice": 999},
+        "stock": {"atWarehouse": stock},
+        "breadcrumbs": ["Tools", "Parts"],
+        "siteUrl": "https://www.vseinstrumenti.ru/test/",
+        "deliveryDates": {"pickup": "2026-12-10"},
+        "technicalSpecifications": [{"name": "Test", "value": "yes"}],
+    }
+
+
+def client(handler, secret=None):
+    api = OpenAPI(
+        SecretStr(uuid4().hex if secret is None else secret),
+        2,
+        lambda: httpx.MockTransport(handler),
+    )
+    api.throttle = lambda: None
+    return api
+
+
+def test_archive_and_products(tmp_path):
+    secret = uuid4().hex
+    calls = []
+
+    def serve(r):
+        assert (
+            r.method == "GET" and r.url.host == "api.vseinstrumenti.ru" and r.url.scheme == "https"
+        )
+        assert r.headers["authorization"] == "Bearer " + secret
+        assert "cookie" not in r.headers
+        calls.append(r.url.path)
+        if r.url.path.endswith("catalog"):
+            assert not r.url.query
+            return httpx.Response(200, content=archive())
+        assert dict(r.url.params) == dict(
+            search="15637706", regionId=MOSCOW, limit="40", offset="0", sort="asc", orderBy="price"
+        )
+        return httpx.Response(
+            200, json={"regionId": MOSCOW, "products": [{"sku": "156377060"}, quoted()]}
+        )
+
+    api = client(serve, secret)
+    path = tmp_path / "catalog.zip"
+    file = api.download(SOURCE, path, None)
+    assert file.filename == "catalog.xml.zip" and str(file.published_on) == "2026-12-09"
+    quotes = api.quotes(SOURCE)
+    parsed = parse_catalog(path, {**SOURCE, "vi_quotes": quotes}, lambda *_: None)
+    try:
+        first, second = parsed.rows
+        assert parsed.counts["product_rows"] == 2 and parsed.counts["priced_rows"] == 1
+        assert first["source_key"] == "15637706" and first["values"]["article"] == "VT.051.N.05"
+        assert (
+            first["values"]["listed_price"] == "850"
+            and first["values"]["available_quantity"] == "7"
+        )
+        assert first["values"]["vat_mode"] == "unknown" and not first["values"].get("mpn")
+        assert (
+            first["raw"]["products"]["prices"]["basePrice"] == 999
+            and first["raw"]["price"] == "999"
+        )
+        assert first["values"]["category_path"] == ["Tools", "Parts"]
+        assert second["source_key"] == "0002" and not second["values"].get("listed_price")
+        assert not second["values"].get("available_quantity")
+        assert list(parsed.rows) == [first, second]
+    finally:
+        parsed.rows.close()
+    assert calls == ["/open-api/v1/catalog", "/open-api/v1/products"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"bad",
+        archive()[:-20],
+        archive(member="../new_msk.xml"),
+        archive(XML.replace(b"shops.dtd", b"https://other.test/remote.dtd")),
+        archive(XML.replace(b' SYSTEM "shops.dtd"', b' [<!ENTITY x "x">]')),
+        archive(XML.replace(b"<sku>15637706", b"<sku>")),
+        archive(b"<wrong/>"),
+    ],
+)
+def test_reject_archive_before_green(tmp_path, body):
+    path = tmp_path / "catalog.zip"
+    api = client(lambda r: httpx.Response(200, content=body))
+    with pytest.raises(SourceFormatError):
+        api.download(SOURCE, path, None)
+    assert not path.exists()
+
+
+def test_source_limits_and_errors(tmp_path, caplog, monkeypatch):
+    path = tmp_path / "catalog.zip"
+    bad = client(lambda r: pytest.fail("Секрет не должен отправляться"), "")
+    with pytest.raises(SourceAccessError, match="требуется"):
+        bad.download(SOURCE, path, None)
+    with pytest.raises(ValueError):
+        bad.download({**SOURCE, "url": BASE + "@other.example"}, path, None)
+    calls = []
+    secret = uuid4().hex
+
+    def denied(r):
+        calls.append(r.url)
+        return httpx.Response(
+            500, json={"details": {"message": "invalid authorization token " + secret}}
+        )
+
+    with pytest.raises(SourceAccessError, match="авторизацию") as exc:
+        client(denied, secret).download(SOURCE, path, None)
+    assert len(calls) == 1 and secret not in str(exc.value) and secret not in caplog.text
+
+    def redirect(r):
+        calls.append(r.url)
+        return httpx.Response(302, headers={"Location": "https://other.example/"})
+
+    with pytest.raises(SourceAccessError, match="302"):
+        client(redirect, secret).download(SOURCE, path, None)
+    assert len(calls) == 2 and all(u.host == "api.vseinstrumenti.ru" for u in calls)
+    waits = []
+    monkeypatch.setattr("app.infrastructure.sources.vseinstrumenti.openapi.sleep", waits.append)
+    responses = iter(
+        [httpx.Response(429, headers={"Retry-After": "4"}), httpx.Response(200, content=archive())]
+    )
+    client(lambda r: next(responses)).download(SOURCE, path, None)
+    assert waits == [4] and str(inspect_catalog(path)) == "2026-12-09"
+    with pytest.raises(SourceAccessError, match="304"):
+        client(lambda r: httpx.Response(304)).download(SOURCE, path, None)
+    previous = SourceDownload(BASE + "/v1/catalog", etag='"abc"')
+
+    def conditional(r):
+        assert r.headers["If-None-Match"] == '"abc"'
+        return httpx.Response(304)
+
+    assert client(conditional).download(SOURCE, path, previous).not_modified
+
+
+def test_matching_region_sku_and_shape(tmp_path):
+    for body, reason in [
+        ({"regionId": str(uuid4()), "products": []}, "Регион"),
+        ({"regionId": MOSCOW, "products": [{"sku": 156377060}]}, "точный SKU"),
+        ({"regionId": MOSCOW, "products": {}}, "список"),
+    ]:
+        with pytest.raises(SourceFormatError, match=reason):
+            client(lambda r, body=body: httpx.Response(200, json=body)).quotes(SOURCE)
+    path = tmp_path / "catalog.zip"
+    path.write_bytes(archive(XML.replace(b"<sku>0002", b"<sku>15637706")))
+    with pytest.raises(SourceFormatError, match="Повтор SKU"):
+        parse_catalog(path, SOURCE, lambda *_: None)

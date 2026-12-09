@@ -4,12 +4,13 @@
 import asyncio
 import hashlib
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 
+from app.application.source_ports import SourceFormatError
 from app.presentation.responses import (
     CatalogPage,
     ConnectionResult,
@@ -89,6 +90,31 @@ async def create_source(
     return await container.catalog.change_source(
         change, user, supplier_id=supplier_id, code=body.code
     )
+
+
+@router.get("/sources/{source_id}/products")
+async def find_vi_products(
+    request: Request,
+    source_id: UUID,
+    search: str = Query(min_length=1, max_length=240),
+    limit: int = Query(5, ge=1, le=40),
+    offset: int = Query(0, ge=0),
+    sort: Literal["asc", "desc"] = "asc",
+    orderBy: Literal["price", "popularity"] = "price",
+):
+    actor(request)
+    container = c(request)
+    source = await container.catalog.get_source(source_id)
+    if source["kind"] != "openapi" or not source["enabled"]:
+        raise HTTPException(409, "Для источника не включён OpenAPI")
+    if not search.strip():
+        raise HTTPException(422, "Укажите строку поиска")
+    try:
+        return await asyncio.to_thread(
+            container.vi.search, source, search, limit, offset, sort, orderBy
+        )
+    except SourceFormatError as exc:
+        raise HTTPException(502, str(exc)) from None
 
 
 @router.post("/sources/check", response_model=ConnectionResult)

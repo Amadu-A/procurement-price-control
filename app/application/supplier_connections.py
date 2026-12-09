@@ -2,8 +2,6 @@
 """Настройка источника и проверка тем же способом, которым получает прайс воркер."""
 
 import asyncio
-import hashlib
-import secrets
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,7 +19,8 @@ from app.application.source_ports import (
     SourceFormatError,
 )
 from app.application.supplier_enrichment import supplier_origin, supplier_url
-from app.application.supplier_profiles import source_profile, vi_cabinet
+from app.application.supplier_profiles import source_profile
+from app.application.vi_openapi import ADAPTER, profile
 from app.domain.catalog import fingerprint
 
 PRIMARY_SOURCE_NAME = "Основной прайс"
@@ -34,7 +33,7 @@ _CONNECTION_FIELDS = (
     "full_catalog",
     "name",
 )
-_CONNECTION_CONFIG_FIELDS = ("allowed_hosts", "link_text", "auth_form", "page_fields")
+_CONNECTION_CONFIG_FIELDS = ("allowed_hosts", "link_text", "auth_form", "page_fields", "region_id")
 
 
 class ConnectionSettingsError(ValueError):
@@ -106,7 +105,6 @@ class SupplierConnections:
         self.credentials = credentials
         self.directory = directory
         self.slots = asyncio.Semaphore(3)
-        self._cache_key = secrets.token_bytes(32)
         self._checks: dict[str, asyncio.Task] = {}
         self._recent: dict[str, tuple[float, SourceConnectionResult]] = {}
 
@@ -171,6 +169,33 @@ class SupplierConnections:
         )
         config = deepcopy(values["config"])
         url = values["url"]
+        if values["kind"] == "openapi":
+            if (
+                values["adapter"] != ADAPTER
+                or values["auth_required"]
+                or changes.get("auth_username")
+                or changes.get("auth_password")
+            ):
+                raise ConnectionSettingsError("Для официального OpenAPI используется токен сервиса")
+            try:
+                values["config"] = profile(url, config)
+            except ValueError as exc:
+                raise ConnectionSettingsError(str(exc)) from None
+            if (
+                current
+                and current.get("last_checked_at")
+                and (
+                    current["config"].get("region_id") != values["config"]["region_id"]
+                    or current["url"] != url
+                )
+            ):
+                raise ConnectionSettingsError(
+                    "Для другого региона или контура API создайте отдельную серию OpenAPI"
+                )
+            if not values["enabled"] and values["refresh_interval_hours"]:
+                raise ConnectionSettingsError("Для расписания включите источник OpenAPI")
+            values.update(full_catalog=False, auth_credentials_encrypted=None)
+            return values
         if url and not supplier_url(url):
             raise ConnectionSettingsError("Укажите корректный адрес прайс-листа")
         if values["enabled"] and not url:
@@ -245,22 +270,10 @@ class SupplierConnections:
         return self.credentials.encrypt(url, SourceCredentials(username, password))
 
     async def probe(self, source: dict, *, reuse: bool = False) -> SourceConnectionResult:
-        """Объединяет одновременные проверки кабинета и использует результат при сохранении формы."""
-        if not vi_cabinet(source.get("url")) or not source.get("auth_required"):
+        """Совмещает одновременные проверки большого архива одной серии OpenAPI."""
+        if source["kind"] != "openapi":
             return await self._probe(source)
-        token = source.get("auth_credentials_encrypted")
-        if not token:
-            return await self._probe(source)
-        try:
-            creds = self.credentials.decrypt(source["url"], token)
-        except SourceAccessError as exc:
-            return SourceConnectionResult(False, exc.http_status, str(exc))
-        key = hashlib.blake2s(
-            fingerprint(
-                [source.get("id"), source["url"], source["config"], creds.username, creds.password]
-            ).encode(),
-            key=self._cache_key,
-        ).hexdigest()
+        key = fingerprint([source.get("id"), source["url"], source["config"]])
         now = monotonic()
         self._recent = {k: v for k, v in self._recent.items() if v[0] > now}
         if reuse and key in self._recent:

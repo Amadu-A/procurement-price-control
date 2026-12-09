@@ -100,7 +100,7 @@ sources = Table(
     updated(),
     UniqueConstraint("supplier_id", "code"),
     UniqueConstraint("id", "supplier_id"),
-    CheckConstraint("kind IN ('xlsx', 'web')", name="ck_source_kind"),
+    CheckConstraint("kind IN ('xlsx', 'web', 'openapi')", name="ck_source_kind"),
     CheckConstraint(
         "(refresh_interval_hours = 0 AND next_refresh_at IS NULL) OR "
         "(refresh_interval_hours BETWEEN 1 AND 720 AND next_refresh_at IS NOT NULL AND enabled AND url IS NOT NULL)",

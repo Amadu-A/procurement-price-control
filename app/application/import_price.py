@@ -55,6 +55,8 @@ class ImportPrice:
         timeout: int,
         algorithm: Callable[[dict], str],
         record_connection: Callable,
+        get_quotes: Callable | None = None,
+        vi_timeout: int | None = None,
     ) -> None:
         self.store = store
         self.downloader = downloader
@@ -65,6 +67,8 @@ class ImportPrice:
         self.timeout = timeout
         self.algorithm = algorithm
         self.record_connection = record_connection
+        self.get_quotes = get_quotes
+        self.vi_timeout = vi_timeout or timeout
 
     async def download_file(self, source: dict, path: Path, conditional: SourceDownload | None):
         try:
@@ -84,6 +88,9 @@ class ImportPrice:
         start = monotonic()
         path = self.staged(job["id"])
         previous = await self.store.previous(source["id"])
+        if source["kind"] == "openapi" and self.get_quotes:
+            await progress(job, stage="Проверка выбранных договорных цен")
+            source = {**source, "vi_quotes": await asyncio.to_thread(self.get_quotes, source)}
         hashes = import_hashes(source, self.algorithm(source))
         same_profile = bool(
             previous
@@ -129,10 +136,11 @@ class ImportPrice:
             return
 
         scan = (0, None)
+        timeout = self.vi_timeout if source["kind"] == "openapi" else self.timeout
 
         def checkpoint(processed: int, total: int | None) -> None:
             nonlocal scan
-            if monotonic() - start >= self.timeout:
+            if monotonic() - start >= timeout:
                 raise SourceFormatError("Превышено допустимое время обработки прайса")
             scan = (processed, total)
 
@@ -154,23 +162,27 @@ class ImportPrice:
         finally:
             if not task.done():
                 task.cancel()
-        checkpoint(*scan)
-        await progress(job, stage="Публикация каталога", **parsed.counts)
-        received = job["received_at"] or datetime.fromtimestamp(path.stat().st_mtime, UTC)
-        origin = "website" if download else "archive" if job["received_at"] else "manual"
-        await self.store.accept(
-            job,
-            source,
-            parsed,
-            ImportFile(path, sha256, path.stat().st_size, filename, download, received, origin),
-            {
-                **hashes,
-                "source_revision": source["revision"],
-                "published_on": download.published_on.isoformat()
-                if download and download.published_on
-                else None,
-                "download_seconds": round(download_seconds, 3),
-                "parse_seconds": round(monotonic() - parse_start, 3),
-            },
-        )
-        path.unlink(missing_ok=True)
+        try:
+            checkpoint(*scan)
+            await progress(job, stage="Публикация каталога", **parsed.counts)
+            received = job["received_at"] or datetime.fromtimestamp(path.stat().st_mtime, UTC)
+            origin = "website" if download else "archive" if job["received_at"] else "manual"
+            await self.store.accept(
+                job,
+                source,
+                parsed,
+                ImportFile(path, sha256, path.stat().st_size, filename, download, received, origin),
+                {
+                    **hashes,
+                    "source_revision": source["revision"],
+                    "published_on": download.published_on.isoformat()
+                    if download and download.published_on
+                    else None,
+                    "download_seconds": round(download_seconds, 3),
+                    "parse_seconds": round(monotonic() - parse_start, 3),
+                },
+            )
+            path.unlink(missing_ok=True)
+        finally:
+            if hasattr(parsed.rows, "close"):
+                parsed.rows.close()

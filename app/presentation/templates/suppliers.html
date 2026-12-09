@@ -45,14 +45,14 @@
       </div>
       {% if operator %}
       {{ supplier_editor(row, main_source) }}
-      {% for source in sources if source.code != 'main' %}
+      {% for source in sources if source.code not in ('main', 'vi-xlsx') %}
       {{ extra_source(row, source) }}
       {% endfor %}
       <details class="supplier-form__advanced">
         <summary>Добавить источник прайса</summary>
         {{ extra_source(row) }}
       </details>
-      {% for source in sources %}
+      {% for source in sources if source.code != 'vi-xlsx' %}
       {{ advanced_source(source) }}
       {% endfor %}
       {% else %}

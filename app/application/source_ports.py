@@ -1,6 +1,7 @@
 # app/application/source_ports.py
 """Данные, которые возвращают адаптеры источников."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Any
@@ -55,7 +56,7 @@ class SourceDownload:
 @dataclass(frozen=True, slots=True)
 class SourcePriceList:
     price_date: date | None
-    rows: list[dict[str, Any]]
+    rows: Iterable[dict[str, Any]]
     groups: list[dict[str, Any]]
     counts: dict[str, Any]
     issues: list[dict[str, Any]]

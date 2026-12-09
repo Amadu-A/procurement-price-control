@@ -1782,3 +1782,123 @@ async def test_full_vi_publication_and_repeat(flow):
     Path(".tmp/reports/vi-postgres.json").write_text(
         json.dumps(first["progress"], default=str, ensure_ascii=False, indent=2), encoding="utf8"
     )
+
+
+@pytest.mark.asyncio
+async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatch):
+    from test_vi_openapi import MOSCOW, archive, quoted
+
+    from app.application.supplier_profiles import VI_HOST, VI_PATH
+    from app.infrastructure.database.schema import suppliers
+
+    client, container = flow
+    supplier, old = await create_supplier(client, "Тест OpenAPI ВИ")
+    old_id = UUID(old["id"])
+    fixture = xlsx([["Код", "Товар", "Цена"], ["15637706", "Widget VT.051.N.05", 100]])
+    accepted = ok(await upload(client, old["id"], fixture), 202)
+    assert (await consume(container, accepted["id"]))["status"] == "succeeded"
+    async with container.engine.begin() as conn:
+        await conn.execute(
+            update(suppliers)
+            .where(suppliers.c.id == UUID(supplier["id"]))
+            .values(inn="7722753969", kpp="772301001")
+        )
+        await conn.execute(
+            update(sources)
+            .where(sources.c.id == old_id)
+            .values(
+                url="https://" + VI_HOST + VI_PATH,
+                enabled=True,
+                refresh_interval_hours=6,
+                next_refresh_at=func.now() + timedelta(hours=6),
+            )
+        )
+        prior = (
+            await conn.execute(
+                select(offers.c.id, offers.c.current_version_id).where(offers.c.source_id == old_id)
+            )
+        ).one()
+    ident = await container.catalog.connect_vi(old_id, ["15637706"])
+    assert ident != old_id and await container.catalog.connect_vi(old_id, []) == ident
+    endpoint = f"/api/v1/sources/{ident}"
+    sku_price, stock = 850, 7
+
+    def serve(r):
+        if r.url.path.endswith("/catalog"):
+            return httpx.Response(200, content=archive())
+        return httpx.Response(
+            200, json={"regionId": MOSCOW, "products": [quoted(sku_price, stock)]}
+        )
+
+    from pydantic import SecretStr
+
+    container.vi.token = SecretStr(uuid4().hex)
+    monkeypatch.setattr(container.vi, "transport", lambda: httpx.MockTransport(serve))
+    monkeypatch.setattr(container.vi, "throttle", lambda: None)
+    assert (
+        ok(await client.get(endpoint + "/products", params={"search": "15637706"}))["products"][0][
+            "sku"
+        ]
+        == 15637706
+    )
+    assert ok(await client.post("/api/v1/sources/check", json={"source_id": str(ident)}))["ok"]
+    source = await container.catalog.get_source(ident)
+    assert (
+        source["refresh_interval_hours"] == 6
+        and not (await container.catalog.get_source(old_id))["enabled"]
+    )
+
+    async def refresh():
+        reply = ok(await client.post(endpoint + "/refresh"), 202)
+        result = await consume(container, reply["id"])
+        assert result["status"] == "succeeded", result["error"]
+        return result["progress"]
+
+    first = await refresh()
+    assert first["new_offers"] == 2 and first["priced_rows"] == 1
+    assert (await refresh())["unchanged_file"] is True
+    sku_price, stock = 825, 3
+    async with container.engine.begin() as conn:
+        await conn.execute(
+            update(sources)
+            .where(sources.c.id == ident)
+            .values(next_refresh_at=func.now() - timedelta(minutes=1))
+        )
+    assert await container.jobs.schedule_due() >= 1
+    async with container.engine.connect() as conn:
+        job = await conn.scalar(
+            select(jobs.c.id).where(jobs.c.actor == "scheduler", jobs.c.source_id == ident)
+        )
+    changed = await consume(container, str(job))
+    assert (
+        changed["status"] == "succeeded"
+        and changed["progress"]["new_offers"] == 0
+        and changed["progress"]["new_versions"] == 1
+    )
+    async with container.engine.connect() as conn:
+        assert (
+            await conn.execute(
+                select(offers.c.id, offers.c.current_version_id).where(offers.c.source_id == old_id)
+            )
+        ).one() == prior
+        vi_offer = await conn.scalar(
+            select(offers.c.id).where(
+                offers.c.source_id == ident, offers.c.source_item_key == "15637706"
+            )
+        )
+        history = (
+            await conn.execute(
+                select(versions.c.listed_price, versions.c.available_quantity)
+                .where(versions.c.offer_id == vi_offer)
+                .order_by(versions.c.created_at)
+            )
+        ).all()
+        assert history == [(850, 7), (825, 3)]
+        raw = await conn.scalar(
+            select(observations.c.original_payload)
+            .where(observations.c.offer_id == vi_offer)
+            .order_by(observations.c.id.desc())
+            .limit(1)
+        )
+        assert raw["products"]["prices"]["basePrice"] == 999 and raw["quote_region_id"] == MOSCOW
+    assert "Официальный API (OpenAPI)" in (await client.get("/suppliers")).text

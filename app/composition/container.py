@@ -17,22 +17,38 @@ from app.infrastructure.database.procurement import ProcurementRepository
 from app.infrastructure.database.product_identity import ProductIdentityRepository
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
-from app.infrastructure.sources.auth.gate import LoginGate
 from app.infrastructure.sources.browser import BrowserPublication
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
 from app.infrastructure.sources.http import SupplierHTTP
 from app.infrastructure.sources.price_formats import tabular_price
 from app.infrastructure.sources.santech.parser import VERSION as SANTECH_VERSION
 from app.infrastructure.sources.santech.parser import SantechParser
+from app.infrastructure.sources.vseinstrumenti.catalog_parser import VERSION as VI_VERSION
+from app.infrastructure.sources.vseinstrumenti.catalog_parser import parse_catalog
+from app.infrastructure.sources.vseinstrumenti.openapi import OpenAPI
 from app.infrastructure.storage import Storage, digest, safe_name
 from app.settings import Settings
+
+
+class SourceDownloader:
+    """Выбирает клиент по сохранённому способу подключения серии."""
+
+    def __init__(self, websites: SupplierHTTP, vi: OpenAPI):
+        self.websites = websites
+        self.vi = vi
+
+    def download(self, source, path, previous):
+        client = self.vi if source["kind"] == "openapi" else self.websites
+        return client.download(source, path, previous)
 
 
 class Container:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.engine = database(settings)
-        self.jobs = JobRepository(self.engine, settings.job_timeout_seconds)
+        self.jobs = JobRepository(
+            self.engine, settings.job_timeout_seconds, settings.vi_catalog_timeout_seconds
+        )
         self.catalog = Catalog(self.engine)
         self.agreements = AgreementRepository(self.engine)
         self.procurement = ProcurementRepository(self.engine, self.agreements)
@@ -47,20 +63,23 @@ class Container:
         santech = SantechParser(settings)
         generic = GenericParser(settings)
         cipher = CredentialsCipher(settings.supplier_credentials_key.get_secret_value())
-        self.downloader = SupplierHTTP(
+        self.vi = OpenAPI(settings.vi_openapi_token, settings.http_timeout_seconds)
+        websites = SupplierHTTP(
             settings.http_timeout_seconds,
             settings.upload_max_bytes,
             cipher.decrypt,
             santech.validate_zip,
             renderer=BrowserPublication(settings.supplier_browser_url),
-            login_gate=LoginGate(self.storage.root / "login-locks"),
             pdf_pages=settings.price_pdf_max_pages,
         )
+        self.downloader = SourceDownloader(websites, self.vi)
         self.connections = SupplierConnections(
             self.catalog, self.downloader, cipher, Path(".tmp/temp/supplier-connections")
         )
 
         def parse(path, source, checkpoint):
+            if source["kind"] == "openapi":
+                return parse_catalog(path, source, checkpoint)
             if source["kind"] == "web":
                 return parse_web(path, source["config"])
             with tabular_price(path, settings, source["config"], checkpoint) as (table, extension):
@@ -72,6 +91,8 @@ class Container:
                 return parsed
 
         def algorithm(source: dict) -> str:
+            if source["kind"] == "openapi":
+                return VI_VERSION
             if source["kind"] == "web":
                 return WEB_VERSION
             return SANTECH_VERSION if source["adapter"] == "santech" else XLSX_VERSION
@@ -86,4 +107,6 @@ class Container:
             settings.job_timeout_seconds,
             algorithm,
             self.catalog.record_connection,
+            self.vi.quotes,
+            settings.vi_catalog_timeout_seconds,
         )

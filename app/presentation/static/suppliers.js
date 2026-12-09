@@ -14,7 +14,7 @@ function origin(url) {
 function connectionData(form) {
     const {price_url, auth_required, auth_username, auth_password} = form.elements;
     const url = price_url.value.trim() || null;
-    const data = {url, auth_required: Boolean(url && auth_required.checked)};
+    const data = {url, auth_required: Boolean(url && auth_required?.checked)};
     if (data.auth_required) {
         if (auth_username.value.trim()) data.auth_username = auth_username.value.trim();
         if (auth_password.value) data.auth_password = auth_password.value;
@@ -61,6 +61,11 @@ function initializeEditor(form) {
     }
 
     function readiness() {
+        if (!flag) {
+            indicator.disabled = !enabled;
+            if (refresh) refresh.disabled = !enabled;
+            return enabled;
+        }
         auth.hidden = !flag.checked;
         auth.disabled = !flag.checked;
         const url = fields.price_url.value.trim();
@@ -119,9 +124,9 @@ function initializeEditor(form) {
 
     section.addEventListener("input", invalidate);
     indicator.addEventListener("click", check);
-    eye.addEventListener("click", () => showPassword(fields.auth_password.type === "password"));
-    flag.addEventListener("change", () => { if (!flag.checked) showPassword(false); });
-    if (card && sourceId && section.dataset.connectionState === "idle") {
+    eye?.addEventListener("click", () => showPassword(fields.auth_password.type === "password"));
+    flag?.addEventListener("change", () => { if (!flag.checked) showPassword(false); });
+    if (card && sourceId && section.dataset.openapi !== "yes" && section.dataset.connectionState === "idle") {
         card.addEventListener("toggle", () => {
             if (card.open && section.dataset.connectionState === "idle" && readiness()) {
                 clearTimeout(scheduled);

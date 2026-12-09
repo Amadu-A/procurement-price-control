@@ -175,6 +175,10 @@ async def suppliers(request: Request, q: str = Query("", max_length=240)):
     if request.session.get("operator") and rows:
         sources = await catalog.source_list(supplier_ids=[row["id"] for row in rows])
         for source in sources:
+            if source["kind"] == "openapi":
+                source["token_configured"] = bool(
+                    c(request).settings.vi_openapi_token.get_secret_value()
+                )
             connections.setdefault(source["supplier_id"], []).append(source)
     return page(request, "suppliers", "Поставщики", rows=rows, query=q, connections=connections)
 

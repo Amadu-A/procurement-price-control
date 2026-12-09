@@ -11,6 +11,7 @@ from time import monotonic
 from urllib.request import urlopen
 from uuid import UUID, uuid4
 
+from app.application.vi_openapi import BASE, profile
 from app.composition.container import Container
 from app.infrastructure.messaging import check
 from app.infrastructure.storage import safe_name
@@ -56,7 +57,16 @@ async def execute(args) -> int:
         return 0
     container = Container(settings)
     try:
-        if args.command == "merge-products":
+        if args.command == "connect-vi-openapi":
+            config = profile(BASE, {"quote_skus": args.quote_sku})
+            output(
+                {
+                    "source_id": await container.catalog.connect_vi(
+                        args.source_id, config["quote_skus"]
+                    )
+                }
+            )
+        elif args.command == "merge-products":
             output(await container.identity.run(apply=args.apply))
         elif args.command == "job":
             output(await container.jobs.get(args.id))
@@ -116,6 +126,11 @@ def main() -> int:
     modes.add_parser("merge-products", help="Диагностика консолидации каталога").add_argument(
         "--apply", action="store_true", help="Применить проверенный в транзакции план"
     )
+    vi = modes.add_parser(
+        "connect-vi-openapi", help="Подключить официальный каталог у существующего поставщика"
+    )
+    vi.add_argument("source_id", type=UUID)
+    vi.add_argument("--quote-sku", action="append", default=[])
     modes.add_parser("job").add_argument("id", type=UUID)
     import_santech = modes.add_parser("import-santech")
     import_santech.add_argument("file", type=Path)

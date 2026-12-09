@@ -16,6 +16,8 @@ from app.application.supplier_connections import (
     robots_policy,
 )
 from app.application.supplier_enrichment import product_url
+from app.application.supplier_profiles import vi_cabinet
+from app.application.vi_openapi import ADAPTER, BASE, MOSCOW
 from app.domain.catalog import normalized
 from app.domain.xlsx_profile import normalize_unit
 from app.infrastructure.database.jobs import Conflict, NotFound, log
@@ -323,6 +325,8 @@ class Catalog:
 
     async def write_source(self, conn, supplier_id, code, change: SourceChange, actor: str) -> dict:
         values = dict(change.values)
+        if values.get("kind") == "openapi":
+            await self.check_vi_supplier(conn, supplier_id)
         previous_policy = robots_policy({})
         if change.source_id is None:
             ident = uuid4()
@@ -389,6 +393,94 @@ class Catalog:
         result = dict(row)
         result["password_saved"] = bool(result.pop("auth_credentials_encrypted", None))
         return result
+
+    async def connect_vi(self, source_id: UUID, quote_skus: list[str]) -> UUID:
+        """Переносит расписание в серию иного ассортимента у того же юрлица."""
+        async with self.engine.begin() as conn:
+            supplier = await conn.scalar(
+                select(sources.c.supplier_id).where(sources.c.id == source_id)
+            )
+            if supplier is None:
+                raise NotFound("Исходная серия поставщика не найдена")
+            await self.check_vi_supplier(conn, supplier)
+            old = (
+                (
+                    await conn.execute(
+                        select(sources).where(sources.c.id == source_id).with_for_update()
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if old is None:
+                raise NotFound("Исходная серия поставщика не найдена")
+            primary = await self.main_source(conn, supplier)
+            if old["code"] == "vi-xlsx" and primary and primary["adapter"] == ADAPTER:
+                return primary["id"]
+            if old["code"] != "main" or not vi_cabinet(old["url"]):
+                raise Conflict("Ожидается действующая серия XLSX кабинета ВсеИнструменты.ру")
+            if await conn.scalar(
+                select(jobs.c.id).where(
+                    jobs.c.source_id == source_id, jobs.c.status.in_(("queued", "running"))
+                )
+            ):
+                raise Conflict("Дождитесь завершения импорта XLSX")
+            await conn.execute(
+                update(sources)
+                .where(sources.c.id == source_id)
+                .values(
+                    code="vi-xlsx",
+                    name="Прежний прайс XLSX",
+                    enabled=False,
+                    refresh_interval_hours=0,
+                    next_refresh_at=None,
+                    revision=sources.c.revision + 1,
+                    updated_at=func.now(),
+                )
+            )
+            ident = uuid4()
+            await conn.execute(
+                insert(sources).values(
+                    id=ident,
+                    supplier_id=supplier,
+                    code="main",
+                    name="Каталог OpenAPI",
+                    kind="openapi",
+                    adapter=ADAPTER,
+                    url=BASE,
+                    enabled=True,
+                    auth_required=False,
+                    full_catalog=False,
+                    config={"region_id": MOSCOW, "quote_skus": quote_skus},
+                    refresh_interval_hours=old["refresh_interval_hours"],
+                    next_refresh_at=old["next_refresh_at"],
+                )
+            )
+            await log(
+                conn,
+                "source_update",
+                "cli",
+                "succeeded",
+                source_id=ident,
+                supplier_id=supplier,
+                details={"previous_xlsx_source": str(source_id)},
+            )
+            return ident
+
+    @staticmethod
+    async def check_vi_supplier(conn, supplier_id: UUID) -> None:
+        valid = await conn.scalar(
+            select(suppliers.c.id)
+            .where(
+                suppliers.c.id == supplier_id,
+                suppliers.c.inn == "7722753969",
+                suppliers.c.kpp == "772301001",
+                suppliers.c.archived_at.is_(None),
+            )
+            .with_for_update()
+        )
+        if not valid:
+            raise Conflict("OpenAPI настроен для существующего юрлица ООО «ВсеИнструменты.ру»")
 
     async def bootstrap(self, url: str) -> UUID:
         async with self.engine.begin() as conn:
