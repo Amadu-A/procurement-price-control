@@ -56,9 +56,30 @@ PY
 fi
 
 "${compose[@]}" build procurement-api
-"${compose[@]}" run --rm --no-deps procurement-api python -m app.cli broker
+# Миграции выполняет штатный контейнер API перед открытием HTTP.
 "${compose[@]}" up -d --wait postgres
-"${compose[@]}" run --rm --no-deps procurement-api alembic upgrade head
+"${compose[@]}" up -d --no-deps procurement-api
+"${compose[@]}" exec -T procurement-api python -m app.cli broker
+# HTTP открывается после миграций. Полная readiness дополнительно требует подписчика очереди.
+"${compose[@]}" exec -T procurement-api python - <<'PY'
+from time import monotonic, sleep
+from urllib.error import URLError
+from urllib.request import urlopen
+
+from app.settings import Settings
+
+url = f"http://127.0.0.1:{Settings().api_port}/health/live"
+deadline = monotonic() + 600
+while monotonic() < deadline:
+    try:
+        with urlopen(url, timeout=3) as response:
+            if response.status == 200:
+                break
+    except (URLError, TimeoutError):
+        sleep(2)
+else:
+    raise SystemExit("API не открыл HTTP после миграций")
+PY
 "${compose[@]}" up -d --wait procurement-api procurement-worker
 if ! "${compose[@]}" up -d --wait --wait-timeout 90 procurement-browser; then
     printf 'Chromium недоступен. Динамические публикации потребуют повторного обновления.\n' >&2

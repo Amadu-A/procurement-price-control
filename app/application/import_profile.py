@@ -23,7 +23,7 @@ def import_hashes(source: dict, algorithm: str) -> dict[str, str]:
     profile = {}
     identity = {}
     if source["kind"] == "openapi":
-        profile = {**config, "quote_hash": fingerprint(source.get("vi_quotes", {}))}
+        profile = {k: v for k, v in config.items() if k != "quote_skus"}
         identity = {"key_field": "sku"}
     elif source["adapter"] != "santech":
         if source["kind"] == "web":

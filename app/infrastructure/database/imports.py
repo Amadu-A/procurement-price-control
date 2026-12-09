@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.application.source_ports import SourceFormatError, SourcePriceList
+from app.application.vi_openapi import MOSCOW, quote_values
 from app.domain.catalog import fingerprint, normalized
 from app.domain.completeness import issues
 from app.domain.product_identity import known
@@ -43,6 +44,8 @@ _COMMERCIAL = (
     "vat_rate",
 )
 _DECIMALS = {
+    "wholesale_price",
+    "retail_price",
     "price_without_vat",
     "price_with_vat",
     "listed_price",
@@ -69,13 +72,27 @@ def price_record(values: dict, source_type: str) -> dict:
     ):
         data["price_quantity"] = 1
     data.update(
-        {name: values.get(name) for name in ("listed_price", "price_without_vat", "price_with_vat")}
+        {
+            name: values.get(name)
+            for name in (
+                "listed_price",
+                "price_without_vat",
+                "price_with_vat",
+                "wholesale_price",
+                "retail_price",
+            )
+        }
     )
     try:
         for field in _DECIMALS:
             if data[field] is not None:
                 number = Decimal(str(data[field]))
-                if not number.is_finite() or number < 0:
+                if (
+                    not number.is_finite()
+                    or number < 0
+                    or number >= 10**16
+                    or number.normalize().as_tuple().exponent < -8
+                ):
                     raise InvalidOperation
                 data[field] = number
     except InvalidOperation as error:
@@ -104,6 +121,51 @@ def price_record(values: dict, source_type: str) -> dict:
             data[dest] = data["listed_price"]
     data["source_type"] = source_type
     return data
+
+
+def commercial_hash(commercial: dict, extra: dict | None = None) -> str:
+    """Пустые новые тарифы сохраняют прежний отпечаток обычного прайса."""
+    return fingerprint(
+        {
+            **{
+                k: v
+                for k, v in commercial.items()
+                if v is not None or k not in {"retail_price", "wholesale_price"}
+            },
+            **(extra or {}),
+        }
+    )
+
+
+def quote_terms(commercial: dict, product: dict, sku: str, region: str) -> dict:
+    commercial.update(quote_values(product, sku))
+    commercial["price_status"] = "numeric"
+    dates = product.get("deliveryDates") or {}
+    if not isinstance(dates, dict):
+        raise SourceFormatError("Некорректные сроки поставки products", 200)
+    return {
+        "quote_region_id": region,
+        "delivery_dates": {k: str(v)[:10] for k, v in dates.items() if v},
+    }
+
+
+def observed_quotes(source_id, keys=None):
+    """Последние подтверждённые ответы products, включая прежние наблюдения внутри XLSX/ZIP-серии."""
+    raw = observations.c.original_payload
+    query = select(
+        observations.c.offer_id,
+        observations.c.source_item_key,
+        observations.c.observed_at,
+        raw["products"].label("product"),
+        raw["quote_region_id"].astext.label("region"),
+    ).where(
+        observations.c.source_id == source_id, observations.c.is_primary, raw.has_key("products")
+    )
+    if keys is not None:
+        query = query.where(observations.c.offer_id.in_(keys))
+    return query.distinct(observations.c.offer_id).order_by(
+        observations.c.offer_id, observations.c.observed_at.desc(), observations.c.id.desc()
+    )
 
 
 def verify_snapshot(
@@ -176,8 +238,13 @@ class Publisher:
         saved = (
             await self.saved_versions(conn, source["id"]) if source["kind"] == "openapi" else None
         )
+        quotes = {}
+        if source["kind"] == "openapi":
+            quotes = {
+                r.source_item_key: r for r in await conn.execute(observed_quotes(source["id"]))
+            }
         for batch in batched((r for r in parsed.rows if r["primary"]), self.batch_size):
-            await self.apply_batch(conn, source, batch, links, totals, targets, saved)
+            await self.apply_batch(conn, source, batch, links, totals, targets, saved, quotes)
         del saved, targets
         for batch in batched(parsed.rows, self.batch_size):
             await conn.execute(
@@ -205,15 +272,19 @@ class Publisher:
                     for row in batch
                 ],
             )
-        if source["full_catalog"]:
-            present = select(observations.c.offer_id).where(
-                observations.c.price_list_id == price_id
+        if source["full_catalog"] or source["kind"] == "openapi":
+            present = (
+                select(observations.c.offer_id)
+                .where(
+                    observations.c.price_list_id == price_id, observations.c.offer_id == offers.c.id
+                )
+                .exists()
             )
             await conn.execute(
                 update(offers)
                 .where(
                     offers.c.source_id == source["id"],
-                    offers.c.id.not_in(present),
+                    ~present,
                     offers.c.is_available_in_source.is_(True),
                 )
                 .values(is_available_in_source=False, updated_at=func.now())
@@ -262,6 +333,7 @@ class Publisher:
         totals: dict,
         targets: dict,
         current: dict[str, SavedVersion] | None,
+        quotes: dict,
     ) -> None:
         if current is None:
             current = await self.saved_versions(conn, source["id"], [item_key(row) for row in rows])
@@ -297,7 +369,10 @@ class Publisher:
                 for f in ("available_quantity", "lead_time_days")
                 if row["raw"].get(f) and commercial.get(f) is None
             }
-            signature = fingerprint({**commercial, **descriptive})
+            observed = quotes.get(key)
+            if observed and observed.region == source["config"].get("region_id", MOSCOW):
+                descriptive.update(quote_terms(commercial, observed.product, key, observed.region))
+            signature = commercial_hash(commercial, descriptive)
             if old and old.value_hash == signature:
                 version_id = old.version_id
                 totals["unchanged_prices"] += 1

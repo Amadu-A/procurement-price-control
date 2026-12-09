@@ -10,7 +10,7 @@ import pytest
 from pydantic import SecretStr
 
 from app.application.source_ports import SourceAccessError, SourceDownload, SourceFormatError
-from app.application.vi_openapi import BASE, MOSCOW
+from app.application.vi_openapi import BASE, MOSCOW, quote_values
 from app.infrastructure.database.product_identity import vi_order_pairs
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import (
     MEMBER,
@@ -110,27 +110,24 @@ def test_archive_and_products(tmp_path):
     path = tmp_path / "catalog.zip"
     file = api.download(SOURCE, path, None)
     assert file.filename == "catalog.xml.zip" and str(file.published_on) == "2026-12-09"
-    quotes = api.quotes(SOURCE)
-    parsed = parse_catalog(path, {**SOURCE, "vi_quotes": quotes}, lambda *_: None)
+    parsed = parse_catalog(path, SOURCE, lambda *_: None)
     try:
         first, second = parsed.rows
-        assert parsed.counts["product_rows"] == 2 and parsed.counts["priced_rows"] == 1
-        assert first["source_key"] == "15637706" and first["values"]["article"] == "VT.051.N.05"
-        assert (
-            first["values"]["listed_price"] == "850"
-            and first["values"]["available_quantity"] == "7"
-        )
+        assert parsed.counts["product_rows"] == 2 and parsed.counts["priced_rows"] == 2
+        assert first["source_key"] == "15637706" and first["values"]["model"] == "VT.051.N.05"
+        assert first["values"]["listed_price"] == "999" and first["values"]["currency"] == "RUB"
         assert first["values"]["vat_mode"] == "unknown" and not first["values"].get("mpn")
-        assert (
-            first["raw"]["products"]["prices"]["basePrice"] == 999
-            and first["raw"]["price"] == "999"
-        )
+        assert "products" not in first["raw"] and first["raw"]["price"] == "999"
         assert first["values"]["category_path"] == ["Tools", "Parts"]
-        assert second["source_key"] == "0002" and not second["values"].get("listed_price")
+        assert second["source_key"] == "0002" and second["values"]["listed_price"] == "12"
         assert not second["values"].get("available_quantity")
         assert list(parsed.rows) == [first, second]
     finally:
         parsed.rows.close()
+    assert calls == ["/open-api/v1/catalog"]
+    commercial = quote_values(api.quote(SOURCE, "15637706"), "15637706")
+    assert commercial["retail_price"] == 999 and commercial["wholesale_price"] == 850
+    assert commercial["available_quantity"] == 7
     assert calls == ["/open-api/v1/catalog", "/open-api/v1/products"]
 
 
@@ -152,6 +149,35 @@ def test_reject_archive_before_green(tmp_path, body):
     with pytest.raises(SourceFormatError):
         api.download(SOURCE, path, None)
     assert not path.exists()
+
+
+def test_version_hash_keeps_untyped_prices_and_preserves_explicit_tariffs():
+    from app.domain.catalog import fingerprint
+    from app.infrastructure.database.imports import commercial_hash, price_record
+
+    plain = price_record(
+        {"listed_price": "10", "price_flags": {"listed_price": "numeric"}}, "price_list"
+    )
+    assert plain["retail_price"] is None and plain["wholesale_price"] is None
+    assert commercial_hash(plain) == fingerprint(
+        {k: v for k, v in plain.items() if k not in {"retail_price", "wholesale_price"}}
+    )
+    explicit = price_record(
+        {
+            "listed_price": "10",
+            "retail_price": "12",
+            "wholesale_price": "8",
+            "price_flags": {"listed_price": "numeric"},
+        },
+        "price_list",
+    )
+    assert (
+        explicit["listed_price"] == 10
+        and explicit["retail_price"] == 12
+        and explicit["wholesale_price"] == 8
+    )
+    assert explicit["price_with_vat"] is None and explicit["price_without_vat"] is None
+    assert commercial_hash(explicit) != commercial_hash(plain)
 
 
 def test_source_limits_and_errors(tmp_path, caplog, monkeypatch):
@@ -206,7 +232,7 @@ def test_matching_region_sku_and_shape(tmp_path):
         ({"regionId": MOSCOW, "products": {}}, "список"),
     ]:
         with pytest.raises(SourceFormatError, match=reason):
-            client(lambda r, body=body: httpx.Response(200, json=body)).quotes(SOURCE)
+            client(lambda r, body=body: httpx.Response(200, json=body)).quote(SOURCE, "15637706")
     path = tmp_path / "catalog.zip"
     path.write_bytes(archive(XML.replace(b"<sku>0002", b"<sku>15637706")))
     with pytest.raises(SourceFormatError, match="Повтор SKU"):

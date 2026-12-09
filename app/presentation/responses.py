@@ -137,6 +137,8 @@ class OfferResult(ObjectResult):
     supplier_name: str
     source_id: UUID
     source_name: str
+    terms_retail_price: Decimal | None
+    terms_wholesale_price: Decimal | None
     terms_listed_price: Decimal | None
     quote: dict
     price_date: date | None
@@ -150,6 +152,8 @@ class OfferVersion(ObjectResult):
     source_type: str
     price_with_vat: Decimal | None
     price_without_vat: Decimal | None
+    retail_price: Decimal | None
+    wholesale_price: Decimal | None
     listed_price: Decimal | None
     currency: str | None
     created_at: datetime

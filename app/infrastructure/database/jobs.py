@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from app.domain.catalog import fingerprint
 from app.infrastructure.database.schema import (
     jobs,
+    offers,
     operations,
     outbox,
     price_lists,
@@ -55,6 +56,7 @@ class JobRepository:
         *,
         job_id: UUID | None = None,
         filename: str | None = None,
+        offer_id: UUID | None = None,
         bootstrap: bool = False,
         received_at: datetime | None = None,
         request_sha256: str | None = None,
@@ -72,7 +74,17 @@ class JobRepository:
             )
             if not source:
                 raise NotFound("Источник не найден")
-            scope = f"price_import:{source_id}"
+            if offer_id is not None:
+                if source["kind"] != "openapi" or not await conn.scalar(
+                    select(offers.c.id).where(
+                        offers.c.id == offer_id,
+                        offers.c.source_id == source_id,
+                        offers.c.is_available_in_source,
+                        offers.c.sku == offers.c.source_item_key,
+                    )
+                ):
+                    raise Conflict("Обновление цены доступно для действующего SKU OpenAPI")
+            scope = f"offer_quote:{offer_id}" if offer_id else f"price_import:{source_id}"
             signature = fingerprint([actor, filename, request_sha256, received_at])
             if idempotency_key:
                 previous = (
@@ -103,13 +115,18 @@ class JobRepository:
                 .limit(1)
             ):
                 return None
-            active = await conn.scalar(
-                select(jobs.c.id).where(
-                    jobs.c.source_id == source_id,
-                    jobs.c.status.in_(("queued", "running")),
+            active = (
+                await conn.execute(
+                    select(jobs.c.id, jobs.c.offer_id).where(
+                        jobs.c.source_id == source_id,
+                        jobs.c.status.in_(("queued", "running")),
+                    )
                 )
-            )
+            ).one_or_none()
             if active:
+                if active.offer_id != offer_id:
+                    raise Conflict("У источника уже выполняется другое задание")
+                active = active.id
                 if filename:
                     raise Conflict(f"Источник уже обрабатывается, задание {active}")
                 if idempotency_key:
@@ -124,7 +141,7 @@ class JobRepository:
                 return active
             ident = job_id or uuid4()
             await self.queue_job(
-                conn, ident, source_id, actor, filename, received_at, request_sha256
+                conn, ident, source_id, actor, filename, received_at, request_sha256, offer_id
             )
             if idempotency_key:
                 await conn.execute(
@@ -139,7 +156,14 @@ class JobRepository:
 
     @staticmethod
     async def queue_job(
-        conn, ident, source_id, actor, filename=None, received_at=None, request_sha256=None
+        conn,
+        ident,
+        source_id,
+        actor,
+        filename=None,
+        received_at=None,
+        request_sha256=None,
+        offer_id=None,
     ):
         await conn.execute(
             insert(jobs).values(
@@ -147,7 +171,8 @@ class JobRepository:
                 source_id=source_id,
                 actor=actor,
                 filename=filename,
-                kind="upload" if filename else "refresh",
+                kind="offer_quote" if offer_id else "upload" if filename else "refresh",
+                offer_id=offer_id,
                 status="queued",
                 received_at=received_at,
                 request_sha256=request_sha256,
@@ -155,7 +180,7 @@ class JobRepository:
             )
         )
         await conn.execute(insert(outbox).values(job_id=ident))
-        if not filename:
+        if not filename and not offer_id:
             await conn.execute(
                 update(sources)
                 .where(sources.c.id == source_id, sources.c.next_refresh_at.is_not(None))
@@ -164,7 +189,14 @@ class JobRepository:
                     + sources.c.refresh_interval_hours * timedelta(hours=1)
                 )
             )
-        await log(conn, "price_import", actor, "queued", job_id=ident, source_id=source_id)
+        await log(
+            conn,
+            "offer_quote" if offer_id else "price_import",
+            actor,
+            "queued",
+            job_id=ident,
+            source_id=source_id,
+        )
 
     async def schedule_due(self) -> int:
         active = (
@@ -230,13 +262,12 @@ class JobRepository:
             )
             if not job:
                 return None
-            await conn.execute(
-                update(sources)
-                .where(sources.c.id == source_id)
-                .values(
-                    last_attempt_at=func.clock_timestamp(),
+            if job["kind"] != "offer_quote":
+                await conn.execute(
+                    update(sources)
+                    .where(sources.c.id == source_id)
+                    .values(last_attempt_at=func.clock_timestamp())
                 )
-            )
             source = (
                 (
                     await conn.execute(
@@ -338,12 +369,13 @@ class JobRepository:
         changes = {"last_error": error}
         if not error:
             changes["last_checked_at"] = func.clock_timestamp()
-        await conn.execute(
-            update(sources).where(sources.c.id == job["source_id"]).values(**changes)
-        )
+        if job["kind"] != "offer_quote":
+            await conn.execute(
+                update(sources).where(sources.c.id == job["source_id"]).values(**changes)
+            )
         await log(
             conn,
-            "price_import",
+            "offer_quote" if job["kind"] == "offer_quote" else "price_import",
             job["actor"],
             status,
             job_id=job["id"],

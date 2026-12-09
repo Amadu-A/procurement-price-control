@@ -6,14 +6,15 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, delete, func, insert, or_, select, update
+from sqlalchemy import and_, delete, func, insert, or_, select, true, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.application.procurement import calculate
+from app.application.vi_openapi import MOSCOW
 from app.domain.catalog import fingerprint, json_value, normalized
 from app.infrastructure.database.agreements import AgreementRepository
-from app.infrastructure.database.catalog import like
+from app.infrastructure.database.catalog import current_source, like, price_observations
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.product_identity import canonical_id, catalog_lock
 from app.infrastructure.database.schema import (
@@ -28,6 +29,7 @@ from app.infrastructure.database.schema import (
     products,
     requests,
     sessions,
+    sources,
     suppliers,
     versions,
 )
@@ -250,8 +252,10 @@ class ProcurementRepository:
                     .join(offers, offers.c.product_id == products.c.id)
                     .join(suppliers, offers.c.supplier_id == suppliers.c.id)
                     .join(versions, offers.c.current_version_id == versions.c.id)
+                    .join(sources, sources.c.id == offers.c.source_id)
                     .outerjoin(manufacturers, products.c.manufacturer_id == manufacturers.c.id)
                     .where(
+                        current_source(),
                         offers.c.is_available_in_source.is_(True),
                         products.c.archived_at.is_(None),
                         or_(mapped_filter, mpn_filter, article_filter, name_filter),
@@ -371,6 +375,7 @@ class ProcurementRepository:
             return {"id": ident, "revision": fresh}
 
     async def build_preview(self, conn: AsyncConnection, session: dict, options: dict) -> dict:
+        listed, api = price_observations(offers)
         rows = [
             dict(r)
             for r in (
@@ -397,16 +402,28 @@ class ProcurementRepository:
                         suppliers.c.onec_guid.label("supplier_onec_guid"),
                         products.c.manufacturer_id,
                         products.c.unit.label("product_unit"),
+                        sources.c.kind.label("source_kind"),
+                        sources.c.config["region_id"].astext.label("region_id"),
+                        listed.c.purchase_price_field,
+                        api.c.quote_region,
+                        and_(api.c.quote_region == MOSCOW, versions.c.currency == "RUB").label(
+                            "quote_currency_confirmed"
+                        ),
+                        api.c.quote_seen,
                         *[col for col in versions.c if col.name not in {"id", "offer_id"}],
                     )
                     .join(items, items.c.id == allocations.c.item_id)
                     .join(candidates, candidates.c.id == allocations.c.candidate_id)
                     .join(versions, versions.c.id == allocations.c.offer_version_id)
                     .join(offers, offers.c.id == versions.c.offer_id)
+                    .join(sources, sources.c.id == offers.c.source_id)
+                    .outerjoin(listed, true())
+                    .outerjoin(api, true())
                     .join(suppliers, suppliers.c.id == offers.c.supplier_id)
                     .join(products, products.c.id == offers.c.product_id)
                     .where(
                         items.c.session_id == session["id"],
+                        current_source(),
                         offers.c.is_available_in_source.is_(True),
                         offers.c.current_version_id == versions.c.id,
                     )

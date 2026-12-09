@@ -5,6 +5,7 @@ from pathlib import Path
 
 from app.application.import_price import ImportPrice
 from app.application.mapper_matching import MapperMatching
+from app.application.offer_quote import RefreshOfferQuote
 from app.application.supplier_connections import SupplierConnections
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
@@ -12,6 +13,7 @@ from app.infrastructure.database.connection import database
 from app.infrastructure.database.import_store import ImportStore
 from app.infrastructure.database.imports import Publisher
 from app.infrastructure.database.jobs import JobRepository
+from app.infrastructure.database.offer_prices import OfferPrices
 from app.infrastructure.database.onec import OneCRepository
 from app.infrastructure.database.procurement import ProcurementRepository
 from app.infrastructure.database.product_identity import ProductIdentityRepository
@@ -64,6 +66,8 @@ class Container:
         generic = GenericParser(settings)
         cipher = CredentialsCipher(settings.supplier_credentials_key.get_secret_value())
         self.vi = OpenAPI(settings.vi_openapi_token, settings.http_timeout_seconds)
+        self.offer_prices = OfferPrices(self.import_store)
+        self.refresh_offer_quote = RefreshOfferQuote(self.offer_prices, self.vi.quote)
         websites = SupplierHTTP(
             settings.http_timeout_seconds,
             settings.upload_max_bytes,
@@ -107,6 +111,5 @@ class Container:
             settings.job_timeout_seconds,
             algorithm,
             self.catalog.record_connection,
-            self.vi.quotes,
             settings.vi_catalog_timeout_seconds,
         )

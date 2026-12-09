@@ -63,6 +63,30 @@ def test_pilot_packaging(context, offer, pack, price, purchase, result):
     assert line["goods_total"] == result
 
 
+def test_corporate_quote_is_separate_from_catalog_and_vat(context, offer):
+    from datetime import UTC, datetime
+
+    base = {
+        **offer,
+        "source_kind": "openapi",
+        "listed_price": Decimal("4080"),
+        "wholesale_price": Decimal("3500"),
+        "region_id": "Москва",
+        "quote_region": "Москва",
+        "quote_seen": datetime.now(UTC),
+        "quote_currency_confirmed": True,
+        "price_unit": "шт.",
+        "price_quantity": 1,
+    }
+    result = estimate(Decimal(1), "шт.", base, context, [])
+    assert result["source_price"] == 3500
+    assert result["price_basis"] is None and result["discount_rule_ids"] == []
+    assert "Цена на выбранной налоговой базе не подтверждена" in result["missing"]
+    unmatched = estimate(Decimal(1), "шт.", {**base, "quote_region": "Другой"}, context, [])
+    assert unmatched["goods_total"] is None
+    assert "Договорная оптовая цена для региона не подтверждена" in unmatched["missing"]
+
+
 def test_minimum_and_multiples_are_combined():
     assert commercial_quantity(
         Decimal("1.25"),

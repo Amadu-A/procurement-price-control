@@ -121,6 +121,7 @@ jobs = Table(
     Column("status", String(16), nullable=False),
     Column("actor", String(50), nullable=False),
     Column("attempts", Integer, server_default="0", nullable=False),
+    fk("offer_id", "supplier_offers", optional=True),
     Column("filename", Text),
     Column("received_at", DateTime(timezone=True)),
     Column("request_sha256", String(64)),
@@ -133,7 +134,8 @@ jobs = Table(
     created(),
     updated(),
     CheckConstraint("status IN ('queued', 'running', 'succeeded', 'failed')", name="ck_job_status"),
-    CheckConstraint("kind IN ('upload', 'refresh')", name="ck_job_kind"),
+    CheckConstraint("kind IN ('upload', 'refresh', 'offer_quote')", name="ck_job_kind"),
+    CheckConstraint("(kind = 'offer_quote') = (offer_id IS NOT NULL)", name="ck_job_offer"),
 )
 Index("ix_jobs_status_created", jobs.c.status, jobs.c.created_at)
 Index(
@@ -255,6 +257,8 @@ versions = Table(
     Column("price_without_vat", money),
     Column("price_with_vat", money),
     Column("listed_price", money),
+    Column("retail_price", money),
+    Column("wholesale_price", money),
     Column("vat_rate", Numeric(9, 4)),
     Column("vat_mode", String(12), nullable=False),
     Column("price_status", String(12), nullable=False),
@@ -314,6 +318,13 @@ observations = Table(
     ),
     UniqueConstraint("price_list_id", "sheet_name", "row_number"),
     UniqueConstraint("source_id", "external_id"),
+)
+Index(
+    "ix_items_products_offer",
+    observations.c.offer_id,
+    observations.c.observed_at.desc(),
+    observations.c.id.desc(),
+    postgresql_where=text("is_primary AND original_payload ? 'products'"),
 )
 Index("ix_items_price_list", observations.c.price_list_id)
 Index(

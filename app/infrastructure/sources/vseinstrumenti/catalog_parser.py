@@ -6,7 +6,6 @@ import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import date, datetime
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryFile
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
@@ -15,9 +14,9 @@ from zlib import error as ZlibError
 from lxml import etree
 
 from app.application.source_ports import SourceFormatError, SourcePriceList
-from app.application.vi_openapi import MOSCOW
+from app.application.vi_openapi import catalog_price
 
-VERSION = "vi-openapi-yml/1"
+VERSION = "vi-openapi-yml/2"
 MAX_ZIP = 1024**3
 MAX_XML = 6 * 1024**3
 MEMBER = "new_msk.xml"
@@ -147,24 +146,7 @@ def category_path(key: str, categories: dict, cache: dict) -> list[str]:
     return cache[key]
 
 
-def amount(value, *, required: bool = False):
-    if value is None and not required:
-        return None
-    try:
-        number = Decimal(str(value))
-        if (
-            not number.is_finite()
-            or number < 0
-            or number >= 10**16
-            or number.as_tuple().exponent < -8
-        ):
-            raise InvalidOperation
-        return str(number)
-    except (InvalidOperation, ValueError):
-        raise SourceFormatError("Некорректная цена или остаток в ответе products", 200) from None
-
-
-def offer_row(node, sku: str, n: int, groups: list[str], quote: dict | None, region: str) -> dict:
+def offer_row(node, sku: str, n: int, groups: list[str]) -> dict:
     raw = {
         k: node.findtext(k)
         for k in (
@@ -192,7 +174,7 @@ def offer_row(node, sku: str, n: int, groups: list[str], quote: dict | None, reg
         "article": raw.get("vendorCode"),
         "info_url": raw.get("url"),
         "category_path": groups,
-        "price_flags": {"listed_price": "missing"},
+        **catalog_price(raw),
         "vat_mode": "unknown",
     }
     if params := [
@@ -200,33 +182,6 @@ def offer_row(node, sku: str, n: int, groups: list[str], quote: dict | None, reg
         for el in node.iterchildren("param")
     ]:
         raw["param"] = params
-    if quote is not None:
-        prices = quote.get("prices")
-        if not isinstance(prices, dict) or str(quote.get("sku")) != sku:
-            raise SourceFormatError("Ответ products не подтверждает SKU и договорную цену", 200)
-        # Рублёвая валюта подтверждена московским каталогом для того же SKU.
-        currency = "RUB" if region == MOSCOW and raw.get("currencyId") in ("RUR", "RUB") else None
-        stock = quote.get("stock") or {}
-        crumbs = quote.get("breadcrumbs") or groups
-        if (
-            not isinstance(stock, dict)
-            or not isinstance(crumbs, list)
-            or not all(isinstance(c, str) for c in crumbs)
-        ):
-            raise SourceFormatError("Некорректные рубрики или остатки в ответе products", 200)
-        values.update(
-            name=quote.get("name") or values["name"],
-            article=quote.get("productCode") or values["article"],
-            brand=quote.get("brandName") or values["brand"],
-            unit=quote.get("unit"),
-            info_url=quote.get("siteUrl") or values["info_url"],
-            category_path=crumbs,
-            currency=currency,
-            listed_price=amount(prices.get("price"), required=True),
-            price_flags={"listed_price": "numeric"},
-            available_quantity=amount(stock.get("atWarehouse")),
-        )
-        raw.update(products=quote, quote_region_id=region, unit=values["unit"])
     return {
         "source_key": sku,
         "primary": True,
@@ -240,7 +195,7 @@ def offer_row(node, sku: str, n: int, groups: list[str], quote: dict | None, reg
 def parse_catalog(path: Path, source: dict, checkpoint: Callable) -> SourcePriceList:
     rows = DiskRows(path.parent)
     categories, paths, seen = {}, {}, set()
-    quotes = source.get("vi_quotes", {})
+    priced = 0
     stamp = None
     try:
         with events(path) as nodes:
@@ -253,37 +208,28 @@ def parse_catalog(path: Path, source: dict, checkpoint: Callable) -> SourcePrice
                         raise SourceFormatError(f"Повтор SKU {sku} в каталоге OpenAPI", 200)
                     seen.add(sku)
                     group = category_path(node.findtext("categoryId", ""), categories, paths)
-                    rows.append(
-                        offer_row(
-                            node,
-                            sku,
-                            len(seen),
-                            group,
-                            quotes.get(sku),
-                            source["config"]["region_id"],
-                        )
-                    )
+                    row = offer_row(node, sku, len(seen), group)
+                    rows.append(row)
+                    priced += row["values"]["listed_price"] is not None
                     if len(seen) % 2000 == 0:
                         checkpoint(len(seen), None)
                 elif node.getparent() is None:
                     stamp = generation(node)
                 if node.getparent() is not None:
                     clear_element(node)
-        if not seen or not stamp or quotes.keys() - seen:
+        if not seen or not stamp:
             raise SourceFormatError("Каталог пуст, неполон или не содержит выбранный SKU", 200)
         checkpoint(len(seen), len(seen))
         counts = {
             "product_rows": len(seen),
             "unique_items": len(seen),
-            "priced_rows": len(quotes),
+            "priced_rows": priced,
             "categories": len(categories),
             "errors": 0,
             "file_format": "zip",
             "feed_generated_at": stamp.isoformat(),
             "feed_region": "Москва",
-            "price_region": "Москва"
-            if source["config"]["region_id"] == MOSCOW
-            else source["config"]["region_id"],
+            "price_region": "Москва",
         }
         return SourcePriceList(stamp.date(), rows, [], counts, [], VERSION)
     except BaseException:

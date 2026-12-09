@@ -37,7 +37,7 @@
     </div>
   </nav>
 </section>
-<div data-catalog-drawer>{% if detail %}{{ product_drawer(detail,selected,articles,'/?' ~ detail_filters) }}{% endif %}</div>
+<div data-catalog-drawer>{% if detail %}{{ product_drawer(detail,supplier_groups,articles,'/?' ~ detail_filters,operator) }}{% endif %}</div>
 <template id="drawer-pending">
   <aside class="panel drawer" id="offers" tabindex="-1" aria-label="Предложения товара" aria-busy="true">
     <header class="catalog-detail-header"><h2 role="status">Загрузка предложений…</h2><button class="catalog-close button--plain" type="button" aria-label="Закрыть предложения" title="Закрыть и сохранить фильтры">×</button></header>

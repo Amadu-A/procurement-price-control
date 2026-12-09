@@ -35,14 +35,22 @@ document.addEventListener("toggle", async event => {
     details.dataset.loaded = "loading";
     const target = details.querySelector("[data-history-content]");
     try {
-        const rows = await api("/api/v1/offers/" + details.dataset.history + "/history");
+        const batches = await Promise.all(Array.from(details.querySelectorAll("[data-history-offer]"), async source => {
+            const rows = await api("/api/v1/offers/" + source.dataset.historyOffer + "/history");
+            return rows.map(row => ({...row, series: [source.dataset.sourceName, source.dataset.sku].filter(Boolean).join(" · ")}));
+        }));
+        const rows = batches.flat().sort((a,b) => new Date(b.created_at) - new Date(a.created_at));
         const list = element("ul");
         for (const row of rows) {
             const quote = row.quote;
             const date = historyDate.format(new Date(row.created_at));
             const currency = quote.currency === "RUB" ? "₽" : (quote.currency || "");
             const price = quote.amount == null ? quote.label : [quote.label, historyMoney.format(quote.amount), currency].filter(Boolean).join(" ");
-            const parts = ["Регистрация " + date, price];
+            const parts = [date, row.series, price];
+            for (const other of (row.prices || []).slice(1)) {
+                if (other.field === "price_without_vat" && quote.secondary != null) continue;
+                parts.push(other.label + " " + historyMoney.format(other.amount) + (other.currency ? " " + (other.currency === "RUB" ? "₽" : other.currency) : ""));
+            }
             if (quote.secondary != null) parts.push("Без НДС " + historyMoney.format(quote.secondary) + (currency ? " " + currency : ""));
             if (quote.note) parts.push(quote.note);
             if (row.source_type === "purchase_history") parts.push("История закупок 1С");

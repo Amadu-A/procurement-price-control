@@ -27,13 +27,19 @@ async def process(container: Container, message) -> None:
             return
         job, source = claimed
         try:
-            await container.import_price.execute(job, source, container.jobs.progress)
+            operation = (
+                container.refresh_offer_quote
+                if job["kind"] == "offer_quote"
+                else container.import_price
+            )
+            await operation.execute(job, source, container.jobs.progress)
         except (SourceAccessError, SourceFormatError, Conflict) as error:
             await container.import_store.finish(job, error=str(error))
         except Exception as error:
             logger.error("Импорт %s прерван, тип ошибки %s", job_id, type(error).__name__)
             await container.import_store.finish(job, error="Внутренняя ошибка обработки прайса")
-        await container.import_store.rotate(source["id"])
+        if job["kind"] != "offer_quote":
+            await container.import_store.rotate(source["id"])
 
 
 async def consume(container: Container, queue) -> None:

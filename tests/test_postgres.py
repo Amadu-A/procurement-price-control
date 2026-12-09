@@ -49,6 +49,9 @@ VALTEC_PROFILE = Path("tests/fixtures/valtec_profile.json")
 @pytest.fixture
 async def flow(settings):
     settings.postgres_port = int(os.environ["PPC_TEST_POSTGRES_PORT"])
+    if test_db := os.getenv("PPC_TEST_POSTGRES_DB"):
+        assert test_db.startswith("procurement_quality_")
+        settings.postgres_db = test_db
     app = create_app(settings)
     async with (
         app.router.lifespan_context(app),
@@ -118,7 +121,12 @@ async def upload(client, source, file, *, key=None):
 async def consume(container, job_id):
     job, source = await container.jobs.claim(UUID(job_id))
     try:
-        await container.import_price.execute(job, source, container.jobs.progress)
+        operation = (
+            container.refresh_offer_quote
+            if job["kind"] == "offer_quote"
+            else container.import_price
+        )
+        await operation.execute(job, source, container.jobs.progress)
     except SourceFormatError as error:
         await container.import_store.finish(job, error=str(error))
     await container.import_store.rotate(source["id"])
@@ -684,7 +692,7 @@ async def test_reprocess_current_xlsx_preserves_keys_prices_and_physical_files(f
     await configure("wholesale_price")
     changed_group = await accept(book(group="Раздел Б", retail=795))
     assert changed_group["status"] == "succeeded"
-    assert changed_group["progress"]["new_versions"] == 0
+    assert changed_group["progress"]["new_versions"] == 1
     changed_price = await accept(book(group="Раздел Б", retail=795, wholesale=580))
     assert changed_price["status"] == "succeeded"
     assert changed_price["progress"]["new_versions"] == 1
@@ -701,17 +709,22 @@ async def test_reprocess_current_xlsx_preserves_keys_prices_and_physical_files(f
         ).one()
         assert offer.source_item_key == "0001" and offer.source_group_path == "Раздел Б"
         values = (
-            (
-                await conn.execute(
-                    select(versions.c.price_with_vat)
-                    .where(versions.c.offer_id == offer.id)
-                    .order_by(versions.c.created_at, versions.c.id)
+            await conn.execute(
+                select(
+                    versions.c.price_with_vat, versions.c.retail_price, versions.c.wholesale_price
                 )
+                .where(versions.c.offer_id == offer.id)
+                .order_by(versions.c.created_at, versions.c.id)
             )
-            .scalars()
-            .all()
-        )
-        assert values == [Decimal("575.2"), Decimal(794), Decimal("575.2"), Decimal(580)]
+        ).all()
+        wholesale = Decimal("575.2")
+        assert values == [
+            (wholesale, 794, wholesale),
+            (794, 794, wholesale),
+            (wholesale, 794, wholesale),
+            (wholesale, 795, wholesale),
+            (580, 795, 580),
+        ]
         payloads = (
             (
                 await conn.execute(
@@ -1831,13 +1844,18 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     assert ident != old_id and await container.catalog.connect_vi(old_id, []) == ident
     endpoint = f"/api/v1/sources/{ident}"
     sku_price, stock = 850, 7
+    paths = []
+    xml_price = 999
 
     def serve(r):
+        paths.append(r.url.path)
         if r.url.path.endswith("/catalog"):
             return httpx.Response(
                 200,
                 content=archive(
                     XML.replace(
+                        b"<price>999</price>", f"<price>{xml_price}</price>".encode()
+                    ).replace(
                         b"<name>Second</name>", b"<name>Second</name><vendor>Fixture</vendor>"
                     )
                 ),
@@ -1884,7 +1902,7 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     with monkeypatch.context() as initial:
         initial.setattr(product_identity, "vi_order_pairs", lambda *args: [])
         first = await refresh()
-    assert first["new_offers"] == 2 and first["priced_rows"] == 1
+    assert first["new_offers"] == 2 and first["priced_rows"] == 2
     diagnosis = await container.identity.run(apply=False)
     assert diagnosis["merged"] == 1 and diagnosis["created"] == 0
     joined = await container.identity.run(apply=True)
@@ -1892,7 +1910,34 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     assert joined["before"]["current_prices_checksum"] == joined["after"]["current_prices_checksum"]
     assert (await container.identity.run(apply=False))["merged"] == 0
     assert (await refresh())["unchanged_file"] is True
+    async with container.engine.connect() as conn:
+        target = await conn.scalar(
+            select(offers.c.id).where(offers.c.source_id == ident, offers.c.sku == "15637706")
+        )
+        linked_product = await conn.scalar(select(offers.c.product_id).where(offers.c.id == target))
+    quote_url = endpoint + f"/offers/{target}/refresh-price"
+
+    async def refresh_quote():
+        paths.clear()
+        accepted = ok(await client.post(quote_url), 202)
+        assert ok(await client.post(quote_url), 202)["id"] == accepted["id"]
+        result = await consume(container, accepted["id"])
+        assert result["status"] == "succeeded", result["error"]
+        assert paths == ["/open-api/v1/products"]
+        return result["progress"]
+
+    assert (await refresh_quote())["new_versions"] == 1
+    assert (await refresh_quote())["new_versions"] == 0
     sku_price, stock = 825, 3
+    assert (await refresh_quote())["new_versions"] == 1
+    previous = (await client.get(f"/api/v1/offers/{target}/history")).json()
+    sku_price = -1
+    failed = await consume(container, ok(await client.post(quote_url), 202)["id"])
+    assert failed["status"] == "failed"
+    assert (await client.get(f"/api/v1/offers/{target}/history")).json() == previous
+    sku_price = 825
+    xml_price = 1010
+    paths.clear()
     async with container.engine.begin() as conn:
         await conn.execute(
             update(sources)
@@ -1905,6 +1950,7 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
             select(jobs.c.id).where(jobs.c.actor == "scheduler", jobs.c.source_id == ident)
         )
     changed = await consume(container, str(job))
+    assert paths == ["/open-api/v1/catalog"]
     assert (
         changed["status"] == "succeeded"
         and changed["progress"]["new_offers"] == 0
@@ -1933,18 +1979,55 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
         )
         history = (
             await conn.execute(
-                select(versions.c.listed_price, versions.c.available_quantity)
+                select(
+                    versions.c.listed_price,
+                    versions.c.wholesale_price,
+                    versions.c.retail_price,
+                    versions.c.available_quantity,
+                )
                 .where(versions.c.offer_id == vi_offer)
                 .order_by(versions.c.created_at)
             )
         ).all()
-        assert history == [(850, 7), (825, 3)]
+        assert history == [
+            (999, None, None, None),
+            (999, 850, 999, 7),
+            (999, 825, 999, 3),
+            (1010, 825, 999, 3),
+        ]
         raw = await conn.scalar(
             select(observations.c.original_payload)
-            .where(observations.c.offer_id == vi_offer)
+            .where(observations.c.offer_id == vi_offer, observations.c.price_list_id.is_(None))
             .order_by(observations.c.id.desc())
             .limit(1)
         )
         assert raw["products"]["prices"]["basePrice"] == 999 and raw["quote_region_id"] == MOSCOW
+    from lxml import html
+
+    combined = html.fromstring(
+        (await client.get(f"/catalog/products/{cards[0].product_id}/drawer")).text
+    )
+    blocks = combined.xpath("//article[header/h4[text()=$supplier]]", supplier=supplier["name"])
+    assert len(blocks) == 1
+    assert {s.get("data-source-name") for s in blocks[0].xpath(".//*[@data-history-offer]")} == {
+        "Прежний прайс XLSX",
+        "Каталог OpenAPI",
+    }
     assert source_reads == [(ident, None), (ident, None)]
+    drawer = (await client.get(f"/catalog/products/{linked_product}/drawer")).text
+    assert (
+        "data-refresh-offer=" in drawer and "Оптовая цена" in drawer and "Цена каталога" in drawer
+    )
+    assert (await container.offer_prices.restore(ident, 1))["new_versions"] == 0
+    async with container.engine.begin() as conn:
+        original = await conn.scalar(
+            select(versions.c.id).where(
+                versions.c.offer_id == target, versions.c.wholesale_price.is_(None)
+            )
+        )
+        await conn.execute(
+            update(offers).where(offers.c.id == target).values(current_version_id=original)
+        )
+    assert (await container.offer_prices.restore(ident, 1))["new_versions"] == 1
+    assert (await container.offer_prices.restore(ident, 1))["new_versions"] == 0
     assert "Официальный API (OpenAPI)" in (await client.get("/suppliers")).text

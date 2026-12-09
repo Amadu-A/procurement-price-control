@@ -131,8 +131,17 @@ async def home(
 
 def drawer_context(selection: dict) -> dict:
     """Показывает в заголовке артикулы действующих предложений общей карточки."""
+    grouped = {}
+    for offer in selection["selected"]:
+        group = grouped.setdefault(
+            offer["supplier_id"], {"name": offer["supplier_name"], "offers": [], "history": []}
+        )
+        group["history"].append(offer)
+        if offer["is_available_in_source"]:
+            group["offers"].append(offer)
     return {
         **selection,
+        "supplier_groups": list(grouped.values()),
         "articles": [
             o["supplier_article"]
             for o in selection["selected"]
@@ -163,7 +172,12 @@ async def product_drawer(
     return templates.TemplateResponse(
         request=request,
         name="product_drawer.html",
-        context={**drawer_context(selection), "close_url": "/", "visible": visible},
+        context={
+            **drawer_context(selection),
+            "close_url": "/",
+            "visible": visible,
+            "operator": request.session.get("operator"),
+        },
     )
 
 

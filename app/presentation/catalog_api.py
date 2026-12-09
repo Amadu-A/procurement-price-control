@@ -238,6 +238,22 @@ async def get_offers(request: Request, product_id: UUID) -> list[dict]:
     return await c(request).catalog.product_offers(product_id)
 
 
+@router.post(
+    "/sources/{source_id}/offers/{offer_id}/refresh-price",
+    status_code=202,
+    response_model=JobAccepted,
+)
+async def refresh_offer_price(
+    request: Request, source_id: UUID, offer_id: UUID, idempotency_key: Idempotency = None
+) -> JobAccepted:
+    user = actor(request)
+    return job_link(
+        await c(request).jobs.enqueue(
+            source_id, user, offer_id=offer_id, idempotency_key=idempotency_key
+        )
+    )
+
+
 @router.get("/offers/{offer_id}/history", response_model=list[OfferVersion])
 async def get_history(request: Request, offer_id: UUID) -> list[dict]:
     return await c(request).catalog.history(offer_id)

@@ -160,15 +160,12 @@ class OpenAPI:
             raise SourceFormatError("OpenAPI вернул некорректный список товаров", 200)
         return {"regionId": region, "products": found}
 
-    def quotes(self, source: dict) -> dict:
-        quotes = {}
-        for sku in profile(source["url"], source["config"])["quote_skus"]:
-            found = self.search(source, sku, limit=40)["products"]
-            exact = [p for p in found if str(p.get("sku")) == sku]
-            if len(exact) != 1:
-                raise SourceFormatError(f"Метод products не подтвердил точный SKU {sku}", 200)
-            quotes[sku] = exact[0]
-        return quotes
+    def quote(self, source: dict, sku: str) -> dict:
+        result = self.search(source, sku, limit=40)
+        exact = [p for p in result["products"] if str(p.get("sku")) == sku]
+        if len(exact) != 1:
+            raise SourceFormatError(f"Метод products не подтвердил точный SKU {sku}", 200)
+        return exact[0]
 
     def download(self, source: dict, path: Path, previous: SourceDownload | None) -> SourceDownload:
         started = monotonic()

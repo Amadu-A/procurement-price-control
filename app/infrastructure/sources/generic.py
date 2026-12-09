@@ -38,7 +38,7 @@ from app.infrastructure.sources.xlsx_structure import (
     structure,
 )
 
-XLSX_VERSION = "generic-xlsx-v4"
+XLSX_VERSION = "generic-xlsx-v5"
 WEB_VERSION = "generic-web-v1"
 _QUANTITIES = {
     "pack_quantity",

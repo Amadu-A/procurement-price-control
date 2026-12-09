@@ -2,9 +2,10 @@
 """Чтение каталога и управление поставщиками и источниками."""
 
 from datetime import timedelta
+from decimal import Decimal
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, func, insert, or_, select, true, update
+from sqlalchemy import and_, case, func, insert, or_, select, true, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -40,12 +41,27 @@ from app.infrastructure.database.schema import (
 _QUOTE_COLUMNS = (
     "price_status",
     "price_without_vat",
+    "retail_price",
+    "wholesale_price",
     "listed_price",
     "vat_mode",
     "price_with_vat",
     "currency",
     "price_unit",
     "price_quantity",
+    "pack_quantity",
+    "minimum_order_quantity",
+    "order_increment",
+    "payment_terms",
+    "delivery_terms",
+    "lead_time_days",
+    "discount_included",
+    "organization_guid",
+    "project_code",
+    "contract_guid",
+    "valid_from",
+    "valid_until",
+    "vat_rate",
 )
 
 
@@ -53,43 +69,139 @@ def like(value: str) -> str:
     return "%" + value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
+def price_observations(owner, at=None):
+    """Последняя исходная строка прайса и независимый ответ products на момент чтения."""
+    raw = observations.c.original_payload
+    conditions = [observations.c.offer_id == owner.c.id, observations.c.is_primary]
+    if at is not None:
+        conditions.append(observations.c.observed_at <= at)
+    listed = (
+        select(
+            price_lists.c.price_date,
+            price_lists.c.summary["published_on"].astext.label("published_on"),
+            price_lists.c.summary["price_region"].astext.label("price_region"),
+            observations.c.observed_at.label("catalog_seen"),
+            *[
+                raw[k].astext.label("raw_" + k)
+                for k in ("item_code", "available_quantity", "lead_time_days")
+            ],
+            raw["_pricing"]["purchase_price_field"].astext.label("purchase_price_field"),
+        )
+        .select_from(
+            observations.join(price_lists, price_lists.c.id == observations.c.price_list_id)
+        )
+        .where(*conditions, observations.c.price_list_id.is_not(None))
+        .order_by(observations.c.id.desc())
+        .limit(1)
+        .correlate_except(observations, price_lists)
+        .lateral()
+    )
+    api = (
+        select(
+            observations.c.observed_at.label("quote_seen"),
+            raw["quote_region_id"].astext.label("quote_region"),
+            raw["products"]["deliveryDates"].label("delivery_dates"),
+            raw["products"]["productCode"].astext.label("quote_article"),
+            raw["products"]["prices"]["price"].astext.label("observed_wholesale"),
+        )
+        .where(*conditions, raw.has_key("products"))
+        .order_by(observations.c.observed_at.desc(), observations.c.id.desc())
+        .limit(1)
+        .correlate_except(observations)
+        .lateral()
+    )
+    return listed, api
+
+
+def current_source():
+    return ~and_(sources.c.code == "vi-xlsx", suppliers.c.inn == INN, suppliers.c.kpp == KPP)
+
+
+def price_options(row, prefix="") -> list[dict]:
+    """Готовит цены с датой и единицей соответствующего наблюдения."""
+
+    def value(key):
+        return row.get(prefix + key)
+
+    vi = row.get("source_kind") == "openapi"
+    listed_date = row.get("price_date") or row.get("catalog_seen") or value("created_at")
+    api_date = row.get("quote_seen") if vi else listed_date
+    choices = []
+
+    def add(key, label, when, *, unit=True, tax=True):
+        amount = value(key)
+        if amount is None:
+            return
+        currency = value("currency")
+        if (
+            vi
+            and key in {"wholesale_price", "retail_price"}
+            and (row.get("quote_region") != MOSCOW or currency != "RUB")
+        ):
+            currency = None
+        mode = value("vat_mode") if tax else "unknown"
+        note = []
+        if not currency:
+            note.append("Валюта не указана")
+        if mode in (None, "unknown") and key not in {"price_with_vat", "price_without_vat"}:
+            note = ["Валюта и НДС не указаны" if not currency else "НДС не указан"]
+        elif key not in {"price_with_vat", "price_without_vat"} and mode in (
+            "included",
+            "excluded",
+            "no_vat",
+        ):
+            note.append("С НДС" if mode == "included" else "Без НДС")
+        choices.append(
+            {
+                "field": key,
+                "label": label,
+                "amount": amount,
+                "date": when,
+                "currency": currency,
+                "note": " · ".join(note),
+                "secondary": None,
+                "unit": value("price_unit") if unit else None,
+                "quantity": value("price_quantity") if unit else None,
+            }
+        )
+
+    region_ok = not vi or bool(api_date and row.get("quote_region") == row.get("region_id"))
+    if region_ok:
+        add(
+            "wholesale_price",
+            "Оптовая цена",
+            api_date,
+            tax=not vi and row.get("purchase_price_field") == "wholesale_price",
+        )
+    add("price_with_vat", "Цена с НДС", listed_date)
+    add("price_without_vat", "Цена без НДС", listed_date)
+    if choices and choices[0]["field"] == "price_with_vat":
+        choices[0]["secondary"] = value("price_without_vat")
+    add("listed_price", "Цена каталога" if vi else "Цена по прайсу", listed_date, unit=not vi)
+    if region_ok:
+        add(
+            "retail_price",
+            "Розничная цена",
+            api_date,
+            tax=not vi and row.get("purchase_price_field") == "retail_price",
+        )
+    return choices
+
+
 def quote(row, prefix: str = "") -> dict:
-    """Представляет фактические денежные поля с исходной валютой и единицей."""
-    gross, net, listed = (
-        row.get(prefix + k) for k in ("price_with_vat", "price_without_vat", "listed_price")
-    )
-    currency = row.get(prefix + "currency")
-    label, amount = next(
-        (
-            (title, v)
-            for title, v in (
-                ("Цена с НДС", gross),
-                ("Цена без НДС", net),
-                ("Цена по прайсу", listed),
-            )
-            if v is not None
-        ),
-        (
-            "По запросу" if row.get(prefix + "price_status") == "on_request" else "Цена не указана",
-            None,
-        ),
-    )
-    notes = [] if currency else ["Валюта не указана"]
-    if label == "Цена по прайсу":
-        mode = row.get(prefix + "vat_mode")
-        if mode in (None, "unknown"):
-            notes = ["НДС не указан" if currency else "Валюта и НДС не указаны"]
-        elif mode in ("included", "excluded", "no_vat"):
-            notes.append("С НДС" if mode == "included" else "Без НДС")
-    note = " · ".join(notes)
+    choices = price_options(row, prefix)
+    if choices:
+        return choices[0]
     return {
-        "label": label,
-        "amount": amount,
-        "secondary": net if gross is not None else None,
-        "currency": currency,
-        "note": note if amount is not None else "",
-        "unit": row.get(prefix + "price_unit"),
-        "quantity": row.get(prefix + "price_quantity"),
+        "label": "По запросу"
+        if row.get(prefix + "price_status") == "on_request"
+        else "Цена не указана",
+        "amount": None,
+        "secondary": None,
+        "unit": None,
+        "quantity": None,
+        "currency": None,
+        "note": "",
     }
 
 
@@ -661,6 +773,7 @@ class Catalog:
                 offers.c.is_available_in_source.is_(True),
             ]
             grouped = {}
+            listed, api = price_observations(offers)
             matches = (
                 await conn.execute(
                     select(
@@ -668,11 +781,22 @@ class Catalog:
                         offers.c.supplier_id,
                         offers.c.supplier_article,
                         suppliers.c.name.label("supplier_name"),
+                        sources.c.kind.label("source_kind"),
+                        sources.c.config["region_id"].astext.label("region_id"),
+                        listed.c.price_date,
+                        listed.c.catalog_seen,
+                        listed.c.price_region,
+                        listed.c.purchase_price_field,
+                        api.c.quote_seen,
+                        api.c.quote_region,
                         *(versions.c[field] for field in _QUOTE_COLUMNS),
                     )
                     .join(versions, offers.c.current_version_id == versions.c.id)
                     .join(suppliers, offers.c.supplier_id == suppliers.c.id)
-                    .where(*current_offers)
+                    .join(sources, sources.c.id == offers.c.source_id)
+                    .outerjoin(listed, true())
+                    .outerjoin(api, true())
+                    .where(*current_offers, current_source())
                     .order_by(suppliers.c.name, offers.c.id)
                 )
             ).mappings()
@@ -703,12 +827,59 @@ class Catalog:
             for r in current
         }
         minimum = currency = basis = None
-        if current and len(common) == 1 and all(next(iter(common))):
-            for key, label in (
+        conditions = {
+            tuple(
+                r.get(k)
+                for k in (
+                    "price_region",
+                    "region_id",
+                    "purchase_price_field",
+                    "pack_quantity",
+                    "minimum_order_quantity",
+                    "order_increment",
+                    "payment_terms",
+                    "delivery_terms",
+                    "lead_time_days",
+                    "discount_included",
+                    "organization_guid",
+                    "project_code",
+                    "contract_guid",
+                    "valid_from",
+                    "valid_until",
+                )
+            )
+            for r in current
+        }
+        tariffs = {q.get("field") for q in quotes} & {"wholesale_price", "retail_price"}
+        if current and len(conditions) == 1 and len(common) == 1 and all(next(iter(common))):
+            comparables = [
                 ("price_with_vat", "С НДС"),
                 ("price_without_vat", "Без НДС"),
                 ("listed_price", "Без НДС"),
-            ):
+            ]
+            if tariffs:
+                # Налоговый режим относится к тарифу только при явном выборе этого поля профилем.
+                comparables = []
+                field = quotes[0].get("field")
+                mode = current[0].get("vat_mode")
+                if (
+                    field in tariffs
+                    and mode in {"included", "excluded", "no_vat"}
+                    and all(
+                        q.get("field") == field
+                        and r.get("purchase_price_field") == field
+                        and r.get("vat_mode") == mode
+                        for q, r in zip(quotes, current, strict=True)
+                    )
+                ):
+                    comparables = [
+                        (
+                            field,
+                            quotes[0]["label"]
+                            + (" · С НДС" if mode == "included" else " · Без НДС"),
+                        )
+                    ]
+            for key, label in comparables:
                 if len({r.get("vat_mode") == "no_vat" for r in current}) != 1:
                     continue
                 if key == "listed_price" and not all(
@@ -783,33 +954,23 @@ class Catalog:
     @staticmethod
     async def _offers(conn: AsyncConnection, ident: UUID) -> list[dict]:
         terms = versions.alias("terms")
-        last_list = (
-            select(
-                price_lists.c.price_date,
-                price_lists.c.summary["published_on"].astext.label("published_on"),
-                price_lists.c.summary["price_region"].astext.label("price_region"),
-                *[
-                    observations.c.original_payload[key].astext.label("raw_" + key)
-                    for key in ("item_code", "available_quantity", "lead_time_days")
-                ],
-            )
-            .join(observations, observations.c.price_list_id == price_lists.c.id)
-            .where(
-                observations.c.offer_id == offers.c.id,
-                observations.c.is_primary,
-                observations.c.price_list_id.is_not(None),
-            )
-            .order_by(observations.c.id.desc())
-            .limit(1)
-            .correlate(offers)
-            .lateral()
-        )
+        last_list, api = price_observations(offers)
         rows = (
             await conn.execute(
                 select(
                     offers,
                     suppliers.c.name.label("supplier_name"),
                     sources.c.name.label("source_name"),
+                    sources.c.kind.label("source_kind"),
+                    current_source().label("current_source"),
+                    sources.c.enabled.label("source_enabled"),
+                    sources.c.config["region_id"].astext.label("region_id"),
+                    last_list.c.catalog_seen,
+                    last_list.c.purchase_price_field,
+                    api.c.quote_region,
+                    api.c.quote_seen,
+                    api.c.delivery_dates,
+                    api.c.quote_article,
                     func.greatest(
                         sources.c.last_checked_at,
                         case((sources.c.connection_ok.is_(True), sources.c.connection_checked_at)),
@@ -826,6 +987,7 @@ class Catalog:
                 .join(sources, offers.c.source_id == sources.c.id)
                 .join(terms, offers.c.current_version_id == terms.c.id)
                 .outerjoin(last_list, true())
+                .outerjoin(api, true())
                 .where(offers.c.product_id == ident)
                 .order_by(
                     offers.c.is_available_in_source.desc(),
@@ -839,6 +1001,11 @@ class Catalog:
             {
                 **row,
                 "product_url": product_url(row["product_url"]),
+                "is_available_in_source": bool(
+                    row["is_available_in_source"] and row["current_source"]
+                ),
+                "supplier_article": row["supplier_article"] or row["quote_article"],
+                "prices": price_options(row, "terms_"),
                 "quote": quote(row, "terms_"),
             }
             for row in rows
@@ -846,13 +1013,41 @@ class Catalog:
 
     async def history(self, offer_id: UUID) -> list[dict]:
         """Читает зарегистрированные версии и их фактическую налоговую базу."""
+        listed, api = price_observations(offers, versions.c.created_at)
         rows = await self.rows(
-            select(versions)
+            select(
+                versions,
+                sources.c.name.label("source_name"),
+                sources.c.kind.label("source_kind"),
+                sources.c.config["region_id"].astext.label("region_id"),
+                listed.c.price_date,
+                listed.c.catalog_seen,
+                listed.c.purchase_price_field,
+                api.c.quote_region,
+                api.c.quote_seen,
+                api.c.observed_wholesale,
+            )
+            .join(offers, offers.c.id == versions.c.offer_id)
+            .join(sources, sources.c.id == offers.c.source_id)
+            .outerjoin(listed, true())
+            .outerjoin(api, true())
             .where(versions.c.offer_id == offer_id)
             .order_by(versions.c.created_at.desc(), versions.c.id)
             .limit(100)
         )
-        return [{**row, "quote": quote(row)} for row in rows]
+        result = []
+        for row in rows:
+            display = row
+            if (
+                row["source_kind"] == "openapi"
+                and row["wholesale_price"] is None
+                and row["listed_price"] is not None
+                and str(row["observed_wholesale"] or "")
+                and row["listed_price"] == Decimal(row["observed_wholesale"])
+            ):
+                display = {**row, "listed_price": None, "wholesale_price": row["listed_price"]}
+            result.append({**row, "quote": quote(display), "prices": price_options(display)})
+        return result
 
     async def snapshots(self, source_id: UUID | None) -> list[dict]:
         stmt = select(

@@ -66,6 +66,8 @@ async def execute(args) -> int:
                     )
                 }
             )
+        elif args.command == "restore-vi-prices":
+            output(await container.offer_prices.restore(args.source_id, settings.import_batch_size))
         elif args.command == "merge-products":
             output(await container.identity.run(apply=args.apply))
         elif args.command == "job":
@@ -131,6 +133,9 @@ def main() -> int:
     )
     vi.add_argument("source_id", type=UUID)
     vi.add_argument("--quote-sku", action="append", default=[])
+    modes.add_parser(
+        "restore-vi-prices", help="Восстановить цены из принятых наблюдений PostgreSQL"
+    ).add_argument("source_id", type=UUID)
     modes.add_parser("job").add_argument("id", type=UUID)
     import_santech = modes.add_parser("import-santech")
     import_santech.add_argument("file", type=Path)

@@ -55,7 +55,6 @@ class ImportPrice:
         timeout: int,
         algorithm: Callable[[dict], str],
         record_connection: Callable,
-        get_quotes: Callable | None = None,
         vi_timeout: int | None = None,
     ) -> None:
         self.store = store
@@ -67,7 +66,6 @@ class ImportPrice:
         self.timeout = timeout
         self.algorithm = algorithm
         self.record_connection = record_connection
-        self.get_quotes = get_quotes
         self.vi_timeout = vi_timeout or timeout
 
     async def download_file(self, source: dict, path: Path, conditional: SourceDownload | None):
@@ -88,9 +86,6 @@ class ImportPrice:
         start = monotonic()
         path = self.staged(job["id"])
         previous = await self.store.previous(source["id"])
-        if source["kind"] == "openapi" and self.get_quotes:
-            await progress(job, stage="Проверка выбранных договорных цен")
-            source = {**source, "vi_quotes": await asyncio.to_thread(self.get_quotes, source)}
         hashes = import_hashes(source, self.algorithm(source))
         same_profile = bool(
             previous

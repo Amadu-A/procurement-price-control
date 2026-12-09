@@ -79,7 +79,12 @@ details[open]>.card__summary::after{transform:rotate(90deg)}
 .catalog-offers-title{font-size:1rem;margin:1rem 0 .5rem;color:var(--heading)}
 .drawer__offer{border:1px solid var(--border);border-radius:var(--radius);padding:.8rem 1rem;margin-bottom:.6rem}
 .drawer__offer h4{margin:0;font-size:1rem;color:var(--heading)}
-.catalog-quote{margin:.65rem 0}
+.catalog-quote{margin:.65rem 0;padding:.6rem .8rem;background:#edf4ef;border-radius:.5rem}
+.catalog-quote .catalog-amount{color:#305e45;font-weight:700}
+.supplier-offer-line+.supplier-offer-line{border-top:1px solid var(--border);margin-top:.8rem;padding-top:.6rem}
+.offer-refresh{width:100%;margin:.3rem 0 .65rem;background:#e1ebf6}
+.drawer__offer{background:#fff}
+.drawer__offer .catalog-facts>div{grid-template-columns:minmax(7rem,38%) 1fr}
 .catalog-quote .catalog-amount{font-size:1.45rem}
 .catalog-available{color:var(--green);font-size:.9rem}
 .drawer__offer details{border-top:1px solid var(--border);margin-top:.6rem;padding-top:.45rem;font-size:.88rem}

@@ -6,6 +6,8 @@ from decimal import ROUND_CEILING, Decimal
 from math import lcm
 from typing import Any
 
+from app.domain.xlsx_profile import normalize_unit
+
 ZERO = Decimal(0)
 HUNDRED = Decimal(100)
 SCALE = Decimal(100_000_000)
@@ -130,7 +132,28 @@ def estimate(
             missing.append("Срок поставки не подтверждён")
     if not offer.get("payment_terms"):
         missing.append("Условия оплаты не указаны")
-    base = offer.get("price_quantity")
+    api_catalog = offer.get("source_kind") == "openapi"
+    wholesale = offer.get("wholesale_price")
+    confirmed_api = bool(
+        api_catalog
+        and wholesale is not None
+        and offer.get("quote_seen")
+        and offer.get("quote_region") == offer.get("region_id")
+    )
+    chosen_wholesale = wholesale is not None and (
+        confirmed_api or offer.get("purchase_price_field") == "wholesale_price"
+    )
+    if api_catalog and not confirmed_api:
+        missing.append("Договорная оптовая цена для региона не подтверждена")
+    base = None if api_catalog and not confirmed_api else offer.get("price_quantity")
+    if (
+        confirmed_api
+        and base
+        and unit
+        and offer.get("price_unit")
+        and normalize_unit(unit) != normalize_unit(offer["price_unit"])
+    ):
+        missing.append("Единица цены отличается от единицы потребности")
     if not base or not offer.get("price_unit"):
         missing.append("Не указано количество, к которому относится цена")
     field = (
@@ -141,9 +164,16 @@ def estimate(
         "price_with_vat" if field == "price_without_vat" else "price_without_vat"
     )
     mode, rate = offer.get("vat_mode"), offer.get("vat_rate")
+    if confirmed_api:
+        # API сообщает договорную цену без подтверждения налоговой базы.
+        price, alternative, mode, rate = None, None, "unknown", None
     if price is None:
         if mode == "no_vat":
-            price = alternative if alternative is not None else offer.get("listed_price")
+            price = (
+                wholesale
+                if chosen_wholesale
+                else (alternative if alternative is not None else offer.get("listed_price"))
+            )
         elif alternative is not None and rate is not None:
             multiplier = 1 + rate / HUNDRED
             price = (
@@ -154,7 +184,17 @@ def estimate(
         else:
             missing.append("Цена на выбранной налоговой базе не подтверждена")
     known_price = next(
-        (v for v in (price, offer.get("listed_price"), alternative) if v is not None), None
+        (
+            v
+            for v in (
+                price,
+                wholesale if chosen_wholesale else None,
+                offer.get("listed_price"),
+                alternative,
+            )
+            if v is not None
+        ),
+        None,
     )
     goods = known_price * purchase / base if known_price is not None and base else None
     rule_ids, discount_amount = [], None
@@ -168,7 +208,11 @@ def estimate(
             goods = total
         elif discounts and offer.get("discount_included") is None:
             missing.append("Неизвестно, включена ли скидка в цену")
-    currency = offer.get("currency")
+    currency = (
+        offer.get("currency")
+        if not confirmed_api or offer.get("quote_currency_confirmed")
+        else None
+    )
     if not currency:
         missing.append("Валюта предложения неизвестна")
     rate_record = context.get("rates", {}).get(currency)
@@ -190,6 +234,11 @@ def estimate(
         "unit_price": goods / purchase if goods is not None else None,
         "price_basis": field if price is not None else None,
         "source_price": known_price,
+        "commercial_price_type": "wholesale_price"
+        if chosen_wholesale
+        else "listed_price"
+        if api_catalog
+        else field,
         "source_price_quantity": base,
         "vat_rate": offer.get("vat_rate"),
         "rate": rate_record,

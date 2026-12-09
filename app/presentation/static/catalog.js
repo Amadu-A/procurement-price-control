@@ -1,4 +1,6 @@
 // app/presentation/static/catalog.js
+import {api} from "./api.js";
+
 export function initializeCatalog() {
     const table = document.querySelector("[data-catalog]");
     if (!table) return;
@@ -84,6 +86,37 @@ export function initializeCatalog() {
             host.querySelector("[role=status]").textContent = "Не удалось загрузить предложения";
         }
     }
+
+    host.addEventListener("click", async event => {
+        const button = event.target.closest("[data-refresh-offer]");
+        if (!button || button.disabled) return;
+        const product = active;
+        const status = button.parentElement.querySelector("[data-quote-status]");
+        button.disabled = true;
+        status.textContent = "Запрашиваем цену…";
+        try {
+            const accepted = await api(button.dataset.refreshOffer, "POST");
+            for (let attempt = 0; attempt < 120; attempt++) {
+                await new Promise(done => setTimeout(done, 1500));
+                if (!button.isConnected || active !== product) return;
+                const job = await api(accepted.status_url);
+                if (job.status === "failed") throw new Error(job.error || "Не удалось обновить цену");
+                if (job.status === "succeeded") {
+                    const target = button.dataset.refreshOffer;
+                    await render(product);
+                    const refreshed = Array.from(host.querySelectorAll("[data-refresh-offer]")).find(item => item.dataset.refreshOffer === target);
+                    if (refreshed) refreshed.parentElement.querySelector("[data-quote-status]").textContent = "Цена проверена";
+                    return;
+                }
+                status.textContent = job.progress?.stage || "Ожидает обработки";
+            }
+            status.textContent = "Задание продолжает выполняться. Статус доступен в разделе «Прайсы».";
+        } catch (error) {
+            status.textContent = error.message;
+        } finally {
+            button.disabled = false;
+        }
+    });
 
     document.addEventListener("click", event => {
         if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;

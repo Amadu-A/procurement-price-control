@@ -90,7 +90,7 @@ services:
   procurement-api:
     <<: *runtime
     build: .
-    command: ["python", "-m", "app.main"]
+    command: ["sh", "-ec", "alembic upgrade head && exec python -m app.main"]
     restart: unless-stopped
     depends_on:
       postgres:
@@ -98,6 +98,7 @@ services:
     healthcheck:
       test: ["CMD", "python", "-m", "app.cli", "health"]
       timeout: 12s
+      start_period: 5m
       interval: 10s
       retries: 6
 
