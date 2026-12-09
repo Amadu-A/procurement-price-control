@@ -7,6 +7,8 @@ from uuid import UUID
 BASE = "https://api.vseinstrumenti.ru/open-api"
 MOSCOW = "0c5b2444-70a0-4932-980c-b4dc0d3f02b5"
 ADAPTER = "vi_openapi"
+INN = "7722753969"
+KPP = "772301001"
 MAX_QUOTES = 20
 
 

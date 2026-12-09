@@ -17,7 +17,7 @@ from app.application.supplier_connections import (
 )
 from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
-from app.application.vi_openapi import ADAPTER, BASE, MOSCOW
+from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
 from app.domain.catalog import normalized
 from app.domain.xlsx_profile import normalize_unit
 from app.infrastructure.database.jobs import Conflict, NotFound, log
@@ -473,8 +473,8 @@ class Catalog:
             select(suppliers.c.id)
             .where(
                 suppliers.c.id == supplier_id,
-                suppliers.c.inn == "7722753969",
-                suppliers.c.kpp == "772301001",
+                suppliers.c.inn == INN,
+                suppliers.c.kpp == KPP,
                 suppliers.c.archived_at.is_(None),
             )
             .with_for_update()

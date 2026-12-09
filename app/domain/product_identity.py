@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
-from itertools import combinations
+from itertools import combinations, product
 
 from app.domain.catalog import normalized
 from app.domain.xlsx_profile import normalize_unit
@@ -301,7 +301,58 @@ class Groups:
     comparisons: int = 0
 
 
-def group_products(records: Mapping[Hashable, Evidence]) -> Groups:
+def join_order_pairs(
+    groups: Groups,
+    records: Mapping[Hashable, Evidence],
+    pairs: list[tuple[Hashable, Hashable]],
+    ambiguous: set[Hashable],
+) -> None:
+    """Соединяет однозначные группы двух серий по подтверждённым исходным кодам заказа."""
+    participants = {key for pair in pairs for key in pair}
+    positions = {
+        key: i for i, group in enumerate(groups.members) for key in group if key in participants
+    }
+    distinct = [(a, b) for a, b in pairs if positions[a] != positions[b]]
+    uses = Counter(positions[key] for pair in distinct for key in pair)
+    for a, b in distinct:
+        i, j = positions[a], positions[b]
+        left, right = groups.members[i], groups.members[j]
+        sources = {records[a].source, records[b].source}
+        if (
+            uses[i] > 1
+            or uses[j] > 1
+            or len(left) + len(right) > _LIMIT
+            or any(
+                key in ambiguous or (key not in (a, b) and records[key].source in sources)
+                for key in (*left, *right)
+            )
+        ):
+            groups.reasons["order_ambiguous"] += 1
+            continue
+        first, second = records[a].values, records[b].values
+        if not all(first.get(k) and first[k] == second.get(k) for k in ("name", "brand")):
+            continue
+        if any(
+            conflict(records[x], records[y])
+            or (
+                records[x].values.get("article")
+                and records[y].values.get("article")
+                and records[x].values["article"] != records[y].values["article"]
+            )
+            for x, y in product(left, right)
+        ):
+            groups.reasons["order_conflict"] += 1
+            continue
+        groups.members[i] = tuple(sorted((*left, *right)))
+        groups.members[j] = ()
+    groups.members = [g for g in groups.members if g]
+
+
+def group_products(
+    records: Mapping[Hashable, Evidence],
+    *,
+    order_pairs: list[tuple[Hashable, Hashable]] | None = None,
+) -> Groups:
     """Строит однозначные группы. Промежуточная позиция не связывает разные исполнения."""
     anchors = defaultdict(set)
     for ident, item in records.items():
@@ -356,6 +407,8 @@ def group_products(records: Mapping[Hashable, Evidence]) -> Groups:
         ):
             ambiguous.add(key)
     rejected["ambiguous"] += len(ambiguous)
+    if order_pairs:
+        candidates.update(key for pair in order_pairs for key in pair)
     rejected["no_common_code"] = len(records.keys() - candidates)
     groups = []
     seen = set()
@@ -365,4 +418,7 @@ def group_products(records: Mapping[Hashable, Evidence]) -> Groups:
         group = {key} if key in ambiguous else {key} | (edges.get(key, set()) - ambiguous)
         seen.update(group)
         groups.append(tuple(sorted(group)))
-    return Groups(groups, +rejected, compared)
+    result = Groups(groups, +rejected, compared)
+    if order_pairs:
+        join_order_pairs(result, records, order_pairs, ambiguous)
+    return result

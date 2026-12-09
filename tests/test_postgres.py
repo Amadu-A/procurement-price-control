@@ -1786,15 +1786,22 @@ async def test_full_vi_publication_and_repeat(flow):
 
 @pytest.mark.asyncio
 async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatch):
-    from test_vi_openapi import MOSCOW, archive, quoted
+    from test_vi_openapi import MOSCOW, XML, archive, quoted
 
     from app.application.supplier_profiles import VI_HOST, VI_PATH
+    from app.infrastructure.database import product_identity
     from app.infrastructure.database.schema import suppliers
 
     client, container = flow
     supplier, old = await create_supplier(client, "Тест OpenAPI ВИ")
     old_id = UUID(old["id"])
-    fixture = xlsx([["Код", "Товар", "Цена"], ["15637706", "Widget VT.051.N.05", 100]])
+    fixture = xlsx(
+        [
+            ["Код", "Товар", "Цена", "Бренд"],
+            ["15637706", "Widget VT.051.N.05", 100, ""],
+            ["0002", "Second", 50, "Fixture"],
+        ]
+    )
     accepted = ok(await upload(client, old["id"], fixture), 202)
     assert (await consume(container, accepted["id"]))["status"] == "succeeded"
     async with container.engine.begin() as conn:
@@ -1815,7 +1822,9 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
         )
         prior = (
             await conn.execute(
-                select(offers.c.id, offers.c.current_version_id).where(offers.c.source_id == old_id)
+                select(offers.c.id, offers.c.current_version_id).where(
+                    offers.c.source_id == old_id, offers.c.source_item_key == "15637706"
+                )
             )
         ).one()
     ident = await container.catalog.connect_vi(old_id, ["15637706"])
@@ -1825,7 +1834,14 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
 
     def serve(r):
         if r.url.path.endswith("/catalog"):
-            return httpx.Response(200, content=archive())
+            return httpx.Response(
+                200,
+                content=archive(
+                    XML.replace(
+                        b"<name>Second</name>", b"<name>Second</name><vendor>Fixture</vendor>"
+                    )
+                ),
+            )
         return httpx.Response(
             200, json={"regionId": MOSCOW, "products": [quoted(sku_price, stock)]}
         )
@@ -1864,8 +1880,17 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
         return await read_versions(conn, source_id, keys)
 
     monkeypatch.setattr(publisher, "saved_versions", counted)
-    first = await refresh()
+    # Первая загрузка воспроизводит две ранее опубликованные раздельные карточки.
+    with monkeypatch.context() as initial:
+        initial.setattr(product_identity, "vi_order_pairs", lambda *args: [])
+        first = await refresh()
     assert first["new_offers"] == 2 and first["priced_rows"] == 1
+    diagnosis = await container.identity.run(apply=False)
+    assert diagnosis["merged"] == 1 and diagnosis["created"] == 0
+    joined = await container.identity.run(apply=True)
+    assert joined["merged"] == 1
+    assert joined["before"]["current_prices_checksum"] == joined["after"]["current_prices_checksum"]
+    assert (await container.identity.run(apply=False))["merged"] == 0
     assert (await refresh())["unchanged_file"] is True
     sku_price, stock = 825, 3
     async with container.engine.begin() as conn:
@@ -1888,9 +1913,19 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     async with container.engine.connect() as conn:
         assert (
             await conn.execute(
-                select(offers.c.id, offers.c.current_version_id).where(offers.c.source_id == old_id)
+                select(offers.c.id, offers.c.current_version_id).where(
+                    offers.c.source_id == old_id, offers.c.source_item_key == "15637706"
+                )
             )
         ).one() == prior
+        cards = (
+            await conn.execute(
+                select(offers.c.source_id, offers.c.product_id).where(
+                    offers.c.source_id.in_((old_id, ident)), offers.c.source_item_key == "0002"
+                )
+            )
+        ).all()
+        assert len(cards) == 2 and cards[0].product_id == cards[1].product_id
         vi_offer = await conn.scalar(
             select(offers.c.id).where(
                 offers.c.source_id == ident, offers.c.source_item_key == "15637706"

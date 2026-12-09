@@ -24,6 +24,39 @@ def groups(*rows):
     )
 
 
+def test_confirmed_order_pair_preserves_existing_article_group():
+    label = {"name": NAME, "brand": "Завод"}
+    old, api, other, extra = ("old", "01"), ("api", "01"), ("other", "40"), ("extra", "01")
+    records = {
+        old: Evidence.from_values({**label, "article": CODE}, old[0]),
+        other: Evidence.from_values({**label, "article": CODE}, other[0]),
+        api: Evidence.from_values(label, api[0]),
+        extra: Evidence.from_values(label, extra[0]),
+    }
+    assert set(group_products(records).members) == {tuple(sorted((old, other))), (api,), (extra,)}
+    assert set(group_products(records, order_pairs=[(old, api)]).members) == {
+        tuple(sorted((old, api, other))),
+        (extra,),
+    }
+    for change in ({"name": "Другое"}, {"brand": ""}, {"article": "ZZ-100"}, {"unit": "кг"}):
+        changed = {**records, api: Evidence.from_values({**label, **change}, api[0])}
+        changed[other] = Evidence.from_values({**label, "article": CODE, "unit": "шт"}, other[0])
+        assert (api,) in group_products(changed, order_pairs=[(old, api)]).members
+
+
+def test_distinct_order_codes_do_not_extend_a_group_transitively():
+    label = {"name": NAME, "brand": "Завод"}
+    pairs = [(("x", n), ("a", n)) for n in ("01", "02")]
+    records = {
+        key: Evidence.from_values({**label, "article": CODE} if key[0] == "x" else label, key[0])
+        for pair in pairs
+        for key in pair
+    }
+    result = group_products(records, order_pairs=pairs)
+    assert set(result.members) == {(pairs[0][0], pairs[1][0]), (pairs[0][1],), (pairs[1][1],)}
+    assert result.reasons["order_ambiguous"] == 2
+
+
 @pytest.mark.parametrize(
     ("left", "right"),
     [

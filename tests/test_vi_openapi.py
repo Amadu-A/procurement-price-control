@@ -11,6 +11,7 @@ from pydantic import SecretStr
 
 from app.application.source_ports import SourceAccessError, SourceDownload, SourceFormatError
 from app.application.vi_openapi import BASE, MOSCOW
+from app.infrastructure.database.product_identity import vi_order_pairs
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import (
     MEMBER,
     inspect_catalog,
@@ -24,6 +25,25 @@ SOURCE = {
     "url": BASE,
     "config": {"region_id": MOSCOW, "quote_skus": ["15637706"]},
 }
+
+
+def test_order_pair_uses_current_source_labels_and_exact_key():
+    old, api, other = uuid4(), uuid4(), uuid4()
+    raw = [
+        {"source_id": s, "source_item_key": key, "original_name": "Кран", "original_brand": "А"}
+        for s in (old, api, other)
+        for key in ("001", "002", "003", "004")
+    ]
+    incoming = [
+        ((api, "002"), {"name": "Кран другой", "brand": "А"}, {}),
+        ((old, "003"), {"name": "Кран", "brand": "А"}, {"missing_order_brand": True}),
+        ((api, "004"), {"name": "Кран", "brand": "Б"}, {}),
+        ((api, "1"), {"name": "Кран", "brand": "А"}, {}),
+    ]
+    assert vi_order_pairs(raw, incoming, None) == []
+    assert vi_order_pairs(raw, incoming, (old, api)) == [((old, "001"), (api, "001"))]
+
+
 XML = b"""<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE yml_catalog SYSTEM "shops.dtd">
 <yml_catalog date="2026-12-09 11:15:00"><shop>
 <categories><category id="1">Tools</category><category id="2" parentId="1">Parts</category></categories>

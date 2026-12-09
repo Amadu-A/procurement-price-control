@@ -156,7 +156,11 @@ class Publisher:
             "unchanged_prices": 0,
         }
         incoming = [
-            ((source["id"], item_key(row)), known(row["values"]), {})
+            (
+                (source["id"], item_key(row)),
+                known(row["values"]),
+                {"missing_order_brand": True} if not row["values"].get("brand") else {},
+            )
             for row in parsed.rows
             if row["primary"]
         ]

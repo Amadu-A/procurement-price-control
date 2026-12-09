@@ -10,12 +10,13 @@ from time import perf_counter
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import bindparam, func, insert, select, text, update
+from sqlalchemy import ARRAY, Uuid, any_, bindparam, func, insert, select, text, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.application.source_ports import SourceFormatError
 from app.application.timing import timed
+from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.domain.catalog import normalized
 from app.domain.product_identity import FIELDS, Evidence, conflict, group_products, known
 from app.infrastructure.database.jobs import Conflict, NotFound, log
@@ -103,6 +104,40 @@ LEFT JOIN LATERAL (
 """
 
 
+def vi_order_pairs(
+    raw: list, incoming: list, series: tuple[UUID, UUID] | None
+) -> list[tuple[Key, Key]]:
+    """Сверяет код заказа, исходное название и бренд только у серий одного перехода ВИ."""
+    if not series:
+        return []
+    old, api = series
+
+    def descriptions(source_id: UUID):
+        for r in raw:
+            if r["source_id"] == source_id:
+                yield r["source_item_key"], (r["original_name"], r["original_brand"])
+        for (sid, sku), values, context in incoming:
+            if sid == source_id:
+                brand = None if context.get("missing_order_brand") else values.get("brand")
+                yield sku, (values.get("name"), brand)
+
+    legacy = dict(descriptions(old))
+    matched = set()
+    for sku, label in descriptions(api):
+        if sku not in legacy:
+            continue
+        if (
+            label == legacy[sku]
+            and sku.isascii()
+            and sku.isdecimal()
+            and len(known({"name": label[0], "brand": label[1]})) == 2
+        ):
+            matched.add(sku)
+        else:
+            matched.discard(sku)
+    return [((old, sku), (api, sku)) for sku in sorted(matched)]
+
+
 def make_plan(
     catalog: dict,
     entries: dict[Key, Item],
@@ -112,6 +147,7 @@ def make_plan(
     scoped: dict,
     protected_candidates: set,
     manufacturer_scopes: set,
+    order_pairs: list[tuple[Key, Key]],
 ) -> Plan:
     """Распределяет исходные предложения до записи, сохраняя старейшие пригодные UUID."""
     for key, values, row in incoming:
@@ -135,7 +171,10 @@ def make_plan(
             entries[key] = Item(None, None, source["supplier_id"], facts)
         row["_identity"] = facts
 
-    groups = group_products({k: Evidence.from_values(v.values, k[0]) for k, v in entries.items()})
+    groups = group_products(
+        {k: Evidence.from_values(v.values, k[0]) for k, v in entries.items()},
+        order_pairs=order_pairs,
+    )
     plan = Plan(reasons=groups.reasons, comparisons=groups.comparisons)
     memberships = defaultdict(set)
     old_members = defaultdict(list)
@@ -337,6 +376,26 @@ class ProductIdentityRepository:
             ).all()
         )
         referenced = set((await conn.execute(select(candidates.c.product_id).distinct())).scalars())
+        series = (
+            (
+                await conn.execute(
+                    text("""
+                SELECT DISTINCT x.id, a.id FROM operation_log l
+                JOIN supplier_sources a ON a.id=l.source_id AND a.supplier_id=l.supplier_id
+                JOIN supplier_sources x ON x.supplier_id=a.supplier_id
+                    AND x.id::text=l.details->>'previous_xlsx_source'
+                JOIN suppliers s ON s.id=a.supplier_id
+                WHERE l.action='source_update' AND l.result='succeeded'
+                    AND a.kind='openapi' AND a.adapter=:adapter AND a.code='main'
+                    AND x.kind='xlsx' AND x.code='vi-xlsx'
+                    AND s.inn=:inn AND s.kpp=:kpp AND s.archived_at IS NULL
+                """),
+                    {"adapter": ADAPTER, "inn": INN, "kpp": KPP},
+                )
+            )
+            .tuples()
+            .one_or_none()
+        )
 
         def compute() -> Plan:
             entries = {}
@@ -378,6 +437,7 @@ class ProductIdentityRepository:
                 scopes_by_product,
                 referenced,
                 manufacturer_scopes,
+                vi_order_pairs(raw, incoming or [], series),
             )
 
         return await asyncio.to_thread(compute), cards
@@ -445,7 +505,10 @@ class ProductIdentityRepository:
         preview_sessions = (
             select(items.c.session_id)
             .join(candidates, candidates.c.item_id == items.c.id)
-            .where(candidates.c.product_id.in_(affected))
+            .where(
+                candidates.c.product_id
+                == any_(bindparam("affected_ids", list(affected), type_=ARRAY(Uuid)))
+            )
         )
         draft_ids = list(
             (
@@ -458,16 +521,17 @@ class ProductIdentityRepository:
             ).scalars()
         )
         if draft_ids:
+            selected = any_(bindparam("draft_ids", draft_ids, type_=ARRAY(Uuid)))
             await conn.execute(
                 update(sessions)
-                .where(sessions.c.id.in_(draft_ids))
+                .where(sessions.c.id == selected)
                 .values(status="draft", preview=None, revision=sessions.c.revision + 1)
             )
             await conn.execute(
                 update(allocations)
                 .where(
                     allocations.c.item_id.in_(
-                        select(items.c.id).where(items.c.session_id.in_(draft_ids))
+                        select(items.c.id).where(items.c.session_id == selected)
                     )
                 )
                 .values(calculation_snapshot=None)
