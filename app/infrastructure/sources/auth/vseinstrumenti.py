@@ -2,6 +2,8 @@
 """Штатный вход по паролю и получение ссылки прайса из кабинета ВсеИнструменты.ру."""
 
 import re
+from contextlib import contextmanager
+from math import ceil
 from time import monotonic
 from urllib.parse import urljoin, urlsplit
 
@@ -12,6 +14,7 @@ LOGIN_URL = f"https://{VI_HOST}/"
 ASSET_HOST = "cdn.vseinstrumenti.ru"
 HOSTS = frozenset({VI_HOST, VI_EXPORT})
 EXPORT_PATH = "/b2b_export/price/"
+_ACTION_INTERVAL_SECONDS = 3.0
 _AUTH_PATH = re.compile(
     r"(?:^|/)(?:auth(?:entication|orization)?|login|sign-in|signin)(?:/|$)", re.I
 )
@@ -84,8 +87,34 @@ def safe_post(url: str) -> bool:
     )
 
 
+def observe_auth_policy(page, state) -> None:
+    """Отличает блокировку iframe защиты браузером от HTTP-отказа поставщика."""
+    origin = "https://smartcaptcha.yandexcloud.net"
+
+    def on_issue(event):
+        details = event["issue"]["details"].get("contentSecurityPolicyIssueDetails", {})
+        address = details.get("blockedURL", "")
+        if (
+            state.error is None
+            and not state.authenticated
+            and details.get("violatedDirective", "").partition(" ")[0] == "frame-src"
+            and details.get("isReportOnly") is False
+            and (address == origin or address.startswith(origin + "/"))
+        ):
+            state.error = SourceAccessError(
+                state.stage + " · Политика безопасности страницы заблокировала iframe SmartCaptcha"
+            )
+
+    # При блокировке до запроса Chromium сообщает о нарушении CSP через Audits.
+    cdp = page.context.new_cdp_session(page)
+    cdp.on("Audits.issueAdded", on_issue)
+    cdp.send("Audits.enable")
+
+
 def discover(page, session, state, before_submit) -> str:
     """Выполняет однократный вход, останавливаясь на отказе, CAPTCHA или обязательном втором факторе."""
+
+    observe_auth_policy(page, state)
 
     def action(pattern):
         label = re.compile(pattern, re.I)
@@ -93,19 +122,38 @@ def discover(page, session, state, before_submit) -> str:
             page.get_by_role("button", name=label).or_(page.get_by_role("link", name=label)).first
         )
 
+    def check_page():
+        state.check()
+        if (
+            page.locator(
+                '[data-sitekey]:visible, iframe[src*="captcha" i]:visible, [name="captcha"]:visible'
+            ).count()
+            or page.get_by_text(
+                re.compile("подтвердите, что вы не робот|пройдите проверку CAPTCHA", re.I)
+            ).first.is_visible()
+        ):
+            raise SourceAccessError("Вход остановлен: поставщик требует CAPTCHA")
+
+    next_action = monotonic() + _ACTION_INTERVAL_SECONDS
+
+    @contextmanager
+    def interaction():
+        """Даёт странице обработать предыдущее действие в пределах общего таймаута сессии."""
+        nonlocal next_action
+        check_page()
+        delay = next_action - monotonic()
+        if delay > 0:
+            if delay >= session.time_left():
+                raise SourceAccessError("Истекло время этапа «" + state.stage + "»")
+            page.wait_for_timeout(ceil(delay * 1000))
+            check_page()
+        yield
+        next_action = monotonic() + _ACTION_INTERVAL_SECONDS
+
     def wait_for(*controls):
         stop = monotonic() + min(8, session.time_left())
         while monotonic() < stop:
-            state.check()
-            if (
-                page.locator(
-                    '[data-sitekey]:visible, iframe[src*="captcha" i]:visible, [name="captcha"]:visible'
-                ).count()
-                or page.get_by_text(
-                    re.compile("подтвердите, что вы не робот|пройдите проверку CAPTCHA", re.I)
-                ).first.is_visible()
-            ):
-                raise SourceAccessError("Вход остановлен: поставщик требует CAPTCHA")
+            check_page()
             for n, control in enumerate(controls):
                 if control.count() > 1:
                     raise SourceAccessError(
@@ -119,36 +167,19 @@ def discover(page, session, state, before_submit) -> str:
             raise SourceAccessError("Поставщик требует второй фактор, вход по паролю недоступен")
         raise SourceAccessError("Кабинет: не подтверждён этап «" + state.stage + "»")
 
-    def action_in(container, caption):
-        return container.get_by_text(caption, exact=True).filter(visible=True).first
-
     creds = session.credentials
     entry = page.locator('button[data-qa="login-and-registration"]:visible')
-    title = page.get_by_text("Вход или регистрация", exact=True).filter(visible=True).first
-    # Область формы задают её видимый заголовок, поле и кнопка продолжения.
-    identity_form = title.locator(
-        "xpath=ancestor::*[.//input[not(@type='hidden')] and .//*[normalize-space(text())='Продолжить']][1]"
-    )
-    next_button = action_in(identity_form, "Продолжить")
-    email_phone = re.compile(r"^Email\s*/\s*телефон$", re.I)
-    login = (
-        identity_form.get_by_label(email_phone)
-        .or_(identity_form.get_by_role("textbox"))
-        .filter(visible=True)
-    )
-    password = page.locator('input[type="password"]:visible')
-    otp = (
-        page.locator('input[autocomplete="one-time-code"]:visible')
-        .or_(
-            page.get_by_text(
-                re.compile(
-                    r"введите\s+код|код\s+(?:из|отправлен|подтверждения)|отправили.{0,24}код", re.I
-                )
-            ).filter(visible=True)
-        )
-        .first
-    )
-    choose = action_in(page, "Войти по паролю")
+    submit = 'button[type="submit"][data-qa="submit"]:visible'
+    login = page.locator('input[data-qa="login"]:visible')
+    password = page.locator('input[data-qa="password"][type="password"]:visible')
+    # На обоих шагах кнопка submit принадлежит форме с видимым полем этого шага.
+    forms = page.locator(".vertical-layout")
+    next_button = forms.filter(has=login).locator(submit)
+    password_button = forms.filter(has=password).locator(submit)
+    otp = page.locator(
+        'input[data-qa="email-code-input"]:visible, input[autocomplete="one-time-code"]:visible'
+    ).first
+    choose = page.locator('button[data-qa="email-code-password"]:visible')
     error = (
         page.get_by_text(
             re.compile("неверн.{0,18}пароль|неправильн.{0,18}пароль|некорректн.{0,16}пароль", re.I)
@@ -162,39 +193,42 @@ def discover(page, session, state, before_submit) -> str:
             page.locator("body")
             .filter(has=control)
             .filter(has_not=entry)
-            .filter(has_not=title)
+            .filter(has_not=login)
             .filter(has_not=password)
             .filter(has_not=otp)
         )
 
     logout = action(r"^Выйти$")
     dashboard = page.locator('header a[href="/user/dashboard/"]:visible')
-    first = wait_for(entry, signed_in(logout))
+    account = signed_in(logout)
+    first = wait_for(entry, account)
     if first == 0:
         # Ссылка, доступная гостю до входа, не подтверждает смену сессии.
         account = signed_in(logout if dashboard.count() else logout.or_(dashboard))
         state.stage = "Открытие формы входа"
-        state.login_active = True
-        entry.click(timeout=state.timeout())
-        wait_for(title)
+        with interaction():
+            state.login_active = True
+            entry.click(timeout=state.timeout())
         wait_for(login)
         state.stage = "Отправка логина"
-        before_submit()
-        login.fill(creds.username, timeout=state.timeout())
-        next_button.click(timeout=state.timeout())
+        with interaction():
+            before_submit()
+            login.fill(creds.username, timeout=state.timeout())
+        with interaction():
+            next_button.click(timeout=state.timeout())
 
         state.stage = "Ожидание формы ввода кода"
         wait_for(otp)
         state.stage = "Выбор входа по паролю"
         wait_for(choose)
-        choose.click(timeout=state.timeout())
+        with interaction():
+            choose.click(timeout=state.timeout())
         wait_for(password)
         state.stage = "Отправка пароля"
-        password.fill(creds.password, timeout=state.timeout())
-        password_form = password.locator(
-            "xpath=ancestor::*[.//*[normalize-space(text())='Войти']][1]"
-        )
-        action_in(password_form, "Войти").click(timeout=state.timeout())
+        with interaction():
+            password.fill(creds.password, timeout=state.timeout())
+        with interaction():
+            password_button.click(timeout=state.timeout())
         state.stage = "Подтверждение входа"
         result = wait_for(error, otp, account)
         if result == 0:
@@ -203,9 +237,11 @@ def discover(page, session, state, before_submit) -> str:
             raise SourceAccessError("После ввода пароля поставщик требует второй фактор")
 
     state.login_active = False
-    state.authenticated = True
-    state.stage = "Открытие раздела прайс-листа"
-    page.goto(state.publication, wait_until="domcontentloaded", timeout=state.timeout())
+    with interaction():
+        wait_for(account)
+        state.authenticated = True
+        state.stage = "Открытие раздела прайс-листа"
+        page.goto(state.publication, wait_until="domcontentloaded", timeout=state.timeout())
     state.check()
     if not vi_cabinet(page.url):
         raise SourceAccessError("Авторизованная страница прайс-листа не подтверждена")

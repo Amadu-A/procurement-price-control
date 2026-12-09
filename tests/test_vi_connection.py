@@ -5,6 +5,8 @@ import asyncio
 import logging
 import os
 from contextlib import contextmanager
+from itertools import pairwise
+from secrets import token_urlsafe
 
 import httpx
 import pytest
@@ -36,25 +38,32 @@ SOURCE = {
     "auth_credentials_encrypted": "local-test",
     "config": {"allowed_hosts": [VI_HOST, VI_EXPORT]},
 }
-CREDS = SourceCredentials("user@example.test", "qa-only-password")
+CREDS = SourceCredentials("user@example.test", token_urlsafe(24))
 GRID = os.getenv("PPC_TEST_GRID_URL")
 
-# Разметка имитирует подтверждённые подписи и публичную кнопку сайта; данные только тестовые.
+# Атрибуты полей взяты из формы поставщика, содержимое и ответы полностью тестовые.
 HTML = """<html><meta charset="utf-8"><header>
 <button data-qa="login-and-registration"><div>Войти</div></button>
-</header><main></main><footer><label>Email<input type="email" id="newsletter"></label></footer>
+</header><main></main><footer class="vertical-layout"><label>Email<input type="email" id="newsletter"></label>
+<button data-qa="submit" type="submit">Подписаться</button></footer>
 <script>
 const main=document.querySelector('main');
 const entry=document.querySelector('[data-qa="login-and-registration"]');
 entry.onclick=()=>{
-main.innerHTML='<section><h2>Вход или регистрация</h2><label>Email/телефон<input></label><button id="next">Продолжить</button></section>';
+main.innerHTML=`<section class="vertical-layout"><div><h4>Вход или регистрация</h4></div>
+<div><input id="user-login" data-qa="login" name="email" type="text" placeholder="Email или телефон"></div>
+<div><button data-qa="submit" type="submit" id="next"><div>Продолжить</div></button></div>
+<button data-qa="vk-login-button">VK ID</button>
+<div class="smart-captcha smart-captcha_invisible"><input type="hidden" name="smart-token"></div></section>`;
 document.querySelector('#next').onclick=async()=>{
 const reply=await fetch('/auth/login',{method:'POST',body:main.querySelector('input').value});
 if (!reply.ok)return;
 main.innerHTML=await reply.text();
 const method=document.querySelector('#method');
 if(method) method.onclick=()=>{
-main.innerHTML='<section><label>Пароль<input type="password"></label><button id="enter">Войти</button></section>';
+main.innerHTML=`<section class="vertical-layout"><h3>Введите пароль</h3><div><input data-qa="password" name="password" type="password"></div>
+<div><button data-qa="submit" type="submit" id="enter"><div>Войти</div></button></div>
+<button data-qa="password-recovery-button">Забыли пароль?</button></section>`;
 document.querySelector('#enter').onclick=async()=>{
 const res=await fetch('/auth/password',{method:'POST',body:main.querySelector('input').value});
 if(res.ok){
@@ -64,7 +73,9 @@ if(main.querySelector('button[data-test-session]'))entry.remove();
 };};};};
 </script></html>"""
 SIGNED_IN = "<button data-test-session>Выйти</button>"
-CODE_FORM = '<h2>Введите код из письма</h2><input autocomplete="one-time-code">'
+CODE_FORM = """<h3>Введите код</h3><p>Отправили на почту</p>
+<input data-qa="email-code-input" autocomplete="off" inputmode="numeric" aria-label="Код">
+<button type="button" data-qa="email-code-resend">Получить новый код</button>"""
 LINK = '<a data-qa="download-file" href="https://export.vseinstrumenti.ru/b2b_export/price/">Скачать прайс-лист</a><button>Добавить в заказ</button>'
 
 
@@ -170,6 +181,7 @@ async def test_parallel_checks_and_save_reuse_result(tmp_path, settings, monkeyp
         "password",
         "factor",
         "captcha",
+        "blocked_smartcaptcha",
         "page403",
         "unconfirmed",
         "after_password_otp",
@@ -190,6 +202,52 @@ async def test_parallel_checks_and_save_reuse_result(tmp_path, settings, monkeyp
 )
 def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
     caplog.set_level(logging.INFO, logger="httpx")
+    adapter = adapter_for(URL)
+    if scenario == "ok":
+        # Измеряем фактические DOM-события без чтения введённых значений.
+        discover = adapter.discover
+
+        def measure(page, *args):
+            page.evaluate("""() => {
+                function record(label) {
+                    const events = JSON.parse(sessionStorage.getItem('actions') || '[]');
+                    events.push([label, performance.timeOrigin + performance.now()]);
+                    sessionStorage.setItem('actions', JSON.stringify(events));
+                }
+                record('home');
+                for (const type of ['click', 'input']) {
+                    document.addEventListener(type, e => {
+                        const control = e.target.closest('[data-qa]');
+                        if (control) record(control.dataset.qa);
+                        if (type === 'input' && control?.dataset.qa === 'login') {
+                            const next = document.querySelector('#next');
+                            next.disabled = true;
+                            setTimeout(() => next.disabled = false, 3400);
+                        }
+                    }, true);
+                }
+            }""")
+            target = discover(page, *args)
+            actions = page.evaluate("JSON.parse(sessionStorage.actions)")
+            actions.append(["price", page.evaluate("performance.timeOrigin")])
+            assert [label for label, _ in actions] == [
+                "home",
+                "login-and-registration",
+                "login",
+                "submit",
+                "email-code-password",
+                "password",
+                "submit",
+                "price",
+            ]
+            intervals = [right[1] - left[1] for left, right in pairwise(actions)]
+            assert min(intervals) >= 3000
+            assert intervals[2] >= 3400
+            return target
+
+        monkeypatch.setattr(adapter, "discover", measure)
+    else:
+        monkeypatch.setattr(adapter, "_ACTION_INTERVAL_SECONDS", 0)
     scoped = scenario in {"exempt", "cabinet_denied"}
     source = SOURCE
     if scoped:
@@ -235,7 +293,7 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
         if req.url.host == VI_EXPORT:
             assert "authorization" not in req.headers
             assert CREDS.password not in str(req.url) and CREDS.username not in str(req.url)
-            assert b"qa-only" not in req.content
+            assert CREDS.password.encode() not in req.content
             assert "host-only" not in req.headers.get("cookie", "")
             assert CREDS.password not in req.headers.get("cookie", "")
             if scenario not in {"already", "exempt"}:
@@ -274,6 +332,11 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
                 return httpx.Response(403)
             already = scenario in {"already", "exempt"}
             body = SIGNED_IN if already else HTML
+            if scenario == "blocked_smartcaptcha":
+                body = body.replace(
+                    '<input type="hidden" name="smart-token">',
+                    '<div hidden><iframe src="https://smartcaptcha.yandexcloud.net/fixture.html?fixture=private-qa-ticket"></iframe></div>',
+                )
             if scenario == "captcha":
                 body = '<p data-sitekey="qa">CAPTCHA</p>'
             if scenario == "unconfirmed":
@@ -323,7 +386,8 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
             body = (
                 CODE_FORM
                 if scenario == "factor"
-                else CODE_FORM + '<button id="method">Войти по паролю</button>'
+                else CODE_FORM
+                + '<button id="method" data-qa="email-code-password" type="button">Войти по паролю</button>'
             )
             return httpx.Response(200, text=body)
         assert req.content.decode() == CREDS.password
@@ -350,7 +414,7 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
 
     monkeypatch.setattr(http, "PinnedTransport", lambda: httpx.MockTransport(upstream))
     client = http.SupplierHTTP(
-        18,
+        30 if scenario == "ok" else 18,
         100000,
         lambda *_: CREDS,
         renderer=BrowserPublication(GRID),
@@ -372,6 +436,7 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
             "password": "отклонил пароль",
             "factor": "второй фактор",
             "captcha": "CAPTCHA",
+            "blocked_smartcaptcha": "Политика безопасности страницы заблокировала iframe SmartCaptcha",
             "page403": "Открытие главной страницы.*403",
             "unconfirmed": "Подтверждение входа",
             "after_password_otp": "второй фактор",
@@ -403,6 +468,9 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
                 "download",
             ),
         }.get(scenario)
+        if scenario == "blocked_smartcaptcha":
+            assert failure.value.http_status is None
+            assert "private-qa-ticket" not in str(failure.value)
         if expected_request:
             method, address, resource = expected_request
             assert failure.value.http_status == 403
@@ -417,6 +485,7 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
             "page403",
             "asset403",
             "captcha",
+            "blocked_smartcaptcha",
             "early_redirect",
             "cdn_robots_denied",
             "cdn_redirect",
@@ -428,6 +497,7 @@ def test_cabinet_in_chromium(scenario, tmp_path, monkeypatch, xlsx, caplog):
             "asset403",
             "form403",
             "captcha",
+            "blocked_smartcaptcha",
             "password",
             "factor",
             "early_redirect",
