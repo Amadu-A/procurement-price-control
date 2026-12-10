@@ -1,155 +1,515 @@
 # app/domain/specification_prices.py
-"""Выбор применимого предложения для предварительной оценки спецификации."""
+"""Расчёт одного предложения и выбор стоимости всей партии на согласованной налоговой базе."""
 
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 
-from app.domain.pricing import applies, apply_discounts, commercial_quantity, discount_candidates
-from app.domain.xlsx_profile import normalize_unit
+from app.domain.pricing import HUNDRED, applies, apply_discounts, discount_candidates
+from app.domain.specification_quantities import PriceUnavailable, display, number, order_units
 
 CENT = Decimal(".01")
+ZERO = Decimal(0)
 
 
 def money(value: Decimal) -> Decimal:
     return value.quantize(CENT, rounding=ROUND_HALF_UP)
 
 
-def unit(value: str | None) -> str:
-    result = normalize_unit(value or "").casefold()
-    return "м" if result in {"пог. м", "м.п.", "м.п", "м. п.", "метр", "погонный метр"} else result
+def unit_amount(value: Decimal | None) -> str | None:
+    if value is None:
+        return None
+    cents = money(value)
+    return (
+        str(cents)
+        if cents == value
+        else display(value.quantize(Decimal("1e-12"), rounding=ROUND_HALF_UP))
+    )
 
 
-def quantity(value) -> Decimal | None:
-    try:
-        number = Decimal(str(value).replace(" ", "").replace(",", "."))
-        if number.is_finite() and 0 < number <= Decimal("1e16"):
-            return number
-    except (InvalidOperation, ValueError):
-        pass
-    return None
+@dataclass(frozen=True)
+class Tariff:
+    amount: Decimal
+    field: str
+    basis: str
+    rate: Decimal | None
+    source_mode: str
+    comparable: bool
+    warning: str | None = None
 
 
-def evaluate(row: dict, offer: dict, rules: list, context: dict) -> dict | None:
-    qty = quantity(row["quantity"])
-    if offer.get("price_status") in {"invalid", "missing", "on_request"}:
-        return None
-    if not qty or not applies(offer, context, context["date"]):
-        return None
-    currency = offer.get("currency")
-    if not currency or currency != context["comparison_currency"]:
-        return None
-    requested, basis_unit = unit(row["unit"]), unit(offer.get("price_unit"))
-    basis = offer.get("price_quantity")
-    if (
-        basis_unit == "упак."
-        and requested == unit(offer.get("product_unit"))
-        and offer.get("pack_quantity")
-    ):
-        basis = (basis or 0) * offer["pack_quantity"]
-    elif not requested or requested != basis_unit:
-        return None
-    if not basis or basis <= 0 or commercial_quantity(qty, offer) != qty:
-        return None
-    if offer.get("available_quantity") is not None and qty > offer["available_quantity"]:
-        return None
+def tax(offer: dict, field: str, amount: Decimal, desired: str) -> Tariff:
+    selected = offer.get("purchase_price_field")
+    term = (offer.get("vat_by_field") or {}).get(field, {})
+    mode, rate = term.get("vat_mode"), term.get("vat_rate")
+    if mode is None:
+        if field in ("price_with_vat", "price_without_vat"):
+            mode = "included" if field == "price_with_vat" else "excluded"
+            if offer.get("vat_mode") == "no_vat":
+                mode = "no_vat"
+            rate = offer.get("vat_rate")
+        elif offer.get("source_kind") != "openapi" and (
+            selected == field
+            or (
+                not selected
+                and field in ("retail_price", "wholesale_price", "listed_price")
+                and sum(
+                    offer.get(k) is not None
+                    for k in (
+                        "retail_price",
+                        "wholesale_price",
+                        "listed_price",
+                        "price_without_vat",
+                        "price_with_vat",
+                    )
+                )
+                == 1
+            )
+            or (field == "listed_price" and selected in (None, "purchase_price", "listed_price"))
+        ):
+            mode, rate = offer.get("vat_mode"), offer.get("vat_rate")
+    mode = mode or "unknown"
+    rate = Decimal(str(rate)) if rate is not None else None
+    target = "without_vat" if desired == "without_vat" else "with_vat"
+    basis = {"included": "with_vat", "excluded": "without_vat", "no_vat": "no_vat"}.get(
+        mode, "unknown"
+    )
+    comparable = basis in (target, "no_vat")
+    warning = None
+    if not comparable and rate is not None and basis != "unknown":
+        multiplier = 1 + rate / HUNDRED
+        amount = amount * multiplier if target == "with_vat" else amount / multiplier
+        basis, comparable = target, True
+    if not comparable:
+        warning = (
+            "Ставка НДС неизвестна, указана исходная цена без НДС."
+            if basis == "without_vat"
+            else "Ставка неизвестна, указана исходная цена с НДС."
+            if basis == "with_vat"
+            else "Налоговые условия выбранной цены неизвестны."
+        )
+    return Tariff(amount, field, basis, rate, mode, comparable, warning)
+
+
+def source_tariffs(offer: dict, context: dict):
+    desired = context["tax_comparison_mode"]
     api = offer.get("source_kind") == "openapi"
-    regional = not api or (
-        offer.get("quote_seen")
-        and offer.get("quote_region") == offer.get("region_id")
+    observed = offer.get("quote_seen")
+    regional = bool(
+        api
+        and offer.get("source_adapter") == "vi_openapi"
+        and observed
+        and offer.get("quote_region")
+        and offer["quote_region"] == offer.get("region_id")
         and offer.get("quote_currency_confirmed")
+        and offer.get("sku")
+        and str(offer["sku"]) == str(offer.get("quote_sku"))
         and (
             not context.get("organization_guid")
             or context["organization_guid"] == offer.get("organization_guid")
         )
     )
-    wholesale = offer.get("wholesale_price") if regional else None
-    retail = offer.get("retail_price") if regional else None
-    mode = offer.get("vat_mode") or "unknown"
-    desired = context["tax_comparison_mode"]
-    field = "price_without_vat" if desired == "without_vat" else "price_with_vat"
-    taxed = offer.get(field)
-    if desired == "estimate" and taxed is None:
-        field = "price_without_vat"
-        taxed = offer.get(field)
-    if wholesale is not None and wholesale > 0:
-        raw, kind = wholesale, "wholesale"
-    elif retail is not None and retail > 0:
-        raw, kind = retail, "retail"
+    retail = number(offer.get("retail_price"))
+    if api and (not regional or retail != number(offer.get("observed_retail"))):
+        retail = None
+    wholesale = number(offer.get("wholesale_price"))
+    role = offer.get("purchase_price_field")
+    if role == "retail_price" and not retail and not api:
+        retail = number(offer.get("listed_price"))
+    r = tax(offer, "retail_price", retail, desired) if retail else None
+    contract = bool(
+        (regional and wholesale == number(offer.get("observed_wholesale")))
+        or (
+            not api
+            and (
+                (
+                    offer.get("contract_guid")
+                    and offer["contract_guid"] == context.get("contract_guid")
+                )
+                or (
+                    offer.get("organization_guid")
+                    and offer["organization_guid"] == context.get("organization_guid")
+                )
+            )
+        )
+    )
+    if contract and not api and role == "purchase_price":
+        if amount := number(offer.get("listed_price")):
+            return tax(offer, "purchase_price", amount, desired), r, "contract", False
+        for field in ("price_with_vat", "price_without_vat"):
+            if amount := number(offer.get(field)):
+                return tax(offer, field, amount, desired), r, "contract", False
+    if wholesale and contract:
+        return tax(offer, "wholesale_price", wholesale, desired), r, "contract", api
+    if r:
+        return r, r, "retail", api
+    # Налоговые колонки основного тарифа — его собственные представления.
+    # Они не описывают розничную цену соседней колонки.
+    preferred = (
+        ("price_without_vat", "price_with_vat")
+        if desired == "without_vat"
+        else ("price_with_vat", "price_without_vat")
+    )
+    designation = (
+        "base" if not api and role in {"purchase_price", "listed_price", *preferred} else "catalog"
+    )
+    for field in preferred:
+        if (amount := number(offer.get(field))) is not None:
+            return tax(offer, field, amount, desired), None, designation, False
+    if amount := number(offer.get("listed_price")):
+        return tax(offer, "listed_price", amount, desired), None, designation, False
+    if wholesale and not api:
+        return tax(offer, "wholesale_price", wholesale, desired), None, "wholesale", False
+    raise PriceUnavailable(
+        "Отсутствует положительная цена, применимая к организации и региону"
+        if api
+        else "Отсутствует положительная цена в действующем прайсе"
+    )
+
+
+@dataclass
+class AdjustedPrice:
+    tariff: Tariff
+    kind: str
+    total: Decimal
+    percent: Decimal = ZERO
+    agreement_date: date | None = None
+    rule_ids: tuple = ()
+    discount_unknown: bool = False
+    warning: str | None = None
+
+
+def apply_agreement(base, kind, units, offer, rules, context, supplier_extra):
+    subtotal = base.amount * units.price_factor * units.quantity
+    regular = AdjustedPrice(base, kind, subtotal)
+    if kind == "contract":
+        return regular
+    eligible = discount_candidates(
+        rules,
+        offer,
+        context,
+        units.actual,
+        subtotal,
+        supplier_extra + subtotal if base.comparable else None,
+    )
+    included = offer.get("discount_included")
+    before_discount = included is False and (kind == "retail" or offer.get("purchase_price_field"))
+    candidates = (
+        eligible
+        if before_discount
+        else [r for r in eligible if r["discount_type"] == "fixed_price"]
+    )
+    if not candidates:
+        regular.discount_unknown = included is None
+        return regular
+    # Денежные скидки относятся к базе соглашения. Фиксированная договорная цена имеет собственный НДС.
+    normalized = []
+    for r in candidates:
+        value = r["discount_value"]
+        if r["discount_type"] == "fixed_amount":
+            value = tax(offer, base.field, value, context["tax_comparison_mode"]).amount
+        normalized.append({**r, "discount_value": value})
+    adjusted, ids, ambiguous = apply_discounts(subtotal, units.quantity, Decimal(1), normalized)
+    if ambiguous:
+        regular.discount_unknown = True
+        regular.warning = "У действующих соглашений совпал приоритет несовместимых правил."
+        return regular
+    fixed = [r for r in normalized if str(r["id"]) in ids and r["discount_type"] == "fixed_price"]
+    if fixed:
+        if len({r["discount_value"] for r in fixed}) > 1:
+            raise PriceUnavailable("В соглашениях указаны разные окончательные договорные цены")
+        rule = fixed[0]
+        tariff = tax(
+            offer, "contract_price", rule["discount_value"], context["tax_comparison_mode"]
+        )
+        return AdjustedPrice(
+            tariff,
+            "contract",
+            tariff.amount * units.price_factor * units.quantity,
+            agreement_date=rule.get("agreement_date"),
+            rule_ids=(str(rule["id"]),),
+        )
+    percent = (subtotal - adjusted) * HUNDRED / subtotal if subtotal else ZERO
+    return AdjustedPrice(base, "discounted_" + kind, adjusted, percent, rule_ids=tuple(ids))
+
+
+def standalone_contract(row, offer, rules, context, supplier_extra, failure):
+    """Окончательная цена действующего соглашения может существовать без цены в прайсе."""
+    dated = [
+        r
+        for r in rules
+        if r["discount_type"] == "fixed_price"
+        and r.get("agreement_date")
+        and number(r["discount_value"])
+    ]
+    if not dated:
+        raise PriceUnavailable(failure)
+    units = order_units(row, offer)
+    eligible = []
+    for r in dated:
+        tariff = tax(offer, "contract_price", r["discount_value"], context["tax_comparison_mode"])
+        subtotal = tariff.amount * units.price_factor * units.quantity
+        if discount_candidates(
+            [r],
+            offer,
+            context,
+            units.actual,
+            subtotal,
+            supplier_extra + subtotal if tariff.comparable else None,
+        ):
+            eligible.append((r, tariff))
+    if not eligible:
+        raise PriceUnavailable(f"{failure}. Договорная цена неприменима к условиям закупки")
+    eligible.sort(key=lambda pair: (-pair[0]["priority"], str(pair[0]["id"])))
+    rule, tariff = eligible[0]
+    if any(
+        other["priority"] == rule["priority"] and value.amount != tariff.amount
+        for other, value in eligible[1:]
+    ):
+        raise PriceUnavailable(
+            "В действующих соглашениях указаны разные договорные цены одного приоритета"
+        )
+    return units, AdjustedPrice(
+        tariff,
+        "contract",
+        tariff.amount * units.price_factor * units.quantity,
+        agreement_date=rule["agreement_date"],
+        rule_ids=(str(rule["id"]),),
+    )
+
+
+def price_offer(
+    row: dict, offer: dict, rules: list, context: dict, supplier_extra: Decimal = ZERO
+) -> dict:
+    if not applies(offer, context, context["date"]):
+        raise PriceUnavailable(
+            "Предложение не действует для даты, организации, проекта или договора"
+        )
+    if not offer.get("currency"):
+        raise PriceUnavailable("Валюта цены не подтверждена")
+    if offer["currency"] != context["comparison_currency"]:
+        raise PriceUnavailable(
+            f"Валюта {offer['currency']} отличается от валюты расчёта {context['comparison_currency']}"
+        )
+    try:
+        if offer.get("price_status") in ("invalid", "missing", "on_request"):
+            raise PriceUnavailable(
+                "Цена по запросу"
+                if offer["price_status"] == "on_request"
+                else "В прайсе отсутствует корректная числовая цена"
+            )
+        base, retail, kind, from_quote = source_tariffs(offer, context)
+    except PriceUnavailable as exc:
+        units, applied = standalone_contract(row, offer, rules, context, supplier_extra, str(exc))
+        retail, from_quote, discount_base_total = None, False, applied.total
     else:
-        raw, kind = (taxed if taxed is not None else offer.get("listed_price")), "catalog"
-    if raw is None or raw <= 0:
-        return None
-    known_tax = (
-        "no_vat"
-        if mode == "no_vat"
-        else ("without_vat" if field == "price_without_vat" else "with_vat")
-        if kind == "catalog" and taxed is not None
-        else {"included": "with_vat", "excluded": "without_vat"}.get(mode, "unknown")
-    )
-    if desired != "estimate" and known_tax not in {desired, "no_vat"}:
-        return None
-    price = raw / basis
-    total = price * qty
-    percent = None
-    # Оптовая колонка общего прайса задаёт базу закупки. Договор подтверждает кабинет или реквизиты соглашения.
-    individual = (api and regional) or bool(
-        offer.get("contract_guid") and offer["contract_guid"] == context.get("contract_guid")
-    )
-    contract = price if kind == "wholesale" and individual else None
-    if kind != "wholesale" and offer.get("discount_included") is False:
-        eligible = discount_candidates(rules, offer, context, qty, total, None)
-        adjusted, applied, ambiguous = apply_discounts(total, qty, basis, eligible)
-        if ambiguous:
-            return None
-        if applied:
-            chosen = [r for r in eligible if str(r["id"]) in applied]
-            if all(r["discount_type"] == "percentage" for r in chosen):
-                percent = (1 - adjusted / total) * 100
-            price = adjusted / qty
-            contract = price if any(r["discount_type"] == "fixed_price" for r in chosen) else None
-            kind = "discounted_" + kind
-    seen = (
+        terms = offer
+        if offer.get("source_kind") == "openapi" and not from_quote:
+            # Для XML берём единицу из собственного предложения. Единица сторонней котировки может отличаться.
+            terms = {
+                **offer,
+                "price_unit": None,
+                "price_quantity": None,
+                "available_quantity": None,
+            }
+        units = order_units(row, terms, catalog_unit=terms is not offer)
+        discount_base_total = base.amount * units.price_factor * units.quantity
+        applied = apply_agreement(base, kind, units, offer, rules, context, supplier_extra)
+    base, kind, total = applied.tariff, applied.kind, applied.total
+    if context["tax_comparison_mode"] != "estimate" and not base.comparable:
+        raise PriceUnavailable(base.warning or "Не подтверждена требуемая налоговая база")
+    contract = total / units.quantity if kind == "contract" else None
+    warnings = [base.warning] if base.warning else []
+    estimated = not base.comparable or kind in ("catalog", "wholesale") or applied.discount_unknown
+    if kind in ("catalog", "wholesale"):
+        warnings.append("Ориентировочная стоимость по прайсу поставщика.")
+    if applied.warning:
+        warnings.append(applied.warning)
+    if applied.discount_unknown:
+        warnings.append(
+            "Применимость дополнительной скидки не подтверждена. Для оценки применено 0%."
+        )
+    seen = applied.agreement_date or (
         offer.get("quote_seen")
-        if api and kind in {"wholesale", "retail", "discounted_retail"}
-        else (offer.get("catalog_seen") or offer.get("created_at"))
+        if from_quote
+        else (offer.get("price_date") or offer.get("catalog_seen") or offer.get("created_at"))
     )
-    if not seen:
-        return None
-    seen = seen.date() if isinstance(seen, datetime) else seen
     if not isinstance(seen, date):
-        return None
-    quoted = money(price)
-    return dict(
+        raise PriceUnavailable("Дата источника выбранной цены неизвестна")
+    day = seen.date() if isinstance(seen, datetime) else seen
+    if err := context.get("quote_errors", {}).get(str(offer["offer_id"])):
+        estimated = True
+        warnings.append(
+            f"Уточнить цену не удалось. Использована сохранённая цена от {day.isoformat()}."
+        )
+    result = dict(
         supplier_id=str(offer["supplier_id"]),
         supplier_name=offer["supplier_name"],
         offer_id=str(offer["offer_id"]),
         offer_version_id=str(offer["offer_version_id"]),
-        contract_price=str(money(contract)) if contract is not None else None,
-        retail_price=str(money(retail / basis)) if retail and retail > 0 else None,
-        discount_percent=str(percent.normalize()) if percent else None,
-        purchase_price=str(quoted),
-        total=str(money(quoted * qty)),
-        currency=currency,
-        price_date=seen.isoformat(),
+        contract_price=unit_amount(contract),
+        retail_price=unit_amount(retail.amount * units.price_factor) if retail else None,
+        discount_percent=display(applied.percent.quantize(Decimal("1e-10"))),
+        purchase_price=unit_amount(total / units.quantity),
+        total=str(money(total)),
+        currency=offer["currency"],
+        price_date=day.isoformat(),
         price_type=kind,
-        is_estimated=contract is None or known_tax == "unknown",
-        vat_basis=known_tax,
-        source_url=offer.get("product_url"),
-        source_description="Цена по прайсу — " + offer["supplier_name"],
+        source_field=base.field,
+        source_type="agreement"
+        if base.field == "contract_price"
+        else "openapi_products"
+        if from_quote
+        else offer.get("source_type") or "price_list",
+        is_estimated=estimated,
+        vat_basis=base.basis,
+        source_vat_mode=base.source_mode,
+        vat_rate=display(base.rate) if base.rate is not None else None,
+        vat_comparable=base.comparable,
+        retail_vat_basis=retail.basis if retail else None,
+        retail_vat_rate=display(retail.rate) if retail and retail.rate is not None else None,
+        supplier_unit=units.label,
+        supplier_quantity=display(units.quantity),
+        pack_size=display(units.pack) if units.pack is not None else None,
+        actual_quantity=display(units.actual),
+        excess_quantity=display(units.surplus),
+        quantity_note=units.note,
+        unit_changed=units.converted,
+        warnings=warnings,
+        discount_rule_ids=list(applied.rule_ids),
+        discount_base_total=display(discount_base_total),
+        source_url=None if base.field == "contract_price" else offer.get("product_url"),
+        source_description=(
+            ("Соглашение, правило " + ", ".join(applied.rule_ids))
+            if base.field == "contract_price"
+            else "Котировка OpenAPI"
+            if from_quote
+            else "Цена по прайсу"
+        )
+        + " — "
+        + offer["supplier_name"],
+    )
+    if err:
+        result["quote_warning"] = err
+    return result
+
+
+def group(offer):
+    return (
+        str(offer["supplier_id"]),
+        offer.get("currency"),
+        offer.get("payment_terms"),
+        offer.get("delivery_terms"),
+        offer.get("contract_guid"),
     )
 
 
-def choose_price(row: dict, offers: list, rules: dict, context: dict) -> dict | None:
-    choices = [
-        value
-        for o in offers
-        if (value := evaluate(row, o, rules.get(o["supplier_id"], []), context))
-    ]
-    tax = {v["vat_basis"] for v in choices} - {"no_vat"}
-    if len(tax) > 1 or ("unknown" in tax and len({v["vat_basis"] for v in choices}) > 1):
+def choose_price(row, offers, rules, context, *, reasons=None, extras=None):
+    choices = []
+    with localcontext() as precision:
+        precision.prec = 64
+        for o in offers:
+            try:
+                value = price_offer(
+                    row,
+                    o,
+                    rules.get(o["supplier_id"], []),
+                    context,
+                    (extras or {}).get(group(o), ZERO),
+                )
+            except PriceUnavailable as exc:
+                if reasons is not None:
+                    msg = f"{o['supplier_name']} — {exc}"
+                    if msg not in reasons:
+                        reasons.append(msg)
+                continue
+            choices.append(value)
+    if not choices:
         return None
+    comparable = [c for c in choices if c["vat_comparable"]]
+    if comparable:
+        return min(
+            comparable,
+            key=lambda x: (
+                Decimal(x["total"]),
+                Decimal(x["excess_quantity"]),
+                x["unit_changed"],
+                x["is_estimated"],
+                x["offer_id"],
+            ),
+        )
+    # При неизвестном налоге разные основания нельзя сортировать по номинальной сумме.
+    if len(choices) > 1:
+        for c in choices:
+            c["warnings"].append(
+                "Налоговая база альтернатив не подтверждена, суммы разных предложений несопоставимы."
+            )
     return min(
         choices,
-        key=lambda v: (Decimal(v["purchase_price"]), v["is_estimated"], v["offer_id"]),
-        default=None,
+        key=lambda x: (
+            x["price_type"] != "contract",
+            x["source_vat_mode"] == "unknown",
+            Decimal(x["excess_quantity"]),
+            x["unit_changed"],
+            x["offer_id"],
+        ),
     )
+
+
+def specification_costs(rows, matches, offers, rules, context):
+    """Проверяет пороги суммы по реальной закупке каждой строки, без укрупнения упаковок."""
+    lines = [
+        (str(r["row_id"]), r, offers.get(matches[str(r["row_id"])][0], []))
+        for r in rows
+        if str(r["row_id"]) in matches
+    ]
+    aggregate = any(
+        r.get("amount_basis") == "supplier_total" and r.get("min_amount")
+        for supplier_rules in rules.values()
+        for r in supplier_rules
+    )
+    guaranteed = defaultdict(Decimal)
+    minimum = {}
+    if aggregate:
+        # Покупки, которые попадут к этому поставщику при любом сопоставимом выборе.
+        for key, row, options in lines:
+            bases = defaultdict(list)
+            for o in options:
+                value = choose_price(row, [o], {}, context)
+                if value and value["vat_comparable"]:
+                    bases[group(o)].append(Decimal(value["discount_base_total"]))
+            if len(bases) == 1:
+                g, amounts = next(iter(bases.items()))
+                minimum[key] = g, min(amounts)
+                guaranteed[g] += minimum[key][1]
+    costs = {}
+    allocations = {}
+    actual = defaultdict(Decimal)
+    for key, row, options in lines:
+        extras = guaranteed
+        if key in minimum:
+            g, amount = minimum[key]
+            extras = {**guaranteed, g: guaranteed[g] - amount}
+        reasons = []
+        best = choose_price(row, options, rules, context, reasons=reasons, extras=extras)
+        costs[key] = (
+            best,
+            "; ".join(reasons) or "Нет действующих предложений поставщиков по товару",
+        )
+        if aggregate and best and best["vat_comparable"]:
+            chosen = next(o for o in options if str(o["offer_id"]) == best["offer_id"])
+            amount = Decimal(best["discount_base_total"])
+            allocations[key] = chosen, amount
+            actual[group(chosen)] += amount
+    # Для зафиксированного распределения доступны пороги фактической суммы поставщика.
+    for key, row, _ in lines:
+        if key in allocations:
+            chosen, amount = allocations[key]
+            g = group(chosen)
+            reasons = []
+            best = choose_price(
+                row, [chosen], rules, context, reasons=reasons, extras={g: actual[g] - amount}
+            )
+            costs[key] = (best, "; ".join(reasons))
+    return costs

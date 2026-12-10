@@ -170,11 +170,9 @@ def test_prices_and_agreements():
         D(result["discount_percent"]),
         result["contract_price"],
     ) == ("900.00", "1800.00", 10, None)
-    assert priced([offer(wholesale_price=D(700))], [price_rule()])["purchase_price"] == "700.00"
-    assert (
-        priced([offer()], [price_rule(valid_until=date(2026, 12, 8))])["discount_percent"] is None
-    )
-    assert priced([offer()], [price_rule(project_code="X")])["discount_percent"] is None
+    assert priced([offer(wholesale_price=D(700))], [price_rule()])["purchase_price"] == "900.00"
+    assert priced([offer()], [price_rule(valid_until=date(2026, 12, 8))])["discount_percent"] == "0"
+    assert priced([offer()], [price_rule(project_code="X")])["discount_percent"] == "0"
     assert (
         priced([offer()], [price_rule(discount_type="fixed_price", discount_value=D(850))])[
             "contract_price"
@@ -190,8 +188,8 @@ def test_prices_and_agreements():
     assert not priced([offer(currency=None)])
     assert not priced([offer(vat_mode="unknown")], tax_comparison_mode="with_vat")
     assert not priced([offer(price_unit="компл.")])
-    assert not priced([offer(pack_quantity=D(10))])
-    assert not priced([offer(), offer(vat_mode="unknown")])
+    assert priced([offer(pack_quantity=D(10))])["actual_quantity"] == "10"
+    assert priced([offer(), offer(vat_mode="unknown")])["vat_basis"] == "with_vat"
 
 
 def test_round_trip_preserves_origin(tmp_path):

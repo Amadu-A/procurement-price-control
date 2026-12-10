@@ -224,6 +224,9 @@ class AgreementRepository:
             ):
                 rule[name] = rev[name]
             rule["agreement_enabled"] = rev["enabled"]
+            rule["agreement_date"] = (
+                rev["signed_date"] or rev["valid_from"] or rev["created_at"].date()
+            )
             result.setdefault(rev["supplier_id"], []).append(rule)
         return result
 

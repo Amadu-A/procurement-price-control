@@ -126,7 +126,7 @@ class SpecificationCatalog:
     async def commercial(self, ids) -> tuple[dict, dict]:
         grouped = defaultdict(list)
         supplier_ids = set()
-        listed, api = price_observations(offers)
+        listed, api = price_observations(offers, specification=True)
         keys = [UUID(str(i)) for i in set(ids)]
         async with self.engine.connect() as conn:
             for offset in range(0, len(keys), 512):
@@ -137,6 +137,7 @@ class SpecificationCatalog:
                         offers.c.supplier_id,
                         offers.c.source_id,
                         offers.c.sku,
+                        offers.c.original_name,
                         offers.c.product_url,
                         offers.c.supplier_article,
                         offers.c.source_group_path,
@@ -148,6 +149,13 @@ class SpecificationCatalog:
                         listed.c.catalog_seen,
                         listed.c.price_date,
                         listed.c.purchase_price_field,
+                        listed.c.vat_by_field,
+                        listed.c.catalog_parameters,
+                        listed.c.source_unit,
+                        api.c.observed_wholesale,
+                        api.c.observed_retail,
+                        api.c.quote_sku,
+                        sources.c.adapter.label("source_adapter"),
                         api.c.quote_region,
                         api.c.quote_seen,
                         sources.c.kind.label("source_kind"),

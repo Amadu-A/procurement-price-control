@@ -23,6 +23,8 @@ class Options(BaseModel):
     names: bool = True
     refresh: bool = True
     organization_guid: UUID | None = None
+    # Пустое новое поле сохраняет отпечаток запросов прежних клиентов.
+    contract_guid: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     project_code: str | None = Field(default=None, max_length=120)
     comparison_currency: str = Field(default="RUB", pattern="^[A-Z]{3}$")
     tax_comparison_mode: Literal["estimate", "with_vat", "without_vat"] = "estimate"

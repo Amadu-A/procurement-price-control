@@ -69,7 +69,7 @@ def like(value: str) -> str:
     return "%" + value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-def price_observations(owner, at=None):
+def price_observations(owner, at=None, *, specification=False):
     """Последняя исходная строка прайса и независимый ответ products на момент чтения."""
     raw = observations.c.original_payload
     conditions = [observations.c.offer_id == owner.c.id, observations.c.is_primary]
@@ -86,6 +86,15 @@ def price_observations(owner, at=None):
                 for k in ("item_code", "available_quantity", "lead_time_days")
             ],
             raw["_pricing"]["purchase_price_field"].astext.label("purchase_price_field"),
+            *(
+                [
+                    raw["_pricing"]["vat_by_field"].label("vat_by_field"),
+                    raw["param"].label("catalog_parameters"),
+                    raw["unit"].astext.label("source_unit"),
+                ]
+                if specification
+                else []
+            ),
         )
         .select_from(
             observations.join(price_lists, price_lists.c.id == observations.c.price_list_id)
@@ -103,6 +112,14 @@ def price_observations(owner, at=None):
             raw["products"]["deliveryDates"].label("delivery_dates"),
             raw["products"]["productCode"].astext.label("quote_article"),
             raw["products"]["prices"]["price"].astext.label("observed_wholesale"),
+            *(
+                [
+                    raw["products"]["sku"].astext.label("quote_sku"),
+                    raw["products"]["prices"]["basePrice"].astext.label("observed_retail"),
+                ]
+                if specification
+                else []
+            ),
         )
         .where(*conditions, raw.has_key("products"))
         .order_by(observations.c.observed_at.desc(), observations.c.id.desc())

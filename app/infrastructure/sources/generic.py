@@ -176,6 +176,11 @@ def product_row(
     values["price_flags"] = {field: status for field, (_, status) in selected.items()}
     pricing = {
         "purchase_price_field": chosen,
+        **(
+            {"vat_by_field": tax_fields}
+            if (tax_fields := (config.get("pricing") or {}).get("vat_by_field"))
+            else {}
+        ),
         "vat_mode": values.get("vat_mode"),
         "currency": values.get("currency"),
     }

@@ -174,7 +174,18 @@ class CategoryConfig(Input):
         return self
 
 
+class PriceTax(Input):
+    vat_mode: Literal["included", "excluded", "no_vat", "unknown"]
+    vat_rate: Nonnegative | None = None
+
+
 class PricingConfig(Input):
+    vat_by_field: dict[
+        Literal[
+            "retail_price", "wholesale_price", "listed_price", "purchase_price", "contract_price"
+        ],
+        PriceTax,
+    ] = Field(default_factory=dict)
     purchase_price_field: (
         Literal[
             "listed_price",

@@ -13,11 +13,21 @@ from zipfile import BadZipFile, ZipFile
 
 from openpyxl import load_workbook
 from openpyxl.comments import Comment
+from openpyxl.formatting.rule import FormulaRule
+from openpyxl.styles import PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
 from app.application.supplier_enrichment import product_url
 
+OUTPUT_COLUMNS = {
+    "Z": ("Источник цены", 44),
+    "AA": ("Ед. изм. поставщика", 25),
+    "AB": ("Кол-во поставщика", 22),
+}
+PACK_MARK = 'N("procurement-price-control:pack")=0'
+AUTHOR = "Контроль закупочных цен"
+MONEY_FORMAT = "#,##0.00##########"
 TEMPLATE = Path(__file__).resolve().parents[1] / "resources/specification_v1.xlsx"
 FIELDS = {
     "Caption": 3,
@@ -123,11 +133,15 @@ def spec_sheet(book):
     if len(found) != 1:
         raise ValueError("Ожидается один лист шаблона Extracting/Mapper с графами C:N")
     sheet = found[0]
-    if sheet["Z1"].value not in (None, "Источник цены") or (
-        sheet["Z1"].value is None
-        and any(sheet.cell(i, 26).value is not None for i in range(2, sheet.max_row + 1))
-    ):
-        raise ValueError("Столбец Z занят другим полем")
+    for letter, (header, _) in OUTPUT_COLUMNS.items():
+        title = sheet[letter + "1"]
+        if title.value not in (None, header) or (
+            title.value is None
+            and any(
+                sheet.cell(i, title.column).value is not None for i in range(2, sheet.max_row + 1)
+            )
+        ):
+            raise ValueError(f"Столбец {letter} занят другим полем")
     return sheet
 
 
@@ -319,13 +333,45 @@ def template(doc):
     return book
 
 
+def pack_highlight(sheet, rows):
+    # Отдельное правило сохраняет исходные заливки и удаляется при повторной обработке.
+    formatting = sheet.conditional_formatting
+    for existing in list(formatting):
+        rules = formatting[existing]
+        other = [rule for rule in rules if rule.formula != [PACK_MARK]]
+        if len(other) != len(rules):
+            del formatting[str(existing.sqref)]
+            for rule in other:
+                formatting.add(str(existing.sqref), rule)
+    if rows:
+        chunks = []
+        start = last = rows[0]
+        for idx in rows[1:]:
+            if idx != last + 1:
+                chunks.append(f"A{start}:AB{last}")
+                start = idx
+            last = idx
+        chunks.append(f"A{start}:AB{last}")
+        fill = PatternFill(patternType="solid", fgColor="FFFFF2CC")
+        formatting.add(" ".join(chunks), FormulaRule(formula=[PACK_MARK], fill=fill))
+
+
+def annotate(cell, note):
+    if note:
+        cell.comment = Comment(note, AUTHOR)
+    elif cell.comment and cell.comment.author == AUTHOR:
+        cell.comment = None
+
+
 def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
     book = load_workbook(path) if path.suffix == ".xlsx" else template(doc)
     try:
         sheet = spec_sheet(book)
-        sheet["Z1"] = "Источник цены"
-        sheet["Z1"]._style = copy(sheet["S1"]._style)
-        sheet.column_dimensions["Z"].width = 44
+        for letter, (header, width) in OUTPUT_COLUMNS.items():
+            sheet[letter + "1"] = header
+            sheet[letter + "1"]._style = copy(sheet["S1"]._style)
+            sheet.column_dimensions[letter].width = width
+        highlighted = []
         for i, item in zip(indexes, doc["items"], strict=True):
             price = item["pricing"]
             for col, key in enumerate(PRICES, 6):
@@ -340,10 +386,14 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                     literal(cell, value)
                 elif key == "discount_percent":
                     cell.value = Decimal(value) / 100
-                    cell.number_format = "0.##%"
+                    cell.number_format = (
+                        "0%"
+                        if Decimal(value) == Decimal(value).to_integral_value()
+                        else "0.##########%"
+                    )
                 else:
                     cell.value = Decimal(value)
-                    cell.number_format = "#,##0.00"
+                    cell.number_format = "#,##0.00" if key == "total" else MONEY_FORMAT
             ref = sheet.cell(i, 26)
             ref.hyperlink = None
             ref.comment = None
@@ -351,12 +401,50 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
             literal(ref, url or price.get("source_description"))
             if url:
                 ref.hyperlink = url
-            if price.get("purchase_price"):
-                ref.comment = Comment(
-                    ("Ориентировочная цена. " if price["is_estimated"] else "")
-                    + f"{price['supplier_name']} · {price['price_type']} · {price['price_date']}",
-                    "Контроль закупочных цен",
-                )
+            label, count = sheet.cell(i, 27), sheet.cell(i, 28)
+            literal(label, price.get("supplier_unit"))
+            qty = price.get("supplier_quantity")
+            count.value = Decimal(qty) if qty is not None else None
+            count.number_format = (
+                "0"
+                if count.value is None or count.value == count.value.to_integral_value()
+                else "0.########"
+            )
+            note = price.get("quantity_note")
+            if note:
+                highlighted.append(i)
+                origin = source(item).get("Units") or ""
+                note += f" Фактически {price['actual_quantity']} {origin}. Излишек {price['excess_quantity']} {origin}."
+            annotate(
+                count, note or (price.get("reason") if price.get("status") == "no_price" else None)
+            )
+            if price.get("purchase_price") is None:
+                annotate(sheet.cell(i, 9), price.get("reason"))
+                annotate(sheet.cell(i, 11), None)
+                continue
+            tax_labels = {
+                "with_vat": "с НДС",
+                "without_vat": "без НДС",
+                "no_vat": "поставщик не начисляет НДС",
+                "unknown": "НДС не подтверждён",
+            }
+            details = [
+                f"{price['supplier_name']} · {price['price_date']}",
+                "Налоговая база — " + tax_labels[price["vat_basis"]] + ".",
+            ]
+            if price.get("vat_rate") is not None:
+                details.append(f"Ставка НДС {price['vat_rate']}%.")
+            if price["is_estimated"]:
+                details.append("Ориентировочная цена.")
+            details.extend(price.get("warnings", []))
+            annotate(ref, " ".join(details))
+            annotate(sheet.cell(i, 9), " ".join(details))
+            retail_tax = price.get("retail_vat_basis")
+            annotate(
+                sheet.cell(i, 11),
+                "Розничная цена, " + tax_labels[retail_tax] + "." if retail_tax else None,
+            )
+        pack_highlight(sheet, highlighted)
         temp = target.with_suffix(".part")
         book.save(temp)
         temp.replace(target)

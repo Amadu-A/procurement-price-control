@@ -8,7 +8,7 @@ from uuid import UUID
 from app.application.specification_name_matching import SearchUnavailable, search_key
 from app.application.timing import timed
 from app.domain.specification_article_matching import article, exact_match, possible_codes
-from app.domain.specification_prices import choose_price
+from app.domain.specification_prices import specification_costs
 
 EMPTY = dict.fromkeys(
     (
@@ -20,6 +20,7 @@ EMPTY = dict.fromkeys(
         "contract_price",
         "retail_price",
         "discount_percent",
+        "discount_base_total",
         "purchase_price",
         "total",
         "currency",
@@ -29,6 +30,20 @@ EMPTY = dict.fromkeys(
         "source_description",
         "similarity_score",
         "match_method",
+        "supplier_unit",
+        "supplier_quantity",
+        "pack_size",
+        "actual_quantity",
+        "excess_quantity",
+        "quantity_note",
+        "source_field",
+        "source_type",
+        "vat_basis",
+        "vat_rate",
+        "source_vat_mode",
+        "retail_vat_basis",
+        "retail_vat_rate",
+        "vat_comparable",
     )
 )
 
@@ -169,6 +184,10 @@ class SpecificationPricing:
         context = {
             **options,
             "date": datetime.now(UTC).date(),
+            "quote_errors": quote_errors,
+            "contract_guid": UUID(options["contract_guid"])
+            if options.get("contract_guid")
+            else None,
             "organization_guid": UUID(options["organization_guid"])
             if options.get("organization_guid")
             else None,
@@ -182,12 +201,16 @@ class SpecificationPricing:
             quotes_checked=len(state.get("checked", [])),
             quote_errors=len(quote_errors),
         )
+        costs = specification_costs(rows, matched, offers, rules, context)
         for r, item in zip(rows, doc["items"], strict=True):
             k = str(r["row_id"])
             price = {
                 **EMPTY,
                 "status": "not_found",
                 "is_estimated": False,
+                "warnings": [],
+                "discount_rule_ids": [],
+                "unit_changed": False,
                 "reason": reasons.get(r["row_id"])
                 or warning
                 or "Однозначное совпадение не подтверждено",
@@ -195,18 +218,16 @@ class SpecificationPricing:
             if k in matched:
                 ident, method, score = matched[k]
                 summary["by_name" if method == "name" else "by_article"] += 1
+                result, reason = costs[k]
                 price.update(
                     product_id=ident,
                     match_method=method,
                     similarity_score=score,
                     status="no_price",
-                    reason="Отсутствует применимая цена на совместимых условиях",
+                    reason=reason,
                 )
-                result = choose_price(r, offers.get(ident, []), rules, context)
                 if result:
                     price.update(result, status="matched", reason=None)
-                    if err := quote_errors.get(price["offer_id"]):
-                        price.update(quote_warning=err, is_estimated=True)
                     summary["priced"] += 1
             item["pricing"] = price
         summary.update(unpriced=total - summary["priced"], processed=total, stage="Завершено")
