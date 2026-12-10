@@ -8,6 +8,7 @@ import pytest
 from app.application.specification_name_matching import check_response
 from app.domain.catalog_characteristics import compose
 from app.domain.characteristics import Dictionary, designation, dictionary
+from app.domain.specification_characteristic_matching import brand_agrees, organization
 from app.domain.specification_evidence import validate_row
 from app.domain.structured_matching import evaluate
 
@@ -24,7 +25,7 @@ def test_dictionary_and_units():
     assert d.fact("ГОСТ", "5927-70") == d.fact("Стандарт", "ГОСТ 5927-70")
     assert d.fact("Стандарт", "5927-70")[0]["value"] == "5927-70"
     assert d.fact("Длина", "10", "мм²")[1]
-    assert d.fact("Длина", "10-20", "м")[0]["value"] == "10-20"
+    assert d.fact("Длина", "10-20", "м")[0]["value"] == "10–20"
     assert d.fact("Новый неизвестный параметр", "Аx12")[0]["value"] == "Аx12"
     assert designation("Axx-32") == "Axx-32"
     assert {designation(x) for x in ("4х0,35", "4x0.350", "4*0,35")} == {"4×0.35"}
@@ -167,3 +168,136 @@ def test_separate_sources_and_price_only_changes():
     assert choose([both, second])[-1] == ["a"]
     conflicting = snapshot("a", [("Материал", "латунь", "")], "api")
     assert not choose([both, second, conflicting])
+
+
+def test_reference_sku_observation_order_and_partial_api():
+    base = snapshot(
+        "order-a", [("unit", "шт", ""), ("Давление", "1.600", "бар"), ("Материал", "сталь", "")]
+    )
+    base.update(supplier_id="v", sku="100", reference=True, observed_at="2026-01-01")
+    api = base | {
+        "origin": "api",
+        "observed_at": "2026-01-02",
+        "raw": {
+            "unit": "Штука",
+            "weightAndDimensions": {"height": 82, "weight": 0.33},
+            "technicalSpecifications": [dict(name="Давление", value="1.6", unit="бар")],
+        },
+    }
+    partial = api | {"observed_at": "2026-01-03", "raw": {"weightAndDimensions": {"height": 91}}}
+    other = snapshot("foreign", [("Материал", "чугун", ""), ("Форма сечения", "круг", "")]) | {
+        "observed_at": "2026-01-05",
+        "sku": "100",
+        "supplier_id": "else",
+    }
+    patch = compose([other, partial, base, api], {})
+    fields = {x["name"]: (x["value"], x["unit"]) for x in patch["characteristics"]}
+    assert fields == {
+        "Давление": ("1.6", "бар"),
+        "Материал": ("сталь", None),
+        "Единица измерения": ("шт", None),
+        "Высота упаковки": ("91", "мм"),
+        "Вес с упаковкой": ("0.33", "кг"),
+    }
+    assert set(patch["characteristic_provenance"]["conflicts"]) == {"Материал", "Высота упаковки"}
+    assert {"Материал"} == set(patch["characteristic_provenance"]["current_conflicts"])
+    assert len(patch["characteristic_provenance"]["sources"]) == 4
+    assert compose([base, other, api, partial], patch["characteristic_provenance"]) is None
+
+
+def test_mixed_measurements_and_distinct_designations():
+    d = dictionary()
+    assert d.fact("Давление", "1.600", "бар") == d.fact("Давление", "1.6", "бар")
+    assert d.fact("Max рабочее давление", "0.16", "МПа") == d.fact(
+        "Макс. рабочее давление", "1.6", "бар"
+    )
+    assert d.fact("Макс. рабочее давление", "до упора", "бар")[0]["value"] == "до упора"
+    assert d.fact("Шаг резьбы", "2.500", "мм")[0]["value"] == "2.5"
+    assert d.fact("Класс прочности", "04")[0]["value"] == "04"
+    assert (
+        d.fact("Номинальное давление", "16")[0]["name"]
+        != d.fact("Макс. рабочее давление", "16", "бар")[0]["name"]
+    )
+    assert d.fact("Расход", "0.1", "л/м²") == d.fact("Расход", "100", "мл/м²")
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("Датчик давления выходной ток 4...20мА", ("Диапазон выходного сигнала", "4–20", "мА")),
+        ("Датчик давления 0,1-1,6МРа", ("Диапазон измерения давления", "0.1–1.6", "МПа")),
+        ("Прибор G=1,280-320,0 м3/час", ("Диапазон расхода", "1.28–320", "м³/ч")),
+        ("Водосчётчик Qn=15 м3/ч Qmax=30 м3/ч имп. вых.", ("Максимальный расход", "30", "м³/ч")),
+        ("Водосчётчик Qn=15 м3/ч Qmax=30 м3/ч имп. вых.", ("Номинальный расход", "15", "м³/ч")),
+        ("Водосчётчик Qn=15 м3/ч Qmax=30 м3/ч имп. вых.", ("Импульсный выход", "да", None)),
+        ("Болт М20-6gх80.88", ("Техническое обозначение", "М20-6g×80.88", None)),
+        ("Гайка М20-6H.25", ("Техническое обозначение", "М20-6H.25", None)),
+    ],
+)
+def test_quantity_evidence(source, expected):
+    facts, _ = validate_row(row(source), [])
+    assert expected in [(f["name"], f["value"], f["unit"]) for f in facts]
+
+
+@pytest.mark.parametrize(
+    ("name", "good", "bad"),
+    [
+        ("Провод МКШ 5х0,75", "Кабель МКШ 5x0.750", "Кабель МКШ 3x0.75"),
+        ("Провод МКШ 5х0,75", "Кабель МКШ 5x0.75", "Кабель КВВГ 5x0.75"),
+        ("Фланец ст.20 Ду65", "Фланец сталь 20 DN65", "Фланец Ст.09Г2С DN65"),
+        ("Металлорукав РЗЦХ-18", "Рукав металлический Р3-ЦХ-18", "Металлорукав РЗ-Ц-Х-25"),
+        ("Гайка М16 стандартный шаг", "Гайка М16 шаг 2 мм", "Гайка М16 шаг 2.5 мм"),
+    ],
+)
+def test_contextual_matching(name, good, bad):
+    test_identity_in_one_offer(name, good, bad)
+
+
+def test_organization_roles_and_unrelated_supplier():
+    assert organization("  ЗАО &laquo;Тепловизор   Пром&raquo;  ") == "тепловизор пром"
+    assert brand_agrees(
+        "ООО «ПУЛЬСАР-МСК»", {"name": "Счетчик Пульсар М", "manufacturer": "НПП Тепловодохран"}
+    )
+    assert not brand_agrees(
+        "ООО «ПУЛЬСАР-МСК»", {"name": "Манометр Пульсар", "manufacturer": "Другое предприятие"}
+    )
+    assert not brand_agrees("ООО Альфа-МСК", {"name": "Альфа", "manufacturer": "Альфа"})
+
+
+def test_pack_count_and_mass_are_distinct_and_missing_imperial_size_is_traced():
+    raw = snapshot(
+        "a",
+        [
+            ("Фасовка", "0.030", "кг"),
+            ("Фасовка", "4.000", "шт"),
+            ("Max размер головки", "нет", "дюйм"),
+            ("Max размер головки", "22.225", "мм"),
+            ("Зернистость", "60.000", ""),
+            ("Зернистость", "60", ""),
+        ],
+    )
+    patch = compose([raw], {})
+    assert patch["characteristic_provenance"]["conflicts"] == []
+    assert patch["characteristic_provenance"]["sources"][0]["issues"][0]["value"] == "нет"
+    facts = {f["name"]: f["value"] for f in patch["characteristics"]}
+    assert facts["Количество в упаковке"] == "4" and facts["Масса фасовки"] == "0.03"
+    assert facts["Зернистость"] == "60"
+    assert dictionary().fact("Max размер головки", "7/8", "дюйм")[0]["value"] == "22.225"
+
+
+def test_shared_reference_never_overrules_different_sku_or_explicit_material():
+    ref = snapshot("ref", [("Материал", "сталь", "")]) | {
+        "reference": True,
+        "supplier_id": "v",
+        "sku": "11",
+    }
+    merged = card("Фланец", ["ref", "other", "foreign"], [ref])
+    merged["offer_facts"] = [
+        {"id": "ref", "sku": "11", "supplier_id": "v", "name": "Фланец"},
+        {"id": "other", "sku": "22", "supplier_id": "v", "name": "Фланец"},
+        {"id": "foreign", "supplier_id": "another", "name": "Фланец латунный"},
+    ]
+    source = row("Фланец стальной")
+    wanted = validate_row(source, [])[0]
+    choice, _ = evaluate(source, {"verified": wanted}, [("p", 0.9)], {"p": merged})
+    assert choice[-1] == ["ref"]

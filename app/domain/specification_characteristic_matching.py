@@ -1,8 +1,12 @@
 # app/domain/specification_characteristic_matching.py
 """Проверка обязательных фрагментов по одному описанию изделия."""
 
+import html
 import re
 import unicodedata
+from functools import lru_cache
+
+from app.domain.characteristics import dictionary
 
 _SPACES = re.compile(r"\s+")
 # Размеры и обозначения проверяются целиком даже при неполном ответе модели.
@@ -51,13 +55,35 @@ def essentials(name: str) -> set[str]:
     }
 
 
+@lru_cache(maxsize=8192)
+def organization(value: str) -> str:
+    """Убирает оформление юридического имени только при поиске и сравнении."""
+    value = canonical(html.unescape(value))
+    value = re.sub(r"""[«»"“”„']""", " ", value)
+    value = re.sub(
+        r"\b(?:ооо|зао|оао|пао|ао|общество с ограниченной ответственностью|акционерное общество)\b",
+        " ",
+        value,
+    )
+    return _SPACES.sub(" ", value).strip()
+
+
 def brand_agrees(brand: str, candidate: dict) -> bool:
     if not brand:
         return True
-    return any(
-        contains(canonical(str(x or "")), canonical(brand))
-        for x in (candidate.get("brand"), candidate.get("manufacturer"), candidate.get("name"))
-    )
+    wanted = organization(brand)
+    identity = [
+        organization(str(candidate.get(k) or "")) for k in ("brand", "manufacturer", "name")
+    ]
+    if wanted and any(contains(x, wanted) for x in identity):
+        return True
+    for relation in dictionary().data["normalization"]["brand_relations"]:
+        if wanted == relation["organization"] and contains(identity[-1], relation["series"]):
+            if any(
+                contains(x, relation["manufacturer"]) or x == relation["brand"] for x in identity
+            ):
+                return True
+    return False
 
 
 def descriptions(candidate: dict) -> list[str]:

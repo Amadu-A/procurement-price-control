@@ -10,7 +10,8 @@ from sqlalchemy import delete, func, or_, select, text, true, tuple_
 from app.application.supplier_enrichment import product_url
 from app.application.vi_openapi import MOSCOW
 from app.domain.catalog import fingerprint
-from app.infrastructure.database.catalog import current_source, price_observations
+from app.domain.specification_article_matching import article
+from app.infrastructure.database.catalog import current_source, like, price_observations
 from app.infrastructure.database.schema import (
     index_changes,
     manufacturers,
@@ -54,6 +55,36 @@ class SpecificationCatalog:
                     for key, ident in await conn.execute(stmt):
                         found[key].add(str(ident))
         return found
+
+    async def additional_candidates(self, plans):
+        """Дополняет векторную выдачу адресными запросами к GIN имени и индексам артикулов."""
+        exact = await self.articles(
+            {article(code) for codes, _ in plans.values() for code in codes}
+        )
+        output = {}
+        cached = {}
+        async with self.engine.connect() as conn:
+            for row_id, (codes, conditions) in plans.items():
+                found = {pid for code in codes for pid in exact.get(article(code), ())}
+                for anchor, filters in conditions:
+                    if (anchor, filters) in cached:
+                        found.update(cached[anchor, filters])
+                        continue
+                    stmt = select(products.c.id).where(
+                        products.c.archived_at.is_(None),
+                        products.c.name.ilike(like(anchor), escape="\\"),
+                    )
+                    for part in filters:
+                        stmt = stmt.where(products.c.name.ilike(like(part), escape="\\"))
+                    cached[anchor, filters] = [
+                        str(pid)
+                        for pid in await conn.scalars(
+                            stmt.order_by(products.c.name, products.c.id).limit(24)
+                        )
+                    ]
+                    found.update(cached[anchor, filters])
+                output[row_id] = sorted(found)
+        return output
 
     async def cards(self, ids, *, structured=False) -> dict:
         result = {}
@@ -119,6 +150,8 @@ class SpecificationCatalog:
                             offers.c.mpn_raw,
                             offers.c.supplier_article,
                             offers.c.original_name,
+                            offers.c.sku,
+                            offers.c.supplier_id,
                             offers.c.original_brand,
                             offers.c.original_manufacturer,
                         )
@@ -133,6 +166,8 @@ class SpecificationCatalog:
                                 {
                                     "id": str(row["id"]),
                                     "name": row["original_name"],
+                                    "sku": row["sku"],
+                                    "supplier_id": str(row["supplier_id"]),
                                     "mpn": row["mpn_raw"],
                                     "brand": row["original_brand"],
                                     "manufacturer": row["original_manufacturer"],

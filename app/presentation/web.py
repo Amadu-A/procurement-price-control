@@ -14,6 +14,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BeforeValidator
 
 from app.domain.catalog import normalized
+from app.domain.characteristics import NUM, RANGE
 from app.presentation.catalog_api import c
 from app.presentation.security import login
 
@@ -72,7 +73,22 @@ def number(value) -> str:
     return f"{value:,}".replace(",", " ")
 
 
-templates.env.filters.update(money=money, number=number, days=days, identifiers=identifiers)
+def characteristic_value(fact: dict) -> str:
+    value = fact["value"]
+    return (
+        value.replace(".", ",")
+        if fact.get("unit") and (NUM.fullmatch(value) or RANGE.fullmatch(value))
+        else value
+    )
+
+
+templates.env.filters.update(
+    money=money,
+    number=number,
+    days=days,
+    identifiers=identifiers,
+    characteristic_value=characteristic_value,
+)
 
 
 def page(request: Request, template: str, title: str, **context):

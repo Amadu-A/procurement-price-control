@@ -22,23 +22,25 @@ def projection(column):
 
 
 _LOAD = """
-    SELECT o.product_id, o.id AS offer_id, o.source_id, file.raw AS file, api.raw AS api,
-           file.observation_id AS file_id, api.observation_id AS api_id
+    SELECT o.product_id, o.id AS offer_id, o.source_id, o.supplier_id, o.sku,
+           EXISTS (SELECT 1 FROM supplier_sources vi WHERE vi.supplier_id=o.supplier_id
+                   AND vi.adapter='vi_openapi') AS reference,
+           snap.origin, snap.observation_id, snap.observed_at, snap.raw
     FROM supplier_offers o JOIN suppliers s ON s.id=o.supplier_id AND s.archived_at IS NULL
-    LEFT JOIN LATERAL (
-        SELECT i.id AS observation_id, {file} AS raw FROM price_list_items i
-        WHERE i.offer_id=o.id AND i.is_primary AND i.price_list_id IS NOT NULL
-        ORDER BY i.id DESC LIMIT 1
-    ) file ON true
-    LEFT JOIN LATERAL (
-        SELECT i.id AS observation_id, jsonb_strip_nulls(jsonb_build_object(
+    CROSS JOIN LATERAL (
+        SELECT DISTINCT ON (h.origin,h.raw) h.* FROM (
+        SELECT 'file' AS origin, i.id AS observation_id, i.observed_at, {file} AS raw
+         FROM price_list_items i WHERE i.offer_id=o.id AND i.is_primary AND i.price_list_id IS NOT NULL
+        UNION ALL
+        SELECT 'api', i.id, i.observed_at, jsonb_strip_nulls(jsonb_build_object(
             'technicalSpecifications',i.original_payload->'products'->'technicalSpecifications',
-            'weightAndDimensions',i.original_payload->'products'->'weightAndDimensions')) AS raw
+            'weightAndDimensions',i.original_payload->'products'->'weightAndDimensions',
+            'unit',i.original_payload->'products'->'unit'))
         FROM price_list_items i WHERE i.offer_id=o.id AND i.is_primary AND i.original_payload ? 'products'
-        ORDER BY i.observed_at DESC,i.id DESC LIMIT 1
-    ) api ON true
+        ) h WHERE h.raw IS NOT NULL AND h.raw <> '{{}}'::jsonb
+        ORDER BY h.origin,h.raw,h.observed_at DESC,h.observation_id DESC
+    ) snap
     WHERE o.product_id=ANY(CAST(:ids AS uuid[])) AND o.is_available_in_source
-    ORDER BY o.product_id,o.id
 """
 _WRITE = text("""
     UPDATE products p SET attributes=p.attributes || x.patch
@@ -51,17 +53,8 @@ async def read_sources(conn, args):
     for row in (
         await conn.execute(text(_LOAD.format(file=projection("i.original_payload"))), args)
     ).mappings():
-        for origin in ("file", "api"):
-            if row[origin]:
-                groups[row["product_id"]].append(
-                    {
-                        "source_id": row["source_id"],
-                        "offer_id": row["offer_id"],
-                        "observation_id": row[origin + "_id"],
-                        "origin": origin,
-                        "raw": row[origin],
-                    }
-                )
+        if row["raw"]:
+            groups[row["product_id"]].append(dict(row))
     return groups
 
 

@@ -91,7 +91,13 @@ def supported(row, proposal, parsed):
             and boundary(v).match(head)
         ):
             return fact, None
-    if role in {"article", "brand", "maker"}:
+    if (
+        role in {"brand", "maker"}
+        and legal_name(row.get("brand", ""))
+        and not re.search(r"бренд|производитель|изготовитель", e, re.I)
+    ):
+        return None, "Роль организации не установлена исходным фрагментом"
+    if role in {"article", "brand", "maker", "organization"}:
         field = "article" if role == "article" else "brand"
         if row.get(field) and key(v) == key(row[field]) and row[field] in e:
             return fact, None
@@ -112,10 +118,21 @@ def supported(row, proposal, parsed):
     return None, "Значение или его назначение не подтверждено фрагментом"
 
 
+def legal_name(value):
+    return re.search(r"^\s*(?:ооо|зао|ао|оао|пао)\b", value or "", re.I)
+
+
 def validate_row(row, proposals):
     parsed = []
     for k in ("name", "note"):
         parsed.extend(interpreted(row.get(k) or "", row["name"]))
+    d = dictionary()
+    if legal_name(row.get("brand", "")):
+        field = row["brand"]
+        parsed.append((d.fact(d.roles["organization"], field)[0], field))
+    for relation in d.data["normalization"]["brand_relations"]:
+        if match := boundary(relation["series"]).search(row["name"]):
+            parsed.append((d.fact(d.roles["series"], match[0])[0], match[0]))
     verified = {}
     errors = []
     if not isinstance(proposals, list) or len(proposals) > 80:
@@ -123,7 +140,19 @@ def validate_row(row, proposals):
     for value in proposals:
         fact, issue = supported(row, value, parsed)
         if issue:
-            errors.append({"proposal": value, "reason": issue})
+            if not isinstance(value, dict) or "структур" in issue or "тип значения" in issue:
+                category = "structure"
+            elif "Фрагмент отсутствует" in issue:
+                category = "ungrounded"
+            elif "Название отсутствует" in issue or "Единица" in issue:
+                category = "unsupported_rule"
+            else:
+                category = (
+                    "ungrounded"
+                    if any(f["name"] == value.get("name") for f, _ in parsed)
+                    else "unsupported_interpretation"
+                )
+            errors.append({"proposal": value, "reason": issue, "category": category})
         else:
             verified[triplet(fact)] = dict(**fact, evidence=value["evidence"], origin="vlm")
     # Прямо размеченные размеры и типы сохраняются даже при пропуске моделью.

@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "normalization": {
     "multiplication_signs": [
       "x",
@@ -874,12 +874,38 @@
         "unit:крат",
         "1",
         []
+      ],
+      "Ra": [
+        "rendering_index",
+        "1",
+        []
+      ],
+      "град": [
+        "angle",
+        "1",
+        [
+          "°"
+        ]
+      ],
+      "IP": [
+        "protection_code",
+        "1",
+        []
+      ],
+      "°C,±": [
+        "signed_temperature_label",
+        "1",
+        []
       ]
     },
     "contexts": {
       "cable": "кабел|провод|шнур",
       "bolt": "болт|винт|шпильк",
-      "valve": "\\b(?:кран|клапан)\\b"
+      "valve": "\\b(?:кран|клапан)\\b",
+      "hose": "металлорукав|рукав металлический",
+      "pressure": "датчик.{0,40}давлен|манометр|преобразовател.{0,24}давлен",
+      "fastener": "болт|винт|шпильк|гайк|шайб",
+      "water_meter": "счетчи[кч]|счётчи[кч]|водосч[её]тчик"
     },
     "interpretations": [
       {
@@ -892,7 +918,7 @@
       },
       {
         "role": "steel",
-        "pattern": "(?<!\\w)(?P<value>Ст\\.?\\s*\\d+[А-Яа-яA-Za-z]*)(?!\\w)"
+        "pattern": "(?<!\\w)(?P<value>(?:Сталь\\s+|Ст\\.?\\s*)\\d+[А-Яа-яA-Za-z\\d]*)(?!\\w)"
       },
       {
         "role": "standard",
@@ -911,7 +937,7 @@
       },
       {
         "role": "cable_mark",
-        "pattern": "(?<!\\w)(?P<value>[А-ЯЁA-Z][А-ЯЁA-Zа-яёa-z0-9-]{1,22})\\s+(?=\\d+\\s*[хx×*]\\s*\\d)",
+        "pattern": "(?<!\\w)(?P<value>[А-ЯЁA-Z][А-ЯЁA-Zа-яёa-z0-9()-]{1,30})\\s+(?=\\d+\\s*[хx×*]\\s*\\d)",
         "context": "cable"
       },
       {
@@ -950,10 +976,6 @@
         "context": "bolt"
       },
       {
-        "role": "signal",
-        "pattern": "(?:токовый(?:\\s+сигнал)?|выходной\\s+(?:сигнал|ток))\\s*[:=]?\\s*(?P<value>\\d+(?:[.,]\\d+)?\\s*(?:\\.{2,3}|…|[–-])\\s*\\d+(?:[.,]\\d+)?\\s*мА)\\b"
-      },
-      {
         "role": "valve_ways",
         "context": "valve",
         "pattern": "(?<!\\w)(?P<value>[2-4]|двух|тр[её]х|четыр[её]х)\\s*(?:[-–]\\s*[хx])?[-\\s]*ходов(?:ой|ая|ые|ого|ых|ую)\\b"
@@ -967,6 +989,72 @@
         "role": "purpose",
         "context": "valve",
         "pattern": "(?<!\\w)для\\s+(?:установки\\s+)?(?P<value>манометра)\\b"
+      },
+      {
+        "role": "hose",
+        "pattern": "(?<!\\w)(?P<value>Р[З3][\\s‐‑–-]*Ц[\\s‐‑–-]*Х[\\s‐‑–-]*(?P<size>\\d+))(?!\\w|[-/][А-Я\\d])",
+        "context": "hose"
+      },
+      {
+        "role": "signal_range",
+        "pattern": "(?P<value>\\d+(?:[.,]\\d+)?\\s*(?:\\.{2,3}|…|[-–—])\\s*\\d+(?:[.,]\\d+)?)\\s*(?P<unit>мА)\\b",
+        "context": "pressure"
+      },
+      {
+        "role": "pressure_range",
+        "pattern": "(?P<value>\\d+(?:[.,]\\d+)?\\s*(?:\\.{2,3}|…|[-–—])\\s*\\d+(?:[.,]\\d+)?)\\s*(?:[МM][ПРP][аaАA])\\b",
+        "unit": "МПа",
+        "context": "pressure"
+      },
+      {
+        "role": "nominal_flow",
+        "pattern": "(?<!\\w)Qn\\s*=\\s*(?P<value>\\d+(?:[.,]\\d+)?)\\s*(?:м[³3]/(?:час|ч))\\b",
+        "unit": "м³/ч"
+      },
+      {
+        "role": "max_flow",
+        "pattern": "(?<!\\w)Qmax\\s*=\\s*(?P<value>\\d+(?:[.,]\\d+)?)\\s*(?:м[³3]/(?:час|ч))\\b",
+        "unit": "м³/ч"
+      },
+      {
+        "role": "flow_range",
+        "pattern": "(?<!\\w)G\\s*=\\s*(?P<value>\\d+(?:[.,]\\d+)?\\s*(?:\\.{2,3}|…|[-–—])\\s*\\d+(?:[.,]\\d+)?)\\s*(?:м[³3]/(?:час|ч))\\b",
+        "unit": "м³/ч"
+      },
+      {
+        "role": "pulse",
+        "pattern": "(?<!\\w)(?P<value>без импульсного выхода|импульсный выход|импульсным выходом|(?:с\\s+)?имп\\.\\s*вых\\.|импульсный(?=\\s+в комплекте))"
+      },
+      {
+        "role": "designation",
+        "pattern": "(?<!\\w)(?P<value>[МM]\\d+-\\d+[a-z](?:[хx×*]\\d+)?\\.\\d+|[АA]\\d+\\.\\d+\\.\\d+)(?!\\w)",
+        "context": "fastener"
+      },
+      {
+        "role": "pitch",
+        "pattern": "шаг(?:\\s+резьбы)?\\s*[:=]?\\s*(?P<value>\\d+(?:[.,]\\d+)?)\\s*мм\\b",
+        "unit": "мм",
+        "context": "fastener"
+      },
+      {
+        "role": "strength",
+        "pattern": "(?:класс\\s+прочности|кл\\.\\s*пр\\.|к\\.п\\.)\\s*(?P<value>\\d+(?:[.,]\\d+)?)(?!\\d)",
+        "context": "fastener"
+      },
+      {
+        "role": "flow_range",
+        "pattern": "(?<![\\w.,])(?P<value>\\d+(?:[.,]\\d+)?\\s*[-–…]\\s*\\d+(?:[.,]\\d+)?)\\s*м[³3]/(?:час|ч)\\b",
+        "context": "water_meter",
+        "unit": "м³/ч"
+      },
+      {
+        "role": "signal_range",
+        "pattern": "(?:выходной (?:сигнал|ток)|токовый)\\s*[:=]?\\s*(?P<value>\\d+(?:[.,]\\d+)?\\s*(?:\\.{2,3}|…|[-–])\\s*\\d+(?:[.,]\\d+)?)\\s*(?P<unit>мА)\\b"
+      },
+      {
+        "role": "kit",
+        "pattern": "(?P<value>в комплекте с присоединением|с комплектом присоединения|с присоед\\.)",
+        "context": "water_meter"
       }
     ],
     "source_fields": {
@@ -978,6 +1066,64 @@
       "execution": "Исполнение",
       "configuration": "Конфигурация",
       "kit": "Комплектация"
+    },
+    "api_fields": {
+      "length": [
+        "Длина упаковки",
+        "мм"
+      ],
+      "height": [
+        "Высота упаковки",
+        "мм"
+      ],
+      "width": [
+        "Ширина упаковки",
+        "мм"
+      ],
+      "weight": [
+        "Вес с упаковкой",
+        "кг"
+      ]
+    },
+    "field_by_unit": {
+      "расход": {
+        "мл/м²": "Расход материала на площадь",
+        "л/м²": "Расход материала на площадь",
+        "г/м²": "Массовый расход на площадь",
+        "кг/м²": "Массовый расход на площадь"
+      },
+      "фасовка": {
+        "кг": "Масса фасовки",
+        "г": "Масса фасовки",
+        "шт": "Количество в упаковке"
+      }
+    },
+    "hose_pattern": "Р[З3][\\s‐‑–-]*Ц[\\s‐‑–-]*Х[\\s‐‑–-]*(?P<size>\\d+)",
+    "brand_relations": [
+      {
+        "organization": "пульсар-мск",
+        "manufacturer": "тепловодохран",
+        "brand": "пульсар",
+        "series": "пульсар м"
+      }
+    ],
+    "metric_coarse_pitch_mm": {
+      "3": "0.5",
+      "4": "0.7",
+      "5": "0.8",
+      "6": "1",
+      "8": "1.25",
+      "10": "1.5",
+      "12": "1.75",
+      "14": "2",
+      "16": "2",
+      "18": "2.5",
+      "20": "2.5",
+      "22": "2.5",
+      "24": "3",
+      "27": "3",
+      "30": "3.5",
+      "36": "4"
     }
   },
   "characteristics": [
@@ -1302,7 +1448,6 @@
     {"name":"Max рабочая частота","aliases":[],"value_type":"number","units":["МГц"],"canonical_unit":"МГц"},
     {"name":"Max рабочая ширина","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Max рабочая ширина щеток","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
-    {"name":"Max рабочее давление","aliases":[],"value_type":"literal","units":["МПа","атм","бар"],"canonical_unit":null},
     {"name":"Max рабочее усилие","aliases":[],"value_type":"literal","units":["кг","т"],"canonical_unit":null},
     {"name":"Max рабочие обороты","aliases":[],"value_type":"number","units":["об/мин"],"canonical_unit":"об/мин"},
     {"name":"Max рабочий диапазон","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
@@ -1312,7 +1457,7 @@
     {"name":"Max размер болтов для перекуса","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Max размер бородка","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Max размер винта","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Max размер головки","aliases":[],"value_type":"literal","units":["дюйм","мм"],"canonical_unit":null},
+    {"name":"Max размер головки","aliases":[],"value_type":"measurement","units":["дюйм","мм"],"canonical_unit":"мм","fractional_inches":true,"missing_size":["нет"]},
     {"name":"Max размер головки (дюйм)","aliases":[],"value_type":"literal","units":["дюйм"],"canonical_unit":null},
     {"name":"Max размер державки резца","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Max размер затачиваемых дисков","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
@@ -1610,7 +1755,6 @@
     {"name":"Min рабочая высота","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Min рабочая температура","aliases":[],"value_type":"literal","units":["°C"],"canonical_unit":null},
     {"name":"Min рабочая частота","aliases":[],"value_type":"number","units":["МГц"],"canonical_unit":"МГц"},
-    {"name":"Min рабочее давление","aliases":[],"value_type":"literal","units":["бар"],"canonical_unit":null},
     {"name":"Min рабочий диапазон","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Min радиус","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Min радиус дуги","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
@@ -1624,7 +1768,7 @@
     {"name":"Min размер бородка","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Min размер винта","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Min размер выколотки","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
-    {"name":"Min размер головки","aliases":[],"value_type":"literal","units":["дюйм","мм"],"canonical_unit":null},
+    {"name":"Min размер головки","aliases":[],"value_type":"measurement","units":["дюйм","мм"],"canonical_unit":"мм","fractional_inches":true,"missing_size":["нет"]},
     {"name":"Min размер головки (дюйм)","aliases":[],"value_type":"literal","units":["дюйм"],"canonical_unit":null},
     {"name":"Min размер затачиваемых дисков","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Min размер зубила","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
@@ -1765,7 +1909,6 @@
     {"name":"Tri-point (Y)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Tri-Wing (TW)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"TrueRMS","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"unit","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"UPnP","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"USB-порт","aliases":[],"value_type":"literal","units":["шт"],"canonical_unit":null},
     {"name":"VLAN Trunking","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -2195,7 +2338,7 @@
     {"name":"Вес приемника","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
     {"name":"Вес профиля","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
     {"name":"Вес пустого баллона","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
-    {"name":"Вес с упаковкой","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
+    {"name":"Вес с упаковкой","aliases":["Габариты API — weight"],"value_type":"number","units":["кг"],"canonical_unit":"кг","implicit_units":{"габариты api — weight":"кг"}},
     {"name":"Вес содержимого","aliases":[],"value_type":"number","units":["г"],"canonical_unit":"г"},
     {"name":"Вес стеллажа","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
     {"name":"Вес стойки","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
@@ -2925,7 +3068,7 @@
     {"name":"Высота тумбы","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Высота турбины","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Высота унитаза","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
-    {"name":"Высота упаковки","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
+    {"name":"Высота упаковки","aliases":["Габариты API — height"],"value_type":"number","units":["мм"],"canonical_unit":"мм","implicit_units":{"габариты api — height":"мм"}},
     {"name":"Высота установки","aliases":[],"value_type":"literal","units":["м"],"canonical_unit":null},
     {"name":"Высота устройства","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Высота фасада","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
@@ -2985,10 +3128,6 @@
     {"name":"Габаритные размеры флажка","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Габаритный диаметр","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Габариты 1 гусеницы","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
-    {"name":"Габариты API — height","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Габариты API — length","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Габариты API — weight","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Габариты API — width","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Габариты без упаковки","aliases":[],"value_type":"literal","units":["м","мм","см"],"canonical_unit":null},
     {"name":"Габариты в разложенном виде","aliases":[],"value_type":"literal","units":["м","мм"],"canonical_unit":null},
     {"name":"Габариты в сборе","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
@@ -3193,7 +3332,7 @@
     {"name":"Грязевая фреза в комплекте","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Губка для очистки жала","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Гусиная лапка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Давление","aliases":[],"value_type":"literal","units":["атм","бар"],"canonical_unit":null},
+    {"name":"Давление","aliases":[],"value_type":"measurement","units":["бар","кПа","МПа","атм"],"canonical_unit":"бар"},
     {"name":"Давление азота","aliases":[],"value_type":"number","units":["атм"],"canonical_unit":"атм"},
     {"name":"Давление в пневмосети","aliases":[],"value_type":"number","units":["бар"],"canonical_unit":"бар"},
     {"name":"Давление включения","aliases":[],"value_type":"number","units":["бар"],"canonical_unit":"бар"},
@@ -3778,6 +3917,7 @@
     {"name":"Диапазон входного напряжения","aliases":[],"value_type":"literal","units":["В"],"canonical_unit":null},
     {"name":"Диапазон выдержки времени","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Диапазон выходного напряжения","aliases":[],"value_type":"literal","units":["В"],"canonical_unit":null},
+    {"name":"Диапазон выходного сигнала","aliases":[],"value_type":"range","units":["мА","А"],"canonical_unit":"мА","role":"signal_range"},
     {"name":"Диапазон выходного тока","aliases":[],"value_type":"literal","units":["А"],"canonical_unit":null},
     {"name":"Диапазон глубины строгания за один проход","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Диапазон диаметра крепления","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
@@ -3801,6 +3941,7 @@
     {"name":"Диапазон измерения влажности (воздух)","aliases":[],"value_type":"literal","units":["%"],"canonical_unit":null},
     {"name":"Диапазон измерения влажности (древесина)","aliases":[],"value_type":"literal","units":["%"],"canonical_unit":null},
     {"name":"Диапазон измерения влажности (стройматериалы)","aliases":[],"value_type":"literal","units":["%"],"canonical_unit":null},
+    {"name":"Диапазон измерения давления","aliases":[],"value_type":"range","units":["МПа","бар","кПа"],"canonical_unit":"МПа","role":"pressure_range"},
     {"name":"Диапазон измерения диаметра","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Диапазон измерения магнитного поля","aliases":[],"value_type":"literal","units":["мкТл"],"canonical_unit":null},
     {"name":"Диапазон измерения окружности","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
@@ -3841,6 +3982,7 @@
     {"name":"Диапазон рабочего напряжения","aliases":[],"value_type":"literal","units":["В"],"canonical_unit":null},
     {"name":"Диапазон рабочих температур","aliases":[],"value_type":"literal","units":["°C","°C,±","град"],"canonical_unit":null},
     {"name":"Диапазон разметки до","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
+    {"name":"Диапазон расхода","aliases":[],"value_type":"range","units":["м³/ч","л/мин"],"canonical_unit":"м³/ч","role":"flow_range"},
     {"name":"Диапазон регулирования","aliases":[],"value_type":"literal","units":["А","В","мм"],"canonical_unit":null},
     {"name":"Диапазон регулирования температуры","aliases":[],"value_type":"literal","units":["°C"],"canonical_unit":null},
     {"name":"Диапазон регулировки","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
@@ -4134,7 +4276,7 @@
     {"name":"Длина трассы сканирования","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Длина троса","aliases":[],"value_type":"number","units":["м","мм"],"canonical_unit":"м"},
     {"name":"Длина троса/ленты/цепи","aliases":[],"value_type":"number","units":["м"],"canonical_unit":"м"},
-    {"name":"Длина упаковки","aliases":[],"value_type":"number","units":["м","мм","см"],"canonical_unit":"мм"},
+    {"name":"Длина упаковки","aliases":["Габариты API — length"],"value_type":"number","units":["м","мм","см"],"canonical_unit":"мм","implicit_units":{"габариты api — length":"мм"}},
     {"name":"Длина упора","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Длина уровня","aliases":[],"value_type":"number","units":["м"],"canonical_unit":"м"},
     {"name":"Длина установочного провода","aliases":[],"value_type":"literal","units":["м"],"canonical_unit":null},
@@ -4831,6 +4973,7 @@
     {"name":"Евро разъём Schuko 230V/16А","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Еврокатушка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Единиц в упаковке","aliases":[],"value_type":"number","units":["шт"],"canonical_unit":"шт"},
+    {"name":"Единица измерения","aliases":["unit"],"value_type":"string","units":[],"canonical_unit":null,"value_aliases":{"шт":["Штука","шт.","штук","штуки"],"упаковка":["упак.","уп."]}},
     {"name":"Единицы измерения","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Емкость","aliases":[],"value_type":"literal","units":["А·ч","кг","л","мА·ч","мкФ","пФ/м"],"canonical_unit":null},
     {"name":"Емкость 1 АКБ","aliases":[],"value_type":"number","units":["А·ч"],"canonical_unit":"А·ч"},
@@ -5064,7 +5207,7 @@
     {"name":"Зеркальная","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Зеркальный глазок","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Зеркальный эффект","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Зернистость","aliases":[],"value_type":"literal","units":["Mesh","ед.","мкм"],"canonical_unit":null},
+    {"name":"Зернистость","aliases":[],"value_type":"literal","units":["Mesh","ед.","мкм"],"canonical_unit":null,"numeric_index":true},
     {"name":"Зернистость (по FEPA, F)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Зернистость (по FEPA, P)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Зернистость круга","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -5158,7 +5301,7 @@
     {"name":"Импеданс","aliases":[],"value_type":"number","units":["Ом"],"canonical_unit":"Ом"},
     {"name":"Импрегнант","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Импрегнированная","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Импульсный выход","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Импульсный выход","aliases":[],"value_type":"string","units":[],"canonical_unit":null,"role":"pulse","text_via_rule":true,"value_aliases":{"да":["имп. вых.","импульсный выход","импульсным выходом","импульсный","с имп. вых."],"нет":["без импульсного выхода"]}},
     {"name":"Импульсный режим","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Импульсный смыв","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Импульсный ток/1 полюс","aliases":[],"value_type":"number","units":["кА"],"canonical_unit":"кА"},
@@ -5580,7 +5723,7 @@
     {"name":"Количество в бухте","aliases":[],"value_type":"number","units":["м"],"canonical_unit":"м"},
     {"name":"Количество в комплекте","aliases":[],"value_type":"literal","units":["шт"],"canonical_unit":null},
     {"name":"Количество в наборе","aliases":[],"value_type":"literal","units":["шт"],"canonical_unit":null},
-    {"name":"Количество в упаковке","aliases":[],"value_type":"literal","units":["шт"],"canonical_unit":null},
+    {"name":"Количество в упаковке","aliases":[],"value_type":"measurement","units":["шт"],"canonical_unit":"шт","numeric_count":true},
     {"name":"Количество в упаковке/наборе","aliases":[],"value_type":"number","units":["шт"],"canonical_unit":"шт"},
     {"name":"Количество валиков (роликов) в комплекте","aliases":[],"value_type":"number","units":["шт"],"canonical_unit":"шт"},
     {"name":"Количество валов","aliases":[],"value_type":"number","units":["шт"],"canonical_unit":"шт"},
@@ -6070,7 +6213,7 @@
     {"name":"Комплект роликов 3/4 - 8&quot;","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Комплект роликов 4-6&quot;","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Комплект роликов 8-12&quot;","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Комплектация","aliases":[],"value_type":"literal","units":[],"canonical_unit":null,"observed_other_units":["шт"]},
+    {"name":"Комплектация","aliases":[],"value_type":"literal","units":[],"canonical_unit":null,"observed_other_units":["шт"],"role":"kit","text_via_rule":true,"value_aliases":{"с присоединением":["в комплекте с присоединением","с комплектом присоединения","с присоед."]}},
     {"name":"Комплектация: Диаметр вальцов","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Комплектация: искатель","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Комплектация: окуляры","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -6348,7 +6491,6 @@
     {"name":"Макс. поток воздуха","aliases":[],"value_type":"literal","units":["м³/мин","м³/ч"],"canonical_unit":null},
     {"name":"Макс. производительность","aliases":[],"value_type":"number","units":["л/мин"],"canonical_unit":"л/мин"},
     {"name":"Макс. производительность в проточном режиме (ΔT=25°C)","aliases":[],"value_type":"number","units":["л/мин"],"canonical_unit":"л/мин"},
-    {"name":"Макс. рабочее давление","aliases":[],"value_type":"number","units":["бар"],"canonical_unit":"бар"},
     {"name":"Макс. размер посадочного квадрата","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Макс. расход жидкости","aliases":[],"value_type":"number","units":["л/мин"],"canonical_unit":"л/мин"},
     {"name":"Макс. скорость хода","aliases":[],"value_type":"number","units":["м/мин"],"canonical_unit":"м/мин"},
@@ -6409,7 +6551,7 @@
     {"name":"Максимальное измерение","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Максимальное напряжение","aliases":[],"value_type":"number","units":["В"],"canonical_unit":"В"},
     {"name":"Максимальное отверстие ступицы","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
-    {"name":"Максимальное рабочее давление","aliases":[],"value_type":"number","units":["бар","кПа"],"canonical_unit":"бар"},
+    {"name":"Максимальное рабочее давление","aliases":["Max рабочее давление","Макс. рабочее давление","Мах рабочее давление"],"value_type":"measurement","units":["бар","кПа","МПа","атм"],"canonical_unit":"бар"},
     {"name":"Максимальное раскрытие","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Максимальное усилие","aliases":[],"value_type":"number","units":["т"],"canonical_unit":"т"},
     {"name":"Максимальное усилие на входе","aliases":[],"value_type":"number","units":["Н·м"],"canonical_unit":"Н·м"},
@@ -6437,6 +6579,7 @@
     {"name":"Максимальный размер фракции","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Максимальный размер шрифта кассы","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Максимальный раскрыв лезвия","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
+    {"name":"Максимальный расход","aliases":[],"value_type":"measurement","units":["м³/ч","л/мин"],"canonical_unit":"м³/ч","role":"max_flow"},
     {"name":"Максимальный расход воздуха","aliases":[],"value_type":"number","units":["л/мин"],"canonical_unit":"л/мин"},
     {"name":"Максимальный ток","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
     {"name":"Максимальный ток запуска","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
@@ -6465,6 +6608,7 @@
     {"name":"Марка кабеля","aliases":["марка провода"],"value_type":"string","units":[],"canonical_unit":null,"role":"cable_mark"},
     {"name":"Марка магнита","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Марка материала","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Марка металлорукава","aliases":[],"value_type":"string","units":[],"canonical_unit":null,"role":"hose","text_via_rule":true},
     {"name":"Марка мотоцикла","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Марка набивки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Марка по AWS","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -6508,11 +6652,13 @@
     {"name":"Масса рабочей жидкости","aliases":[],"value_type":"literal","units":["кг"],"canonical_unit":null},
     {"name":"Масса снаряженного генератора","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
     {"name":"Масса сухого ранца","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
+    {"name":"Масса фасовки","aliases":[],"value_type":"measurement","units":["кг","г"],"canonical_unit":"кг"},
     {"name":"Массаж десен","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Массажер","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Массажная","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Массажное","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Массажные ступени","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Массовый расход на площадь","aliases":[],"value_type":"measurement","units":["г/м²","кг/м²"],"canonical_unit":"г/м²"},
     {"name":"Материал","aliases":["Материал изделия","материал изделия"],"value_type":"string","units":[],"canonical_unit":null,"role":"material","value_aliases":{"сталь":["стальной","стальная","стальное","стальные"],"латунь":["латунный","латунная","латунное"],"чугун":["чугунный","чугунная"],"паронит":["паронитовая","паронитовый"],"резина":["резиновая","резиновый"],"медь":["медный","медная"],"ПВХ":["поливинилхлорид"]},"observed_other_units":["мм"]},
     {"name":"Материал абразива","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Материал аксессуаров","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -6961,7 +7107,6 @@
     {"name":"Мах поперечное сечение магистрали","aliases":[],"value_type":"number","units":["мм²"],"canonical_unit":"мм²"},
     {"name":"Мах поперечное сечение ответвления","aliases":[],"value_type":"number","units":["мм²"],"canonical_unit":"мм²"},
     {"name":"Мах рабочая температура","aliases":[],"value_type":"literal","units":["°C","град"],"canonical_unit":null},
-    {"name":"Мах рабочее давление","aliases":[],"value_type":"number","units":["МПа","бар"],"canonical_unit":"МПа"},
     {"name":"Мах радиус","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Мах радиус действия","aliases":[],"value_type":"number","units":["м"],"canonical_unit":"м"},
     {"name":"Мах размер","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
@@ -7178,7 +7323,7 @@
     {"name":"Минимальная толщина линии","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Минимальная ширина этикетки","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Минимальное измерение","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
-    {"name":"Минимальное рабочее давление","aliases":[],"value_type":"number","units":["бар"],"canonical_unit":"бар"},
+    {"name":"Минимальное рабочее давление","aliases":["Min рабочее давление"],"value_type":"number","units":["бар"],"canonical_unit":"бар"},
     {"name":"Минимальное расстояние визирования","aliases":[],"value_type":"number","units":["м"],"canonical_unit":"м"},
     {"name":"Минимальный внутренний диаметр бобины","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Минимальный внутренний диаметр бухты","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
@@ -7788,7 +7933,7 @@
     {"name":"Номинальный объем ОТВ","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Номинальный продолжительный ток","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
     {"name":"Номинальный рабочий ток","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
-    {"name":"Номинальный расход","aliases":[],"value_type":"number","units":["л/мин"],"canonical_unit":"л/мин"},
+    {"name":"Номинальный расход","aliases":[],"value_type":"measurement","units":["м³/ч","л/мин"],"canonical_unit":"м³/ч","role":"nominal_flow"},
     {"name":"Номинальный ток","aliases":[],"value_type":"literal","units":["А"],"canonical_unit":null},
     {"name":"Номинальный ток 1ф","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
     {"name":"Номинальный ток 3ф","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
@@ -8024,6 +8169,7 @@
     {"name":"Опция &quot;Третья рука&quot;","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Опция: шлифовальная лента","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Органайзер для укладки проводов","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Организация из спецификации","aliases":[],"value_type":"string","units":[],"canonical_unit":null,"role":"organization"},
     {"name":"Организация слива","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Ориентация","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Ориентация банкноты","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -9274,7 +9420,7 @@
     {"name":"Разжатое состояние","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Разлагаемость ПАВов","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Разлиновка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Размер","aliases":[],"value_type":"designation","units":[],"canonical_unit":null,"role":"dimension","observed_other_units":["дюйм","м","мм","см"]},
+    {"name":"Размер","aliases":[],"value_type":"designation","units":["дюйм","м","мм","см"],"canonical_unit":null,"role":"dimension"},
     {"name":"Размер (ETRTO)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Размер (буквенная система маркировки)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Размер (дюйм)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -9749,6 +9895,7 @@
     {"name":"Расход краски","aliases":[],"value_type":"literal","units":["кг/м²"],"canonical_unit":null},
     {"name":"Расход максимальный","aliases":[],"value_type":"number","units":["м³/ч"],"canonical_unit":"м³/ч"},
     {"name":"Расход масла","aliases":[],"value_type":"literal","units":["л/мин"],"canonical_unit":null},
+    {"name":"Расход материала на площадь","aliases":[],"value_type":"measurement","units":["мл/м²","л/м²"],"canonical_unit":"л/м²"},
     {"name":"Расход минимальный","aliases":[],"value_type":"number","units":["м³/ч"],"canonical_unit":"м³/ч"},
     {"name":"Расход моющего раствора","aliases":[],"value_type":"number","units":["л/мин"],"canonical_unit":"л/мин"},
     {"name":"Расход на один слой","aliases":[],"value_type":"literal","units":["кг/м²"],"canonical_unit":null},
@@ -9964,7 +10111,7 @@
     {"name":"Резистор (R)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Резка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Резка алмазными дисками","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Резьба","aliases":["Размер резьбы","размер резьбы"],"value_type":"string","units":[],"canonical_unit":null,"role":"thread","observed_other_units":["дюйм"]},
+    {"name":"Резьба","aliases":["Размер резьбы","размер резьбы"],"value_type":"string","units":["дюйм"],"canonical_unit":null,"role":"thread"},
     {"name":"Резьба 1","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Резьба 1/4 BSP","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Резьба 1/8 BSP","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -10445,7 +10592,7 @@
     {"name":"Сенсорное управление","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Сенсорный","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Сепаратор для пены","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Серия","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Серия","aliases":[],"value_type":"literal","units":[],"canonical_unit":null,"role":"series"},
     {"name":"Серия аккумулятора","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Серия держателя","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Серия и размер","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -11303,7 +11450,7 @@
     {"name":"Тип зерна","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип зонда","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип и размер скоб","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Тип изделия","aliases":["вид изделия"],"value_type":"string","units":[],"canonical_unit":null,"role":"type","value_aliases":{"Кабель":["кабель"],"Провод":["провод"],"Фланец":["фланец"],"Болт":["болт"],"Шайба":["шайба"],"Гайка":["гайка"],"Прокладка":["прокладка"],"Металлорукав":["металлорукав"],"Датчик давления":["датчик давления"],"Теплосчетчик":["теплосчётчик","теплосчетчик"],"Счетчик воды":["счётчик воды","счетчик воды","счетчик горячей воды"],"Термометр":["термометр"],"Комплект термометров":["комплект термометров"],"Проставка":["проставка"],"Бобышка":["бобышка"],"Трубка Пито":["трубка Пито"],"Кран":["кран"],"Адаптер":["адаптер"],"Насос":["насос"],"Труба":["труба"],"Окраска":["окраска"],"Устройство отборное":["устройство отборное"]}},
+    {"name":"Тип изделия","aliases":["вид изделия"],"value_type":"string","units":[],"canonical_unit":null,"role":"type","value_aliases":{"Кабель":["кабель"],"Провод":["провод"],"Фланец":["фланец"],"Болт":["болт"],"Шайба":["шайба"],"Гайка":["гайка"],"Прокладка":["прокладка"],"Металлорукав":["металлорукав","рукав металлический"],"Датчик давления":["датчик давления"],"Теплосчетчик":["теплосчётчик","теплосчетчик"],"Счетчик воды":["счётчик воды","счетчик воды","счетчик горячей воды","водосчетчик","водосчётчик","счетчик х/в","счетчик г/в"],"Термометр":["термометр"],"Комплект термометров":["комплект термометров"],"Проставка":["проставка"],"Бобышка":["бобышка"],"Трубка Пито":["трубка Пито"],"Кран":["кран"],"Адаптер":["адаптер"],"Насос":["насос"],"Труба":["труба"],"Окраска":["окраска"],"Устройство отборное":["устройство отборное"]}},
     {"name":"Тип излучателя","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип изолятора","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип изоляции кабеля","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -12783,7 +12930,7 @@
     {"name":"Шаг рам вдоль стены","aliases":[],"value_type":"number","units":["м"],"canonical_unit":"м"},
     {"name":"Шаг регулирования высоты полки","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Шаг резца","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
-    {"name":"Шаг резьбы","aliases":[],"value_type":"string","units":[],"canonical_unit":null,"role":"pitch","observed_other_units":["мм"]},
+    {"name":"Шаг резьбы","aliases":[],"value_type":"measurement","units":["мм"],"canonical_unit":"мм","role":"pitch"},
     {"name":"Шаг резьбы (BSF), ниток/дюйм","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Шаг резьбы (G/BSPP), ниток/дюйм","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Шаг резьбы (MF)","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
@@ -13013,7 +13160,7 @@
     {"name":"Ширина товара","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Ширина тумбы","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Ширина унитаза","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
-    {"name":"Ширина упаковки","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
+    {"name":"Ширина упаковки","aliases":["Габариты API — width"],"value_type":"number","units":["мм"],"canonical_unit":"мм","implicit_units":{"габариты api — width":"мм"}},
     {"name":"Ширина устройства","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Ширина фасада","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Ширина х Толщина","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},

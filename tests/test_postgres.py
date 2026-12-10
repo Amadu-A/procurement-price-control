@@ -2181,11 +2181,17 @@ async def test_price_only_preserves_structured_observation(flow, xlsx):
         job = await consume(container, ok(await upload(client, src["id"], data), 202)["id"])
         assert job["status"] == "succeeded", job["error"]
         async with container.engine.connect() as conn:
-            attrs = await conn.scalar(
-                select(products.c.attributes)
-                .join(offers)
-                .where(offers.c.source_id == UUID(src["id"]))
-            )
+            product_id, attrs = (
+                await conn.execute(
+                    select(products.c.id, products.c.attributes)
+                    .join(offers)
+                    .where(offers.c.source_id == UUID(src["id"]))
+                )
+            ).one()
         assert any(f["value"] == tech for f in attrs["characteristics"])
         evidence.append(attrs["characteristic_provenance"]["sources"][0])
     assert evidence[0] == evidence[1] and evidence[0]["observation_id"]
+    found = await container.spec_catalog.additional_candidates(
+        {"row": ([code], [("Прибор измер", ())])}
+    )
+    assert str(product_id) in found["row"]

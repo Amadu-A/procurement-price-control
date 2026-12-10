@@ -5,7 +5,7 @@
     <div class="catalog-price-label">{{ item.label }}</div>
     <div class="catalog-amount">{{ amount(item.amount,item.currency) }}</div>
     {% if item.secondary is not none %}<div class="muted">Без НДС {{ amount(item.secondary,item.currency) }}</div>{% endif %}
-    <div class="muted">{% if item.date %}{{ item.date.strftime('%d.%m.%Y') }}{% if item.note %} · {% endif %}{% endif %}{{ item.note }}</div>
+    <div class="muted">{% if item.date %}Обновлено {{ item.date.strftime('%d.%m.%Y') }}{% if item.note %} · {% endif %}{% endif %}{{ item.note }}</div>
     {% if item.unit %}<div class="muted">За {% if item.quantity is not none %}{{ '%g'|format(item.quantity) }} {% endif %}{{ item.unit }}</div>{% endif %}
   {% else %}<span class="muted">{{ item.label }}</span>{% endif %}
 {% endmacro %}
@@ -19,23 +19,13 @@
     {{ entry('Модель',detail.attributes.model) }}{{ entry('Серия',detail.attributes.series) }}
     {{ entry('Марка',detail.attributes.mark) }}{{ entry('Характеристики',detail.attributes.technical_characteristics) }}
     {% for key,label in [('size','Размер'),('variant','Вариант'),('execution','Исполнение'),('configuration','Конфигурация'),('kit','Комплектация')] %}{{ entry(label,detail.attributes.get(key)) }}{% endfor %}
-    {{ entry('Единица измерения',detail.unit) }}
+    {% if detail.unit and not detail.attributes.get('characteristics',[])|selectattr('name','equalto','Единица измерения')|list %}{{ entry('Единица измерения',detail.unit) }}{% endif %}
   </dl>
   <section class="catalog-characteristics" aria-label="Характеристики">
     <h3 class="catalog-offers-title">Характеристики</h3>
-    {% set meta = detail.attributes.get('characteristic_provenance',{}) %}
-    {% set common = detail.attributes.get('characteristics',[]) %}
-    {% if not meta.get('sources') %}<p class="muted">Характеристики отсутствуют</p>{% endif %}
-    {% if common %}<dl class="catalog-facts">{% for f in common %}{{ entry(f.name, f.value ~ (' ' ~ f.unit if f.unit else '')) }}{% endfor %}</dl>{% endif %}
-    {% for source in meta.get('sources',[]) %}
-      {% set label = namespace(text='Предложение ' ~ source.signature[0]) %}
-      {% for g in supplier_groups %}{% for o in g.offers if o.id|string == source.signature[0] %}{% set label.text=g.name ~ ' · ' ~ (o.sku or o.supplier_article or o.source_item_key) %}{% endfor %}{% endfor %}
-      {% if source.additional or source.issues or meta.sources|length > 1 %}<details>
-        <summary>{{ label.text }} · {{ 'API' if source.signature[2]=='api' else 'Прайс-лист' }}</summary>
-        {% if source.additional %}<dl class="catalog-facts">{% for f in source.additional %}{{ entry(f.name ~ (' · значения различаются' if f.name in meta.conflicts else ''),f.value ~ (' ' ~ f.unit if f.unit else '')) }}{% endfor %}</dl>{% endif %}
-        {% for issue in source.issues %}<p class="muted">{{ issue.name }} · {{ issue.value }} {{ issue.unit or '' }} · {{ issue.reason }}</p>{% endfor %}
-      </details>{% endif %}
-    {% endfor %}
+    {% set facts = detail.attributes.get('characteristics',[]) %}
+    {% if facts %}<dl class="catalog-facts">{% for f in facts if f.name == 'Единица измерения' %}{{ entry(f.name,f.value) }}{% endfor %}{% for f in facts if f.name != 'Единица измерения' %}{{ entry(f.name,f|characteristic_value ~ (' ' ~ f.unit if f.unit else '')) }}{% endfor %}</dl>
+    {% else %}<p class="muted">Характеристики отсутствуют</p>{% endif %}
   </section>
   <h3 class="catalog-offers-title">Предложения поставщиков</h3>
   {% for group in supplier_groups %}

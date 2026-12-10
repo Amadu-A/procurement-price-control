@@ -10,6 +10,25 @@ from pathlib import Path
 
 RESOURCE = Path(__file__).resolve().parents[1] / "resources/product_characteristics.json"
 NUM = re.compile(r"[+-]?\d+(?:[.,]\d+)?")
+RANGE = re.compile(r"([+-]?\d+(?:[.,]\d+)?)\s*(?:\.{2,3}|…|[–—-])\s*([+-]?\d+(?:[.,]\d+)?)")
+PHYSICAL = {
+    "length",
+    "mass",
+    "pressure",
+    "current",
+    "time",
+    "flow",
+    "volume",
+    "area",
+    "power",
+    "temperature",
+    "angle",
+    "voltage",
+    "frequency",
+    "coverage_volume",
+    "surface_mass",
+    "section",
+}
 SPACE = re.compile(r"\s+")
 
 
@@ -51,7 +70,15 @@ class Dictionary:
                 not name.strip()
                 or name in self.definitions
                 or item["value_type"]
-                not in {"string", "number", "integer", "literal", "designation"}
+                not in {
+                    "string",
+                    "number",
+                    "integer",
+                    "literal",
+                    "designation",
+                    "measurement",
+                    "range",
+                }
             ):
                 raise ValueError(f"Некорректное определение {name}")
             self.definitions[name] = item
@@ -85,7 +112,10 @@ class Dictionary:
         return self.units.get(text, (text, "literal:" + text, Decimal(1)))
 
     def _normalized(self, raw_name: str, raw_value: str, raw_unit: str = ""):
-        name = self.names.get(key(raw_name))
+        overrides = self.data["normalization"].get("field_by_unit", {})
+        name = overrides.get(key(raw_name), {}).get(self.unit(raw_unit)[0]) or self.names.get(
+            key(raw_name)
+        )
         # Несохранённые правила и неоднозначные величины остаются доступными вместе с исходным текстом.
         value = raw_value.strip()
         unit = self.unit(raw_unit)[0] or None
@@ -103,7 +133,38 @@ class Dictionary:
             return name, value, raw_unit.strip(), "Неизвестная единица измерения"
         if unit and unit not in item["units"]:
             return name, value, unit, "Единица не подтверждена для характеристики"
-        if kind in {"number", "integer"}:
+        if key(value) in item.get("missing_size", []):
+            return name, value, unit, "Размер в указанной системе не приведён"
+        if unit == "дюйм" and item.get("fractional_inches"):
+            fraction = re.fullmatch(r"(\d{1,4})/(\d{1,4})", value)
+            if fraction and Decimal(fraction[2]):
+                value = decimal_text(Decimal(fraction[1]) / Decimal(fraction[2]))
+        if (
+            item.get("numeric_index")
+            and not unit
+            and re.fullmatch(r"(?:0|[1-9]\d*)(?:[.,]0+)?", value)
+        ):
+            return name, decimal_text(Decimal(value.replace(",", "."))), None, None
+        span = (
+            RANGE.fullmatch(value)
+            if len(value) <= 100 and kind in {"range", "measurement", "number"}
+            else None
+        )
+        if span and unit and self.unit(unit)[1] in PHYSICAL:
+            lo, hi = (Decimal(part.replace(",", ".")) for part in span.groups())
+            if lo > hi:
+                return name, value, unit, "Нижняя граница превышает верхнюю"
+            target = item["canonical_unit"] or unit
+            ratio = self.unit(unit)[2] / self.unit(target)[2]
+            return name, decimal_text(lo * ratio) + "–" + decimal_text(hi * ratio), target, None
+        if kind == "range":
+            return name, value, unit, "Диапазон с двумя границами и единицей не подтверждён"
+        scalar = bool(
+            unit
+            and (self.unit(unit)[1] in PHYSICAL or item.get("numeric_count"))
+            and NUM.fullmatch(value)
+        )
+        if kind in {"number", "integer"} or scalar and kind in {"measurement", "literal"}:
             value = self.values.get(name, {}).get(key(value), value)
             if not NUM.fullmatch(value) and not unit:
                 labeled = re.fullmatch(r"([+-]?\d+(?:[.,]\d+)?)\s*([^\d\s].*)", value)
@@ -143,8 +204,23 @@ class Dictionary:
             value = designation(value)
         else:
             value = self.values.get(name, {}).get(key(value), value)
-            if role == "steel" and re.fullmatch(r"ст\.?\s*\d+[а-яa-z]*", value, re.I):
-                value = "Ст." + re.sub(r"^ст\.?\s*", "", value, flags=re.I).upper()
+            if role == "steel" and re.fullmatch(
+                r"(?:сталь\s+|ст\.?\s*)\d+[а-яa-z\d]*", value, re.I
+            ):
+                value = "Ст." + re.sub(r"^(?:сталь\s+|ст\.?\s*)", "", value, flags=re.I).upper()
+            if role == "hose" and (
+                match := re.fullmatch(self.data["normalization"]["hose_pattern"], value, re.I)
+            ):
+                value = "РЗ-ЦХ-" + match["size"]
+            if role == "cable_mark":
+                value = re.sub(
+                    r"(?i)^([АК]?ВВГ)нг(?:\(([АA])\))?[-\s]?(LS)$",
+                    lambda m: m[1].upper() + ("нг(А)-LS" if m[2] else "нг-LS"),
+                    value,
+                )
+            if role == "designation":
+                value = re.sub(r"(?i)^[mм](?=\d)", "М", value)
+                value = re.sub(r"(?<=[\dgG])\s*[хХxX×*]\s*(?=\d)", "×", value)
             if role == "standard":
                 if key(raw_name) == "гост" and re.fullmatch(r"\d+(?:[.-]\d+)*", value):
                     value = "ГОСТ " + value

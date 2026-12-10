@@ -2,10 +2,13 @@
 """Извлечение структурированных параметров и проверка кандидатов по предложениям."""
 
 import json
+import re
 from collections import defaultdict
 from time import monotonic
 
 from app.application.timing import timed
+from app.domain.characteristics import dictionary
+from app.domain.specification_candidates import search_terms
 from app.domain.specification_characteristic_matching import canonical
 from app.domain.specification_evidence import validate_row
 from app.domain.structured_matching import evaluate
@@ -31,15 +34,46 @@ def check_response(content, expected):
     for i, row in src.items():
         entries = by_id[i]
         if len(entries) != 1 or set(entries[0]) != {"row_id", "characteristics"}:
+            structural = True
             facts, errors = [], ["Пропущен, повторён или некорректен row_id"]
         else:
-            facts, errors = validate_row(row, entries[0]["characteristics"])
-        results[i] = {"raw": entries, "verified": facts, "errors": errors, "unexpected_ids": extra}
+            props = entries[0]["characteristics"]
+            structural = not isinstance(props, list) or (
+                isinstance(props, list) and any(not isinstance(p, dict) for p in props)
+            )
+            facts, errors = validate_row(row, props)
+        results[i] = {
+            "raw": entries,
+            "verified": facts,
+            "errors": errors,
+            "unexpected_ids": extra,
+            "structural": structural,
+        }
     return results
 
 
 def validate_features(content, expected):
     return {i: v for i, v in check_response(content, expected).items() if not v["errors"]}
+
+
+def fully_described(row, facts):
+    """Пропускает VLM, когда грамматики покрыли всю существенную часть исходного текста."""
+    if row.get("article") or row.get("brand") or not facts:
+        return False
+    covered = row["name"]
+    for fact in sorted(facts, key=lambda f: -len(f["evidence"])):
+        covered = covered.replace(fact["evidence"], " ")
+    # Тип установки кабеля сам по себе не меняет явно заданную конструкцию.
+    roles = {dictionary().definitions[f["name"]].get("role") for f in facts}
+    if {"cable_mark", "cores", "section"} <= roles:
+        covered = re.sub(
+            r"\((?:питание|датчики (?:температуры|расхода и давления))\)", " ", covered, flags=re.I
+        )
+    return (
+        len(roles) > 1
+        and not re.search(r"\w", covered)
+        and row.get("note", "").strip().casefold() in {"", "уточнить при монтаже"}
+    )
 
 
 class SpecificationNames:
@@ -48,52 +82,88 @@ class SpecificationNames:
 
     @timed
     async def extract(self, rows, cache, save):
-        history = defaultdict(list)
+        pending = []
+        for row in rows:
+            k = str(row["row_id"])
+            if k in cache:
+                continue
+            facts, _ = validate_row(row, [])
+            if fully_described(row, facts):
+                cache[k] = {"verified": facts, "attempts": [], "status": "extracted"}
+            else:
+                pending.append(row)
+        await save()
 
-        async def part(batch, retry=False):
+        async def part(batch, correction=None):
+            request_rows = [dict(r, correction=correction) for r in batch] if correction else batch
             start = monotonic()
-            response = await self.models.extract(batch)
             try:
-                content = json.loads(response["content"]) if response["finish"] == "stop" else None
+                response = await self.models.extract(request_rows)
+            except SearchUnavailable as exc:
+                response = {"finish": "unavailable", "message": str(exc)}
+            try:
+                content = (
+                    json.loads(response["content"]) if response.get("finish") == "stop" else None
+                )
             except (KeyError, ValueError, TypeError):
                 content = None
-            checked = check_response(content, batch)
+            elapsed = round(monotonic() - start, 3)
+            results = check_response(content, batch)
             failed = []
             for row in batch:
-                i = row["row_id"]
-                result = checked[i]
-                history[i].append(
-                    {
-                        "raw": result["raw"],
-                        "errors": result["errors"],
-                        "unexpected_ids": result["unexpected_ids"],
-                        "finish": response.get("finish"),
-                        "usage": response.get("usage", {}),
-                        "seconds": round(monotonic() - start, 3),
-                        "batch": [r["row_id"] for r in batch],
-                        **(
-                            {"invalid_response": str(response.get("content", ""))[:65536]}
-                            if content is None
-                            else {}
-                        ),
-                    }
-                )
-                if result["errors"] and (len(batch) > 1 or not retry):
-                    failed.append(row)
-                    continue
-                verified = result["verified"]
-                cache[str(i)] = {
-                    "verified": verified,
-                    "attempts": history[i],
-                    "status": "extracted" if verified else "error" if result["errors"] else "empty",
+                k = str(row["row_id"])
+                result = results[row["row_id"]]
+                structural = result["structural"]
+                unavailable = response.get("finish") == "unavailable"
+                facts = result["verified"]
+                if structural:
+                    fallback, _ = validate_row(row, [])
+                    facts = list(
+                        {(f["name"], f["value"], f["unit"]): f for f in fallback + facts}.values()
+                    )
+                if correction:
+                    combined = cache.get(k, {}).get("verified", []) + facts
+                    facts = list({(f["name"], f["value"], f["unit"]): f for f in combined}.values())
+                attempt = {
+                    "batch": [r["row_id"] for r in batch],
+                    "finish": response.get("finish"),
+                    "seconds": elapsed,
+                    "usage": response.get("usage", {}),
+                    "raw": result["raw"],
+                    "errors": result["errors"],
+                    "unexpected_ids": result["unexpected_ids"],
+                    "category": "service"
+                    if unavailable
+                    else "structure"
+                    if structural
+                    else "validation"
+                    if result["errors"]
+                    else "ok"
+                    if facts
+                    else "incomplete",
+                    "retry": bool(correction),
                 }
-            await save()
+                if unavailable:
+                    attempt["error"] = response["message"]
+                elif content is None:
+                    attempt["invalid_response"] = str(response.get("content", ""))[:65536]
+                history = cache.get(k, {}).get("attempts", [])
+                cache[k] = {
+                    "verified": facts,
+                    "attempts": [*history, attempt],
+                    "status": "extracted" if facts else "error" if result["errors"] else "empty",
+                }
+                if structural and not unavailable and not correction:
+                    failed.append(row)
             if failed:
-                size = max(1, min(len(failed), len(batch) // 2))
-                for off in range(0, len(failed), size):
-                    await part(failed[off : off + size], True)
+                # Сохраняем завершённые строки, а причину единственного повтора меняем явно.
+                for i in range(0, len(failed), max(1, len(batch) // 2)):
+                    await part(
+                        failed[i : i + max(1, len(batch) // 2)],
+                        "В предыдущем ответе отсутствовала строка, нарушена структура или ответ оборван. Верни все перечисленные row_id и массив объектов characteristics.",
+                    )
+            await save()
 
-        pending = [r for r in rows if str(r["row_id"]) not in cache]
         size = self.settings.spec_vlm_batch
         for i in range(0, len(pending), size):
             await part(pending[i : i + size])
@@ -122,6 +192,16 @@ class SpecificationNames:
             ]
             vectors = await self.models.embed(texts)
             ranked = await self.index.search(collection, vectors, self.settings.spec_top_k)
+            plans = {
+                str(r["row_id"]): search_terms(r, features[str(r["row_id"])]["verified"])
+                for r in selected
+            }
+            additional = await self.catalog.additional_candidates(plans)
+            for row, candidates in zip(selected, ranked, strict=True):
+                seen = {pid for pid, _ in candidates}
+                candidates.extend(
+                    (pid, None) for pid in additional[str(row["row_id"])] if pid not in seen
+                )
             cards = await self.catalog.cards(
                 {k for result in ranked for k, _ in result}, structured=True
             )

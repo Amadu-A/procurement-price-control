@@ -141,7 +141,12 @@ def price_options(row, prefix="") -> list[dict]:
         return row.get(prefix + key)
 
     vi = row.get("source_kind") == "openapi"
-    listed_date = row.get("price_date") or row.get("catalog_seen") or value("created_at")
+    listed_date = (
+        (row.get("catalog_seen") if prefix == "terms_" else None)
+        or row.get("price_date")
+        or row.get("catalog_seen")
+        or value("created_at")
+    )
     api_date = row.get("quote_seen") if vi else listed_date
     choices = []
 
@@ -149,6 +154,8 @@ def price_options(row, prefix="") -> list[dict]:
         amount = value(key)
         if amount is None:
             return
+        if prefix == "terms_" and "confirmed_" + key in row:
+            when = row["confirmed_" + key]
         currency = value("currency")
         if (
             vi
@@ -972,6 +979,39 @@ class Catalog:
     async def _offers(conn: AsyncConnection, ident: UUID) -> list[dict]:
         terms = versions.alias("terms")
         last_list, api = price_observations(offers)
+        past = versions.alias("observed_terms")
+        raw = observations.c.original_payload
+        file_price = observations.c.price_list_id.is_not(None)
+        price_sources = {
+            "listed_price": file_price,
+            "price_with_vat": file_price,
+            "price_without_vat": file_price,
+            **{
+                key: or_(
+                    and_(sources.c.kind != "openapi", file_price),
+                    and_(
+                        sources.c.kind == "openapi",
+                        raw["quote_region_id"].astext == sources.c.config["region_id"].astext,
+                        raw["products"]["prices"][field].astext.is_not(None),
+                    ),
+                )
+                for key, field in (("wholesale_price", "price"), ("retail_price", "basePrice"))
+            },
+        }
+        confirmed = (
+            select(
+                *[
+                    func.max(observations.c.observed_at)
+                    .filter(condition, past.c[key] == terms.c[key])
+                    .label("confirmed_" + key)
+                    for key, condition in price_sources.items()
+                ]
+            )
+            .select_from(observations.join(past, past.c.id == observations.c.offer_version_id))
+            .where(observations.c.offer_id == offers.c.id, observations.c.is_primary)
+            .correlate(offers, sources, terms)
+            .lateral()
+        )
         rows = (
             await conn.execute(
                 select(
@@ -988,6 +1028,7 @@ class Catalog:
                     api.c.quote_seen,
                     api.c.delivery_dates,
                     api.c.quote_article,
+                    *confirmed.c,
                     func.greatest(
                         sources.c.last_checked_at,
                         case((sources.c.connection_ok.is_(True), sources.c.connection_checked_at)),
@@ -1005,6 +1046,7 @@ class Catalog:
                 .join(terms, offers.c.current_version_id == terms.c.id)
                 .outerjoin(last_list, true())
                 .outerjoin(api, true())
+                .outerjoin(confirmed, true())
                 .where(offers.c.product_id == ident)
                 .order_by(
                     offers.c.is_available_in_source.desc(),

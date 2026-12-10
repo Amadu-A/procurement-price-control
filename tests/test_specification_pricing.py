@@ -93,7 +93,7 @@ def feature(i):
 
 @pytest.mark.parametrize("size", [10, 25, 50, 100, 200])
 async def test_vlm_adaptive(size):
-    data = [query("Фланец Ду20") | {"row_id": i} for i in range(size)]
+    data = [query("Фланец Ду20 специальной серии") | {"row_id": i} for i in range(size)]
     assert not validate_features({"items": [feature(0), feature(0), feature(size)]}, data)
     calls = []
 
@@ -248,3 +248,59 @@ def test_round_trip_preserves_origin(tmp_path):
     book.save(src)
     with pytest.raises(ValueError, match="Z"):
         inspect_file(src, src.name, 50, 1_000_000)
+
+
+async def test_grounded_fields_survive_unsupported_model_property_without_retry():
+    source = query("Фланец специальной серии Ду40")
+    reply = {
+        "row_id": 0,
+        "characteristics": [
+            {"name": "Условный проход", "value": "40", "unit": None, "evidence": "Ду40"},
+            {"name": "Марка стали", "value": "Ст.35", "unit": None, "evidence": "Ст.35"},
+        ],
+    }
+    model = AsyncMock(return_value={"finish": "stop", "content": json.dumps({"items": [reply]})})
+    service = SpecificationNames(
+        SimpleNamespace(extract=model), None, None, SimpleNamespace(spec_vlm_batch=10)
+    )
+    cache = {}
+    await service.extract([source], cache, AsyncMock())
+    assert model.await_count == 1
+    assert any(f["value"] == "40" for f in cache["0"]["verified"])
+    assert cache["0"]["attempts"][0]["errors"][0]["category"] == "ungrounded"
+
+
+async def test_indexed_candidate_outside_vector_results():
+    from app.domain.specification_evidence import validate_row
+
+    data = query("Провод МКШ 5х0,75")
+    index = SimpleNamespace(search=AsyncMock(return_value=[[("wrong", 0.99)]]))
+
+    def card(n):
+        return {
+            "name": n,
+            "provenance": {},
+            "common": [],
+            "offer_facts": [{"id": "offer", "name": n}],
+        }
+
+    catalog = SimpleNamespace(
+        additional_candidates=AsyncMock(return_value={"0": ["correct", "wrong"]}),
+        cards=AsyncMock(
+            return_value={"wrong": card("Кабель МКШ 4х0,75"), "correct": card("Кабель МКШ 5х0,75")}
+        ),
+    )
+    service = SpecificationNames(
+        SimpleNamespace(embed=AsyncMock(return_value=[[0.5]])),
+        index,
+        catalog,
+        SimpleNamespace(spec_top_k=50, spec_embedding_batch=10),
+    )
+    features = {"0": {"verified": validate_row(data, [])[0]}}
+    assert (await service.match([data], features, "collection"))["0"] == [
+        "correct",
+        "name",
+        None,
+        ["offer"],
+    ]
+    assert [c["source"] for c in features["0"]["candidates"]] == ["qdrant", "postgres"]

@@ -42,4 +42,6 @@
 #spec-facts-json { margin: 0; padding: .8rem; background: #f4f6f8; color: #203650; border-radius: 6px; max-height: 28rem; overflow: auto; font-size: .85rem; }
 .spec-work output:empty, .spec-work [data-warning]:empty, .spec-work #spec-index-hint:empty { display: none; }
 .clipboard-field { position: fixed; left: -10000px; }
-.catalog-characteristics details { margin-block: .4rem; }
+.catalog-characteristics { margin-block: .8rem; padding-block: .65rem; border-block: 1px solid var(--border,#d6dee5); }
+.catalog-characteristics .catalog-offers-title { margin-top: 0; }
+.catalog-characteristics .catalog-facts > div { grid-template-columns: minmax(7rem,1fr) 1fr; }
