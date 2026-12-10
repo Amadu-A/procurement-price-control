@@ -1,0 +1,164 @@
+# app/domain/characteristics.py
+"""Версионируемый словарь характеристик и детерминированное приведение значений."""
+
+import json
+import re
+import unicodedata
+from decimal import Decimal
+from functools import cache, lru_cache
+from pathlib import Path
+
+RESOURCE = Path(__file__).resolve().parents[1] / "resources/product_characteristics.json"
+NUM = re.compile(r"[+-]?\d+(?:[.,]\d+)?")
+SPACE = re.compile(r"\s+")
+
+
+@lru_cache(maxsize=50000)
+def key(value: str) -> str:
+    return SPACE.sub(" ", unicodedata.normalize("NFC", value).casefold().replace("ё", "е")).strip()
+
+
+def decimal_text(value: Decimal) -> str:
+    text = format(value, "f")
+    return (text.rstrip("0").rstrip(".") if "." in text else text) if value else "0"
+
+
+def designation(text: str) -> str:
+    def dimension(m):
+        return "×".join(decimal_text(Decimal(n.replace(",", "."))) for n in NUM.findall(m[0]))
+
+    return re.sub(
+        r"(?<![\w.,])\d+(?:[.,]\d+)?(?:\s*[хХxX×*]\s*\d+(?:[.,]\d+)?)+(?![\w.,]\d)", dimension, text
+    )
+
+
+class Dictionary:
+    def __init__(self, data: dict):
+        self.normalized = lru_cache(maxsize=65536)(self._normalized)
+        self.data = data
+        self.version = data["version"]
+        self.names, self.roles, self.units, self.values = {}, {}, {}, {}
+        self.definitions = {}
+        cfg = data["normalization"]
+        for symbol, (family, factor, aliases) in cfg["unit_definitions"].items():
+            for alias in (symbol, *aliases):
+                if alias in self.units or Decimal(factor) <= 0:
+                    raise ValueError(f"Конфликт единицы {alias}")
+                self.units[alias] = symbol, family, Decimal(factor)
+        for item in data["characteristics"]:
+            name = item["name"]
+            if (
+                not name.strip()
+                or name in self.definitions
+                or item["value_type"]
+                not in {"string", "number", "integer", "literal", "designation"}
+            ):
+                raise ValueError(f"Некорректное определение {name}")
+            self.definitions[name] = item
+            for spelling in [name, *item["aliases"]]:
+                if self.names.setdefault(key(spelling), name) != name:
+                    raise ValueError(f"Конфликт алиаса {spelling}")
+            role = item.get("role")
+            if role and self.roles.setdefault(role, name) != name:
+                raise ValueError(f"Конфликт назначения {role}")
+            target = item["canonical_unit"]
+            if target:
+                if target not in item["units"] or any(
+                    self.unit(u)[1] != self.unit(target)[1] for u in item["units"]
+                ):
+                    raise ValueError(f"Несовместимые единицы {name}")
+            aliases = {}
+            for value, forms in item.get("value_aliases", {}).items():
+                for form in [value, *forms]:
+                    if aliases.setdefault(key(form), value) != value:
+                        raise ValueError(f"Конфликт значений {name}: {form}")
+            if aliases:
+                self.values[name] = aliases
+        self.contexts = {k: re.compile(v, re.I) for k, v in cfg["contexts"].items()}
+        self.rules = [
+            (self.roles[r["role"]], re.compile(r["pattern"], re.I), r.get("unit"), r.get("context"))
+            for r in cfg["interpretations"]
+        ]
+
+    def unit(self, raw):
+        text = str(raw or "").strip()
+        return self.units.get(text, (text, "literal:" + text, Decimal(1)))
+
+    def _normalized(self, raw_name: str, raw_value: str, raw_unit: str = ""):
+        name = self.names.get(key(raw_name))
+        # Несохранённые правила и неоднозначные величины остаются доступными вместе с исходным текстом.
+        value = raw_value.strip()
+        unit = self.unit(raw_unit)[0] or None
+        if not name or not value:
+            return (
+                name or raw_name,
+                value,
+                unit,
+                "Неизвестная характеристика" if not name else "Пустое значение",
+            )
+        item = self.definitions[name]
+        role = item.get("role")
+        kind = item["value_type"]
+        if raw_unit and raw_unit.strip() not in self.units:
+            return name, value, raw_unit.strip(), "Неизвестная единица измерения"
+        if unit and unit not in item["units"]:
+            return name, value, unit, "Единица не подтверждена для характеристики"
+        if kind in {"number", "integer"}:
+            if not NUM.fullmatch(value) and not unit:
+                labeled = re.fullmatch(r"([+-]?\d+(?:[.,]\d+)?)\s*([^\d\s].*)", value)
+                if labeled and self.unit(labeled[2])[0] in item["units"]:
+                    value, unit = labeled[1], self.unit(labeled[2])[0]
+            if not NUM.fullmatch(value) or len(value) > 80:
+                return (
+                    name,
+                    raw_value.strip(),
+                    unit,
+                    "Диапазон или составное значение сохранено дословно",
+                )
+            n = Decimal(value.replace(",", "."))
+            if kind == "integer" and n != n.to_integral_value():
+                return name, value, unit, "Требуется целое число"
+            if role in {"length", "section", "cores", "diameter", "dn", "pn"} and n < 0:
+                return name, value, unit, "Отрицательное значение исходного параметра"
+            # DN и PN — номинальные обозначения. Для явно маркированного прохода
+            # допускается мм. Давление PN физически выражают в барах только у именованного номинала.
+            if role == "dn" and unit == "мм":
+                unit = None
+            if role == "pn" and unit in {"бар", "МПа"}:
+                n *= self.unit(unit)[2] / self.unit("бар")[2]
+                unit = None
+            if not unit:
+                unit = item.get("implicit_units", {}).get(key(raw_name)) or item.get(
+                    "implicit_unit"
+                )
+                if not unit and item["canonical_unit"]:
+                    return name, decimal_text(n), None, "Единица числа не указана"
+            if unit and item["canonical_unit"]:
+                canonical = item["canonical_unit"]
+                n *= self.unit(unit)[2] / self.unit(canonical)[2]
+                unit = canonical
+            value = decimal_text(n)
+        elif kind == "designation":
+            value = designation(value)
+        else:
+            value = self.values.get(name, {}).get(key(value), value)
+            if role == "steel" and re.fullmatch(r"ст\.?\s*\d+[а-яa-z]*", value, re.I):
+                value = "Ст." + re.sub(r"^ст\.?\s*", "", value, flags=re.I).upper()
+            if role == "standard":
+                value = (
+                    re.sub(r"(?i)^(гост(?:\s*р)?|din|iso)\s*", lambda m: m[1].upper() + " ", value)
+                    .replace("‑", "-")
+                    .replace("–", "-")
+                )
+            if role == "thread":
+                value = re.sub(r"^[мmМM]\s*(?=\d)", "М", value)
+        return name, value, unit, None
+
+    def fact(self, name, value, unit=None):
+        n, v, u, issue = self.normalized(str(name), str(value), str(unit or ""))
+        return {"name": n, "value": v, "unit": u}, issue
+
+
+@cache
+def dictionary():
+    return Dictionary(json.loads(RESOURCE.read_text(encoding="utf8")))

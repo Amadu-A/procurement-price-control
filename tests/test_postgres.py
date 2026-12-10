@@ -2141,3 +2141,51 @@ async def test_specification_job_api_and_product_changes(flow):
         assert tick < await conn.scalar(
             select(index_changes.c.changed_at).where(index_changes.c.product_id == product_id)
         )
+        # Обогащение не инвалидирует существующую точку активного векторного индекса.
+        after_edit = await conn.scalar(
+            select(index_changes.c.changed_at).where(index_changes.c.product_id == product_id)
+        )
+        await conn.execute(
+            update(products)
+            .where(products.c.id == product_id)
+            .values(
+                attributes=products.c.attributes.op("||")(
+                    {"characteristics": [{"name": "Материал", "value": "сталь", "unit": None}]}
+                )
+            )
+        )
+        assert after_edit == await conn.scalar(
+            select(index_changes.c.changed_at).where(index_changes.c.product_id == product_id)
+        )
+
+
+async def test_price_only_preserves_structured_observation(flow, xlsx):
+    client, container = flow
+    _, src = await create_supplier(client)
+    code = "CHAR-" + uuid4().hex[:12]
+    evidence = []
+    for price, tech in ((180, "20 мм"), (210, "20 мм")):
+        data = xlsx(
+            [
+                [
+                    "Код товара",
+                    "Наименование",
+                    "Артикул",
+                    "Бренд",
+                    "Технические характеристики",
+                    "Цена",
+                ],
+                ["000011", "Прибор измерительный", code, "Марка", tech, price],
+            ]
+        )
+        job = await consume(container, ok(await upload(client, src["id"], data), 202)["id"])
+        assert job["status"] == "succeeded", job["error"]
+        async with container.engine.connect() as conn:
+            attrs = await conn.scalar(
+                select(products.c.attributes)
+                .join(offers)
+                .where(offers.c.source_id == UUID(src["id"]))
+            )
+        assert any(f["value"] == tech for f in attrs["characteristics"])
+        evidence.append(attrs["characteristic_provenance"]["sources"][0])
+    assert evidence[0] == evidence[1] and evidence[0]["observation_id"]

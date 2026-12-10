@@ -23,13 +23,25 @@
     <button type="button" class="button" data-cancel>Отменить обработку</button>
   </section>
   <section id="spec-result" class="panel spec-results" hidden aria-live="polite">
-    <h2>Результат обработки</h2>
-    <dl class="spec-counts"><div><dt>По артикулу</dt><dd data-stat="by_article"></dd></div>
-      <div><dt>По наименованию</dt><dd data-stat="by_name"></dd></div>
-      <div><dt>Заполнено цен</dt><dd data-stat="priced"></dd></div>
+    <header class="spec-section-head"><h2>Результат обработки</h2><span data-summary></span></header>
+    <dl class="spec-counts"><div><dt>Всего</dt><dd data-stat="total"></dd></div>
+      <div><dt>С ценой</dt><dd data-stat="priced"></dd></div>
       <div><dt>Без цены</dt><dd data-stat="unpriced"></dd></div></dl>
-    <progress data-ratio value="0" max="1"></progress><p data-summary></p><p class="muted" data-warning></p>
+    <progress data-ratio value="0" max="1"></progress>
+    <details class="spec-methods"><summary>Способы сопоставления</summary>По артикулу — <span data-stat="by_article"></span> · По наименованию — <span data-stat="by_name"></span></details>
+    <p class="muted" data-warning></p>
     <div class="spec-actions"><a class="button" data-excel download>Скачать Excel</a><a class="button" data-json download>Скачать JSON</a></div>
+  </section>
+  <section id="spec-characteristics" class="panel spec-results" hidden>
+    <header class="spec-section-head"><h2>Извлечённые характеристики</h2><button type="button" data-copy title="Скопировать характеристики всех позиций в формате JSON">⧉ JSON</button></header>
+    <div class="spec-tabs" role="tablist" aria-label="Представление характеристик">
+      <button type="button" role="tab" id="facts-tab" aria-controls="spec-facts" aria-selected="true">Характеристики</button>
+      <button type="button" role="tab" id="json-tab" aria-controls="spec-facts-json" aria-selected="false" tabindex="-1">JSON</button>
+    </div>
+    <div id="spec-facts" role="tabpanel" aria-labelledby="facts-tab"></div>
+    <pre id="spec-facts-json" role="tabpanel" aria-labelledby="json-tab" tabindex="0" hidden></pre>
+    <nav data-pages aria-label="Страницы характеристик" hidden><button type="button" data-prev>Назад</button><span data-page></span><button type="button" data-next>Далее</button></nav>
+    <output data-feedback aria-live="polite"></output>
   </section>
 </section>
 <script type="module" src="/static/specification.js"></script>

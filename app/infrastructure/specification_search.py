@@ -6,7 +6,8 @@ import math
 
 import httpx
 
-from app.application.specification_name_matching import PROMPT, SCHEMA, SearchUnavailable, inputs
+from app.application.specification_name_matching import SearchUnavailable
+from app.application.specification_prompts import SCHEMA, inputs, prompt
 
 
 async def request(method, url, *, payload=None, timeout=90, limit=32_000_000):
@@ -71,7 +72,7 @@ class SharedModels:
             "preparation": 1,
         }
 
-    async def extract(self, rows):
+    async def extract(self, rows, mode="selected"):
         data = await request(
             "POST",
             self.s.spec_vlm_url + "/chat/completions",
@@ -79,10 +80,10 @@ class SharedModels:
             payload={
                 "model": self.s.spec_vlm_model,
                 "temperature": 0,
-                "max_tokens": min(self.s.spec_vlm_tokens, max(512, 128 * len(rows))),
+                "max_tokens": min(self.s.spec_vlm_tokens, max(768, 420 * len(rows))),
                 "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
-                    {"role": "system", "content": PROMPT},
+                    {"role": "system", "content": prompt(rows, mode)},
                     {
                         "role": "user",
                         "content": json.dumps({"items": inputs(rows)}, ensure_ascii=False),

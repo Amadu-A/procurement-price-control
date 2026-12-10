@@ -16,6 +16,7 @@ from app.application.vi_openapi import MOSCOW, quote_values
 from app.domain.catalog import fingerprint, normalized
 from app.domain.completeness import issues
 from app.domain.product_identity import known
+from app.infrastructure.database.characteristics import refresh_file_changes
 from app.infrastructure.database.product_identity import ProductIdentityRepository
 from app.infrastructure.database.schema import (
     observations,
@@ -207,6 +208,7 @@ class Publisher:
         source: dict,
         parsed: SourcePriceList,
         price_id: UUID,
+        previous_id: UUID | None = None,
     ) -> dict:
         links: dict[str, tuple[UUID, UUID]] = {}
         totals = {
@@ -289,6 +291,7 @@ class Publisher:
                 )
                 .values(is_available_in_source=False, updated_at=func.now())
             )
+        await refresh_file_changes(conn, price_id, previous_id)
         totals["supplier_products"] = await conn.scalar(
             select(
                 func.count(

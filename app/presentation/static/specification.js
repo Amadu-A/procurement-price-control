@@ -1,5 +1,6 @@
 // app/presentation/static/specification.js
 import { api, message } from "./api.js";
+import { characteristicsPanel } from "./specification_characteristics.js";
 
 const root = "/api/v1/specification-pricing";
 const form = document.querySelector("#spec-upload");
@@ -35,6 +36,7 @@ if (settings) settings.addEventListener("submit", async event => {
 if (form) {
     const progress = document.querySelector("#spec-progress");
     const result = document.querySelector("#spec-result");
+    const facts = characteristicsPanel(document.querySelector("#spec-characteristics"));
     const file = form.elements.file;
     const start = form.querySelector("[type=submit]");
     const count = document.querySelector("#spec-count");
@@ -50,6 +52,7 @@ if (form) {
     }
     file.addEventListener("change", async () => {
         const seq = ++generation;
+        facts.clear(); sessionStorage.removeItem("spec-pricing-job");
         ready = false; start.disabled = true; result.hidden = true; message(form, ""); count.textContent = "";
         remove.hidden = !file.files.length;
         filename.textContent = file.files[0]?.name || "Выберите спецификацию";
@@ -74,18 +77,22 @@ if (form) {
                     for (const stat of result.querySelectorAll("[data-stat]")) stat.textContent = p[stat.dataset.stat];
                     result.querySelector("[data-ratio]").max = p.total || 1;
                     result.querySelector("[data-ratio]").value = p.priced;
-                    result.querySelector("[data-summary]").textContent = "Заполнено " + Math.round(100 * p.priced / (p.total || 1)) + "% позиций (" + p.priced + " из " + p.total + ")";
+                    result.querySelector("[data-summary]").textContent = p.priced + " из " + p.total;
+                    filename.textContent = data.filename;
+                    count.textContent = "Номенклатурных позиций: " + p.total;
                     result.querySelector("[data-warning]").textContent = [p.warning,p.quote_errors ? "Ошибок уточнения цен: " + p.quote_errors : ""].filter(Boolean).join(". ");
                     result.querySelector("[data-excel]").href = root + "/" + id + "/result.xlsx";
                     result.querySelector("[data-json]").href = root + "/" + id + "/result.json";
-                    result.hidden = false; break;
+                    result.hidden = false;
+                    await facts.load(root + "/" + id + "/characteristics.json");
+                    break;
                 }
                 if (["failed","cancelled"].includes(data.status)) {
+                    sessionStorage.removeItem("spec-pricing-job");
                     message(form, data.error || "Задание отменено", data.status === "failed"); break;
                 }
                 await wait(900);
             }
-            sessionStorage.removeItem("spec-pricing-job");
         } catch (error) { message(form,error.message,true); }
         finally { job = null; progress.hidden = true; lock(false); }
     }
@@ -98,6 +105,7 @@ if (form) {
         const body = new FormData(); body.set("file",file.files[0]);
         const params = new URLSearchParams();
         for (const name of ["articles","names","refresh"]) params.set(name, form.elements[name].checked);
+        facts.clear(); sessionStorage.removeItem("spec-pricing-job");
         lock(true); message(form,""); result.hidden = true;
         try {
             const data = await api(root + "?" + params, "POST", body, {"Idempotency-Key":crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-")});

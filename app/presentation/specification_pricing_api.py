@@ -174,14 +174,18 @@ async def cancel(request: Request, job_id: UUID, who: Owner):
     return view(await c(request).spec_jobs.cancel(job_id, who))
 
 
-async def result(request, job_id, who, ext):
+async def result(request, job_id, who, ext, stem="result"):
     container = c(request)
     job = await container.spec_jobs.get(job_id, who)
     if job["status"] != "succeeded":
         raise HTTPException(409, "Результат ещё не готов")
     path = (
-        container.spec_documents.folder(job_id) / job["progress"]["result_path"] / ("result." + ext)
+        container.spec_documents.folder(job_id)
+        / job["progress"]["result_path"]
+        / (stem + "." + ext)
     )
+    if not path.is_file() and stem == "characteristics" and path.with_name("result.json").is_file():
+        raise HTTPException(404, "Для этого задания извлечённые характеристики не сохранялись")
     if not path.is_file():
         raise HTTPException(410, "Срок хранения результата истёк")
     return FileResponse(
@@ -191,6 +195,11 @@ async def result(request, job_id, who, ext):
         if ext == "json"
         else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+
+@router.get("/{job_id}/characteristics.json", response_class=FileResponse)
+async def characteristics(request: Request, job_id: UUID, who: Owner):
+    return await result(request, job_id, who, "json", "characteristics")
 
 
 @router.get("/{job_id}/result.xlsx", response_class=FileResponse)

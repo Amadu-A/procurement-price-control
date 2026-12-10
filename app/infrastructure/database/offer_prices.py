@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import insert, select, text, update
 
 from app.application.vi_openapi import ADAPTER, MOSCOW
+from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.imports import (
     commercial_hash,
     latest,
@@ -127,6 +128,10 @@ class OfferPrices:
                     },
                 )
             )
+            product_id = await conn.scalar(
+                select(offers.c.product_id).where(offers.c.id == job["offer_id"])
+            )
+            await refresh_products(conn, [product_id])
             await self.jobs.finish(
                 conn,
                 job,

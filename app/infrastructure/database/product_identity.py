@@ -11,6 +11,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import ARRAY, Uuid, any_, bindparam, func, insert, select, text, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -19,6 +20,7 @@ from app.application.timing import timed
 from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.domain.catalog import normalized
 from app.domain.product_identity import FIELDS, Evidence, conflict, group_products, known
+from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.schema import (
     allocations,
@@ -26,6 +28,7 @@ from app.infrastructure.database.schema import (
     items,
     manufacturers,
     mappings,
+    offers,
     products,
     sessions,
 )
@@ -341,7 +344,13 @@ class ProductIdentityRepository:
             r["id"]: dict(r)
             for r in (
                 await conn.execute(
-                    select(products, manufacturers.c.name.label("manufacturer"))
+                    select(
+                        *(c for c in products.c if c.name != "attributes"),
+                        (
+                            products.c.attributes - "characteristics" - "characteristic_provenance"
+                        ).label("attributes"),
+                        manufacturers.c.name.label("manufacturer"),
+                    )
                     .outerjoin(manufacturers)
                     .where(products.c.archived_at.is_(None))
                 )
@@ -488,7 +497,12 @@ class ProductIdentityRepository:
                 update(products)
                 .where(products.c.id == bindparam("pid"))
                 .values(
-                    **{k: bindparam("v_" + k) for k in batch[0] if k != "pid"},
+                    **{k: bindparam("v_" + k) for k in batch[0] if k not in {"pid", "attributes"}},
+                    attributes=bindparam("v_attributes", type_=JSONB).op("||")(
+                        text(
+                            "coalesce((SELECT jsonb_object_agg(key,value) FROM jsonb_each(products.attributes) WHERE key IN ('characteristics','characteristic_provenance')), '{}'::jsonb)"
+                        )
+                    ),
                     updated_at=func.now(),
                 )
             )
@@ -537,6 +551,11 @@ class ProductIdentityRepository:
                 .values(calculation_snapshot=None)
             )
         for batch in batches(list(plan.moves.items()), self.batch_size):
+            affected.update(
+                await conn.scalars(
+                    select(offers.c.product_id).where(offers.c.id.in_([oid for oid, _ in batch]))
+                )
+            )
             params = {"old": [a for a, b in batch], "new": [b for a, b in batch]}
             await conn.execute(
                 text("""UPDATE supplier_offers o SET product_id=x.target
@@ -596,6 +615,8 @@ class ProductIdentityRepository:
                 "succeeded",
                 details={"redirects": {str(a): str(b) for a, b in batch}},
             )
+
+        await refresh_products(conn, affected)
 
     @timed
     async def run(self, *, apply: bool) -> dict:

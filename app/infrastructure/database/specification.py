@@ -55,7 +55,7 @@ class SpecificationCatalog:
                         found[key].add(str(ident))
         return found
 
-    async def cards(self, ids) -> dict:
+    async def cards(self, ids, *, structured=False) -> dict:
         result = {}
         keys = [UUID(str(i)) for i in set(ids)]
         async with self.engine.connect() as conn:
@@ -67,7 +67,13 @@ class SpecificationCatalog:
                             products.c.id,
                             products.c.name,
                             products.c.mpn,
-                            products.c.attributes,
+                            (
+                                products.c.attributes
+                                if structured
+                                else products.c.attributes
+                                - "characteristics"
+                                - "characteristic_provenance"
+                            ).label("attributes"),
                             manufacturers.c.name.label("manufacturer"),
                         )
                         .outerjoin(manufacturers)
@@ -99,10 +105,18 @@ class SpecificationCatalog:
                         articles=[],
                         names=[],
                     )
+                    if structured:
+                        result[key].update(
+                            offer_facts=[],
+                            common=attrs.get("characteristics", []),
+                            provenance=attrs.get("characteristic_provenance", {}),
+                        )
                 for row in (
                     await conn.execute(
                         select(
                             offers.c.product_id,
+                            offers.c.id,
+                            offers.c.mpn_raw,
                             offers.c.supplier_article,
                             offers.c.original_name,
                             offers.c.original_brand,
@@ -114,13 +128,24 @@ class SpecificationCatalog:
                 ).mappings():
                     card = result.get(str(row["product_id"]))
                     if card:
+                        if structured:
+                            card["offer_facts"].append(
+                                {
+                                    "id": str(row["id"]),
+                                    "name": row["original_name"],
+                                    "mpn": row["mpn_raw"],
+                                    "brand": row["original_brand"],
+                                    "manufacturer": row["original_manufacturer"],
+                                }
+                            )
                         card["brand"] = card["brand"] or row["original_brand"]
                         card["manufacturer"] = card["manufacturer"] or row["original_manufacturer"]
                         for k, c in (("articles", "supplier_article"), ("names", "original_name")):
                             if row[c] and row[c] not in card[k]:
                                 card[k].append(row[c])
         for card in result.values():
-            card["fingerprint"] = fingerprint(card)
+            if not structured:
+                card["fingerprint"] = fingerprint(card)
         return result
 
     async def commercial(self, ids) -> tuple[dict, dict]:

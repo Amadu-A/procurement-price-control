@@ -272,6 +272,19 @@ class SpecificationDocuments:
         target = folder / str(job["lease_token"])
         target.mkdir(exist_ok=True)
         path = folder / ("input" + Path(job["filename"]).suffix.lower())
+        if all("characteristic_extraction" in item for item in doc["items"]):
+            summary = {
+                "items": [
+                    {
+                        "row_id": i,
+                        "name": source(item)["Caption"],
+                        "status": item["characteristic_extraction"]["status"],
+                        "characteristics": item["characteristic_extraction"]["characteristics"],
+                    }
+                    for i, item in enumerate(doc["items"])
+                ]
+            }
+            await asyncio.to_thread(write_json, target / "characteristics.json", summary)
         await asyncio.to_thread(write_json, target / "result.json", doc)
         await asyncio.to_thread(export, path, doc, indices, target / "result.xlsx")
 

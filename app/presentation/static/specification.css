@@ -20,3 +20,26 @@
 .spec-results progress { width: 100%; accent-color: #54846a; }
 .spec-actions a { text-align: center; }
 .spec-actions a:first-child { background: #deeee5; color: #225638; }
+
+
+.spec-section-head, #spec-characteristics [data-pages] { display: flex; align-items: center; justify-content: space-between; gap: .7rem; }
+.spec-counts { grid-template-columns: repeat(3,minmax(0,1fr)); }
+.spec-counts [data-stat=priced] { color: #336d48; }
+.spec-section-head span, .spec-methods { color: var(--muted); font-size: .86rem; }
+.spec-methods summary, #spec-characteristics summary { cursor: pointer; }
+.spec-tabs { display: flex; gap: 4px; }
+.spec-tabs button, [data-copy] { background: transparent; border: 0; border-radius: 1rem; padding: .3rem .7rem; cursor: pointer; color: var(--muted); }
+.spec-tabs [aria-selected=true] { background: #edf0f2; color: var(--text); }
+#spec-facts { display: grid; gap: .4rem; max-height: 32rem; overflow-y: auto; }
+#spec-facts details { padding: .65rem .85rem; border: 1px solid var(--border,#d6dee5); border-radius: 7px; }
+#spec-facts summary { display: grid; gap: .22rem; position: relative; padding-right: 1.5rem; }
+#spec-facts summary::after { content: "⌄"; position: absolute; right: 0; top: .5rem; color: #5b7189; }
+#spec-facts details[open] summary::after { transform: rotate(180deg); }
+#spec-facts summary small { color: var(--muted); }
+#spec-facts dl { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); border-top: 1px solid var(--border,#d6dee5); margin: .7rem 0 0; padding-top: .6rem; gap: .32rem 1rem; }
+#spec-facts dt { color: var(--muted); }
+#spec-facts dd { text-align: right; margin: 0; overflow-wrap: anywhere; }
+#spec-facts-json { margin: 0; padding: .8rem; background: #f4f6f8; color: #203650; border-radius: 6px; max-height: 28rem; overflow: auto; font-size: .85rem; }
+.spec-work output:empty, .spec-work [data-warning]:empty, .spec-work #spec-index-hint:empty { display: none; }
+.clipboard-field { position: fixed; left: -10000px; }
+.catalog-characteristics details { margin-block: .4rem; }

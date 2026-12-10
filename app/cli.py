@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 from app.application.vi_openapi import BASE, profile
 from app.composition.container import Container
+from app.infrastructure.database.characteristics import backfill, inventory
 from app.infrastructure.messaging import check
 from app.infrastructure.storage import safe_name
 from app.settings import Settings
@@ -65,6 +66,14 @@ async def execute(args) -> int:
                         args.source_id, config["quote_skus"]
                     )
                 }
+            )
+        elif args.command == "characteristic-inventory":
+            output(await inventory(container.engine, args.output))
+        elif args.command == "normalize-characteristics":
+            output(
+                await backfill(
+                    container.engine, settings.data_dir / "characteristics", args.batch_size
+                )
             )
         elif args.command == "restore-vi-prices":
             output(await container.offer_prices.restore(args.source_id, settings.import_batch_size))
@@ -136,6 +145,12 @@ def main() -> int:
     modes.add_parser(
         "restore-vi-prices", help="Восстановить цены из принятых наблюдений PostgreSQL"
     ).add_argument("source_id", type=UUID)
+    modes.add_parser(
+        "normalize-characteristics", help="Возобновить обработку сохранённых параметров"
+    ).add_argument("--batch-size", type=int, default=500)
+    modes.add_parser(
+        "characteristic-inventory", help="Обследовать сохранённые параметры в JSONL"
+    ).add_argument("--output", required=True, type=Path)
     modes.add_parser("job").add_argument("id", type=UUID)
     import_santech = modes.add_parser("import-santech")
     import_santech.add_argument("file", type=Path)

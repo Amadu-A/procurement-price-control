@@ -8,8 +8,9 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from app.application.specification_name_matching import validate_features
-from app.domain.specification_characteristic_matching import canonical, name_match
+from app.application.specification_name_matching import check_response, validate_features
+from app.domain.specification_characteristic_matching import canonical
+from app.domain.structured_matching import evaluate
 from app.infrastructure.specification_io import inspect_file, rows, write_json
 from app.infrastructure.specification_search import SearchUnavailable, SharedModels
 
@@ -126,17 +127,15 @@ async def run(args):
                 content = {}
             valid = validate_features(content, actual) if result["finish"] == "stop" else {}
             stats["accepted_rows"] += len(valid)
-            for entry in content.get("items", []):
-                original = next((r for r in actual if r["row_id"] == entry.get("row_id")), None)
-                if original:
-                    string = " ".join(original[k] for k in ("name", "note", "brand")).casefold()
-                    stats["invented"] += sum(
-                        v.casefold() not in string
-                        for v in [entry["product_type"], *entry["characteristics"]]
-                    )
+            checked = check_response(content, actual)
+            stats["invented"] += sum(len(v["errors"]) for v in checked.values())
             for row, gold, negative in part:
                 features = valid.get(row["row_id"], {})
-                collected = canonical(" ".join(features.get("characteristics", [])))
+                collected = canonical(
+                    " ".join(
+                        f["evidence"] for f in features.get("verified", []) if f["origin"] == "vlm"
+                    )
+                )
                 stats["omitted"] += sum(canonical(x) not in collected for x in gold)
                 if negative:
                     stats["negative_pairs"] += 1
@@ -144,7 +143,13 @@ async def run(args):
                         ("positive_matches", row["name"]),
                         ("false_matches", negative),
                     ):
-                        found = name_match(row, features, [("x", 1.0)], {"x": {"name": name}})
+                        card = {
+                            "name": name,
+                            "common": [],
+                            "provenance": {},
+                            "offer_facts": [{"id": "offer", "name": name, "brand": row["brand"]}],
+                        }
+                        found, _ = evaluate(row, features, [("x", 1.0)], {"x": card})
                         stats[key] += bool(found)
             stats["seconds"] = round(time.monotonic() - started, 2)
             stats["rows_per_second"] = round((start + len(part)) / stats["seconds"], 2)

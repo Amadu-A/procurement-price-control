@@ -6,7 +6,9 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from app.application.specification_name_matching import SearchUnavailable, search_key
+from app.application.specification_prompts import CHECKPOINT_VERSION, PROMPT_VERSION
 from app.application.timing import timed
+from app.domain.characteristics import dictionary
 from app.domain.specification_article_matching import article, exact_match, possible_codes
 from app.domain.specification_prices import specification_costs
 
@@ -48,6 +50,18 @@ EMPTY = dict.fromkeys(
 )
 
 
+def offers_for_rows(matched, offers):
+    """Оставляет коммерческому расчёту предложения, подтверждённые для конкретной строки."""
+    return {
+        k: (
+            [o for o in offers.get(match[0], []) if str(o["offer_id"]) in match[3]]
+            if len(match) > 3
+            else offers.get(match[0], [])
+        )
+        for k, match in matched.items()
+    }
+
+
 class SpecificationPricing:
     def __init__(self, documents, catalog, names, vectors, jobs, refresh, settings):
         self.documents, self.catalog, self.names, self.vectors = documents, catalog, names, vectors
@@ -73,6 +87,11 @@ class SpecificationPricing:
     async def execute(self, job):
         doc, indices, rows = await self.documents.load(job)
         state = await self.documents.checkpoint(job)
+        signature = [CHECKPOINT_VERSION, PROMPT_VERSION, dictionary().version]
+        if state.get("extraction_version") != signature:
+            for field in ("features", "semantic", "collection"):
+                state.pop(field, None)
+            state["extraction_version"] = signature
         options = job["parameters"]
         total = len(rows)
 
@@ -152,13 +171,14 @@ class SpecificationPricing:
         ids = {choice[0] for choice in matched.values()}
         await stage("Уточнение цен", 0)
         offers, rules = await self.catalog.commercial(ids)
+        allowed_offers = offers_for_rows(matched, offers)
         quote_errors = state.setdefault("quote_errors", {})
         if options["refresh"]:
             cutoff = datetime.now(UTC) - timedelta(hours=self.s.spec_quote_ttl_hours)
             checked = set(state.get("checked", []))
             targets = {
                 str(o["offer_id"]): o
-                for group in offers.values()
+                for group in allowed_offers.values()
                 for o in group
                 if o["source_kind"] == "openapi"
                 and (
@@ -180,6 +200,7 @@ class SpecificationPricing:
                 await persist()
             if targets:
                 offers, rules = await self.catalog.commercial(ids)
+                allowed_offers = offers_for_rows(matched, offers)
         await stage("Формирование результата")
         context = {
             **options,
@@ -201,7 +222,12 @@ class SpecificationPricing:
             quotes_checked=len(state.get("checked", [])),
             quote_errors=len(quote_errors),
         )
-        costs = specification_costs(rows, matched, offers, rules, context)
+        costs = specification_costs(rows, {k: [k] for k in matched}, allowed_offers, rules, context)
+        features_by_row = {
+            str(row["row_id"]): str(group[0]["row_id"])
+            for group in by_query.values()
+            for row in group
+        }
         for r, item in zip(rows, doc["items"], strict=True):
             k = str(r["row_id"])
             price = {
@@ -216,7 +242,7 @@ class SpecificationPricing:
                 or "Однозначное совпадение не подтверждено",
             }
             if k in matched:
-                ident, method, score = matched[k]
+                ident, method, score = matched[k][:3]
                 summary["by_name" if method == "name" else "by_article"] += 1
                 result, reason = costs[k]
                 price.update(
@@ -229,6 +255,37 @@ class SpecificationPricing:
                 if result:
                     price.update(result, status="matched", reason=None)
                     summary["priced"] += 1
+            representative = features_by_row.get(k, k)
+            extraction = state.get("features", {}).get(representative, {})
+            verified = extraction.get("verified", [])
+            item["characteristic_extraction"] = {
+                "dictionary_version": signature[2],
+                "prompt_version": signature[1],
+                "status": extraction.get("status")
+                or ("error" if k in features_by_row and options["names"] else "not_required"),
+                "characteristics": [
+                    {field: f[field] for field in ("name", "value", "unit")} for f in verified
+                ],
+                "evidence": verified,
+                "reference_row_id": int(representative),
+                **(
+                    {
+                        "attempts": extraction.get("attempts", []),
+                        "candidates": extraction.get("candidates", []),
+                    }
+                    if representative == k
+                    else {}
+                ),
+            }
+            if price["status"] == "not_found" and extraction:
+                if extraction["status"] == "error":
+                    price["reason"] = "Не удалось подтвердить извлечение характеристик"
+                elif extraction["status"] == "empty":
+                    price["reason"] = "В исходной строке нет подтверждённых характеристик"
+                elif extraction.get("candidates") is not None:
+                    price["reason"] = (
+                        "Среди кандидатов поиска нет однозначно подтверждённого предложения"
+                    )
             item["pricing"] = price
         summary.update(unpriced=total - summary["priced"], processed=total, stage="Завершено")
         await self.documents.results(job, doc, indices)

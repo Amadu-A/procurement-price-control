@@ -82,7 +82,13 @@ def test_exact_and_conflicts():
 
 
 def feature(i):
-    return dict(row_id=i, product_type="Фланец", characteristics=["Ду20"])
+    return dict(
+        row_id=i,
+        characteristics=[
+            dict(name="Тип изделия", value="Фланец", unit=None, evidence="Фланец"),
+            dict(name="Условный проход", value="20", unit=None, evidence="Ду20"),
+        ],
+    )
 
 
 @pytest.mark.parametrize("size", [10, 25, 50, 100, 200])

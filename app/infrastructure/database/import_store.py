@@ -231,7 +231,9 @@ class ImportStore:
                     **validator,
                 )
             )
-            metrics = await self.publisher.publish(conn, source, parsed, price_id)
+            metrics = await self.publisher.publish(
+                conn, source, parsed, price_id, previous["id"] if previous else None
+            )
             relative = await asyncio.to_thread(
                 self.storage.keep,
                 file.staged,
