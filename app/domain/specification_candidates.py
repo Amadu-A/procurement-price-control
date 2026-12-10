@@ -37,6 +37,8 @@ def search_terms(row, facts):
         plans.extend((label, (size,)) for label in ("металлорукав", "рукав металлический"))
     if cable := by_role.get("cable_mark"):
         stem = re.split(r"нг", cable, flags=re.I)[0]
+        if re.fullmatch(r"[АК]?ВВГнг-LS", cable, re.I):
+            plans.append((stem + "-нг ls", (by_role.get("cores", ""),)))
         plans.append((stem, (by_role.get("section", "").replace(".", ","),)))
         if "." in by_role.get("section", ""):
             plans.append((stem, (by_role["section"],)))

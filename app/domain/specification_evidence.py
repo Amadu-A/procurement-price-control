@@ -8,6 +8,21 @@ from app.domain.catalog_characteristics import triplet
 from app.domain.characteristics import dictionary, key
 
 FIELDS = ("name", "article", "brand", "note")
+_CABLE_LS = re.compile(
+    r"(?<![\w-])(?P<family>[АК]?ВВГ)[-\s]*нг[-\s]*(?:\((?P<category>[АAБBВCСДD])\)[-\s]*|(?P<bare>[АA])[-\s]*)?"
+    r"(?P<class>FRLSLTx|FRLS|LSLTx|LS)(?![\w-])",
+    re.I,
+)
+
+
+def cable_designations(text):
+    """Читает маркировку из одного наименования, сохраняя класс и явно указанную категорию."""
+    for match in _CABLE_LS.finditer(text):
+        category = match["category"] or match["bare"]
+        if category and category.upper() in {"А", "A"}:
+            category = "А"
+        mark = match["family"].upper() + "нг" + (f"({category.upper()})" if category else "")
+        yield mark + "-" + match["class"].upper(), match[0]
 
 
 @lru_cache(maxsize=4096)
@@ -34,7 +49,12 @@ def interpreted(text: str, context: str):
             candidates = candidates[:1]
         for _, _, value, fragment in candidates:
             result.append((d.fact(name, value)[0], fragment))
+    cable_marks = list(cable_designations(text)) if d.contexts["cable"].search(context) else []
+    for value, fragment in cable_marks:
+        result.append((d.fact(d.roles["cable_mark"], value)[0], fragment))
     for name, rule, unit, scope in d.rules:
+        if cable_marks and name == d.roles["cable_mark"]:
+            continue
         if scope and not d.contexts[scope].search(context):
             continue
         for match in rule.finditer(text):

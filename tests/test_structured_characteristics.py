@@ -285,6 +285,21 @@ def test_pack_count_and_mass_are_distinct_and_missing_imperial_size_is_traced():
     assert dictionary().fact("Max размер головки", "7/8", "дюйм")[0]["value"] == "22.225"
 
 
+def test_spaced_cable_mark_requires_confirmation_on_own_sku():
+    source = row("Кабель ВВГнгLS 5×2,5")
+    wanted = {"verified": validate_row(source, [])[0]}
+    name = "Кабель ВВГ-НГ LS 5х2,5 бухта"
+    candidates = {
+        "match": card(name, ["a"], [snapshot("a", [("Тип", "ВВГнг(А)-LS", "")])]),
+        "conflict": card(name, ["b"], [snapshot("b", [("Тип", "КВВГнг(А)-LS", "")])]),
+        "category_only": card("Кабель ВВГнг(А)-LS 5х2,5", ["c"], []),
+        "fire_class": card("Кабель ВВГ-НГ FRLS 5х2,5", ["d"], []),
+    }
+    choice, results = evaluate(source, wanted, [(k, 0.9) for k in candidates], candidates)
+    assert choice[-1] == ["a"]
+    assert [r["offers"][0]["accepted"] for r in results] == [True, False, False, False]
+
+
 def test_shared_reference_never_overrules_different_sku_or_explicit_material():
     ref = snapshot("ref", [("Материал", "сталь", "")]) | {
         "reference": True,

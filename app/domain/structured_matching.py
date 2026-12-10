@@ -12,7 +12,7 @@ from app.domain.specification_characteristic_matching import (
     contains,
     essentials,
 )
-from app.domain.specification_evidence import comparable, interpreted
+from app.domain.specification_evidence import cable_designations, comparable, interpreted
 
 
 def required_designations(row, wanted):
@@ -85,6 +85,11 @@ def reasons_for_offer(row, wanted, offer, primary, own, shared, residual):
         return False, ["Не подтверждена организация или торговая марка"]
     title = facts_by_name(f for f, _ in interpreted(desc, desc))
     properties = facts_by_name(own)
+    if d.roles["cable_mark"] in {f["name"] for f in wanted}:
+        for value, _ in properties.get("Тип", set()):
+            if re.match(r"^[ак]?ввг", value, re.I):
+                mark = next((m for m, _ in cable_designations(value)), value)
+                properties[d.roles["cable_mark"]].add((key(mark), ""))
     reference = facts_by_name(primary)
     missing = ["Нет обозначения " + f for f in sorted(residual) if not contains(text, f)]
     req = {d.definitions[f["name"]].get("role"): key(f["value"]) for f in wanted}
