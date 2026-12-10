@@ -285,6 +285,29 @@ def test_pack_count_and_mass_are_distinct_and_missing_imperial_size_is_traced():
     assert dictionary().fact("Max размер головки", "7/8", "дюйм")[0]["value"] == "22.225"
 
 
+def test_equivalent_offers_keep_their_product_and_commercial_units():
+    from app.application.specification_pricing import matched_products, offers_for_rows
+
+    source = row("Металлорукав РЗЦХ-18")
+    wanted = {"verified": validate_row(source, [])[0]}
+    cards = {
+        "first": card("Металлорукав Р3-ЦХ-18", ["a"], []),
+        "second": card("Рукав металлический РЗ-Ц-Х 18", ["b"], []),
+        "unrelated": card("Металлорукав РЗЦХ-25", ["c"], []),
+    }
+    choice, _ = evaluate(source, wanted, [(k, 0.95 - i / 20) for i, k in enumerate(cards)], cards)
+    assert [pid for pid, _, _ in matched_products(choice)] == ["first", "second"]
+    quotes = {
+        "first": [{"offer_id": "a", "price_unit": "шт."}],
+        "second": [
+            {"offer_id": "b", "price_unit": "м"},
+            {"offer_id": "excluded", "price_unit": "м"},
+        ],
+        "unrelated": [{"offer_id": "c", "price_unit": "м"}],
+    }
+    assert offers_for_rows({"0": choice}, quotes)["0"] == [quotes["first"][0], quotes["second"][0]]
+
+
 def test_spaced_cable_mark_requires_confirmation_on_own_sku():
     source = row("Кабель ВВГнгLS 5×2,5")
     wanted = {"verified": validate_row(source, [])[0]}

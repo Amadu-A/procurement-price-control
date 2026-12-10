@@ -2030,6 +2030,24 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
         )
     assert (await container.offer_prices.restore(ident, 1))["new_versions"] == 1
     assert (await container.offer_prices.restore(ident, 1))["new_versions"] == 0
+    # До восстановления XML-строка может ссылаться на версию с другой ценой.
+    async with container.engine.begin() as conn:
+        seen = (
+            await conn.execute(
+                update(observations)
+                .where(
+                    observations.c.offer_id == target,
+                    observations.c.price_list_id.is_not(None),
+                    observations.c.original_payload["price"].astext == str(xml_price),
+                )
+                .values(offer_version_id=original)
+                .returning(observations.c.observed_at)
+            )
+        ).scalar_one()
+    detail = await container.catalog.product_offers(linked_product)
+    displayed = next(o for o in detail if o["id"] == target)
+    listed = next(p for p in displayed["prices"] if p["field"] == "listed_price")
+    assert listed["amount"] == xml_price and listed["date"] == seen
     assert "Официальный API (OpenAPI)" in (await client.get("/suppliers")).text
 
 

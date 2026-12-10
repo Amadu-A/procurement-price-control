@@ -214,5 +214,9 @@ def evaluate(row, features, ranked, cards):
             accepted.append((pid, score, matches, signature))
     if not accepted or any(a[3] != accepted[0][3] for a in accepted):
         return None, diagnostic
-    pid, score, allowed, _ = max(accepted, key=lambda a: a[1] if a[1] is not None else -1)
-    return [pid, "name", score, allowed], diagnostic
+    accepted.sort(key=lambda a: a[1] if a[1] is not None else -1, reverse=True)
+    pid, score, allowed, _ = accepted[0]
+    result = [pid, "name", score, allowed]
+    if len(accepted) > 1:
+        result.append([[other, rank, ids] for other, rank, ids, _ in accepted[1:]])
+    return result, diagnostic

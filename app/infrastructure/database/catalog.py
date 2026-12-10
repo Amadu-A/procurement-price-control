@@ -5,7 +5,7 @@ from datetime import timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, case, func, insert, or_, select, true, update
+from sqlalchemy import Numeric, and_, case, func, insert, or_, select, true, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -982,6 +982,26 @@ class Catalog:
         past = versions.alias("observed_terms")
         raw = observations.c.original_payload
         file_price = observations.c.price_list_id.is_not(None)
+        # Старые XML-наблюдения с восстановленной ценой относятся к прежней коммерческой версии.
+        xml_value = func.btrim(raw["price"].astext)
+        xml_number = case(
+            (
+                and_(
+                    func.length(xml_value) <= 80,
+                    xml_value.op("~")(
+                        r"^[+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]{1,2})?$"
+                    ),
+                ),
+                xml_value.cast(Numeric),
+            )
+        )
+        currency = func.upper(func.btrim(raw["currencyId"].astext))
+        observed_currency = case((currency == "RUR", "RUB"), else_=currency)
+        xml_catalog = and_(sources.c.kind == "openapi", observed_currency == terms.c.currency)
+        listed_amount = case(
+            (xml_catalog, xml_number),
+            (sources.c.kind != "openapi", past.c.listed_price),
+        )
         price_sources = {
             "listed_price": file_price,
             "price_with_vat": file_price,
@@ -1002,7 +1022,10 @@ class Catalog:
             select(
                 *[
                     func.max(observations.c.observed_at)
-                    .filter(condition, past.c[key] == terms.c[key])
+                    .filter(
+                        condition,
+                        (listed_amount if key == "listed_price" else past.c[key]) == terms.c[key],
+                    )
                     .label("confirmed_" + key)
                     for key, condition in price_sources.items()
                 ]

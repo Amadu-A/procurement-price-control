@@ -50,14 +50,22 @@ EMPTY = dict.fromkeys(
 )
 
 
+def matched_products(match):
+    """Карточки, оценки и допустимые предложения одного технически подтверждённого изделия."""
+    yield match[0], match[2], match[3] if len(match) > 3 else None
+    if len(match) > 4:
+        yield from match[4]
+
+
 def offers_for_rows(matched, offers):
-    """Оставляет коммерческому расчёту предложения, подтверждённые для конкретной строки."""
+    """Передаёт штатному расчёту все подтверждённые варианты со своими условиями поставки."""
     return {
-        k: (
-            [o for o in offers.get(match[0], []) if str(o["offer_id"]) in match[3]]
-            if len(match) > 3
-            else offers.get(match[0], [])
-        )
+        k: [
+            offer
+            for pid, _, allowed in matched_products(match)
+            for offer in offers.get(pid, ())
+            if allowed is None or str(offer["offer_id"]) in allowed
+        ]
         for k, match in matched.items()
     }
 
@@ -168,7 +176,7 @@ class SpecificationPricing:
                                 )
             except SearchUnavailable as exc:
                 warning = str(exc)
-        ids = {choice[0] for choice in matched.values()}
+        ids = {pid for choice in matched.values() for pid, _, _ in matched_products(choice)}
         await stage("Уточнение цен", 0)
         offers, rules = await self.catalog.commercial(ids)
         allowed_offers = offers_for_rows(matched, offers)
@@ -253,6 +261,13 @@ class SpecificationPricing:
                     reason=reason,
                 )
                 if result:
+                    if len(matched[k]) > 4:
+                        pid, score = next(
+                            (pid, rank)
+                            for pid, rank, allowed in matched_products(matched[k])
+                            if result["offer_id"] in allowed
+                        )
+                        price.update(product_id=pid, similarity_score=score)
                     price.update(result, status="matched", reason=None)
                     summary["priced"] += 1
             representative = features_by_row.get(k, k)

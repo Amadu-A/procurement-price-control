@@ -17,7 +17,7 @@
     {% for title,value in detail.mpn|identifiers(articles) %}{{ entry(title,value) }}{% endfor %}
     {{ entry('Бренд',detail.attributes.brand) }}{{ entry('Производитель',detail.manufacturer) }}
     {{ entry('Модель',detail.attributes.model) }}{{ entry('Серия',detail.attributes.series) }}
-    {{ entry('Марка',detail.attributes.mark) }}{{ entry('Характеристики',detail.attributes.technical_characteristics) }}
+    {{ entry('Марка',detail.attributes.mark) }}{% if not detail.attributes.get('characteristics') %}{{ entry('Описание из прайса',detail.attributes.technical_characteristics) }}{% endif %}
     {% for key,label in [('size','Размер'),('variant','Вариант'),('execution','Исполнение'),('configuration','Конфигурация'),('kit','Комплектация')] %}{{ entry(label,detail.attributes.get(key)) }}{% endfor %}
     {% if detail.unit and not detail.attributes.get('characteristics',[])|selectattr('name','equalto','Единица измерения')|list %}{{ entry('Единица измерения',detail.unit) }}{% endif %}
   </dl>
