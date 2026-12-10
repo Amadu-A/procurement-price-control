@@ -352,8 +352,15 @@ def pack_highlight(sheet, rows):
                 start = idx
             last = idx
         chunks.append(f"A{start}:AB{last}")
-        fill = PatternFill(patternType="solid", fgColor="FFFFF2CC")
-        formatting.add(" ".join(chunks), FormulaRule(formula=[PACK_MARK], fill=fill))
+        # Excel читает фон дифференциального стиля из bgColor, в том числе поверх заливки Mapper.
+        fill = PatternFill(patternType="solid", fgColor="FFFFF2CC", bgColor="FFFFF2CC")
+        existing_rules = [rule for group in formatting for rule in formatting[group]]
+        if any(rule.priority <= 1 for rule in existing_rules):
+            for rule in existing_rules:
+                rule.priority += 1
+        marker = FormulaRule(formula=[PACK_MARK], fill=fill)
+        marker.priority = 1
+        formatting.add(" ".join(chunks), marker)
 
 
 def annotate(cell, note):

@@ -7,6 +7,7 @@ from decimal import Decimal as D
 
 import pytest
 from openpyxl import load_workbook
+from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import PatternFill
 
 from app.domain.specification_prices import choose_price, specification_costs
@@ -368,6 +369,9 @@ def test_export_control_total_and_reprocessing(tmp_path):
     w = template(doc)
     sheet = w.active
     sheet["C2"].fill = PatternFill("solid", fgColor="FFEEDDFF")
+    sheet.conditional_formatting.add(
+        "C2:C5", FormulaRule(formula=["1=1"], stopIfTrue=True, fill=PatternFill(bgColor="FFEEDDFF"))
+    )
     w.save(original)
     w.close()
     out = tmp_path / "out.xlsx"
@@ -402,9 +406,16 @@ def test_export_control_total_and_reprocessing(tmp_path):
         and "143" in s["AB2"].comment.text
         and s["AB3"].comment is None
     )
-    cf = list(s.conditional_formatting)
-    assert len(cf) == 1 and "C2" in cf[0].sqref and "C3" not in cf[0].sqref
-    assert s.conditional_formatting[cf[0]][0].dxf.fill.fgColor.rgb == "FFFFF2CC"
+    formats = [(g.sqref, r) for g in s.conditional_formatting for r in s.conditional_formatting[g]]
+    assert len(formats) == 2
+    (bounds, marker), (_, original_rule) = sorted(formats, key=lambda pair: pair[1].priority)
+    assert "C2" in bounds and "C3" not in bounds and marker.priority == 1
+    assert (
+        original_rule.formula == ["1=1"]
+        and original_rule.stopIfTrue
+        and original_rule.priority == 2
+    )
+    assert marker.dxf.fill.fgColor.rgb == marker.dxf.fill.bgColor.rgb == "FFFFF2CC"
     assert s["C2"].fill.fgColor.rgb == "FFEEDDFF"
     wb.close()
     w = load_workbook(original)
