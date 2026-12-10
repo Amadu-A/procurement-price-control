@@ -38,6 +38,13 @@ def interpreted(text: str, context: str):
         if scope and not d.contexts[scope].search(context):
             continue
         for match in rule.finditer(text):
+            if name == d.roles["thread"] and (
+                text[match.end() :].lstrip().startswith("/")
+                or d.unit(key(match[0]))[1] == "volume"
+                and re.search(r"\d\s*$", text[: match.start()])
+            ):
+                # В расходе «15 м3/ч» и объёме «10 м3» единица не обозначает резьбу.
+                continue
             fact, error = d.fact(name, match["value"], match.groupdict().get("unit") or unit)
             if not error:
                 fragment = match["value"] if name == d.roles["cable_mark"] else match[0]

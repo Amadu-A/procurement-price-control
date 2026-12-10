@@ -75,7 +75,7 @@ def name_match(source: dict, features: dict, ranked: list, cards: dict) -> tuple
     required = {canonical(x) for x in features.get("characteristics", []) if x.strip()}
     if not kind or not required:
         return None
-    required |= essentials(source["name"] + " " + source.get("note", ""))
+    required |= essentials(source["name"]) | essentials(source.get("note", ""))
     accepted = []
     for ident, score in ranked:
         card = cards.get(ident)

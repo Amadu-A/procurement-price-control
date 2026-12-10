@@ -15,8 +15,7 @@ from app.domain.specification_evidence import comparable, interpreted
 
 def required_designations(row, wanted):
     """Отмечает исходные обозначения, которые уже будут проверены как структурированные факты."""
-    source = row["name"] + " " + row.get("note", "")
-    residual = essentials(source)
+    residual = essentials(row["name"]) | essentials(row.get("note", ""))
     checked = {(fact["name"], comparable(fact)) for fact in wanted}
     for field in ("name", "note"):
         for fact, fragment in interpreted(row.get(field, ""), row["name"]):

@@ -120,6 +120,22 @@ def test_long_vlm_evidence_preserves_material_synonym():
     assert evaluate(source, {"verified": verified}, [("p", 0.8)], {"p": option})[0]
 
 
+def test_flow_and_volume_units_do_not_confirm_a_metric_thread():
+    source = row("Счетчик воды Qn=15 м3/ч, Qmax=30 м3/час, объём 10 м3")
+    proposal = dict(name="Резьба", value="М3", unit=None, evidence="15 м3/ч")
+    facts, errors = validate_row(source, [proposal])
+    assert errors and all(f["name"] != "Резьба" for f in facts)
+    assert any(f["value"] == "М3" for f in validate_row(row("Гайка М3"), [])[0])
+
+
+def test_drawing_note_does_not_add_a_unit_to_nominal_diameter():
+    source = row("Фланец Ду15") | {"note": "см. чертеж"}
+    facts = validate_row(source, [])[0]
+    offers = {"a": card("Фланец DN15", ["yes"], []), "b": card("Фланец DN20", ["no"], [])}
+    choice, _ = evaluate(source, {"verified": facts}, [("b", 0.99), ("a", 0.8)], offers)
+    assert choice == ["a", "name", 0.8, ["yes"]]
+
+
 def test_three_way_valve_needs_explicit_confirmation():
     source = row("Кран шаровой латунный 3-х ходовой для установки манометра Ду15 Ру25 Aquasfera")
     verified = validate_row(source, [])[0]
