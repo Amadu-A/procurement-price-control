@@ -21,6 +21,8 @@ def interpreted(text: str, context: str):
     d = dictionary()
     result = []
     for name, forms in d.values.items():
+        if d.definitions[name].get("text_via_rule"):
+            continue
         candidates = []
         for alias, canonical in forms.items():
             if match := boundary(alias).search(text.replace("ё", "е").replace("Ё", "Е")):

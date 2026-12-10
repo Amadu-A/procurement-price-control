@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "normalization": {
     "multiplication_signs": [
       "x",
@@ -235,12 +235,12 @@
       ],
       "л/мин": [
         "flow",
-        "0.06",
+        "1440000",
         []
       ],
       "м³/ч": [
         "flow",
-        "1",
+        "24000000",
         [
           "м3/час",
           "м3/ч",
@@ -259,11 +259,627 @@
           "°С",
           "град. C"
         ]
+      ],
+      "дюйм": [
+        "length",
+        "0.0254",
+        [
+          "inch"
+        ]
+      ],
+      "нм": [
+        "length",
+        "0.000000001",
+        []
+      ],
+      "км": [
+        "length",
+        "1000",
+        []
+      ],
+      "mil": [
+        "length",
+        "0.0000254",
+        []
+      ],
+      "т": [
+        "mass",
+        "1000",
+        []
+      ],
+      "карат": [
+        "mass",
+        "0.0002",
+        []
+      ],
+      "см³": [
+        "volume",
+        "0.001",
+        [
+          "см3"
+        ]
+      ],
+      "кА": [
+        "current",
+        "1000",
+        []
+      ],
+      "МГц": [
+        "frequency",
+        "1000000",
+        []
+      ],
+      "ГГц": [
+        "frequency",
+        "1000000000",
+        []
+      ],
+      "атм": [
+        "pressure",
+        "0.101325",
+        []
+      ],
+      "мбар": [
+        "pressure",
+        "0.0001",
+        []
+      ],
+      "Н/см²": [
+        "pressure",
+        "0.01",
+        []
+      ],
+      "с": [
+        "time",
+        "1",
+        []
+      ],
+      "мин": [
+        "time",
+        "60",
+        []
+      ],
+      "ч": [
+        "time",
+        "3600",
+        []
+      ],
+      "мс": [
+        "time",
+        "0.001",
+        []
+      ],
+      "сут": [
+        "time",
+        "86400",
+        [
+          "дней"
+        ]
+      ],
+      "мес": [
+        "calendar",
+        "1",
+        []
+      ],
+      "лет": [
+        "calendar",
+        "12",
+        []
+      ],
+      "Н": [
+        "force",
+        "1",
+        []
+      ],
+      "кН": [
+        "force",
+        "1000",
+        [
+          "КН"
+        ]
+      ],
+      "кгс": [
+        "force",
+        "9.80665",
+        []
+      ],
+      "м/с": [
+        "speed",
+        "3600000",
+        []
+      ],
+      "мм/с": [
+        "speed",
+        "3600",
+        []
+      ],
+      "км/ч": [
+        "speed",
+        "1000000",
+        []
+      ],
+      "м/мин": [
+        "speed",
+        "60000",
+        []
+      ],
+      "мм/мин": [
+        "speed",
+        "60",
+        []
+      ],
+      "г/см³": [
+        "density",
+        "1000",
+        []
+      ],
+      "кг/л": [
+        "density",
+        "1000",
+        []
+      ],
+      "кг/м³": [
+        "density",
+        "1",
+        []
+      ],
+      "мг/л": [
+        "density",
+        "0.001",
+        []
+      ],
+      "г/м²": [
+        "surface_mass",
+        "1",
+        []
+      ],
+      "кг/м²": [
+        "surface_mass",
+        "1000",
+        []
+      ],
+      "т/м²": [
+        "surface_mass",
+        "1000000",
+        []
+      ],
+      "г/см²": [
+        "surface_mass",
+        "10000",
+        []
+      ],
+      "л/м²": [
+        "coverage_volume",
+        "1",
+        []
+      ],
+      "мл/м²": [
+        "coverage_volume",
+        "0.001",
+        []
+      ],
+      "м³/мин": [
+        "flow",
+        "1440000000",
+        []
+      ],
+      "л/ч": [
+        "flow",
+        "24000",
+        []
+      ],
+      "л/с": [
+        "flow",
+        "86400000",
+        []
+      ],
+      "мл/ч": [
+        "flow",
+        "24",
+        []
+      ],
+      "л/сут": [
+        "flow",
+        "1000",
+        []
+      ],
+      "м³/сут": [
+        "flow",
+        "1000000",
+        []
+      ],
+      "А·ч": [
+        "capacity",
+        "1",
+        [
+          "А*ч"
+        ]
+      ],
+      "мА·ч": [
+        "capacity",
+        "0.001",
+        [
+          "мА*ч"
+        ]
+      ],
+      "Вт·ч": [
+        "energy_wh",
+        "1",
+        [
+          "Втч"
+        ]
+      ],
+      "кВт·ч": [
+        "energy_wh",
+        "1000",
+        [
+          "кВт*ч"
+        ]
+      ],
+      "В·А": [
+        "apparent_power",
+        "1",
+        [
+          "В*А"
+        ]
+      ],
+      "кВ·А": [
+        "apparent_power",
+        "1000",
+        [
+          "кВ*А"
+        ]
+      ],
+      "Ом": [
+        "resistance",
+        "1",
+        []
+      ],
+      "МОм": [
+        "resistance",
+        "1000000",
+        []
+      ],
+      "мкФ": [
+        "capacitance",
+        "1",
+        []
+      ],
+      "мФ": [
+        "capacitance",
+        "1000",
+        []
+      ],
+      "г/ч": [
+        "mass_per_hour",
+        "1",
+        []
+      ],
+      "кг/ч": [
+        "mass_per_hour",
+        "1000",
+        []
+      ],
+      "г/мин": [
+        "mass_per_hour",
+        "60",
+        []
+      ],
+      "Н/м": [
+        "linear_force",
+        "1",
+        []
+      ],
+      "кН/м": [
+        "linear_force",
+        "1000",
+        []
+      ],
+      "лк": [
+        "illuminance",
+        "1",
+        [
+          "Люкс",
+          "Lux"
+        ]
+      ],
+      "Н·м": [
+        "torque",
+        "1",
+        [
+          "Нм"
+        ]
+      ],
+      "К": [
+        "unit:К",
+        "1",
+        []
+      ],
+      "лм": [
+        "unit:лм",
+        "1",
+        []
+      ],
+      "об/мин": [
+        "unit:об/мин",
+        "1",
+        []
+      ],
+      "дБ": [
+        "unit:дБ",
+        "1",
+        []
+      ],
+      "дБ(А)": [
+        "unit:дБ(А)",
+        "1",
+        []
+      ],
+      "дБм": [
+        "unit:дБм",
+        "1",
+        []
+      ],
+      "дБи": [
+        "unit:дБи",
+        "1",
+        []
+      ],
+      "лм/Вт": [
+        "unit:лм/Вт",
+        "1",
+        []
+      ],
+      "уд/мин": [
+        "unit:уд/мин",
+        "1",
+        []
+      ],
+      "сСт": [
+        "unit:сСт",
+        "1",
+        []
+      ],
+      "шт/м": [
+        "unit:шт/м",
+        "1",
+        []
+      ],
+      "м²/л": [
+        "unit:м²/л",
+        "1",
+        []
+      ],
+      "Дж": [
+        "unit:Дж",
+        "1",
+        []
+      ],
+      "раз": [
+        "unit:раз",
+        "1",
+        []
+      ],
+      "ход/мин": [
+        "unit:ход/мин",
+        "1",
+        []
+      ],
+      "кол/мин": [
+        "unit:кол/мин",
+        "1",
+        []
+      ],
+      "Вт/(м·К)": [
+        "unit:Вт/(м·К)",
+        "1",
+        []
+      ],
+      "TPI": [
+        "unit:TPI",
+        "1",
+        []
+      ],
+      "мм/м": [
+        "unit:мм/м",
+        "1",
+        []
+      ],
+      "Мбит/с": [
+        "unit:Мбит/с",
+        "1",
+        []
+      ],
+      "м²/ч": [
+        "unit:м²/ч",
+        "1",
+        []
+      ],
+      "виб/мин": [
+        "unit:виб/мин",
+        "1",
+        []
+      ],
+      "л/удар": [
+        "unit:л/удар",
+        "1",
+        []
+      ],
+      "г/м²/сут": [
+        "unit:г/м²/сут",
+        "1",
+        []
+      ],
+      "dpi": [
+        "unit:dpi",
+        "1",
+        []
+      ],
+      "цикл": [
+        "unit:цикл",
+        "1",
+        []
+      ],
+      "стежков/мин": [
+        "unit:стежков/мин",
+        "1",
+        []
+      ],
+      "шт/м²": [
+        "unit:шт/м²",
+        "1",
+        []
+      ],
+      "1/мин": [
+        "unit:1/мин",
+        "1",
+        []
+      ],
+      "витков/дюйм": [
+        "unit:витков/дюйм",
+        "1",
+        []
+      ],
+      "Нм/рад": [
+        "unit:Нм/рад",
+        "1",
+        []
+      ],
+      "шт/мин": [
+        "unit:шт/мин",
+        "1",
+        []
+      ],
+      "чел.": [
+        "unit:чел.",
+        "1",
+        []
+      ],
+      "мкм/мбар": [
+        "unit:мкм/мбар",
+        "1",
+        []
+      ],
+      "пары": [
+        "unit:пары",
+        "1",
+        []
+      ],
+      "мкЗв/ч": [
+        "unit:мкЗв/ч",
+        "1",
+        []
+      ],
+      "кВАр": [
+        "unit:кВАр",
+        "1",
+        []
+      ],
+      "В/м": [
+        "unit:В/м",
+        "1",
+        []
+      ],
+      "ход/г": [
+        "unit:ход/г",
+        "1",
+        []
+      ],
+      "угл. сек": [
+        "unit:угл. сек",
+        "1",
+        []
+      ],
+      "движ/мин": [
+        "unit:движ/мин",
+        "1",
+        []
+      ],
+      "мкТл": [
+        "unit:мкТл",
+        "1",
+        []
+      ],
+      "мкР/ч": [
+        "unit:мкР/ч",
+        "1",
+        []
+      ],
+      "раз/сек": [
+        "unit:раз/сек",
+        "1",
+        []
+      ],
+      "Вт/кВАр": [
+        "unit:Вт/кВАр",
+        "1",
+        []
+      ],
+      "шт/Вт": [
+        "unit:шт/Вт",
+        "1",
+        []
+      ],
+      "Ом/м": [
+        "unit:Ом/м",
+        "1",
+        []
+      ],
+      "кд/м²": [
+        "unit:кд/м²",
+        "1",
+        []
+      ],
+      "пФ/м": [
+        "unit:пФ/м",
+        "1",
+        []
+      ],
+      "см²/мин": [
+        "unit:см²/мин",
+        "1",
+        []
+      ],
+      "МэВ": [
+        "unit:МэВ",
+        "1",
+        []
+      ],
+      "мг/кг": [
+        "unit:мг/кг",
+        "1",
+        []
+      ],
+      "кадр/сек": [
+        "unit:кадр/сек",
+        "1",
+        []
+      ],
+      "px": [
+        "unit:px",
+        "1",
+        []
+      ],
+      "ктекс": [
+        "unit:ктекс",
+        "1",
+        []
+      ],
+      "лист.": [
+        "unit:лист.",
+        "1",
+        []
+      ],
+      "крат": [
+        "unit:крат",
+        "1",
+        []
       ]
     },
     "contexts": {
       "cable": "кабел|провод|шнур",
-      "bolt": "болт|винт|шпильк"
+      "bolt": "болт|винт|шпильк",
+      "valve": "\\b(?:кран|клапан)\\b"
     },
     "interpretations": [
       {
@@ -317,7 +933,7 @@
         "pattern": "класс(?:а)?\\s+точности\\s+(?P<value>[А-Яа-яA-Za-z0-9.,]+)"
       },
       {
-        "role": "execution",
+        "role": "execution_number",
         "pattern": "исполнени[ея]\\s*(?P<value>\\d+)"
       },
       {
@@ -327,6 +943,30 @@
       {
         "role": "length",
         "pattern": "(?<!\\w)L\\s*=\\s*(?P<value>\\d+(?:[.,]\\d+)?)\\s*(?P<unit>мм|см|м)\\b"
+      },
+      {
+        "role": "head",
+        "pattern": "(?<!\\w)с\\s+(?P<value>шестигранной)\\s+головкой\\b",
+        "context": "bolt"
+      },
+      {
+        "role": "signal",
+        "pattern": "(?:токовый(?:\\s+сигнал)?|выходной\\s+(?:сигнал|ток))\\s*[:=]?\\s*(?P<value>\\d+(?:[.,]\\d+)?\\s*(?:\\.{2,3}|…|[–-])\\s*\\d+(?:[.,]\\d+)?\\s*мА)\\b"
+      },
+      {
+        "role": "valve_ways",
+        "context": "valve",
+        "pattern": "(?<!\\w)(?P<value>[2-4]|двух|тр[её]х|четыр[её]х)\\s*(?:[-–]\\s*[хx])?[-\\s]*ходов(?:ой|ая|ые|ого|ых|ую)\\b"
+      },
+      {
+        "role": "valve_type",
+        "context": "valve",
+        "pattern": "(?<!\\w)(?P<value>шаров(?:ой|ая|ые))\\b"
+      },
+      {
+        "role": "purpose",
+        "context": "valve",
+        "pattern": "(?<!\\w)для\\s+(?:установки\\s+)?(?P<value>манометра)\\b"
       }
     ],
     "source_fields": {
@@ -590,7 +1230,7 @@
     {"name":"Max задержка выключения/отключения","aliases":[],"value_type":"number","units":["мин"],"canonical_unit":"мин"},
     {"name":"Max залповый сброс","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Max защищаемая площадь","aliases":[],"value_type":"number","units":["м²"],"canonical_unit":"м²"},
-    {"name":"Max значение диапазона","aliases":[],"value_type":"literal","units":["°C","Люкс","ппм СН4"],"canonical_unit":null},
+    {"name":"Max значение диапазона","aliases":[],"value_type":"literal","units":["°C","лк","ппм СН4"],"canonical_unit":null},
     {"name":"Max измеряемая температура","aliases":[],"value_type":"literal","units":["°C"],"canonical_unit":null},
     {"name":"Max измеряемое значение","aliases":[],"value_type":"number","units":["бар"],"canonical_unit":"бар"},
     {"name":"Max измеряемое переменное напряжение","aliases":[],"value_type":"number","units":["В"],"canonical_unit":"В"},
@@ -605,16 +1245,16 @@
     {"name":"Max количество циклов перезарядки","aliases":[],"value_type":"number","units":["раз"],"canonical_unit":"раз"},
     {"name":"Max коммутируемый ток","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
     {"name":"Max контролируемая мощность","aliases":[],"value_type":"number","units":["кВт"],"canonical_unit":"кВт"},
-    {"name":"Max крутящий момент","aliases":[],"value_type":"literal","units":["Н*м / об. в мин","Нм"],"canonical_unit":null},
-    {"name":"Max крутящий момент бура","aliases":[],"value_type":"literal","units":["Нм"],"canonical_unit":null},
-    {"name":"Max мощность","aliases":[],"value_type":"literal","units":["В*А","Вт","кВ*А","кВт"],"canonical_unit":null},
-    {"name":"Max мощность нагрузки","aliases":[],"value_type":"literal","units":["Вт","кВ*А"],"canonical_unit":null},
+    {"name":"Max крутящий момент","aliases":[],"value_type":"literal","units":["Н*м / об. в мин","Н·м"],"canonical_unit":null},
+    {"name":"Max крутящий момент бура","aliases":[],"value_type":"literal","units":["Н·м"],"canonical_unit":null},
+    {"name":"Max мощность","aliases":[],"value_type":"literal","units":["В·А","Вт","кВ·А","кВт"],"canonical_unit":null},
+    {"name":"Max мощность нагрузки","aliases":[],"value_type":"literal","units":["Вт","кВ·А"],"canonical_unit":null},
     {"name":"Max мощность насоса","aliases":[],"value_type":"number","units":["кВт"],"canonical_unit":"кВт"},
     {"name":"Max мощность присоединяемого кондиционера","aliases":[],"value_type":"number","units":["кВт"],"canonical_unit":"кВт"},
     {"name":"Max мощность регулировки","aliases":[],"value_type":"number","units":["Вт"],"canonical_unit":"Вт"},
     {"name":"Max мощность сварки","aliases":[],"value_type":"literal","units":["Вт","кВт"],"canonical_unit":null},
     {"name":"Max мощность частотного преобразователя","aliases":[],"value_type":"number","units":["кВт"],"canonical_unit":"кВт"},
-    {"name":"Max нагрузка","aliases":[],"value_type":"literal","units":["А","Вт","Н","Нм","кВт","кг","т"],"canonical_unit":null},
+    {"name":"Max нагрузка","aliases":[],"value_type":"literal","units":["А","Вт","Н","Н·м","кВт","кг","т"],"canonical_unit":null},
     {"name":"Max нагрузка (Вт)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Max нагрузка (кВт)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Max нагрузка на вешалку","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
@@ -646,7 +1286,7 @@
     {"name":"Max постоянное напряжение","aliases":[],"value_type":"literal","units":["В"],"canonical_unit":null},
     {"name":"Max поток (PM)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Max поток воздуха","aliases":[],"value_type":"number","units":["м³/ч"],"canonical_unit":"м³/ч"},
-    {"name":"Max потребляемая мощность","aliases":[],"value_type":"literal","units":["В*А","Вт","кВт"],"canonical_unit":null},
+    {"name":"Max потребляемая мощность","aliases":[],"value_type":"literal","units":["В·А","Вт","кВт"],"canonical_unit":null},
     {"name":"Max потребляемая мощность запуска","aliases":[],"value_type":"number","units":["Вт"],"canonical_unit":"Вт"},
     {"name":"Max потребляемая мощность зарядки","aliases":[],"value_type":"number","units":["Вт"],"canonical_unit":"Вт"},
     {"name":"Max потребляемый ток","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
@@ -807,7 +1447,7 @@
     {"name":"Max уплотняемая площадь","aliases":[],"value_type":"literal","units":["м²/ч"],"canonical_unit":null},
     {"name":"Max уровень защиты","aliases":[],"value_type":"number","units":["дБ"],"canonical_unit":"дБ"},
     {"name":"Max уровень шума","aliases":[],"value_type":"number","units":["дБ"],"canonical_unit":"дБ"},
-    {"name":"Max усилие","aliases":[],"value_type":"literal","units":["Н","Нм","кг","т"],"canonical_unit":null},
+    {"name":"Max усилие","aliases":[],"value_type":"literal","units":["Н","Н·м","кг","т"],"canonical_unit":null},
     {"name":"Max усилие на штоке","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
     {"name":"Max усилие отжима","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
     {"name":"Max формат плитки","aliases":[],"value_type":"literal","units":["см"],"canonical_unit":null},
@@ -876,7 +1516,7 @@
     {"name":"Min время действия","aliases":[],"value_type":"number","units":["мин"],"canonical_unit":"мин"},
     {"name":"Min время заряда","aliases":[],"value_type":"literal","units":["мин","ч"],"canonical_unit":null},
     {"name":"Min входное напряжение","aliases":[],"value_type":"number","units":["В"],"canonical_unit":"В"},
-    {"name":"Min вырывающая сила (бетон B25)","aliases":[],"value_type":"number","units":["КН"],"canonical_unit":"КН"},
+    {"name":"Min вырывающая сила (бетон B25)","aliases":[],"value_type":"number","units":["кН"],"canonical_unit":"кН"},
     {"name":"Min высота","aliases":[],"value_type":"number","units":["м","мм","см"],"canonical_unit":"м"},
     {"name":"Min высота измерительного блока","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Min высота подъема","aliases":[],"value_type":"number","units":["см"],"canonical_unit":"см"},
@@ -935,9 +1575,9 @@
     {"name":"Min длина шпилек","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Min длина шурупа","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Min допустимый диаметр скважины","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
-    {"name":"Min емкость аккумулятора","aliases":[],"value_type":"number","units":["А*ч"],"canonical_unit":"А*ч"},
+    {"name":"Min емкость аккумулятора","aliases":[],"value_type":"number","units":["А·ч"],"canonical_unit":"А·ч"},
     {"name":"Min захват","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Min значение диапазона","aliases":[],"value_type":"literal","units":["°C","Люкс","ппм СН4"],"canonical_unit":null},
+    {"name":"Min значение диапазона","aliases":[],"value_type":"literal","units":["°C","лк","ппм СН4"],"canonical_unit":null},
     {"name":"Min значение шкалы по напряжению","aliases":[],"value_type":"number","units":["В"],"canonical_unit":"В"},
     {"name":"Min значение шкалы по току","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
     {"name":"Min измерения","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
@@ -946,7 +1586,7 @@
     {"name":"Min количество цифр в пароле","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Min контрастность штрих-кода","aliases":[],"value_type":"number","units":["%"],"canonical_unit":"%"},
     {"name":"Min контролируемая мощность","aliases":[],"value_type":"number","units":["кВт"],"canonical_unit":"кВт"},
-    {"name":"Min крутящий момент","aliases":[],"value_type":"number","units":["Нм"],"canonical_unit":"Нм"},
+    {"name":"Min крутящий момент","aliases":[],"value_type":"number","units":["Н·м"],"canonical_unit":"Н·м"},
     {"name":"Min межцентровое расстояние нижних роликов","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Min мощность","aliases":[],"value_type":"number","units":["Вт"],"canonical_unit":"Вт"},
     {"name":"Min мощность регулировки","aliases":[],"value_type":"number","units":["Вт"],"canonical_unit":"Вт"},
@@ -958,7 +1598,7 @@
     {"name":"Min объем","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Min объем бака","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Min объем парильного помещения","aliases":[],"value_type":"number","units":["м³"],"canonical_unit":"м³"},
-    {"name":"Min освещенность","aliases":[],"value_type":"literal","units":["Люкс"],"canonical_unit":null},
+    {"name":"Min освещенность","aliases":[],"value_type":"literal","units":["лк"],"canonical_unit":null},
     {"name":"Min отклонение","aliases":[],"value_type":"number","units":["%"],"canonical_unit":"%"},
     {"name":"Min переменное напряжение","aliases":[],"value_type":"literal","units":["В"],"canonical_unit":null},
     {"name":"Min площадь сечения провода","aliases":[],"value_type":"number","units":["мм²"],"canonical_unit":"мм²"},
@@ -1057,7 +1697,7 @@
     {"name":"Min угол фаски","aliases":[],"value_type":"number","units":["град"],"canonical_unit":"град"},
     {"name":"Min уровень воды","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Min уровень шума","aliases":[],"value_type":"number","units":["дБ"],"canonical_unit":"дБ"},
-    {"name":"Min усилие","aliases":[],"value_type":"number","units":["Нм"],"canonical_unit":"Нм"},
+    {"name":"Min усилие","aliases":[],"value_type":"number","units":["Н·м"],"canonical_unit":"Н·м"},
     {"name":"Min фокусное расстояние","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Min частота","aliases":[],"value_type":"number","units":["Гц"],"canonical_unit":"Гц"},
     {"name":"Min частота вращения","aliases":[],"value_type":"number","units":["об/мин"],"canonical_unit":"об/мин"},
@@ -1288,7 +1928,7 @@
     {"name":"Ароматерапия","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Ароматизатор","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Ароматизация","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Ароматизация до","aliases":[],"value_type":"number","units":["дней"],"canonical_unit":"дней"},
+    {"name":"Ароматизация до","aliases":[],"value_type":"number","units":["сут"],"canonical_unit":"сут"},
     {"name":"Ароматизированные","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Артикул","aliases":[],"value_type":"string","units":[],"canonical_unit":null,"role":"article"},
     {"name":"Асинхронный двигатель","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -1588,7 +2228,7 @@
     {"name":"Вид вещества","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Вид вредителя","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Вид выпускаемых блоков","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Вид головки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Вид головки","aliases":[],"value_type":"string","units":[],"canonical_unit":null,"role":"head","text_via_rule":true,"value_aliases":{"шестигранная":["шестигранной","шестигранный"]}},
     {"name":"Вид двигателя","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Вид дерева","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Вид держателя бит","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -1801,7 +2441,7 @@
     {"name":"Внутренний TORX","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Внутренний блок","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Внутренний двенадцатигранник","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Внутренний диаметр","aliases":[],"value_type":"number","units":["м","см","мм"],"canonical_unit":"мм","observed_other_units":["дюйм"]},
+    {"name":"Внутренний диаметр","aliases":[],"value_type":"number","units":["дюйм","м","мм","см"],"canonical_unit":"мм"},
     {"name":"Внутренний диаметр (шланг)","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Внутренний диаметр бухты","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Внутренний диаметр втулки","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
@@ -2098,7 +2738,7 @@
     {"name":"Вход для наушников","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Вход краски","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Входная колонка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Входная мощность","aliases":[],"value_type":"number","units":["кВ*А"],"canonical_unit":"кВ*А"},
+    {"name":"Входная мощность","aliases":[],"value_type":"number","units":["кВ·А"],"canonical_unit":"кВ·А"},
     {"name":"Входная частота","aliases":[],"value_type":"number","units":["Гц"],"canonical_unit":"Гц"},
     {"name":"Входная чувствительность","aliases":[],"value_type":"literal","units":["В"],"canonical_unit":null},
     {"name":"Входное давление","aliases":[],"value_type":"literal","units":["бар"],"canonical_unit":null},
@@ -2695,7 +3335,7 @@
     {"name":"Диагональ экрана","aliases":[],"value_type":"literal","units":["дюйм"],"canonical_unit":null},
     {"name":"Диагональ ячеек в разложенном виде","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Диагональное подключение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Диаметр","aliases":[],"value_type":"number","units":["м","см","мм"],"canonical_unit":"мм","role":"diameter","observed_other_units":["дюйм"]},
+    {"name":"Диаметр","aliases":[],"value_type":"number","units":["дюйм","м","мм","см"],"canonical_unit":"мм","role":"diameter"},
     {"name":"Диаметр (дюйм)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Диаметр (мм)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Диаметр 1","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
@@ -3149,7 +3789,7 @@
     {"name":"Диапазон зажимаемых изделий","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Диапазон захвата","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Диапазон захватов","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
-    {"name":"Диапазон измерений","aliases":[],"value_type":"literal","units":["%","°C","Люкс","МГц","МПа","кг/см²","м","мПа/сек","мкм","мм","с"],"canonical_unit":null},
+    {"name":"Диапазон измерений","aliases":[],"value_type":"literal","units":["%","°C","МГц","МПа","кг/см²","лк","м","мПа/сек","мкм","мм","с"],"canonical_unit":null},
     {"name":"Диапазон измерений длины","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Диапазон измерений частоты вращения","aliases":[],"value_type":"literal","units":["об/мин"],"canonical_unit":null},
     {"name":"Диапазон измерения","aliases":[],"value_type":"string","units":[],"canonical_unit":null,"role":"range"},
@@ -3172,7 +3812,7 @@
     {"name":"Диапазон измерения температуры воздуха","aliases":[],"value_type":"literal","units":["°C"],"canonical_unit":null},
     {"name":"Диапазон измерения угла","aliases":[],"value_type":"literal","units":["град"],"canonical_unit":null},
     {"name":"Диапазон измерения уклона","aliases":[],"value_type":"literal","units":["град"],"canonical_unit":null},
-    {"name":"Диапазон измерения уровня освещения","aliases":[],"value_type":"literal","units":["Lux"],"canonical_unit":null},
+    {"name":"Диапазон измерения уровня освещения","aliases":[],"value_type":"literal","units":["лк"],"canonical_unit":null},
     {"name":"Диапазон измерения уровня шума","aliases":[],"value_type":"literal","units":["дБ"],"canonical_unit":null},
     {"name":"Диапазон измерения эл. поля","aliases":[],"value_type":"literal","units":["В/м"],"canonical_unit":null},
     {"name":"Диапазон измеряемой мощности","aliases":[],"value_type":"literal","units":["Вт"],"canonical_unit":null},
@@ -3189,7 +3829,7 @@
     {"name":"Диапазон настройки выходного напряжения","aliases":[],"value_type":"literal","units":["В"],"canonical_unit":null},
     {"name":"Диапазон нивелирования","aliases":[],"value_type":"literal","units":["мин"],"canonical_unit":null},
     {"name":"Диапазон обработки","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
-    {"name":"Диапазон освещенности срабатывания","aliases":[],"value_type":"literal","units":["Люкс"],"canonical_unit":null},
+    {"name":"Диапазон освещенности срабатывания","aliases":[],"value_type":"literal","units":["лк"],"canonical_unit":null},
     {"name":"Диапазон перем. напряжения","aliases":[],"value_type":"literal","units":["В"],"canonical_unit":null},
     {"name":"Диапазон перемещения предметного столика","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Диапазон показаний уровня радиоактивного фона до","aliases":[],"value_type":"literal","units":["мкЗв/ч","мкР/ч"],"canonical_unit":null},
@@ -3260,7 +3900,7 @@
     {"name":"Диэлектрические потери общие","aliases":[],"value_type":"number","units":["Вт/кВАр"],"canonical_unit":"Вт/кВАр"},
     {"name":"Диэлектрический инструмент","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Диэлектрическое покрытие","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Длина","aliases":["Длина изделия","длина изделия"],"value_type":"number","units":["м","см","мм"],"canonical_unit":"м","role":"length","observed_other_units":["дюйм"]},
+    {"name":"Длина","aliases":["Длина изделия","длина изделия"],"value_type":"number","units":["дюйм","м","мм","см"],"canonical_unit":"м","role":"length"},
     {"name":"Длина (держатель + зажим)","aliases":[],"value_type":"literal","units":["м"],"canonical_unit":null},
     {"name":"Длина (неактивированного)","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Длина 1 лоскута","aliases":[],"value_type":"number","units":["см"],"canonical_unit":"см"},
@@ -3494,7 +4134,7 @@
     {"name":"Длина трассы сканирования","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Длина троса","aliases":[],"value_type":"number","units":["м","мм"],"canonical_unit":"м"},
     {"name":"Длина троса/ленты/цепи","aliases":[],"value_type":"number","units":["м"],"canonical_unit":"м"},
-    {"name":"Длина упаковки","aliases":[],"value_type":"number","units":["м","см","мм"],"canonical_unit":"мм"},
+    {"name":"Длина упаковки","aliases":[],"value_type":"number","units":["м","мм","см"],"canonical_unit":"мм"},
     {"name":"Длина упора","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Длина уровня","aliases":[],"value_type":"number","units":["м"],"canonical_unit":"м"},
     {"name":"Длина установочного провода","aliases":[],"value_type":"literal","units":["м"],"canonical_unit":null},
@@ -4192,16 +4832,16 @@
     {"name":"Еврокатушка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Единиц в упаковке","aliases":[],"value_type":"number","units":["шт"],"canonical_unit":"шт"},
     {"name":"Единицы измерения","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Емкость","aliases":[],"value_type":"literal","units":["А*ч","кг","л","мА*ч","мкФ","пФ/м"],"canonical_unit":null},
-    {"name":"Емкость 1 АКБ","aliases":[],"value_type":"number","units":["А*ч"],"canonical_unit":"А*ч"},
+    {"name":"Емкость","aliases":[],"value_type":"literal","units":["А·ч","кг","л","мА·ч","мкФ","пФ/м"],"canonical_unit":null},
+    {"name":"Емкость 1 АКБ","aliases":[],"value_type":"number","units":["А·ч"],"canonical_unit":"А·ч"},
     {"name":"Емкость автоподатчика (ADF)","aliases":[],"value_type":"number","units":["лист."],"canonical_unit":"лист."},
-    {"name":"Емкость АКБ","aliases":[],"value_type":"literal","units":["А*ч"],"canonical_unit":null},
-    {"name":"Емкость аккумулятора","aliases":[],"value_type":"literal","units":["А*ч","Втч","мА","мА*ч"],"canonical_unit":null},
+    {"name":"Емкость АКБ","aliases":[],"value_type":"literal","units":["А·ч"],"canonical_unit":null},
+    {"name":"Емкость аккумулятора","aliases":[],"value_type":"literal","units":["А·ч","Вт·ч","мА","мА·ч"],"canonical_unit":null},
     {"name":"Емкость бака","aliases":[],"value_type":"literal","units":["л"],"canonical_unit":null},
     {"name":"Емкость бака для горячей воды","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Емкость бака для масла","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Емкость бака для холодной воды","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
-    {"name":"Емкость батареи","aliases":[],"value_type":"number","units":["мА*ч"],"canonical_unit":"мА*ч"},
+    {"name":"Емкость батареи","aliases":[],"value_type":"number","units":["мА·ч"],"canonical_unit":"мА·ч"},
     {"name":"Емкость бачка","aliases":[],"value_type":"literal","units":["л"],"canonical_unit":null},
     {"name":"Емкость бункера","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Емкость для молока","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -4209,7 +4849,7 @@
     {"name":"Емкость для сока","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Емкость для специй","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Емкость загрузочного лотка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Емкость заряжаемых аккумуляторов","aliases":[],"value_type":"number","units":["мА*ч"],"canonical_unit":"мА*ч"},
+    {"name":"Емкость заряжаемых аккумуляторов","aliases":[],"value_type":"number","units":["мА·ч"],"canonical_unit":"мА·ч"},
     {"name":"Емкость картриджа","aliases":[],"value_type":"literal","units":["мл"],"canonical_unit":null},
     {"name":"Емкость конденсаторов","aliases":[],"value_type":"number","units":["мФ"],"canonical_unit":"мФ"},
     {"name":"Емкость контейнера для воды","aliases":[],"value_type":"number","units":["мл"],"canonical_unit":"мл"},
@@ -4224,7 +4864,7 @@
     {"name":"Емкость топливного бака","aliases":[],"value_type":"literal","units":["л"],"canonical_unit":null},
     {"name":"Жаропрочный","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Жгут","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Жестк. вращ. момент","aliases":[],"value_type":"literal","units":["Нм"],"canonical_unit":null},
+    {"name":"Жестк. вращ. момент","aliases":[],"value_type":"literal","units":["Н·м"],"canonical_unit":null},
     {"name":"Жесткий каркас","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Жесткость","aliases":[],"value_type":"literal","units":["кПа"],"canonical_unit":null},
     {"name":"Жесткость 1-ой стороны","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -4606,7 +5246,7 @@
     {"name":"Ионизатор","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Ионизация","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Ионный обмен","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Исполнение","aliases":[],"value_type":"string","units":[],"canonical_unit":null,"role":"execution","value_aliases":{"плоский":["плоская","плоское","плоские"],"воротниковый":["воротниковая","воротниковое"],"прямой":["прямая"],"угловой":["угловая"],"фланцевый":["фланцевая"],"муфтовый":["муфтовая"],"шестигранный":["шестигранная","с шестигранной головкой"]}},
+    {"name":"Исполнение","aliases":[],"value_type":"string","units":[],"canonical_unit":null,"role":"execution","value_aliases":{"плоский":["плоская","плоское","плоские"],"воротниковый":["воротниковая","воротниковое"],"прямой":["прямая"],"угловой":["угловая"],"фланцевый":["фланцевая"],"муфтовый":["муфтовая"],"шестигранный":["шестигранная"]}},
     {"name":"Исполнение выводов катушки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Исполнение датчика","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Исполнение двери","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -5574,8 +6214,8 @@
     {"name":"Круговой","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Кружевная","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Крупная терка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Крутящий момент","aliases":[],"value_type":"literal","units":["Нм"],"canonical_unit":null},
-    {"name":"Крутящий момент электропривода","aliases":[],"value_type":"number","units":["Нм"],"canonical_unit":"Нм"},
+    {"name":"Крутящий момент","aliases":[],"value_type":"literal","units":["Н·м"],"canonical_unit":null},
+    {"name":"Крутящий момент электропривода","aliases":[],"value_type":"number","units":["Н·м"],"canonical_unit":"Н·м"},
     {"name":"Крыло","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Крыша","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Крышка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -5726,7 +6366,7 @@
     {"name":"Максимальная длина кабеля","aliases":[],"value_type":"number","units":["м"],"canonical_unit":"м"},
     {"name":"Максимальная длина разметки","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Максимальная длина этикетки","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
-    {"name":"Максимальная емкость аккумулятора","aliases":[],"value_type":"number","units":["А*ч"],"canonical_unit":"А*ч"},
+    {"name":"Максимальная емкость аккумулятора","aliases":[],"value_type":"number","units":["А·ч"],"canonical_unit":"А·ч"},
     {"name":"Максимальная крупность заполнителей","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Максимальная масса бухты","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
     {"name":"Максимальная монтажная высота","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
@@ -5762,7 +6402,7 @@
     {"name":"Максимальная ширина рулона пленки","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Максимальная ширина устройства","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Максимальная ширина этикетки","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
-    {"name":"Максимально допустимая емкость аккумулятора","aliases":[],"value_type":"literal","units":["А*ч"],"canonical_unit":null},
+    {"name":"Максимально допустимая емкость аккумулятора","aliases":[],"value_type":"literal","units":["А·ч"],"canonical_unit":null},
     {"name":"Максимальное время отсрочки запуска","aliases":[],"value_type":"number","units":["ч"],"canonical_unit":"ч"},
     {"name":"Максимальное входное давление","aliases":[],"value_type":"number","units":["МПа"],"canonical_unit":"МПа"},
     {"name":"Максимальное давление","aliases":[],"value_type":"literal","units":["МПа","бар","мбар"],"canonical_unit":null},
@@ -5772,7 +6412,7 @@
     {"name":"Максимальное рабочее давление","aliases":[],"value_type":"number","units":["бар","кПа"],"canonical_unit":"бар"},
     {"name":"Максимальное раскрытие","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Максимальное усилие","aliases":[],"value_type":"number","units":["т"],"canonical_unit":"т"},
-    {"name":"Максимальное усилие на входе","aliases":[],"value_type":"number","units":["Нм"],"canonical_unit":"Нм"},
+    {"name":"Максимальное усилие на входе","aliases":[],"value_type":"number","units":["Н·м"],"canonical_unit":"Н·м"},
     {"name":"Максимальное число регистрируемых ударов","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Максимальный вес рулона","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
     {"name":"Максимальный внутренний диаметр бобины","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
@@ -5785,7 +6425,7 @@
     {"name":"Максимальный диаметр упора","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Максимальный количество прописных букв в строке","aliases":[],"value_type":"number","units":["шт"],"canonical_unit":"шт"},
     {"name":"Максимальный количество строчных букв в строке","aliases":[],"value_type":"number","units":["шт"],"canonical_unit":"шт"},
-    {"name":"Максимальный момент","aliases":[],"value_type":"number","units":["Нм"],"canonical_unit":"Нм"},
+    {"name":"Максимальный момент","aliases":[],"value_type":"number","units":["Н·м"],"canonical_unit":"Н·м"},
     {"name":"Максимальный напор воздуха","aliases":[],"value_type":"number","units":["Па"],"canonical_unit":"Па"},
     {"name":"Максимальный объем перемешиваемой среды","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Максимальный перепад давления","aliases":[],"value_type":"number","units":["бар"],"canonical_unit":"бар"},
@@ -6278,7 +6918,7 @@
     {"name":"Мах допустимая нагрузка на одну опору","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
     {"name":"Мах емкость бутыли","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Мах емкость карты памяти","aliases":[],"value_type":"number","units":["Гб"],"canonical_unit":"Гб"},
-    {"name":"Мах емкость тестируемых АКБ","aliases":[],"value_type":"number","units":["А*ч"],"canonical_unit":"А*ч"},
+    {"name":"Мах емкость тестируемых АКБ","aliases":[],"value_type":"number","units":["А·ч"],"canonical_unit":"А·ч"},
     {"name":"Мах захват","aliases":[],"value_type":"literal","units":["дюйм","мм"],"canonical_unit":null},
     {"name":"Мах защищаемый объем","aliases":[],"value_type":"number","units":["м³"],"canonical_unit":"м³"},
     {"name":"Мах зернистость","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -6658,7 +7298,7 @@
     {"name":"Мощность насоса подачи СОЖ","aliases":[],"value_type":"literal","units":["Вт"],"canonical_unit":null},
     {"name":"Мощность номинальная при 220 В","aliases":[],"value_type":"number","units":["кВт"],"canonical_unit":"кВт"},
     {"name":"Мощность номинальная при 380 В","aliases":[],"value_type":"number","units":["кВт"],"canonical_unit":"кВт"},
-    {"name":"Мощность освещения","aliases":[],"value_type":"number","units":["Lux"],"canonical_unit":"Lux"},
+    {"name":"Мощность освещения","aliases":[],"value_type":"number","units":["лк"],"canonical_unit":"лк"},
     {"name":"Мощность охлаждения","aliases":[],"value_type":"number","units":["Вт"],"canonical_unit":"Вт"},
     {"name":"Мощность парогенератора","aliases":[],"value_type":"number","units":["Вт"],"canonical_unit":"Вт"},
     {"name":"Мощность паяльника","aliases":[],"value_type":"literal","units":["Вт"],"canonical_unit":null},
@@ -6700,7 +7340,7 @@
     {"name":"Мыло","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Мыльница","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Мыльница в комплекте","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Мягк.вращ. момент","aliases":[],"value_type":"literal","units":["Нм"],"canonical_unit":null},
+    {"name":"Мягк.вращ. момент","aliases":[],"value_type":"literal","units":["Н·м"],"canonical_unit":null},
     {"name":"Мягкий","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Мягкое сиденье","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Мясорубка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -6754,7 +7394,7 @@
     {"name":"Название основной ткани","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Название сорта","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Название утеплителя","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Назначение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Назначение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null,"role":"purpose","text_via_rule":true,"value_aliases":{"для манометра":["манометра","для установки манометра"]}},
     {"name":"Назначение модель","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Назначение обложки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Назначение производитель","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -6984,7 +7624,7 @@
     {"name":"Наружная ширина ремня","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Наружный SPLINE","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Наружный TORX","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Наружный диаметр","aliases":["Внешний диаметр","внешний диаметр"],"value_type":"number","units":["м","см","мм"],"canonical_unit":"мм","observed_other_units":["дюйм"]},
+    {"name":"Наружный диаметр","aliases":["Внешний диаметр","внешний диаметр"],"value_type":"number","units":["дюйм","м","мм","см"],"canonical_unit":"мм"},
     {"name":"Наружный диаметр боковых отверстий","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Наружный диаметр верхнего отверстия","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Наружный диаметр верхней секции","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
@@ -7108,6 +7748,7 @@
     {"name":"Номер втулки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Номер двутавра","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Номер знака","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Номер исполнения","aliases":[],"value_type":"integer","units":[],"canonical_unit":null,"role":"execution_number"},
     {"name":"Номер кисти","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Номер ключа","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Номер крючка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -7119,8 +7760,8 @@
     {"name":"Номинальная глубина бурения","aliases":[],"value_type":"number","units":["см"],"canonical_unit":"см"},
     {"name":"Номинальная длина ремня","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Номинальная масса ОТВ","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
-    {"name":"Номинальная мощность","aliases":[],"value_type":"literal","units":["В*А","Вт","кВт","л.с."],"canonical_unit":null},
-    {"name":"Номинальная мощность нагрузки","aliases":[],"value_type":"literal","units":["В*А","Вт"],"canonical_unit":null},
+    {"name":"Номинальная мощность","aliases":[],"value_type":"literal","units":["В·А","Вт","кВт","л.с."],"canonical_unit":null},
+    {"name":"Номинальная мощность нагрузки","aliases":[],"value_type":"literal","units":["В·А","Вт"],"canonical_unit":null},
     {"name":"Номинальная сила тока","aliases":[],"value_type":"literal","units":["А"],"canonical_unit":null},
     {"name":"Номинальное время работы в аварийном режиме","aliases":[],"value_type":"number","units":["ч"],"canonical_unit":"ч"},
     {"name":"Номинальное входное напряжение","aliases":[],"value_type":"literal","units":["В"],"canonical_unit":null},
@@ -7141,8 +7782,8 @@
     {"name":"Номинальное число оборотов","aliases":[],"value_type":"number","units":["об/мин"],"canonical_unit":"об/мин"},
     {"name":"Номинальный выходной ток","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
     {"name":"Номинальный диаметр до/после усадки","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
-    {"name":"Номинальный крутящий момент","aliases":[],"value_type":"number","units":["Нм"],"canonical_unit":"Нм"},
-    {"name":"Номинальный момент затяжки","aliases":[],"value_type":"number","units":["Нм"],"canonical_unit":"Нм"},
+    {"name":"Номинальный крутящий момент","aliases":[],"value_type":"number","units":["Н·м"],"canonical_unit":"Н·м"},
+    {"name":"Номинальный момент затяжки","aliases":[],"value_type":"number","units":["Н·м"],"canonical_unit":"Н·м"},
     {"name":"Номинальный момент электромагнита, Н*м (кг*см)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Номинальный объем ОТВ","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Номинальный продолжительный ток","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
@@ -7216,7 +7857,7 @@
     {"name":"Общая длина пластин в собранном виде","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Общая длина прутьев","aliases":[],"value_type":"number","units":["м"],"canonical_unit":"м"},
     {"name":"Общая длина шипа","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
-    {"name":"Общая емкость блока","aliases":[],"value_type":"number","units":["А*ч"],"canonical_unit":"А*ч"},
+    {"name":"Общая емкость блока","aliases":[],"value_type":"number","units":["А·ч"],"canonical_unit":"А·ч"},
     {"name":"Общая масса алмазов","aliases":[],"value_type":"number","units":["карат"],"canonical_unit":"карат"},
     {"name":"Общая мощность","aliases":[],"value_type":"number","units":["Вт"],"canonical_unit":"Вт"},
     {"name":"Общая мощность конфорок","aliases":[],"value_type":"number","units":["кВт"],"canonical_unit":"кВт"},
@@ -7393,8 +8034,8 @@
     {"name":"Ортопедический","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Ортопедическое","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Освещение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Освещенность","aliases":[],"value_type":"number","units":["Люкс"],"canonical_unit":"Люкс"},
-    {"name":"Освещенность датчика","aliases":[],"value_type":"literal","units":["Люкс"],"canonical_unit":null},
+    {"name":"Освещенность","aliases":[],"value_type":"number","units":["лк"],"canonical_unit":"лк"},
+    {"name":"Освещенность датчика","aliases":[],"value_type":"literal","units":["лк"],"canonical_unit":null},
     {"name":"Оснащение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Оснащено солнечной батареей","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Основа","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -7446,7 +8087,7 @@
     {"name":"Отвертка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Ответная планка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Отвод воздуха","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Отдаваемая мощность","aliases":[],"value_type":"number","units":["кВ*А"],"canonical_unit":"кВ*А"},
+    {"name":"Отдаваемая мощность","aliases":[],"value_type":"number","units":["кВ·А"],"canonical_unit":"кВ·А"},
     {"name":"Отделение для запасных лезвий","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Отделение для карандаша/ручки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Отделение для обуви","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -7631,7 +8272,7 @@
     {"name":"Петля для подвеса","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Петля для подвешивания","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Пика в комплекте","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Пиковая мощность","aliases":[],"value_type":"literal","units":["В*А","Вт"],"canonical_unit":null},
+    {"name":"Пиковая мощность","aliases":[],"value_type":"literal","units":["В·А","Вт"],"canonical_unit":null},
     {"name":"Пиковая мощность нагрузки","aliases":[],"value_type":"number","units":["Вт"],"canonical_unit":"Вт"},
     {"name":"Пиковый сброс","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Пиковый ток","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
@@ -7815,7 +8456,7 @@
     {"name":"Повышенная звукоизоляция","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Повышенная прочность","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Повышенной точности","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Погрешность","aliases":[],"value_type":"literal","units":["%","°C,±","Люкс","мкм","мм"],"canonical_unit":null},
+    {"name":"Погрешность","aliases":[],"value_type":"literal","units":["%","°C,±","лк","мкм","мм"],"canonical_unit":null},
     {"name":"Погрешность времени дозы","aliases":[],"value_type":"number","units":["%"],"canonical_unit":"%"},
     {"name":"Погрешность измерения","aliases":[],"value_type":"literal","units":["%","Гц"],"canonical_unit":null},
     {"name":"Погрешность измерения температуры воздуха","aliases":[],"value_type":"literal","units":["°C"],"canonical_unit":null},
@@ -8182,7 +8823,7 @@
     {"name":"Полка/полка-стенка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Полки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Полная","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Полная мощность","aliases":[],"value_type":"number","units":["В*А"],"canonical_unit":"В*А"},
+    {"name":"Полная мощность","aliases":[],"value_type":"number","units":["В·А"],"canonical_unit":"В·А"},
     {"name":"Полная резьба","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Полное выдвижение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Полнопроходной","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -8269,8 +8910,8 @@
     {"name":"Потребление воздуxа","aliases":[],"value_type":"literal","units":["л/мин"],"canonical_unit":null},
     {"name":"Потребление воздуха","aliases":[],"value_type":"literal","units":["л/мин"],"canonical_unit":null},
     {"name":"Потребляемая (активная) мощность при втянутом якоре","aliases":[],"value_type":"number","units":["Вт"],"canonical_unit":"Вт"},
-    {"name":"Потребляемая (полная) мощность в момент включения","aliases":[],"value_type":"number","units":["В*А"],"canonical_unit":"В*А"},
-    {"name":"Потребляемая (полная) мощность при втянутом якоре","aliases":[],"value_type":"number","units":["В*А"],"canonical_unit":"В*А"},
+    {"name":"Потребляемая (полная) мощность в момент включения","aliases":[],"value_type":"number","units":["В·А"],"canonical_unit":"В·А"},
+    {"name":"Потребляемая (полная) мощность при втянутом якоре","aliases":[],"value_type":"number","units":["В·А"],"canonical_unit":"В·А"},
     {"name":"Потребляемая мощность","aliases":[],"value_type":"number","units":["Вт","кВт"],"canonical_unit":"Вт"},
     {"name":"Потребляемая мощность ближнего света","aliases":[],"value_type":"literal","units":["Вт"],"canonical_unit":null},
     {"name":"Потребляемая мощность ближнего/дальнего света","aliases":[],"value_type":"literal","units":["Вт"],"canonical_unit":null},
@@ -8560,7 +9201,7 @@
     {"name":"Рабочая ширина без/с 1/с 2 боковыми щетками","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Рабочее (осевое) усилие","aliases":[],"value_type":"number","units":["т"],"canonical_unit":"т"},
     {"name":"Рабочее горючее","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Рабочее давление","aliases":[],"value_type":"number","units":["МПа","бар","кПа","Па"],"canonical_unit":"МПа","observed_other_units":["атм"]},
+    {"name":"Рабочее давление","aliases":[],"value_type":"number","units":["МПа","Па","атм","бар","кПа"],"canonical_unit":"МПа"},
     {"name":"Рабочее давление (мин./макс.)","aliases":[],"value_type":"literal","units":["атм"],"canonical_unit":null},
     {"name":"Рабочее давление бака","aliases":[],"value_type":"number","units":["МПа"],"canonical_unit":"МПа"},
     {"name":"Рабочее давление воздуха","aliases":[],"value_type":"literal","units":["бар"],"canonical_unit":null},
@@ -8942,7 +9583,7 @@
     {"name":"Разрезаемый материал","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Разрезная","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Разрезной","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Разрешение","aliases":[],"value_type":"literal","units":["dpi","px","Люкс","Мп","угл. сек"],"canonical_unit":null},
+    {"name":"Разрешение","aliases":[],"value_type":"literal","units":["dpi","px","Мп","лк","угл. сек"],"canonical_unit":null},
     {"name":"Разрешение видео","aliases":[],"value_type":"literal","units":["px"],"canonical_unit":null},
     {"name":"Разрешение видеокамеры","aliases":[],"value_type":"literal","units":["px"],"canonical_unit":null},
     {"name":"Разрешение дисплея","aliases":[],"value_type":"literal","units":["px"],"canonical_unit":null},
@@ -9089,7 +9730,7 @@
     {"name":"Растекаемость","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Растения в составе","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Растягивающийся","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Расход","aliases":[],"value_type":"number","units":["м³/ч","л/мин"],"canonical_unit":"м³/ч","role":"flow","observed_other_units":["г/м²","кг/м²","л/м²","м²","мл","мл/м²","шт/м²"]},
+    {"name":"Расход","aliases":[],"value_type":"number","units":["л/мин","м³/ч"],"canonical_unit":"м³/ч","role":"flow","observed_other_units":["г/м²","кг/м²","л/м²","м²","мл","мл/м²","шт/м²"]},
     {"name":"Расход (гр на клапан)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Расход абразива","aliases":[],"value_type":"literal","units":["кг/ч"],"canonical_unit":null},
     {"name":"Расход воды","aliases":[],"value_type":"literal","units":["г/ч","л/мин","л/с","л/ч","мл/ч"],"canonical_unit":null},
@@ -10711,7 +11352,7 @@
     {"name":"Тип конфорок","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип кончика","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип корпуса","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Тип крана","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Тип крана","aliases":[],"value_type":"literal","units":[],"canonical_unit":null,"role":"valve_type","text_via_rule":true,"value_aliases":{"шаровой":["шаровая","шаровые"]}},
     {"name":"Тип крана для писсуара","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип крепежа","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип крепежа ручек","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -11229,7 +11870,7 @@
     {"name":"Тормоз двигателя","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тормоз задним колесом","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тормоз подошвы","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Тормозной момент Мт","aliases":[],"value_type":"number","units":["Нм"],"canonical_unit":"Нм"},
+    {"name":"Тормозной момент Мт","aliases":[],"value_type":"number","units":["Н·м"],"canonical_unit":"Н·м"},
     {"name":"Торцевая","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Торцевой захват","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Торцевые головки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -11407,7 +12048,7 @@
     {"name":"Удлинитель трещотки","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"УЗО в комплекте","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Узор на стекле","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Укладка напольного покрытия","aliases":[],"value_type":"literal","units":["дней"],"canonical_unit":null},
+    {"name":"Укладка напольного покрытия","aliases":[],"value_type":"literal","units":["сут"],"canonical_unit":null},
     {"name":"Укрепляющая","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Укрывистость","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Укрывной материал","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -11478,7 +12119,7 @@
     {"name":"Усилие","aliases":[],"value_type":"literal","units":["Н","кг","т"],"canonical_unit":null},
     {"name":"Усилие гиба","aliases":[],"value_type":"number","units":["кН"],"canonical_unit":"кН"},
     {"name":"Усилие зажима","aliases":[],"value_type":"literal","units":["Н","кг"],"canonical_unit":null},
-    {"name":"Усилие затяжки болта","aliases":[],"value_type":"number","units":["Нм"],"canonical_unit":"Нм"},
+    {"name":"Усилие затяжки болта","aliases":[],"value_type":"number","units":["Н·м"],"canonical_unit":"Н·м"},
     {"name":"Усилие магнита","aliases":[],"value_type":"number","units":["Н"],"canonical_unit":"Н"},
     {"name":"Усилие на разрыв","aliases":[],"value_type":"number","units":["кН"],"canonical_unit":"кН"},
     {"name":"Усилие на разрыв (Н/мм)","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -12105,6 +12746,7 @@
     {"name":"Число ударов при номинальном числе оборотов","aliases":[],"value_type":"literal","units":["уд/мин"],"canonical_unit":null},
     {"name":"Число фаз","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Число ходов","aliases":[],"value_type":"literal","units":["ход/мин"],"canonical_unit":null},
+    {"name":"Число ходов крана","aliases":["Количество ходов крана"],"value_type":"integer","units":[],"canonical_unit":null,"role":"valve_ways","text_via_rule":true,"value_aliases":{"3":["трех","трёх"],"2":["двух"],"4":["четырех","четырёх"]}},
     {"name":"Число ходов на холостом ходу","aliases":[],"value_type":"literal","units":["1/мин","движ/мин","ход/мин"],"canonical_unit":null},
     {"name":"Число швейных операций","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Число шлифовальных элементов","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -12532,7 +13174,7 @@
     {"name":"Энергия сварки","aliases":[],"value_type":"number","units":["Дж"],"canonical_unit":"Дж"},
     {"name":"Энергонезависимый","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Энергоотдача","aliases":[],"value_type":"literal","units":["Дж"],"canonical_unit":null},
-    {"name":"Энергопотребление","aliases":[],"value_type":"literal","units":["кВт*ч","мА"],"canonical_unit":null},
+    {"name":"Энергопотребление","aliases":[],"value_type":"literal","units":["кВт·ч","мА"],"canonical_unit":null},
     {"name":"Энергосберегающий","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Энергосберегающий режим","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Эспандер","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},

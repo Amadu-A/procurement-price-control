@@ -13,26 +13,24 @@ from app.domain.specification_characteristic_matching import (
 from app.domain.specification_evidence import comparable, interpreted
 
 
-def reasons_for_offer(row, wanted, offer, common, snapshots):
+def required_designations(row, wanted):
+    """Отмечает исходные обозначения, которые уже будут проверены как структурированные факты."""
+    source = row["name"] + " " + row.get("note", "")
+    residual = essentials(source)
+    checked = {(fact["name"], comparable(fact)) for fact in wanted}
+    for field in ("name", "note"):
+        for fact, fragment in interpreted(row.get(field, ""), row["name"]):
+            if (fact["name"], comparable(fact)) in checked:
+                residual.difference_update(essentials(fragment))
+    return residual
+
+
+def reasons_for_offer(row, wanted, offer, common, snapshots, residual):
     d = dictionary()
     desc = offer.get("name") or ""
     text = canonical(desc + " " + str(offer.get("mpn") or ""))
     if not brand_agrees(row.get("brand", ""), offer):
         return False, ["Отличается бренд или производитель"]
-    source_text = row["name"] + " " + row.get("note", "")
-    residual = essentials(source_text)
-    for f in wanted:
-        residual -= (
-            essentials(f["evidence"])
-            if len(essentials(f["evidence"])) == 1
-            and any(
-                x["name"] == f["name"]
-                and comparable(x) == comparable(f)
-                and canonical(fragment) == canonical(f["evidence"])
-                for x, fragment in interpreted(f["evidence"], source_text)
-            )
-            else set()
-        )
     text_facts = defaultdict(set)
     for fact, _ in interpreted(desc, desc):
         text_facts[fact["name"]].add(comparable(fact))
@@ -84,6 +82,7 @@ def evaluate(row, features, ranked, cards):
     d = dictionary()
     specific = any(f["name"] != d.roles["type"] for f in wanted)
     typed = any(f["name"] == d.roles["type"] for f in wanted)
+    residual = required_designations(row, wanted)
     diagnostic = []
     accepted = []
     for pid, score in ranked:
@@ -100,7 +99,7 @@ def evaluate(row, features, ranked, cards):
         matches = []
         for offer in card["offer_facts"]:
             ok, missing = (
-                reasons_for_offer(row, wanted, offer, card["common"], refs[offer["id"]])
+                reasons_for_offer(row, wanted, offer, card["common"], refs[offer["id"]], residual)
                 if typed and specific
                 else (False, ["Недостаточно исходных признаков"])
             )

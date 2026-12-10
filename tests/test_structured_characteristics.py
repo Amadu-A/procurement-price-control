@@ -18,6 +18,11 @@ def test_dictionary_and_units():
     assert d.fact("Материал", "Стальная") == d.fact("материал", "сталь")
     assert d.fact("Сечение жилы", "0,35", "мм2") == d.fact("Сечение жилы кабеля", "0.350", "мм²")
     assert d.fact("Длина изделия", "100", "см") == d.fact("Длина", "1", "м")
+    assert d.fact("Длина", "1", "дюйм") == d.fact("Длина", "25.4", "мм")
+    assert d.unit("кН")[2] == 1000 * d.unit("Н")[2]
+    assert d.unit("ч")[2] == 60 * d.unit("мин")[2]
+    assert d.fact("ГОСТ", "5927-70") == d.fact("Стандарт", "ГОСТ 5927-70")
+    assert d.fact("Стандарт", "5927-70")[0]["value"] == "5927-70"
     assert d.fact("Длина", "10", "мм²")[1]
     assert d.fact("Длина", "10-20", "м")[0]["value"] == "10-20"
     assert d.fact("Новый неизвестный параметр", "Аx12")[0]["value"] == "Аx12"
@@ -105,6 +110,27 @@ def test_identity_in_one_offer(name, good, bad):
     )
     assert choice == ["ok", "name", 0.8, ["a"]]
     assert report[0]["offers"][0]["reasons"]
+
+
+def test_long_vlm_evidence_preserves_material_synonym():
+    source = row("Фланец стальной плоский Ду200 Ру25 Ст.20")
+    proposals = [dict(name="Материал", value="сталь", unit=None, evidence=source["name"])]
+    verified = validate_row(source, proposals)[0]
+    option = card("Фланец плоский сталь DN200 PN25 Ст.20", ["one"], [])
+    assert evaluate(source, {"verified": verified}, [("p", 0.8)], {"p": option})[0]
+
+
+def test_three_way_valve_needs_explicit_confirmation():
+    source = row("Кран шаровой латунный 3-х ходовой для установки манометра Ду15 Ру25 Aquasfera")
+    verified = validate_row(source, [])[0]
+    assert any(f["name"] == "Число ходов крана" and f["value"] == "3" for f in verified)
+    base = "Кран для манометра шаровой латунь Ду15 Ру25 Aquasfera"
+    good, bad = card(base + " трехходовой", ["checked"], []), card(base, ["unconfirmed"], [])
+    choice, report = evaluate(
+        source, {"verified": verified}, [("bad", 0.99), ("ok", 0.8)], {"ok": good, "bad": bad}
+    )
+    assert choice == ["ok", "name", 0.8, ["checked"]]
+    assert "Число ходов крана" in str(report[0]["offers"][0]["reasons"])
 
 
 def test_separate_sources_and_price_only_changes():

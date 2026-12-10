@@ -91,6 +91,25 @@ async def run(args):
     )
     cases = sample(args.input)
     report = {}
+    if args.compare_prompts:
+        actual = [cases[i][0] for i in (3, 14, 15, 16, 17, 23, 25)]
+        for mode in ("selected", "compact", "full"):
+            started = time.monotonic()
+            result = await client.extract(actual, mode)
+            try:
+                content = json.loads(result["content"]) if result["finish"] == "stop" else None
+            except ValueError:
+                content = None
+            report[mode] = {
+                "rows": actual,
+                "requests": 1,
+                "retries": 0,
+                "seconds": round(time.monotonic() - started, 3),
+                **result,
+                "validation": check_response(content, actual),
+            }
+            write_json(args.output, report)
+        return
     for size in (10, 25, 50, 100, 200):
         stats = dict(
             requests=0,
@@ -163,5 +182,10 @@ if __name__ == "__main__":
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--url", default="http://shared-vlm:8000/v1")
+    parser.add_argument(
+        "--compare-prompts",
+        action="store_true",
+        help="Сравнить три варианта словаря на семи реальных позициях",
+    )
     parser.add_argument("--timeout", type=int, default=300)
     asyncio.run(run(parser.parse_args()))

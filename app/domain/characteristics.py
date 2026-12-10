@@ -104,6 +104,7 @@ class Dictionary:
         if unit and unit not in item["units"]:
             return name, value, unit, "Единица не подтверждена для характеристики"
         if kind in {"number", "integer"}:
+            value = self.values.get(name, {}).get(key(value), value)
             if not NUM.fullmatch(value) and not unit:
                 labeled = re.fullmatch(r"([+-]?\d+(?:[.,]\d+)?)\s*([^\d\s].*)", value)
                 if labeled and self.unit(labeled[2])[0] in item["units"]:
@@ -145,6 +146,8 @@ class Dictionary:
             if role == "steel" and re.fullmatch(r"ст\.?\s*\d+[а-яa-z]*", value, re.I):
                 value = "Ст." + re.sub(r"^ст\.?\s*", "", value, flags=re.I).upper()
             if role == "standard":
+                if key(raw_name) == "гост" and re.fullmatch(r"\d+(?:[.-]\d+)*", value):
+                    value = "ГОСТ " + value
                 value = (
                     re.sub(r"(?i)^(гост(?:\s*р)?|din|iso)\s*", lambda m: m[1].upper() + " ", value)
                     .replace("‑", "-")

@@ -7,7 +7,7 @@ from functools import cache
 
 from app.domain.characteristics import dictionary, key
 
-PROMPT_VERSION = 2
+PROMPT_VERSION = 3
 CHECKPOINT_VERSION = 2
 PROMPT = """Из исходных name, article, brand, note извлеки тип изделия и технические характеристики.
 Используй только канонические названия из словаря. Верни строковые value, unit либо null и точную непрерывную цитату evidence.
@@ -69,11 +69,19 @@ def vocabulary():
 
 
 def prompt(rows, mode="selected"):
+    d = dictionary()
+    roles = d.roles
+    guidance = (
+        f"Ду/DN → {roles['dn']}, Ру/PN → {roles['pn']}. "
+        f"В записи кабеля Ч×С верни отдельно {roles['cores']} и {roles['section']}. "
+        f"Для плоского фланца употреби {roles['execution']}, для формы головки болта — {roles['head']}. "
+        "Не объединяй размер и давление в одно значение.\n"
+    )
+    base = PROMPT + guidance
     if mode in {"full", "compact"}:
-        return PROMPT + dictionary_text(mode)
+        return base + dictionary_text(mode)
     if mode != "selected":
         raise ValueError("Неизвестный вариант представления словаря")
-    d = dictionary()
     names = set(d.roles.values())
     words = set(
         re.findall(
@@ -84,4 +92,4 @@ def prompt(rows, mode="selected"):
         related = vocabulary().get(word, ())
         if len(related) <= 15:
             names.update(related)
-    return PROMPT + "\n".join(compact(d.definitions[n]) for n in sorted(names))
+    return base + "\n".join(compact(d.definitions[n]) for n in sorted(names))
