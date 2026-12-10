@@ -1,6 +1,6 @@
 // app/presentation/static/api.js
-export async function api(path, method = "GET", body) {
-    const headers = {};
+export async function api(path, method = "GET", body, extraHeaders = {}) {
+    const headers = { ...extraHeaders };
     if (method !== "GET") {
         headers["X-CSRF-Token"] = document.querySelector("[name=csrf-token]").content;
     }

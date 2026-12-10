@@ -116,7 +116,8 @@ jobs = Table(
     "processing_jobs",
     metadata,
     pk(),
-    fk("source_id", "supplier_sources", index=True),
+    fk("source_id", "supplier_sources", index=True, optional=True),
+    Column("parameters", JSONB, nullable=False, server_default=text("'{}'::jsonb")),
     Column("kind", String(16), nullable=False),
     Column("status", String(16), nullable=False),
     Column("actor", String(50), nullable=False),
@@ -133,8 +134,14 @@ jobs = Table(
     Column("lease_token", Uuid),
     created(),
     updated(),
-    CheckConstraint("status IN ('queued', 'running', 'succeeded', 'failed')", name="ck_job_status"),
-    CheckConstraint("kind IN ('upload', 'refresh', 'offer_quote')", name="ck_job_kind"),
+    CheckConstraint(
+        "status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')", name="ck_job_status"
+    ),
+    CheckConstraint(
+        "(kind IN ('upload','refresh','offer_quote') AND source_id IS NOT NULL) OR "
+        "(kind IN ('spec_pricing','product_index') AND source_id IS NULL)",
+        name="ck_job_kind",
+    ),
     CheckConstraint("(kind = 'offer_quote') = (offer_id IS NOT NULL)", name="ck_job_offer"),
 )
 Index("ix_jobs_status_created", jobs.c.status, jobs.c.created_at)
@@ -144,6 +151,21 @@ Index(
     unique=True,
     postgresql_where=jobs.c.status.in_(("queued", "running")),
 )
+Index(
+    "uq_active_product_index",
+    jobs.c.kind,
+    unique=True,
+    postgresql_where=text("kind='product_index' AND status IN ('queued','running')"),
+)
+index_changes = Table(
+    "product_index_changes",
+    metadata,
+    Column("product_id", Uuid, primary_key=True),
+    Column(
+        "changed_at", DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
+    ),
+)
+
 outbox = Table(
     "job_outbox",
     metadata,

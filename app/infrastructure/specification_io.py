@@ -1,0 +1,364 @@
+# app/infrastructure/specification_io.py
+"""Чтение исходной спецификации и два экспорта из одного сохранённого результата."""
+
+import asyncio
+import json
+import shutil
+from copy import copy
+from datetime import date, datetime
+from decimal import Decimal
+from pathlib import Path
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile, ZipFile
+
+from openpyxl import load_workbook
+from openpyxl.comments import Comment
+from openpyxl.utils import get_column_letter
+from openpyxl.utils.exceptions import InvalidFileException
+
+from app.application.supplier_enrichment import product_url
+
+TEMPLATE = Path(__file__).resolve().parents[1] / "resources/specification_v1.xlsx"
+FIELDS = {
+    "Caption": 3,
+    "Units": 4,
+    "Quantity": 5,
+    "Brand": 13,
+    "Article": 14,
+    "UserComment1": 17,
+    "Pages": 18,
+    "Note": 19,
+}
+MAPPING = (
+    "Наименование 1С",
+    "Код номенклатуры 1С",
+    "GUID номенклатуры 1С",
+    "Единица измерения 1С",
+    "Статус сопоставления",
+    "Индекс позиции Mapper",
+)
+PRICES = (
+    "contract_price",
+    "currency",
+    "discount_percent",
+    "purchase_price",
+    "price_date",
+    "retail_price",
+    "total",
+)
+HEADERS = (
+    "Номенклатура",
+    "Ед. изм.",
+    "Кол-во",
+    "Цена (договорная)",
+    "Валюта",
+    "% скидки",
+    "Цена закупки",
+    "Дата цены",
+    "Цена (розничная)",
+    "Сумма",
+    "Бренд",
+    "Артикул",
+)
+
+
+def text(value) -> str:
+    return str(value) if value is not None else ""
+
+
+def read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def write_json(path: Path, data) -> None:
+    temporary = path.with_suffix(".part")
+    temporary.write_text(
+        json.dumps(data, ensure_ascii=False, allow_nan=False, default=str), encoding="utf-8"
+    )
+    temporary.replace(path)
+
+
+def source(row: dict) -> dict:
+    return row.get("source", row)
+
+
+def rows(document: dict, maximum: int) -> list[dict]:
+    items = document.get("items") if isinstance(document, dict) else None
+    if not isinstance(items, list) or not 0 < len(items) <= maximum:
+        raise ValueError(f"Ожидается от 1 до {maximum} товарных позиций")
+    result = []
+    for i, item in enumerate(items):
+        src = source(item) if isinstance(item, dict) else None
+        if (
+            not isinstance(src, dict)
+            or not isinstance(src.get("Caption"), str)
+            or not src["Caption"].strip()
+        ):
+            raise ValueError(f"Позиция {i + 1}: отсутствует исходная номенклатура Caption")
+        if any(
+            isinstance(src.get(f), (list, dict, bool)) or len(text(src.get(f))) > 4096
+            for f in FIELDS
+        ):
+            raise ValueError(f"Позиция {i + 1}: некорректные исходные поля")
+        if any(
+            item.get(f) is not None and not isinstance(item[f], dict) for f in ("onec", "matching")
+        ):
+            raise ValueError(f"Позиция {i + 1}: некорректные поля Mapper")
+        result.append(
+            dict(
+                row_id=i,
+                name=src["Caption"].strip(),
+                unit=text(src.get("Units")).strip(),
+                quantity=text(src.get("Quantity")),
+                brand=text(src.get("Brand")).strip(),
+                article=text(src.get("Article")).strip(),
+                note=text(src.get("Note")).strip(),
+            )
+        )
+    return result
+
+
+def spec_sheet(book):
+    found = [s for s in book.worksheets if tuple(c.value for c in s[1][2:14]) == HEADERS]
+    if len(found) != 1:
+        raise ValueError("Ожидается один лист шаблона Extracting/Mapper с графами C:N")
+    sheet = found[0]
+    if sheet["Z1"].value not in (None, "Источник цены") or (
+        sheet["Z1"].value is None
+        and any(sheet.cell(i, 26).value is not None for i in range(2, sheet.max_row + 1))
+    ):
+        raise ValueError("Столбец Z занят другим полем")
+    return sheet
+
+
+def json_scalar(value):
+    return value.isoformat() if isinstance(value, (date, datetime)) else value
+
+
+def inspect_file(
+    path: Path, filename: str, maximum: int, byte_limit: int
+) -> tuple[dict, list[int]]:
+    if path.stat().st_size > byte_limit:
+        raise ValueError("Превышен размер спецификации")
+    if path.suffix == ".json":
+        try:
+            doc = read_json(path)
+        except (UnicodeError, ValueError, RecursionError) as exc:
+            raise ValueError("Некорректный JSON спецификации") from exc
+        rows(doc, maximum)
+        return doc, list(range(2, len(doc["items"]) + 2))
+    if path.suffix != ".xlsx":
+        raise ValueError("Ожидается файл XLSX или JSON")
+    try:
+        with ZipFile(path) as archive:
+            entries = archive.infolist()
+            if (
+                len(entries) > 1024
+                or sum(e.file_size for e in entries) > byte_limit * 6
+                or any(
+                    e.flag_bits & 1 or e.filename.lower().endswith("vbaproject.bin")
+                    for e in entries
+                )
+            ):
+                raise ValueError("Книга превышает ограничения формата XLSX")
+        # Сначала проверяем размеры на потоковом представлении до создания ячеек.
+        probe = load_workbook(path, read_only=True, keep_links=False)
+        try:
+            if len(probe.worksheets) > 32 or any(
+                (s.max_row or 0) > maximum + 128 or (s.max_column or 0) > 256
+                for s in probe.worksheets
+            ):
+                raise ValueError("Превышены допустимые размеры листа")
+        finally:
+            probe.close()
+        book = load_workbook(path)
+    except (BadZipFile, KeyError, ParseError, InvalidFileException, OSError) as exc:
+        raise ValueError("Повреждённая книга XLSX") from exc
+    try:
+        sheet = spec_sheet(book)
+        indexes = []
+        items = []
+        for index in range(2, sheet.max_row + 1):
+            if not text(sheet.cell(index, 3).value).strip():
+                continue
+            item = {f: json_scalar(sheet.cell(index, c).value) for f, c in FIELDS.items()}
+            item["original_columns"] = {
+                get_column_letter(c): json_scalar(sheet.cell(index, c).value)
+                for c in range(1, sheet.max_column + 1)
+                if sheet.cell(index, c).value is not None
+            }
+            code = sheet.cell(index, 14)
+            if (
+                isinstance(code.value, int)
+                and code.number_format
+                and set(code.number_format) == {"0"}
+            ):
+                item["Article"] = str(code.value).zfill(len(code.number_format))
+            if sheet["T1"].value == MAPPING[0]:
+                values = [sheet.cell(index, c).value for c in range(20, 26)]
+                item.update(
+                    onec=dict(zip(("name", "code", "onec_guid", "unit"), values[:4], strict=True))
+                    if any(values[:4])
+                    else None,
+                    matching={"status": values[4]},
+                    index=values[5],
+                )
+            items.append(item)
+            indexes.append(index)
+        doc = {"file_name": filename, "items": items}
+        rows(doc, maximum)
+        return doc, indexes
+    finally:
+        book.close()
+
+
+class SpecificationDocuments:
+    def __init__(self, storage, settings):
+        self.storage, self.s = storage, settings
+
+    def folder(self, ident):
+        return self.storage.path(f"specifications/{ident}")
+
+    async def prepare(self, ident, filename, body):
+        folder = self.folder(ident)
+        folder.mkdir(parents=True, exist_ok=False)
+        path = folder / ("input" + Path(filename).suffix.lower())
+        try:
+            await asyncio.to_thread(path.write_bytes, body)
+            doc, indices = await asyncio.to_thread(
+                inspect_file, path, filename, self.s.spec_max_rows, self.s.spec_max_bytes
+            )
+            await asyncio.to_thread(
+                write_json, folder / "input-rows.json", {"document": doc, "indices": indices}
+            )
+            return len(indices)
+        except BaseException:
+            await self.discard(ident)
+            raise
+
+    async def discard(self, ident):
+        folder = self.folder(ident)
+        if folder.is_dir():
+            await asyncio.to_thread(shutil.rmtree, folder)
+
+    async def load(self, job):
+        data = await asyncio.to_thread(read_json, self.folder(job["id"]) / "input-rows.json")
+        doc = data["document"]
+        return doc, data["indices"], rows(doc, self.s.spec_max_rows)
+
+    async def checkpoint(self, job):
+        path = self.folder(job["id"]) / "checkpoint.json"
+        return await asyncio.to_thread(read_json, path) if path.exists() else {}
+
+    async def save_checkpoint(self, job, state):
+        await asyncio.to_thread(write_json, self.folder(job["id"]) / "checkpoint.json", state)
+
+    async def results(self, job, doc, indices):
+        folder = self.folder(job["id"])
+        target = folder / str(job["lease_token"])
+        target.mkdir(exist_ok=True)
+        path = folder / ("input" + Path(job["filename"]).suffix.lower())
+        await asyncio.to_thread(write_json, target / "result.json", doc)
+        await asyncio.to_thread(export, path, doc, indices, target / "result.xlsx")
+
+
+def literal(cell, value):
+    cell.value = value
+    if isinstance(value, str):
+        cell.data_type = "s"
+
+
+def template(doc):
+    book = load_workbook(TEMPLATE)
+    sheet = book.active
+    sheet.insert_cols(16)
+    for col in range(18, 15, -1):
+        letter = get_column_letter(col + 1)
+        dim = copy(sheet.column_dimensions[get_column_letter(col)])
+        dim.index = letter
+        dim.min = dim.max = col + 1
+        sheet.column_dimensions[letter] = dim
+    sheet.column_dimensions["P"].width = 30
+    for index in range(1, sheet.max_row + 1):
+        sheet.cell(index, 16)._style = copy(sheet.cell(index, 17)._style)
+    sheet["P1"] = "Источник/Наименование файла"
+    mapped = any("onec" in r or "matching" in r for r in doc["items"])
+    if mapped:
+        for col, (h, width) in enumerate(zip(MAPPING, (63, 28, 38, 24, 26, 26), strict=True), 20):
+            sheet.cell(1, col, h)._style = copy(sheet["S1"]._style)
+            sheet.column_dimensions[get_column_letter(col)].width = width
+    sample = sheet.max_row
+    for index, item in enumerate(doc["items"], 2):
+        if index > sample:
+            for col in range(1, 20):
+                sheet.cell(index, col)._style = copy(sheet.cell(sample, col)._style)
+            dim = copy(sheet.row_dimensions[sample])
+            dim.index = index
+            sheet.row_dimensions[index] = dim
+        for f, col in FIELDS.items():
+            literal(sheet.cell(index, col), source(item).get(f))
+        literal(sheet.cell(index, 16), doc.get("file_name"))
+        if mapped:
+            onec = item.get("onec") or {}
+            for c, v in enumerate(
+                [
+                    *(onec.get(k) for k in ("name", "code", "onec_guid", "unit")),
+                    (item.get("matching") or {}).get("status"),
+                    item.get("index"),
+                ],
+                20,
+            ):
+                cell = sheet.cell(index, c)
+                cell._style = copy(sheet.cell(index, 19)._style)
+                literal(cell, v)
+    if sample > len(doc["items"]) + 1:
+        sheet.delete_rows(len(doc["items"]) + 2, sample - len(doc["items"]) - 1)
+        for idx in list(sheet.row_dimensions):
+            if idx > len(doc["items"]) + 1:
+                del sheet.row_dimensions[idx]
+    return book
+
+
+def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
+    book = load_workbook(path) if path.suffix == ".xlsx" else template(doc)
+    try:
+        sheet = spec_sheet(book)
+        sheet["Z1"] = "Источник цены"
+        sheet["Z1"]._style = copy(sheet["S1"]._style)
+        sheet.column_dimensions["Z"].width = 44
+        for i, item in zip(indexes, doc["items"], strict=True):
+            price = item["pricing"]
+            for col, key in enumerate(PRICES, 6):
+                cell = sheet.cell(i, col)
+                value = price.get(key)
+                if value is None:
+                    cell.value = None
+                elif key == "price_date":
+                    cell.value = date.fromisoformat(value)
+                    cell.number_format = "dd.mm.yyyy"
+                elif key == "currency":
+                    literal(cell, value)
+                elif key == "discount_percent":
+                    cell.value = Decimal(value) / 100
+                    cell.number_format = "0.##%"
+                else:
+                    cell.value = Decimal(value)
+                    cell.number_format = "#,##0.00"
+            ref = sheet.cell(i, 26)
+            ref.hyperlink = None
+            ref.comment = None
+            url = product_url(price.get("source_url"))
+            literal(ref, url or price.get("source_description"))
+            if url:
+                ref.hyperlink = url
+            if price.get("purchase_price"):
+                ref.comment = Comment(
+                    ("Ориентировочная цена. " if price["is_estimated"] else "")
+                    + f"{price['supplier_name']} · {price['price_type']} · {price['price_date']}",
+                    "Контроль закупочных цен",
+                )
+        temp = target.with_suffix(".part")
+        book.save(temp)
+        temp.replace(target)
+    finally:
+        book.close()

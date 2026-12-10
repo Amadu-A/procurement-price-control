@@ -1,0 +1,37 @@
+<!-- app/presentation/templates/specification_pricing.html -->
+{% extends "base.html" %}
+{% block content %}
+{% if operator %}
+<section class="spec-work" aria-label="Обработка спецификации">
+  <form class="panel spec-form" id="spec-upload">
+    <div class="spec-file">
+      <input id="spec-file" type="file" name="file" accept=".xlsx,.json" required>
+      <span class="spec-file-icon" aria-hidden="true">▦</span>
+      <label for="spec-file"><strong id="spec-filename">Выберите спецификацию</strong>
+        <span id="spec-count" aria-live="polite">Excel или JSON</span></label>
+      <button type="button" class="button button--plain" data-remove hidden aria-label="Убрать выбранный файл" title="Убрать выбранный файл">×</button>
+    </div>
+    <label><input type="checkbox" name="articles" checked> Поиск по артикулу</label>
+    <label><input type="checkbox" name="names" checked> Поиск по наименованию и характеристикам</label>
+    <label><input type="checkbox" name="refresh" checked> Уточнение цен поставщиков</label>
+    <div id="spec-index-hint" class="muted"></div>
+    <button type="submit" class="button button--primary" disabled>Заполнить цены</button>
+    <output data-message aria-live="polite"></output>
+  </form>
+  <section id="spec-progress" class="panel spec-results" hidden aria-live="polite">
+    <h2>Обработка спецификации</h2><p data-stage></p><progress value="0" max="1"></progress>
+    <button type="button" class="button" data-cancel>Отменить обработку</button>
+  </section>
+  <section id="spec-result" class="panel spec-results" hidden aria-live="polite">
+    <h2>Результат обработки</h2>
+    <dl class="spec-counts"><div><dt>По артикулу</dt><dd data-stat="by_article"></dd></div>
+      <div><dt>По наименованию</dt><dd data-stat="by_name"></dd></div>
+      <div><dt>Заполнено цен</dt><dd data-stat="priced"></dd></div>
+      <div><dt>Без цены</dt><dd data-stat="unpriced"></dd></div></dl>
+    <progress data-ratio value="0" max="1"></progress><p data-summary></p><p class="muted" data-warning></p>
+    <div class="spec-actions"><a class="button" data-excel download>Скачать Excel</a><a class="button" data-json download>Скачать JSON</a></div>
+  </section>
+</section>
+<script type="module" src="/static/specification.js"></script>
+{% else %}<p><a href="/login">Войдите как оператор</a>, чтобы загрузить спецификацию и получить цены.</p>{% endif %}
+{% endblock %}

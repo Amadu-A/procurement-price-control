@@ -1,0 +1,192 @@
+# app/infrastructure/specification_search.py
+"""Ограниченные HTTP-клиенты shared inference и частного Qdrant проекта."""
+
+import json
+import math
+
+import httpx
+
+from app.application.specification_name_matching import PROMPT, SCHEMA, SearchUnavailable, inputs
+
+
+async def request(method, url, *, payload=None, timeout=90, limit=32_000_000):
+    try:
+        async with (
+            httpx.AsyncClient(trust_env=False, timeout=timeout) as client,
+            client.stream(method, url, json=payload) as response,
+        ):
+            response.raise_for_status()
+            data = bytearray()
+            async for chunk in response.aiter_bytes():
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise SearchUnavailable("Превышен размер ответа поискового сервиса")
+            return json.loads(data)
+    except httpx.HTTPStatusError as error:
+        raise SearchUnavailable(
+            f"{error.request.url.host} вернул HTTP {error.response.status_code}"
+        ) from None
+    except (httpx.HTTPError, ValueError) as error:
+        raise SearchUnavailable(
+            f"Ошибка соединения или формата ответа {httpx.URL(url).host}"
+        ) from error
+
+
+class SharedModels:
+    def __init__(self, settings):
+        self.s = settings
+
+    async def embed(self, texts):
+        data = await request(
+            "POST",
+            self.s.spec_embedding_url + "/embeddings",
+            payload={"model": self.s.spec_embedding_model, "input": texts},
+            timeout=self.s.spec_model_timeout,
+        )
+        try:
+            ordered = sorted(data["data"], key=lambda r: r["index"])
+            vectors = [r["embedding"] for r in ordered]
+            if (
+                [r["index"] for r in ordered] != list(range(len(texts)))
+                or not vectors
+                or any(
+                    not v
+                    or len(v) != len(vectors[0])
+                    or not any(v)
+                    or not all(math.isfinite(x) for x in v)
+                    for v in vectors
+                )
+            ):
+                raise ValueError()
+            return vectors
+        except (KeyError, IndexError, ValueError, TypeError) as exc:
+            raise SearchUnavailable("Несовместимый ответ shared Embedding") from exc
+
+    async def identity(self):
+        vector = (await self.embed(["Контроль совместимости номенклатуры DN50 PN16"]))[0]
+        return {
+            "model": self.s.spec_embedding_model,
+            "size": len(vector),
+            "probe": vector[:64],
+            "preparation": 1,
+        }
+
+    async def extract(self, rows):
+        data = await request(
+            "POST",
+            self.s.spec_vlm_url + "/chat/completions",
+            timeout=self.s.spec_model_timeout,
+            payload={
+                "model": self.s.spec_vlm_model,
+                "temperature": 0,
+                "max_tokens": min(self.s.spec_vlm_tokens, max(512, 128 * len(rows))),
+                "chat_template_kwargs": {"enable_thinking": False},
+                "messages": [
+                    {"role": "system", "content": PROMPT},
+                    {
+                        "role": "user",
+                        "content": json.dumps({"items": inputs(rows)}, ensure_ascii=False),
+                    },
+                ],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "specification_items", "schema": SCHEMA},
+                },
+            },
+        )
+        try:
+            choice = data["choices"][0]
+            return {
+                "content": choice["message"]["content"],
+                "finish": choice["finish_reason"],
+                "usage": data.get("usage", {}),
+            }
+        except (IndexError, KeyError, TypeError) as exc:
+            raise SearchUnavailable("Несовместимый ответ shared VLM") from exc
+
+
+class ProductVectors:
+    def __init__(self, settings):
+        self.url = settings.spec_qdrant_url
+        self.alias = settings.spec_index_alias
+
+    async def call(self, method, path, body=None):
+        return (await request(method, self.url + path, payload=body))["result"]
+
+    async def alias_target(self, alias):
+        aliases = (await self.call("GET", "/aliases"))["aliases"]
+        return next((a["collection_name"] for a in aliases if a["alias_name"] == alias), None)
+
+    async def current(self):
+        target = await self.alias_target(self.alias)
+        return (
+            (target, True) if target else (await self.alias_target(self.alias + "_sample"), False)
+        )
+
+    async def verify(self, name, identity):
+        info = await self.call("GET", "/collections/" + name)
+        previous = info["config"].get("metadata") or {}
+        if (
+            info["config"]["params"]["vectors"]["size"] != identity["size"]
+            or previous.get("model") != identity["model"]
+            or previous.get("preparation") != identity["preparation"]
+            or len(previous.get("probe", [])) != len(identity["probe"])
+            or any(
+                abs(a - b) > 0.0001
+                for a, b in zip(previous.get("probe", []), identity["probe"], strict=True)
+            )
+        ):
+            raise SearchUnavailable("Индекс несовместим с текущей моделью Embedding")
+
+    async def ensure(self, name, identity):
+        path = "/collections/" + name
+        if (await self.call("GET", path + "/exists"))["exists"]:
+            await self.verify(name, identity)
+        else:
+            await self.call(
+                "PUT",
+                path,
+                {
+                    "vectors": {"size": identity["size"], "distance": "Cosine", "on_disk": True},
+                    "metadata": identity,
+                    "on_disk_payload": True,
+                    "hnsw_config": {"on_disk": True},
+                },
+            )
+
+    async def fingerprints(self, name, ids):
+        points = await self.call(
+            "POST",
+            f"/collections/{name}/points",
+            {"ids": ids, "with_payload": ["fingerprint"], "with_vector": False},
+        )
+        return {p["id"]: p["payload"]["fingerprint"] for p in points}
+
+    async def upsert(self, name, points):
+        await self.call("PUT", f"/collections/{name}/points?wait=true", {"points": points})
+
+    async def remove(self, name, ids):
+        await self.call("POST", f"/collections/{name}/points/delete?wait=true", {"points": ids})
+
+    async def count(self, name):
+        return (await self.call("POST", f"/collections/{name}/points/count", {"exact": True}))[
+            "count"
+        ]
+
+    async def switch(self, alias, name):
+        old = await self.alias_target(alias)
+        if old == name:
+            return
+        actions = [{"delete_alias": {"alias_name": alias}}] if old else []
+        actions.append({"create_alias": {"collection_name": name, "alias_name": alias}})
+        await self.call("POST", "/collections/aliases", {"actions": actions})
+
+    async def search(self, name, vectors, top_k):
+        data = await self.call(
+            "POST",
+            f"/collections/{name}/points/query/batch",
+            {"searches": [{"query": v, "limit": top_k, "with_payload": False} for v in vectors]},
+        )
+        if len(data) != len(vectors):
+            raise SearchUnavailable("Неполная выдача Qdrant")
+        return [[(r["id"], r["score"]) for r in result["points"]] for result in data]

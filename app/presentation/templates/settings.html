@@ -8,4 +8,17 @@
   <div><dt>Шаблоны форматов и разрешённые хосты</dt><dd><a href="/suppliers">Настройки источников поставщиков</a></dd></div>
   <div><dt>Налоговая база, курс, доставка</dt><dd><a href="/procurement">Параметры расчёта закупки</a></dd></div>
 </dl>
+{% if operator %}
+<form class="panel form settings" id="product-index">
+  <h2>Поиск товаров</h2>
+  <dl><dt>Состояние Qdrant</dt><dd data-index="state">Загрузка…</dd>
+  <dt>Действующих товаров</dt><dd data-index="active">—</dd>
+  <dt>Проиндексировано</dt><dd data-index="indexed">—</dd>
+  <dt>Ожидают обновления</dt><dd data-index="pending">—</dd>
+  <dt>Последняя синхронизация</dt><dd data-index="last_sync">—</dd></dl>
+  <button class="button" type="submit" title="Построить полную коллекцию в фоне и переключить поиск после проверки">Построить полный индекс</button>
+  <output data-message aria-live="polite"></output>
+</form>
+<script type="module" src="/static/specification.js"></script>
+{% endif %}
 {% endblock %}

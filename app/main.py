@@ -18,7 +18,7 @@ from app.composition.container import Container
 from app.infrastructure.database.connection import ping
 from app.infrastructure.database.jobs import Conflict, NotFound
 from app.infrastructure.messaging import check
-from app.presentation import business_api, catalog_api, web
+from app.presentation import business_api, catalog_api, specification_pricing_api, web
 from app.presentation.security import actor
 from app.settings import Settings
 
@@ -47,6 +47,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.mount("/static", StaticFiles(directory=web.WEB / "static"), name="static")
     app.include_router(catalog_api.router)
     app.include_router(business_api.router)
+    app.include_router(specification_pricing_api.router)
     app.include_router(web.router)
 
     @app.middleware("http")

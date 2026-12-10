@@ -6,6 +6,9 @@ from pathlib import Path
 from app.application.import_price import ImportPrice
 from app.application.mapper_matching import MapperMatching
 from app.application.offer_quote import RefreshOfferQuote
+from app.application.product_indexing import ProductIndexing
+from app.application.specification_name_matching import SpecificationNames
+from app.application.specification_pricing import SpecificationPricing
 from app.application.supplier_connections import SupplierConnections
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
@@ -17,6 +20,8 @@ from app.infrastructure.database.offer_prices import OfferPrices
 from app.infrastructure.database.onec import OneCRepository
 from app.infrastructure.database.procurement import ProcurementRepository
 from app.infrastructure.database.product_identity import ProductIdentityRepository
+from app.infrastructure.database.specification import SpecificationCatalog
+from app.infrastructure.database.specification_jobs import SpecificationJobs
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
 from app.infrastructure.sources.browser import BrowserPublication
@@ -28,6 +33,8 @@ from app.infrastructure.sources.santech.parser import SantechParser
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import VERSION as VI_VERSION
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import parse_catalog
 from app.infrastructure.sources.vseinstrumenti.openapi import OpenAPI
+from app.infrastructure.specification_io import SpecificationDocuments
+from app.infrastructure.specification_search import ProductVectors, SharedModels
 from app.infrastructure.storage import Storage, digest, safe_name
 from app.settings import Settings
 
@@ -45,6 +52,36 @@ class SourceDownloader:
 
 
 class Container:
+    async def refresh_for_specification(self, parent, offer):
+        """Выполняет адресное дочернее задание с общей блокировкой и клиентом OpenAPI."""
+        from app.application.source_ports import SourceAccessError, SourceFormatError
+        from app.infrastructure.database.jobs import Conflict
+
+        try:
+            ident = await self.jobs.enqueue(
+                offer["source_id"],
+                parent["actor"],
+                offer_id=offer["offer_id"],
+                idempotency_key=f"spec-{parent['id']}-{offer['offer_id']}",
+            )
+            claimed = await self.jobs.claim(ident)
+            if not claimed:
+                old = await self.jobs.get(ident)
+                return (
+                    None
+                    if old["status"] == "succeeded"
+                    else (old["error"] or "Обновление уже выполняется")
+                )
+        except Conflict as exc:
+            return str(exc)
+        job, source = claimed
+        try:
+            await self.refresh_offer_quote.execute(job, source, self.jobs.progress)
+        except (Conflict, SourceAccessError, SourceFormatError) as exc:
+            await self.import_store.finish(job, error=str(exc))
+            return str(exc)
+        return None
+
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.engine = database(settings)
@@ -68,6 +105,24 @@ class Container:
         self.vi = OpenAPI(settings.vi_openapi_token, settings.http_timeout_seconds)
         self.offer_prices = OfferPrices(self.import_store)
         self.refresh_offer_quote = RefreshOfferQuote(self.offer_prices, self.vi.quote)
+        self.spec_jobs = SpecificationJobs(self.jobs)
+        self.spec_documents = SpecificationDocuments(self.storage, settings)
+        self.spec_catalog = SpecificationCatalog(self.engine, self.agreements)
+        self.vectors = ProductVectors(settings)
+        self.models = SharedModels(settings)
+        self.indexing = ProductIndexing(
+            self.spec_catalog, self.spec_jobs, self.models, self.vectors, settings
+        )
+        self.spec_names = SpecificationNames(self.models, self.vectors, self.spec_catalog, settings)
+        self.spec_pricing = SpecificationPricing(
+            self.spec_documents,
+            self.spec_catalog,
+            self.spec_names,
+            self.vectors,
+            self.spec_jobs,
+            self.refresh_for_specification,
+            settings,
+        )
         websites = SupplierHTTP(
             settings.http_timeout_seconds,
             settings.upload_max_bytes,

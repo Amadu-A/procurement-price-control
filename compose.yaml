@@ -4,6 +4,26 @@ name: procurement-price-control
 x-runtime: &runtime
   image: procurement-price-control:local
   environment:
+    SPEC_EXTRACTING_KEY: ${SPEC_EXTRACTING_KEY:-}
+    SPEC_MAPPER_KEY: ${SPEC_MAPPER_KEY:-}
+    SPEC_VLM_URL: ${SPEC_VLM_URL}
+    SPEC_VLM_MODEL: ${SPEC_VLM_MODEL}
+    SPEC_EMBEDDING_URL: ${SPEC_EMBEDDING_URL}
+    SPEC_EMBEDDING_MODEL: ${SPEC_EMBEDDING_MODEL}
+    SPEC_QDRANT_URL: ${SPEC_QDRANT_URL}
+    SPEC_INDEX_ALIAS: ${SPEC_INDEX_ALIAS}
+    SPEC_VLM_BATCH: ${SPEC_VLM_BATCH}
+    SPEC_VLM_TOKENS: ${SPEC_VLM_TOKENS}
+    SPEC_MODEL_TIMEOUT: ${SPEC_MODEL_TIMEOUT}
+    SPEC_EMBEDDING_BATCH: ${SPEC_EMBEDDING_BATCH}
+    SPEC_TOP_K: ${SPEC_TOP_K}
+    SPEC_INDEX_BATCH: ${SPEC_INDEX_BATCH}
+    SPEC_INDEX_SLICE_SECONDS: ${SPEC_INDEX_SLICE_SECONDS}
+    SPEC_QUOTE_TTL_HOURS: ${SPEC_QUOTE_TTL_HOURS}
+    SPEC_MAX_ROWS: ${SPEC_MAX_ROWS}
+    SPEC_MAX_BYTES: ${SPEC_MAX_BYTES}
+    SPEC_RETENTION_HOURS: ${SPEC_RETENTION_HOURS}
+    SPEC_SEARCH_CONCURRENCY: ${SPEC_SEARCH_CONCURRENCY}
     APP_ENV: ${APP_ENV}
     API_PORT: ${API_PORT}
     HTTP_BIND_IP: ${HTTP_BIND_IP}
@@ -49,6 +69,13 @@ x-runtime: &runtime
   networks: [private, ai-shared]
 
 services:
+  procurement-qdrant:
+    image: qdrant/qdrant:v1.19.0
+    restart: unless-stopped
+    networks: [private]
+    volumes:
+      - product_vectors:/qdrant/storage
+
   procurement-browser:
     image: selenium/standalone-chromium:4.54.0-20261124
     restart: unless-stopped
@@ -111,6 +138,7 @@ services:
         condition: service_healthy
 
 volumes:
+  product_vectors:
   catalog_files:
   postgres_data:
 

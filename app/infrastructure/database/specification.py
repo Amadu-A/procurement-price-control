@@ -1,0 +1,235 @@
+# app/infrastructure/database/specification.py
+"""Пакетные выборки товаров, коммерческих условий и состояния поискового индекса."""
+
+from collections import defaultdict
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import delete, func, or_, select, text, true, tuple_
+
+from app.application.supplier_enrichment import product_url
+from app.application.vi_openapi import MOSCOW
+from app.domain.catalog import fingerprint
+from app.infrastructure.database.catalog import current_source, price_observations
+from app.infrastructure.database.schema import (
+    index_changes,
+    manufacturers,
+    offers,
+    products,
+    sources,
+    suppliers,
+    versions,
+)
+
+
+class SpecificationCatalog:
+    def __init__(self, engine, agreements):
+        self.engine = engine
+        self.agreements = agreements
+
+    async def articles(self, codes: set[str]) -> dict:
+        found = defaultdict(set)
+        async with self.engine.connect() as conn:
+            queries = list(codes)
+            for i in range(0, len(queries), 512):
+                keys = queries[i : i + 512]
+                for col in (products.c.mpn, offers.c.mpn_raw, offers.c.supplier_article):
+                    code = func.spec_article(col)
+                    stmt = select(code, products.c.id).where(
+                        col.is_not(None), code.in_(keys), products.c.archived_at.is_(None)
+                    )
+                    if col.table is offers:
+                        stmt = stmt.join_from(
+                            products, offers, offers.c.product_id == products.c.id
+                        ).where(offers.c.is_available_in_source)
+                        if col is offers.c.supplier_article:
+                            stmt = stmt.where(
+                                or_(
+                                    offers.c.mpn_raw == col,
+                                    col.is_distinct_from(offers.c.sku)
+                                    & col.is_distinct_from(offers.c.ens_number)
+                                    & col.is_distinct_from(offers.c.jde_number),
+                                )
+                            )
+                    for key, ident in await conn.execute(stmt):
+                        found[key].add(str(ident))
+        return found
+
+    async def cards(self, ids) -> dict:
+        result = {}
+        keys = [UUID(str(i)) for i in set(ids)]
+        async with self.engine.connect() as conn:
+            for offset in range(0, len(keys), 512):
+                batch = keys[offset : offset + 512]
+                for row in (
+                    await conn.execute(
+                        select(
+                            products.c.id,
+                            products.c.name,
+                            products.c.mpn,
+                            products.c.attributes,
+                            manufacturers.c.name.label("manufacturer"),
+                        )
+                        .outerjoin(manufacturers)
+                        .where(products.c.id.in_(batch), products.c.archived_at.is_(None))
+                    )
+                ).mappings():
+                    attrs = row["attributes"]
+                    key = str(row["id"])
+                    result[key] = dict(
+                        product_id=key,
+                        name=row["name"],
+                        mpn=row["mpn"],
+                        manufacturer=row["manufacturer"],
+                        **{
+                            k: attrs.get(k)
+                            for k in (
+                                "brand",
+                                "model",
+                                "technical_characteristics",
+                                "series",
+                                "mark",
+                                "size",
+                                "variant",
+                                "execution",
+                                "configuration",
+                                "kit",
+                            )
+                        },
+                        articles=[],
+                        names=[],
+                    )
+                for row in (
+                    await conn.execute(
+                        select(
+                            offers.c.product_id,
+                            offers.c.supplier_article,
+                            offers.c.original_name,
+                            offers.c.original_brand,
+                            offers.c.original_manufacturer,
+                        )
+                        .where(offers.c.product_id.in_(batch), offers.c.is_available_in_source)
+                        .order_by(offers.c.id)
+                    )
+                ).mappings():
+                    card = result.get(str(row["product_id"]))
+                    if card:
+                        card["brand"] = card["brand"] or row["original_brand"]
+                        card["manufacturer"] = card["manufacturer"] or row["original_manufacturer"]
+                        for k, c in (("articles", "supplier_article"), ("names", "original_name")):
+                            if row[c] and row[c] not in card[k]:
+                                card[k].append(row[c])
+        for card in result.values():
+            card["fingerprint"] = fingerprint(card)
+        return result
+
+    async def commercial(self, ids) -> tuple[dict, dict]:
+        grouped = defaultdict(list)
+        supplier_ids = set()
+        listed, api = price_observations(offers)
+        keys = [UUID(str(i)) for i in set(ids)]
+        async with self.engine.connect() as conn:
+            for offset in range(0, len(keys), 512):
+                stmt = (
+                    select(
+                        offers.c.product_id,
+                        offers.c.id.label("offer_id"),
+                        offers.c.supplier_id,
+                        offers.c.source_id,
+                        offers.c.sku,
+                        offers.c.product_url,
+                        offers.c.supplier_article,
+                        offers.c.source_group_path,
+                        products.c.manufacturer_id,
+                        products.c.unit.label("product_unit"),
+                        suppliers.c.name.label("supplier_name"),
+                        versions.c.id.label("offer_version_id"),
+                        *[c for c in versions.c if c.name not in {"id", "offer_id"}],
+                        listed.c.catalog_seen,
+                        listed.c.price_date,
+                        listed.c.purchase_price_field,
+                        api.c.quote_region,
+                        api.c.quote_seen,
+                        sources.c.kind.label("source_kind"),
+                        sources.c.config["region_id"].astext.label("region_id"),
+                    )
+                    .select_from(
+                        offers.join(products, products.c.id == offers.c.product_id)
+                        .join(suppliers, offers.c.supplier_id == suppliers.c.id)
+                        .join(sources, offers.c.source_id == sources.c.id)
+                        .join(versions, offers.c.current_version_id == versions.c.id)
+                    )
+                    .outerjoin(listed, true())
+                    .outerjoin(api, true())
+                    .where(
+                        offers.c.product_id.in_(keys[offset : offset + 512]),
+                        products.c.archived_at.is_(None),
+                        suppliers.c.archived_at.is_(None),
+                        offers.c.is_available_in_source,
+                        current_source(),
+                    )
+                )
+                for mapping in (await conn.execute(stmt)).mappings():
+                    row = dict(mapping)
+                    row["quote_currency_confirmed"] = (
+                        row["quote_region"] == MOSCOW and row["currency"] == "RUB"
+                    )
+                    row["product_url"] = product_url(row["product_url"])
+                    grouped[str(row["product_id"])].append(row)
+                    supplier_ids.add(row["supplier_id"])
+            rules = await self.agreements.effective_rules(conn, supplier_ids)
+        return grouped, rules
+
+    async def page(self, after, limit):
+        stmt = (
+            select(products.c.id)
+            .where(products.c.archived_at.is_(None))
+            .order_by(products.c.id)
+            .limit(limit)
+        )
+        if after:
+            stmt = stmt.where(products.c.id > UUID(after))
+        async with self.engine.connect() as conn:
+            return [str(i) for i in await conn.scalars(stmt)]
+
+    async def totals(self):
+        async with self.engine.connect() as conn:
+            return (
+                await conn.scalar(
+                    select(func.count())
+                    .select_from(products)
+                    .where(products.c.archived_at.is_(None))
+                ),
+                await conn.scalar(select(func.count()).select_from(index_changes)),
+            )
+
+    async def changes(self, limit):
+        async with self.engine.connect() as conn:
+            return (
+                await conn.execute(
+                    select(index_changes).order_by(index_changes.c.product_id).limit(limit)
+                )
+            ).all()
+
+    async def publish_if_complete(self, vectors, target, alias):
+        async with self.engine.begin() as conn:
+            # Снимок и переключение согласуются с транзакциями импорта и объединения.
+            await conn.execute(text("LOCK TABLE products, supplier_offers IN SHARE MODE"))
+            if await conn.scalar(select(index_changes.c.product_id).limit(1)):
+                return False
+            count = await conn.scalar(
+                select(func.count()).select_from(products).where(products.c.archived_at.is_(None))
+            )
+            if count != await vectors.count(target):
+                raise ValueError("Количество точек отличается от числа действующих товаров")
+            await vectors.switch(alias, target)
+            return True
+
+    async def acknowledge(self, values: list[tuple[UUID, datetime]]):
+        if values:
+            async with self.engine.begin() as conn:
+                await conn.execute(
+                    delete(index_changes).where(
+                        tuple_(index_changes.c.product_id, index_changes.c.changed_at).in_(values)
+                    )
+                )

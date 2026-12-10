@@ -21,6 +21,26 @@ class Settings(BaseSettings):
         extra="ignore",
         hide_input_in_errors=True,
     )
+    spec_vlm_url: str = "http://shared-vlm:8000/v1"
+    spec_vlm_model: str = "shared-vlm"
+    spec_embedding_url: str = "http://shared-embedding:8000/v1"
+    spec_embedding_model: str = "shared-embedding"
+    spec_qdrant_url: str = "http://procurement-qdrant:6333"
+    spec_index_alias: str = "procurement_products_active"
+    spec_vlm_batch: int = Field(default=10, ge=1, le=200)
+    spec_vlm_tokens: int = Field(default=24576, ge=512, le=32768)
+    spec_model_timeout: int = Field(default=180, ge=10, le=900)
+    spec_embedding_batch: int = Field(default=32, ge=1, le=96)
+    spec_top_k: int = Field(default=50, ge=1, le=100)
+    spec_index_batch: int = Field(default=128, ge=1, le=512)
+    spec_index_slice_seconds: int = Field(default=60, ge=10, le=300)
+    spec_quote_ttl_hours: int = Field(default=24, ge=1, le=720)
+    spec_max_rows: int = Field(default=2000, ge=1, le=10000)
+    spec_max_bytes: int = Field(default=8388608, ge=8192, le=33554432)
+    spec_retention_hours: int = Field(default=168, ge=1, le=2160)
+    spec_search_concurrency: int = Field(default=1, ge=1, le=4)
+    spec_extracting_key: SecretStr = SecretStr("")
+    spec_mapper_key: SecretStr = SecretStr("")
     app_env: str
     api_port: int
     http_bind_ip: str
@@ -98,6 +118,9 @@ class Settings(BaseSettings):
                     "APP_PUBLIC_ORIGIN должен содержать только схему, хост и необязательный порт"
                 )
             self.app_public_origin = self.app_public_origin.rstrip("/")
+        for name in ("spec_extracting_key", "spec_mapper_key"):
+            if getattr(self, name).get_secret_value():
+                self.check_secret(name)
         if self.onec_api_key.get_secret_value():
             self.check_secret("onec_api_key")
         if self.rabbitmq_vhost == "/" or self.rabbitmq_user.lower() in {

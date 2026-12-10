@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from app.application.source_ports import SourceAccessError, SourceFormatError
+from app.application.specification_name_matching import SearchUnavailable
 from app.composition.container import Container
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.messaging import QUEUE_NAME, connect, publish
@@ -26,6 +27,33 @@ async def process(container: Container, message) -> None:
         if claimed is None:
             return
         job, source = claimed
+        if job["kind"] in {"spec_pricing", "product_index"}:
+            try:
+                operation = (
+                    container.spec_pricing if job["kind"] == "spec_pricing" else container.indexing
+                )
+                await operation.execute(job)
+            except Conflict:
+                # При отмене или смене аренды прежний исполнитель утрачивает право публикации.
+                return
+            except SearchUnavailable as error:
+                if job["attempts"] < 3:
+                    await asyncio.sleep(2 ** job["attempts"])
+                    await container.spec_jobs.release(job, retry=True)
+                else:
+                    await container.import_store.finish(job, error=str(error))
+            except Exception as error:
+                logger.error("Задание %s прервано (%s)", job_id, type(error).__name__)
+                detail = (
+                    str(error)
+                    if isinstance(error, (ValueError, SearchUnavailable))
+                    else "Внутренняя ошибка обработки задания"
+                )
+                try:
+                    await container.import_store.finish(job, error=detail)
+                except Conflict:
+                    pass
+            return
         try:
             operation = (
                 container.refresh_offer_quote
@@ -61,6 +89,22 @@ async def dispatch(container: Container, channel) -> None:
             await container.jobs.schedule_due()
             for source_id in await container.import_store.sources_to_rotate():
                 await container.import_store.rotate(source_id)
+            cutoff_spec = datetime.now(UTC) - timedelta(
+                hours=container.settings.spec_retention_hours
+            )
+            for ident in await container.spec_jobs.expired(cutoff_spec):
+                await container.spec_documents.discard(ident)
+                await container.spec_jobs.mark_expired(ident)
+            if await container.spec_catalog.changes(
+                1
+            ) and not await container.spec_jobs.latest_index(active=True):
+                try:
+                    if await container.vectors.alias_target(container.vectors.alias):
+                        await container.spec_jobs.create(
+                            "scheduler", "product_index", {"mode": "sync"}, None, ""
+                        )
+                except (SearchUnavailable, Conflict):
+                    pass
             last_cleanup = now
             cutoff = datetime.now(UTC) - timedelta(hours=container.settings.staging_retention_hours)
             for path in container.storage.path("staging").glob("*.xlsx"):

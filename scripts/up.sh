@@ -58,6 +58,7 @@ fi
 "${compose[@]}" build procurement-api
 # Миграции выполняет штатный контейнер API перед открытием HTTP.
 "${compose[@]}" up -d --wait postgres
+"${compose[@]}" up -d procurement-qdrant
 "${compose[@]}" up -d --no-deps procurement-api
 "${compose[@]}" exec -T procurement-api python -m app.cli broker
 # HTTP открывается после миграций. Полная readiness дополнительно требует подписчика очереди.

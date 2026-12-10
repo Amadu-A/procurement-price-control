@@ -2031,3 +2031,113 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     assert (await container.offer_prices.restore(ident, 1))["new_versions"] == 1
     assert (await container.offer_prices.restore(ident, 1))["new_versions"] == 0
     assert "Официальный API (OpenAPI)" in (await client.get("/suppliers")).text
+
+
+async def test_specification_job_api_and_product_changes(flow):
+    from app.infrastructure.database.schema import index_changes
+
+    client, c = flow
+    supplier, source = await create_supplier(client)
+    product_id, offer_id, version_id = uuid4(), uuid4(), uuid4()
+    code = "00" + uuid4().hex[:12]
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            insert(products).values(
+                id=product_id,
+                identity_key=code,
+                name="Адаптер " + code,
+                attributes={"brand": "Завод"},
+                unit="шт.",
+                mpn=code,
+            )
+        )
+        await conn.execute(
+            insert(offers).values(
+                id=offer_id,
+                product_id=product_id,
+                supplier_id=UUID(supplier["id"]),
+                source_id=UUID(source["id"]),
+                source_item_key=code,
+                supplier_article=code,
+                original_name="Адаптер " + code,
+            )
+        )
+        await conn.execute(
+            insert(versions).values(
+                id=version_id,
+                offer_id=offer_id,
+                listed_price=Decimal(345),
+                currency="RUB",
+                price_quantity=1,
+                price_unit="шт.",
+                price_status="numeric",
+                vat_mode="unknown",
+                value_hash=code,
+                source_type="price_list",
+            )
+        )
+        await conn.execute(
+            update(offers).where(offers.c.id == offer_id).values(current_version_id=version_id)
+        )
+        tick = await conn.scalar(
+            select(index_changes.c.changed_at).where(index_changes.c.product_id == product_id)
+        )
+        await conn.execute(
+            update(versions).where(versions.c.id == version_id).values(listed_price=Decimal(346))
+        )
+        assert tick == await conn.scalar(
+            select(index_changes.c.changed_at).where(index_changes.c.product_id == product_id)
+        )
+    api = "/api/v1/specification-pricing"
+    item = {
+        "source": {
+            "Caption": "Адаптер",
+            "Brand": "Завод",
+            "Article": code,
+            "Quantity": "2",
+            "Units": "шт.",
+        },
+        "onec": {"name": "Не исходное описание"},
+    }
+    doc = {
+        "file_name": "исходник.pdf",
+        "items": [
+            item,
+            item,
+            item | {"source": item["source"] | {"Article": "несуществующий-" + code}},
+        ],
+    }
+    key = {"Idempotency-Key": code}
+    url = api + "/import-json?names=false&refresh=false"
+    answer = ok(await client.post(url, json=doc, headers=key), 202)
+    assert ok(await client.post(url, json=doc, headers=key), 202)["job_id"] == answer["job_id"]
+    assert (
+        await client.post(url, json=doc | {"file_name": "иная.pdf"}, headers=key)
+    ).status_code == 409
+    uri = f"{api}/{answer['job_id']}"
+    assert (await client.get(uri + "/result.xlsx")).status_code == 409
+    claimed = await c.jobs.claim(UUID(answer["job_id"]))
+    assert claimed and not claimed[1]
+    await c.spec_pricing.execute(claimed[0])
+    state = ok(await client.get(uri))["progress"]
+    assert (state["by_article"], state["priced"], state["unpriced"]) == (2, 2, 1)
+    data = ok(await client.get(uri + "/result.json"))
+    assert data["items"][0]["source"] == item["source"] and data["items"][0]["onec"] == item["onec"]
+    assert (
+        data["items"][0]["pricing"]["total"] == "692.00"
+        and data["items"][-1]["pricing"]["status"] == "not_found"
+    )
+    assert (await client.get(uri + "/result.xlsx")).content.startswith(b"PK")
+    assert (
+        await client.get(uri, headers={"X-API-Key": c.settings.onec_api_key.get_secret_value()})
+    ).status_code == 404
+    other = ok(await client.post(url, json=doc), 202)
+    assert ok(await client.post(f"{api}/{other['job_id']}/cancel"))["status"] == "cancelled"
+    assert not await c.jobs.claim(UUID(other["job_id"]))
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(products).where(products.c.id == product_id).values(name="Адаптер новый")
+        )
+        assert tick < await conn.scalar(
+            select(index_changes.c.changed_at).where(index_changes.c.product_id == product_id)
+        )

@@ -234,9 +234,8 @@ class JobRepository:
         token = uuid4()
         async with self.engine.begin() as conn:
             source_id = await conn.scalar(select(jobs.c.source_id).where(jobs.c.id == job_id))
-            if source_id is None:
-                return None
-            await self.lock_source(conn, source_id)
+            if source_id is not None:
+                await self.lock_source(conn, source_id)
             kind = await conn.scalar(select(sources.c.kind).where(sources.c.id == source_id))
             timeout = self.vi_timeout if kind == "openapi" else self.timeout
             job = (
@@ -262,6 +261,8 @@ class JobRepository:
             )
             if not job:
                 return None
+            if source_id is None:
+                return dict(job), {}
             if job["kind"] != "offer_quote":
                 await conn.execute(
                     update(sources)
@@ -287,7 +288,13 @@ class JobRepository:
                     jobs.c.id == job["id"],
                     jobs.c.lease_token == job["lease_token"],
                 )
-                .values(progress=values, updated_at=func.now())
+                .values(
+                    progress=values,
+                    updated_at=func.now(),
+                    lease_until=now() + timedelta(seconds=self.timeout + 60)
+                    if not job["source_id"]
+                    else jobs.c.lease_until,
+                )
             )
 
     async def get(self, job_id: UUID) -> dict:
@@ -305,7 +312,7 @@ class JobRepository:
                             jobs.c.created_at,
                             jobs.c.started_at,
                             jobs.c.finished_at,
-                        ).where(jobs.c.id == job_id)
+                        ).where(jobs.c.id == job_id, jobs.c.source_id.is_not(None))
                     )
                 )
                 .mappings()
@@ -346,7 +353,8 @@ class JobRepository:
         summary: dict | None = None,
         error: str | None = None,
     ) -> None:
-        await self.lock_source(conn, job["source_id"])
+        if job["source_id"]:
+            await self.lock_source(conn, job["source_id"])
         status = "failed" if error else "succeeded"
         count = await conn.execute(
             update(jobs)
@@ -369,13 +377,13 @@ class JobRepository:
         changes = {"last_error": error}
         if not error:
             changes["last_checked_at"] = func.clock_timestamp()
-        if job["kind"] != "offer_quote":
+        if job["source_id"] and job["kind"] != "offer_quote":
             await conn.execute(
                 update(sources).where(sources.c.id == job["source_id"]).values(**changes)
             )
         await log(
             conn,
-            "offer_quote" if job["kind"] == "offer_quote" else "price_import",
+            "price_import" if job["kind"] in {"refresh", "upload"} else job["kind"],
             job["actor"],
             status,
             job_id=job["id"],
@@ -399,7 +407,7 @@ class JobRepository:
             )
         for row in expired:
             async with self.engine.begin() as conn:
-                if (
+                if row["source_id"] and (
                     await conn.scalar(
                         select(sources.c.id)
                         .where(
@@ -438,7 +446,7 @@ class JobRepository:
                             status="queued",
                             lease_token=None,
                             lease_until=None,
-                            progress={"stage": "Повтор после прерывания"},
+                            progress={**job["progress"], "stage": "Повтор после прерывания"},
                         )
                     )
                     await conn.execute(

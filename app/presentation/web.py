@@ -32,6 +32,7 @@ NAV = (
     ("/prices", "Прайсы", "▧"),
     ("/agreements", "Соглашения", "▣"),
     ("/matching", "Сопоставление", "⌘"),
+    ("/specification-pricing", "Заполнение цен", "▧"),
     ("/procurement", "Расчёт закупки", "▦"),
     ("/settings", "Настройки", "⚙"),
     ("/journal", "Журнал", "◷"),
@@ -86,6 +87,11 @@ def page(request: Request, template: str, title: str, **context):
             **context,
         },
     )
+
+
+@router.get("/specification-pricing")
+async def pricing_specification(request: Request):
+    return page(request, "specification_pricing", "Заполнение цен")
 
 
 @router.get("/")
