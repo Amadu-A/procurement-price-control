@@ -96,6 +96,17 @@ def test_reference_precedes_text_and_conflicts_cannot_confirm():
     assert merge_text_sources(base, meta, []) == (base, {"sources": []})
 
 
+def test_cable_mark_is_distinct_from_brand_and_flow_from_volume():
+    facts, _ = validate_catalog_row(
+        {"name": "Гибкий кабель КГтп-ХЛ ПРОВОДНИК 4x50 мм2, 900м", "brand": "ПРОВОДНИК"}, []
+    )
+    assert {f["value"] for f in facts if f["name"] == "Марка кабеля"} == {"КГтп-ХЛ"}
+    assert any(f["name"] == "Длина" and f["value"] == "900" for f in facts)
+    for title, values in (("Краска 0,9 л", {"0.9"}), ("Насос 30 л/мин", set())):
+        facts, _ = validate_catalog_row({"name": title}, [])
+        assert {f["value"].replace(",", ".") for f in facts if f["name"] == "Объем"} == values
+
+
 @pytest.mark.asyncio
 async def test_partial_model_response_preserves_complete_rows():
     fields = dict(

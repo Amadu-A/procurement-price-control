@@ -15,6 +15,10 @@ def belongs_to_item(row, fact):
     evidence = fact["evidence"]
     title = row["name"]
     if role in {"cores", "section", "cable_mark"}:
+        if role == "cable_mark" and key(fact["value"]) in {
+            key(row.get(k) or "") for k in ("brand", "manufacturer")
+        }:
+            return False
         head = re.split(r"[;(]|\s+(?:для|под|без|с|со)\s+", title, maxsplit=1, flags=re.I)[0]
         return bool(
             re.search(r"\b(?:кабел[ьяи]|провод(?:а)?|шнур|патч[- ]корд)\b(?![- ]канал)", head, re.I)
@@ -58,7 +62,10 @@ def belongs_to_item(row, fact):
 @cache
 def patterns():
     rules = dictionary().data["normalization"]["catalog_text"]
-    labels = [(x["name"], re.compile(x["pattern"], re.I), x.get("unit")) for x in rules["labels"]]
+    labels = [
+        (x["name"], re.compile(x["pattern"], re.I), x.get("unit"), x.get("context"))
+        for x in rules["labels"]
+    ]
     materials = [
         (v, re.compile(r"(?<!\w)(?:" + s + r")(?!\w)", re.I)) for v, s in rules["materials"].items()
     ]
@@ -79,8 +86,16 @@ def literal_facts(name):
         if not issue:
             return dict(**normalized, evidence=match[0], origin="rule")
 
-    for label, pattern, unit in labels:
-        for match in pattern.finditer(name):
+    head = re.split(r"[;(]|\s+(?:для|под|без|с|со)\s+", name, maxsplit=1, flags=re.I)[0]
+    for label, pattern, unit, context in labels:
+        if context and not re.search(context, head, re.I):
+            continue
+        technical_text = (
+            re.split(r"\s+с(?:о)?\s+(?:электро|пневмо)приводом\b", name, maxsplit=1, flags=re.I)[0]
+            if label in ("Напряжение", "Мощность")
+            else name
+        )
+        for match in pattern.finditer(technical_text):
             if f := fact(label, next(v for v in match.groups() if v is not None), unit, match):
                 yield f
     body = re.split(
