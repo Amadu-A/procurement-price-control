@@ -6,6 +6,7 @@ import unicodedata
 
 RASHWORK_PROFILES = frozenset({"rashwork_comparison", "rashwork_catalog"})
 ECON_PROFILE = "econ_pdf"
+KRATS_PROFILE = "krats_membrane_tanks"
 
 PRICE_FIELDS = frozenset(
     {

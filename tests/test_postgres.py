@@ -2610,3 +2610,61 @@ async def test_econ_identity_partial_series_and_revisions(flow):
             )
             == 2
         )
+
+
+@pytest.mark.asyncio
+async def test_krats_repeat_and_moc_only_revision(flow, tmp_path):
+    from tests.test_krats import config, workbook
+
+    client, c = flow
+    supplier, source = await create_supplier(client, "Контроль KRATS")
+    source = ok(
+        await client.patch(
+            "/api/v1/sources/" + source["id"], json={"config": config(), "full_catalog": False}
+        )
+    )
+    assert source["config"]["structured_only"]
+    path = tmp_path / "Баки.xlsx"
+
+    async def publish():
+        job = await consume(c, ok(await upload(client, source["id"], path.read_bytes()), 202)["id"])
+        assert job["status"] == "succeeded", job["error"]
+        return job["progress"]
+
+    workbook(path)
+    await publish()
+    assert (await publish())["unchanged_file"]
+    workbook(path, moc=112.27)
+    await publish()
+    async with c.engine.connect() as conn:
+        selected = (
+            await conn.execute(
+                select(offers.c.id, offers.c.mpn_raw, offers.c.product_id).where(
+                    offers.c.supplier_id == UUID(supplier["id"])
+                )
+            )
+        ).all()
+        assert len(selected) == len({o.product_id for o in selected}) == 2
+        for o in selected:
+            history = (
+                (
+                    await conn.execute(
+                        select(versions)
+                        .where(versions.c.offer_id == o.id)
+                        .order_by(versions.c.created_at)
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            if o.mpn_raw == "ZB-0008-LO":
+                assert [
+                    Decimal(v["source_terms"]["additional_prices"]["МОЦ"]) for v in history
+                ] == [Decimal(105), Decimal("112.27")]
+                assert all(
+                    v["listed_price"] == Decimal("101.125") and v["retail_price"] == 150
+                    for v in history
+                )
+            else:
+                assert len(history) == 1 and history[0]["price_status"] == "on_request"
+                assert history[0]["listed_price"] is None

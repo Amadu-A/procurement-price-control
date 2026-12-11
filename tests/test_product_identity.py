@@ -337,3 +337,24 @@ def test_mixed_inch_notation_preserves_the_whole_number(written):
     assert groups(first, second).members == [(0, 1)]
     for size in ('11/2"', '1/2"', '2 1/2"'):
         assert groups({**first, "technical_characteristics": size}, second).members == [(0,), (1,)]
+
+
+def test_verified_publications_of_one_card_share_a_supplier_article_in_their_titles():
+    old, api, dealer = ("old", "01"), ("api", "01"), ("dealer", CODE)
+    label = {"name": f"Балансировочный клапан {CODE}", "brand": "Завод"}
+    records = {key: Evidence.from_values(label, key[0]) for key in (old, api)}
+    records[dealer] = Evidence.from_values(
+        {"brand": "Завод", "name": "Балансировочный клапан", "article": CODE}, dealer[0]
+    )
+    pairs = [(old, api)]
+    # Без ранее подтверждённой общей карточки совпадение остаётся неоднозначным.
+    assert (dealer,) in group_products(records, order_pairs=pairs).members
+
+    def resolve(values):
+        return group_products(values, order_pairs=pairs, established_order_pairs=tuple(pairs))
+
+    assert resolve(records).members == [tuple(sorted(records))]
+    different = dict(records)
+    different[old] = Evidence.from_values({**label, "unit": "м"}, old[0])
+    different[api] = Evidence.from_values({**label, "unit": "шт."}, api[0])
+    assert (dealer,) in resolve(different).members

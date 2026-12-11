@@ -218,6 +218,11 @@ def make_plan(
     groups = group_products(
         {k: Evidence.from_values(v.values, k[0]) for k, v in entries.items()},
         order_pairs=order_pairs,
+        established_order_pairs=tuple(
+            (a, b)
+            for a, b in order_pairs
+            if entries[a].product is not None and entries[a].product == entries[b].product
+        ),
     )
     plan = Plan(reasons=groups.reasons, comparisons=groups.comparisons)
     memberships = defaultdict(set)

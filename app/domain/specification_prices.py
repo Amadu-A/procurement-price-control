@@ -150,8 +150,6 @@ def source_tariffs(offer: dict, context: dict):
         for candidate in (field, "listed_price"):
             if amount := number(offer.get(candidate)):
                 return tax(offer, candidate, amount, desired), r, "discounted_retail", False
-    if r:
-        return r, r, "retail", api
     # Налоговые колонки основного тарифа — его собственные представления.
     # Они не описывают розничную цену соседней колонки.
     preferred = (
@@ -159,6 +157,13 @@ def source_tariffs(offer: dict, context: dict):
         if desired == "without_vat"
         else ("price_with_vat", "price_without_vat")
     )
+    if not api and role == "purchase_price":
+        for field in ("listed_price", *preferred):
+            if amount := number(offer.get(field)):
+                return tax(offer, field, amount, desired), r, "base", False
+        raise PriceUnavailable("В прайсе отсутствует выбранная закупочная цена")
+    if r:
+        return r, r, "retail", api
     designation = (
         "base" if not api and role in {"purchase_price", "listed_price", *preferred} else "catalog"
     )

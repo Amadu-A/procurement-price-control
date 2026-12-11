@@ -352,6 +352,7 @@ def group_products(
     records: Mapping[Hashable, Evidence],
     *,
     order_pairs: list[tuple[Hashable, Hashable]] | None = None,
+    established_order_pairs: tuple[tuple[Hashable, Hashable], ...] = (),
 ) -> Groups:
     """Строит однозначные группы. Промежуточная позиция не связывает разные исполнения."""
     anchors = defaultdict(set)
@@ -400,6 +401,29 @@ def group_products(
                 edges[b].add(a)
             else:
                 rejected[result] += 1
+    # Две проверенные публикации одного предложения уже принадлежат одной карточке.
+    # Общий артикул в их названиях даёт одну альтернативу, если совпали все соседи.
+    for a, b in established_order_pairs:
+        neighbors = edges.get(a)
+        if not neighbors or neighbors != edges.get(b) or len(neighbors) + 2 > _LIMIT:
+            continue
+        left, right = records[a], records[b]
+        if (
+            conflict(left, right)
+            or not all(
+                left.values.get(k) and left.values[k] == right.values.get(k)
+                for k in ("name", "brand")
+            )
+            or (
+                left.values.get("article")
+                and right.values.get("article")
+                and left.values["article"] != right.values["article"]
+            )
+            or any(records[n].source in (left.source, right.source) for n in neighbors)
+        ):
+            continue
+        edges[a].add(b)
+        edges[b].add(a)
     ambiguous = set()
     for key, neighbors in edges.items():
         if len(neighbors) > _LIMIT or any(

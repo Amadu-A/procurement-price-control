@@ -15,6 +15,7 @@ from pydantic import BeforeValidator
 
 from app.domain.catalog import normalized
 from app.domain.characteristics import NUM, RANGE
+from app.domain.specification_prices import money as rounded_money
 from app.presentation.catalog_api import c
 from app.presentation.security import login
 
@@ -42,7 +43,9 @@ NAV = (
 
 def money(value) -> str:
     return (
-        f"{Decimal(value):,.2f}".replace(",", " ").replace(".", ",") if value is not None else "—"
+        f"{rounded_money(Decimal(value)):,.2f}".replace(",", " ").replace(".", ",")
+        if value is not None
+        else "—"
     )
 
 

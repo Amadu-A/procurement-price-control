@@ -214,7 +214,10 @@ class AuthFormConfig(Input):
 
 
 class SourceConfig(Input):
-    parser: Literal["rashwork_comparison", "rashwork_catalog", "econ_pdf"] | None = None
+    parser: (
+        Literal["rashwork_comparison", "rashwork_catalog", "econ_pdf", "krats_membrane_tanks"]
+        | None
+    ) = None
     structured_only: bool = False
     region_id: UUID | None = None
     quote_skus: list[Annotated[str, StringConstraints(pattern=r"^[0-9]{1,18}$")]] | None = Field(

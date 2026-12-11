@@ -525,3 +525,24 @@ def test_sale_length_evidence_and_bare_numbers():
         == "100"
     )
     assert not priced(line("42", "м"), base | {"original_name": "Металлорукав 20 м или 50 м"})
+
+
+def test_explicit_dealer_price_precedes_retail_without_implied_discount():
+    offer = seller(
+        purchase_price_field="purchase_price",
+        listed_price=D("1349.49283333"),
+        retail_price=D("1851.35"),
+        vat_mode="unknown",
+        vat_rate=D(22),
+        discount_included=None,
+    )
+    result = priced(line("2"), offer)
+    assert (result["price_type"], result["source_field"], result["total"]) == (
+        "base",
+        "listed_price",
+        "2698.99",
+    )
+    assert result["discount_percent"] == "0" and result["is_estimated"]
+    assert result["source_vat_mode"] == "unknown"
+    assert priced(line(), offer, context={"tax_comparison_mode": "without_vat"}) is None
+    assert priced(line(), {**offer, "listed_price": None}) is None

@@ -20,6 +20,7 @@ from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
 from app.domain.catalog import normalized
+from app.domain.specification_quantities import number
 from app.domain.xlsx_profile import normalize_unit
 from app.infrastructure.database.catalog_cache import CatalogCache
 from app.infrastructure.database.jobs import Conflict, NotFound, log
@@ -165,8 +166,9 @@ def price_options(row, prefix="") -> list[dict]:
     api_date = row.get("quote_seen") if vi else listed_date
     choices = []
 
-    def add(key, label, when, *, unit=True, tax=True):
-        amount = value(key)
+    def add(key, label, when, *, unit=True, tax=True, amount=None):
+        if amount is None:
+            amount = value(key)
         if amount is None:
             return
         if document_date:
@@ -185,7 +187,10 @@ def price_options(row, prefix="") -> list[dict]:
         if not currency:
             note.append("Валюта не указана")
         if mode in (None, "unknown") and key not in {"price_with_vat", "price_without_vat"}:
-            note = ["Валюта и НДС не указаны" if not currency else "НДС не указан"]
+            if value("vat_rate") is not None:
+                note.append("Включение НДС не указано")
+            else:
+                note = ["Валюта и НДС не указаны" if not currency else "НДС не указан"]
         elif key not in {"price_with_vat", "price_without_vat"} and mode in (
             "included",
             "excluded",
@@ -195,7 +200,7 @@ def price_options(row, prefix="") -> list[dict]:
         choices.append(
             {
                 "field": key,
-                "label": label,
+                "label": (source_terms.get("price_labels") or {}).get(key, label),
                 "amount": amount,
                 "date": when,
                 "currency": currency,
@@ -232,6 +237,9 @@ def price_options(row, prefix="") -> list[dict]:
             tax=not vi
             and (bool(source_terms) or row.get("purchase_price_field") == "retail_price"),
         )
+    for label, raw in (source_terms.get("additional_prices") or {}).items():
+        if amount := number(raw):
+            add(label, label, listed_date, amount=amount)
     return choices
 
 
@@ -240,7 +248,7 @@ def quote(row, prefix: str = "") -> dict:
     if choices:
         return choices[0]
     return {
-        "label": "По запросу"
+        "label": (row.get(prefix + "source_terms") or {}).get("price_status_label", "По запросу")
         if row.get(prefix + "price_status") == "on_request"
         else "Цена не указана",
         "amount": None,
