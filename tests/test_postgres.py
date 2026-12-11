@@ -2216,6 +2216,7 @@ async def test_price_only_preserves_structured_observation(flow, xlsx):
 
 
 async def test_postgres_word_boundaries_and_structured_ranking(flow):
+    from app.domain.specification_candidates import search_terms
     from app.infrastructure.database.specification import candidate_query
 
     _, container = flow
@@ -2224,6 +2225,8 @@ async def test_postgres_word_boundaries_and_structured_ranking(flow):
     fake = uuid4()
     async with container.engine.connect() as conn:
         entries = [(uuid4(), f"А трубка Пито серия {i}", []) for i in range(60)]
+        generic = {uuid4() for _ in range(32)}
+        entries.extend((pid, "Устройство отборное Ду32", [fact]) for pid in generic)
         entries.extend(
             [
                 (target, "Я трубка Пито", [fact]),
@@ -2245,3 +2248,9 @@ async def test_postgres_word_boundaries_and_structured_ranking(flow):
             )
         ).all()
         assert target in found[:2] and fake not in found and len(found) == 24
+        _, plan = search_terms(
+            {"name": "Устройство отборное (трубка Пито) Ду32"},
+            [{"name": "Тип изделия", "value": "Устройство отборное", "unit": None}, fact],
+        )
+        ranked = (await conn.scalars(candidate_query(plan))).all()
+        assert target in ranked[:2] and generic.isdisjoint(ranked)

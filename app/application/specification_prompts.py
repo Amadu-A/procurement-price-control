@@ -8,7 +8,7 @@ from functools import cache
 from app.domain.characteristics import dictionary, key
 
 PROMPT_VERSION = 4
-CHECKPOINT_VERSION = 7
+CHECKPOINT_VERSION = 8
 PROMPT = """Из исходных name, article, brand, note извлеки тип изделия и технические характеристики.
 Используй только канонические названия из словаря. Верни строковые value, unit либо null и точную непрерывную цитату evidence.
 Для кабеля 4х0,35 означает 4 жилы (шт) сечением 0.35 мм², для болта М20х80 — резьбу М20 и длину 80 мм.

@@ -125,9 +125,17 @@ def search_terms(row, facts):
         anchors = family
     if not anchors:
         anchors.extend(re.findall(r"[\w-]{3,64}", row["name"])[:1])
+    # Уточнение типа в скобках должно попадать в выдачу даже при избытке родовых названий.
+    qualifiers = re.findall(r"\(([^()]*)\)", key(row["name"]))
+    identifiers = codes or [
+        term
+        for term in family
+        if term != kind
+        and any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", part) for part in qualifiers)
+    ]
     return codes, dict(
         anchors=list(dict.fromkeys(a for a in anchors if 3 <= len(a) <= 128)),
         hints=list(dict.fromkeys(h for h in hints if 2 <= len(h) <= 128)),
-        identifiers=list(dict.fromkeys(c for c in codes if len(c) <= 128)),
+        identifiers=list(dict.fromkeys(c for c in identifiers if len(c) <= 128)),
         facts=scalar,
     )
