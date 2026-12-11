@@ -30,6 +30,62 @@ def boundary(fragment):
     return re.compile(r"(?<!\w)" + re.escape(fragment) + r"(?!\w)", re.I)
 
 
+def designation_parts(value, kind):
+    """Читает полностью распознанную запись крепежа по ГОСТ 1759.0 и 18123."""
+    if kind == "шайба":
+        m = re.fullmatch(r"[АA]\.?(\d+)\.(04)\.(20)", value, re.I)
+        if m:
+            return [
+                ("diameter", m[1], "мм"),
+                ("accuracy", "А", None),
+                ("execution_number", "1", None),
+                ("steel", "Ст." + m[3], None),
+                ("coating", "нет", None),
+            ]
+    if kind == "болт":
+        m = re.fullmatch(
+            r"[МMмm](\d+)-(\d+[ghe])[хХxX×*](\d+)\.(46|48|56|58|66|68|88|98|109|129)", value
+        )
+        if m:
+            return [
+                ("thread", "М" + m[1], None),
+                ("fit", m[2].lower(), None),
+                ("length", m[3], "мм"),
+                ("strength", m[4][:-1] + "." + m[4][-1], None),
+            ]
+    if kind == "гайка":
+        m = re.fullmatch(r"[МMмm](\d+)-(\d+[HНG])\.(\d+)", value)
+        if m and m[3] in {
+            "4",
+            "5",
+            "6",
+            "8",
+            "9",
+            "10",
+            "12",
+            "04",
+            "05",
+            "21",
+            "22",
+            "23",
+            "24",
+            "25",
+            "26",
+            "31",
+            "32",
+            "33",
+            "34",
+        }:
+            role = "material_group" if int(m[3]) >= 21 else "strength"
+            return [
+                ("thread", "М" + m[1], None),
+                ("fit", m[2].upper().replace("Н", "H"), None),
+                (role, m[3], None),
+                ("coating", "нет", None),
+            ]
+    return []
+
+
 @lru_cache(maxsize=4096)
 def interpreted(text: str, context: str):
     """Известные грамматики дают и значение, и конкретное место его происхождения."""
@@ -69,6 +125,11 @@ def interpreted(text: str, context: str):
             if not error:
                 fragment = match["value"] if name == d.roles["cable_mark"] else match[0]
                 result.append((fact, fragment))
+    kinds = [key(f["value"]) for f, _ in result if f["name"] == d.roles["type"]]
+    for fact, fragment in list(result):
+        if fact["name"] == d.roles["designation"] and kinds:
+            for role, val, unit in designation_parts(fact["value"], kinds[0]):
+                result.append((d.fact(d.roles[role], val, unit)[0], fragment))
     return result
 
 
@@ -93,11 +154,7 @@ def supported(row, proposal, parsed):
         return None, issue
 
     def same(left, right):
-        return (
-            key(left["value"]) == key(right["value"])
-            and left["unit"] == right["unit"]
-            and left["name"] == right["name"]
-        )
+        return comparable(left) == comparable(right) and left["name"] == right["name"]
 
     for candidate, fragment in parsed:
         if same(fact, candidate) and fragment in e:
@@ -182,4 +239,9 @@ def validate_row(row, proposals):
 
 
 def comparable(fact):
-    return key(fact["value"]), fact["unit"] or ""
+    # Старые снимки могут содержать физическую величину в исходной единице или точности.
+    d = dictionary()
+    if fact["name"] == d.roles["fit"]:
+        return fact["value"].strip().replace("Н", "H"), ""
+    _, value, unit, issue = d.normalized(fact["name"], fact["value"], fact.get("unit") or "")
+    return (key(fact["value"]), fact.get("unit") or "") if issue else (key(value), unit or "")

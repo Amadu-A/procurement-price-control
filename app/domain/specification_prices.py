@@ -392,6 +392,23 @@ def price_offer(
     )
     if err:
         result["quote_warning"] = err
+    assessment = offer.get("technical_match") or {}
+    result["match_status"] = assessment.get("match_status", "exact")
+    result["unconfirmed_characteristics"] = assessment.get("unconfirmed_characteristics", [])
+    result["estimation_reasons"] = [
+        name
+        for name, applies_here in (
+            ("unknown_vat", not base.comparable),
+            ("unknown_discount", applied.discount_unknown),
+            ("catalog_tariff", kind in ("catalog", "wholesale")),
+            ("saved_quote", bool(err)),
+            ("incomplete_product_match", result["match_status"] == "preliminary"),
+        )
+        if applies_here
+    ]
+    if note := assessment.get("technical_comment"):
+        result["warnings"].append(note)
+    result["is_estimated"] = bool(result["estimation_reasons"])
     return result
 
 
@@ -407,6 +424,7 @@ def group(offer):
 
 def choose_price(row, offers, rules, context, *, reasons=None, extras=None):
     choices = []
+    exact_unpriced = []
     with localcontext() as precision:
         precision.prec = 64
         for o in offers:
@@ -419,6 +437,8 @@ def choose_price(row, offers, rules, context, *, reasons=None, extras=None):
                     (extras or {}).get(group(o), ZERO),
                 )
             except PriceUnavailable as exc:
+                if (o.get("technical_match") or {}).get("match_status", "exact") == "exact":
+                    exact_unpriced.append({"offer_id": str(o["offer_id"]), "reason": str(exc)})
                 if reasons is not None:
                     msg = f"{o['supplier_name']} — {exc}"
                     if msg not in reasons:
@@ -427,6 +447,19 @@ def choose_price(row, offers, rules, context, *, reasons=None, extras=None):
             choices.append(value)
     if not choices:
         return None
+
+    def evidence_rank(value):
+        return value["match_status"] != "exact", len(value["unconfirmed_characteristics"])
+
+    rank = min(map(evidence_rank, choices))
+    choices = [c for c in choices if evidence_rank(c) == rank]
+    if rank[0] and exact_unpriced:
+        for c in choices:
+            c["unpriced_exact_offers"] = exact_unpriced
+            c["warnings"].append(
+                "Цена точного предложения неприменима: "
+                + "; ".join(dict.fromkeys(o["reason"] for o in exact_unpriced))
+            )
     comparable = [c for c in choices if c["vat_comparable"]]
     if comparable:
         return min(
@@ -440,7 +473,23 @@ def choose_price(row, offers, rules, context, *, reasons=None, extras=None):
             ),
         )
     # При неизвестном налоге разные основания нельзя сортировать по номинальной сумме.
-    if len(choices) > 1:
+    same_basis = (
+        len(
+            {
+                (
+                    c["supplier_id"],
+                    c["source_type"],
+                    c["source_field"],
+                    c["source_vat_mode"],
+                    c["vat_rate"],
+                    c["price_type"],
+                )
+                for c in choices
+            }
+        )
+        == 1
+    )
+    if len(choices) > 1 and not same_basis:
         for c in choices:
             c["warnings"].append(
                 "Налоговая база альтернатив не подтверждена, суммы разных предложений несопоставимы."
@@ -450,6 +499,7 @@ def choose_price(row, offers, rules, context, *, reasons=None, extras=None):
         key=lambda x: (
             x["price_type"] != "contract",
             x["source_vat_mode"] == "unknown",
+            Decimal(x["total"]) if same_basis else ZERO,
             Decimal(x["excess_quantity"]),
             x["unit_changed"],
             x["offer_id"],
@@ -511,5 +561,9 @@ def specification_costs(rows, matches, offers, rules, context):
             best = choose_price(
                 row, [chosen], rules, context, reasons=reasons, extras={g: actual[g] - amount}
             )
+            previous, _ = costs[key]
+            if best and previous and "unpriced_exact_offers" in previous:
+                best["unpriced_exact_offers"] = previous["unpriced_exact_offers"]
+                best["warnings"] = list(dict.fromkeys(best["warnings"] + previous["warnings"]))
             costs[key] = (best, "; ".join(reasons))
     return costs

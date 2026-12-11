@@ -5,12 +5,13 @@ from collections import defaultdict
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import delete, func, or_, select, text, true, tuple_
+from sqlalchemy import case, delete, func, or_, select, text, true, tuple_
 
 from app.application.supplier_enrichment import product_url
 from app.application.vi_openapi import MOSCOW
 from app.domain.catalog import fingerprint
 from app.domain.specification_article_matching import article
+from app.domain.specification_candidates import index_spellings, token_pattern
 from app.infrastructure.database.catalog import current_source, like, price_observations
 from app.infrastructure.database.schema import (
     index_changes,
@@ -21,6 +22,35 @@ from app.infrastructure.database.schema import (
     suppliers,
     versions,
 )
+
+
+def candidate_query(plan):
+    seeds = {s for word in plan["anchors"] for s in index_spellings(word)}
+    indexed = or_(*(products.c.name.ilike(like(s), escape="\\") for s in sorted(seeds)))
+    # Сначала GIN ограничивает набор карточек, затем проверяем границы и читаем их JSONB.
+    candidates = (
+        select(products.c.id, products.c.name, products.c.attributes)
+        .where(products.c.archived_at.is_(None), indexed)
+        .cte("seeds")
+        .prefix_with("MATERIALIZED")
+    )
+    name = candidates.c.name
+
+    def matches(words):
+        return name.op("~*")("|".join(token_pattern(w) for w in words))
+
+    named = [case((matches([hint]), 1), else_=0) for hint in plan["hints"]]
+    structured = [
+        case((candidates.c.attributes["characteristics"].contains([f]), 2), else_=0)
+        for f in plan["facts"]
+    ]
+    rank = sum([*named, *structured], 0)
+    stmt = select(candidates.c.id).where(matches(plan["anchors"]))
+    if identifiers := plan.get("identifiers"):
+        stmt = stmt.order_by(case((matches(identifiers), 1), else_=0).desc())
+    if named or structured:
+        stmt = stmt.order_by(rank.desc())
+    return stmt.order_by(candidates.c.id).limit(24)
 
 
 class SpecificationCatalog:
@@ -62,27 +92,17 @@ class SpecificationCatalog:
             {article(code) for codes, _ in plans.values() for code in codes}
         )
         output = {}
-        cached = {}
         async with self.engine.connect() as conn:
-            for row_id, (codes, conditions) in plans.items():
+            for row_id, (codes, plan) in plans.items():
                 found = {pid for code in codes for pid in exact.get(article(code), ())}
-                for anchor, filters in conditions:
-                    if (anchor, filters) in cached:
-                        found.update(cached[anchor, filters])
-                        continue
-                    stmt = select(products.c.id).where(
-                        products.c.archived_at.is_(None),
-                        products.c.name.ilike(like(anchor), escape="\\"),
+                if not isinstance(plan, dict):
+                    plan = dict(
+                        anchors=[a for a, _ in plan],
+                        hints=[h for _, group in plan for h in group],
+                        facts=[],
                     )
-                    for part in filters:
-                        stmt = stmt.where(products.c.name.ilike(like(part), escape="\\"))
-                    cached[anchor, filters] = [
-                        str(pid)
-                        for pid in await conn.scalars(
-                            stmt.order_by(products.c.name, products.c.id).limit(24)
-                        )
-                    ]
-                    found.update(cached[anchor, filters])
+                if plan["anchors"]:
+                    found.update(str(pid) for pid in await conn.scalars(candidate_query(plan)))
                 output[row_id] = sorted(found)
         return output
 

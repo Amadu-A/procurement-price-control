@@ -424,3 +424,101 @@ def test_export_control_total_and_reprocessing(tmp_path):
     w.close()
     with pytest.raises(ValueError, match="AB"):
         inspect_file(original, original.name, 100, 5_000_000)
+
+
+def test_preliminary_after_commercial_applicability_and_before_cost_comparison(tmp_path):
+    tech = {
+        "match_status": "preliminary",
+        "unconfirmed_characteristics": [
+            {"name": "Марка стали", "required_value": "Ст.35", "candidate_value": None}
+        ],
+        "technical_comment": "Перед закупкой подтвердить Ст.35.",
+    }
+    cheap = seller(
+        "А", technical_match=tech, retail_price=D(10), vat_mode="unknown", discount_included=None
+    )
+    exact = seller("Б", retail_price=D(180))
+    assert priced(line(), cheap, exact)["offer_id"] == "Б"
+    weak = seller(
+        "В",
+        technical_match=tech
+        | {"unconfirmed_characteristics": tech["unconfirmed_characteristics"] * 2},
+        retail_price=D(1),
+    )
+    assert priced(line(), weak, cheap)["offer_id"] == "А"
+    q = priced(line(), cheap, exact | {"price_unit": None})
+    assert q["match_status"] == "preliminary" and q["is_estimated"]
+    assert {"unknown_vat", "unknown_discount", "incomplete_product_match"} <= set(
+        q["estimation_reasons"]
+    )
+    assert q["unpriced_exact_offers"][0]["offer_id"] == "Б"
+    assert not priced(line(), cheap | {"price_unit": None})
+    doc = {"items": [{"Caption": "Контроль", "Units": "м", "Quantity": 42}]}
+    dest = tmp_path / "result.xlsx"
+    q = priced(line("42", "м"), coil(retail_price=D(30), technical_match=tech))
+    doc["items"][0]["pricing"] = q
+    export(tmp_path / "source.json", doc, [2], dest)
+    book = load_workbook(dest)
+    sheet = book.active
+    assert "Ст.35" in sheet["I2"].comment.text and "Излишек" in sheet["I2"].comment.text
+    assert (
+        "Излишек" in sheet["AB2"].comment.text
+        and sheet["D2"].value == "м"
+        and sheet["E2"].value == 42
+    )
+    rules = [
+        (str(g.sqref), r)
+        for g in sheet.conditional_formatting
+        for r in sheet.conditional_formatting[g]
+    ]
+    assert next(r.priority for ref, r in rules if ref == "I2") == 1
+    assert any("A2" in ref and r.priority > 1 for ref, r in rules)
+    book.close()
+
+
+@pytest.mark.parametrize(
+    ("label", "size", "count", "excess"),
+    [("бобина", 20, 3, 18), ("бухта", 50, 1, 8), ("рулон", 100, 1, 58)],
+)
+def test_confirmed_reel_sales_units(label, size, count, excess):
+    o = seller(original_name=f"Металлорукав РЗ-ЦХ-16, {label} {size} м", price_unit="Штука")
+    v = priced(line("42", "м"), o)
+    assert (v["supplier_quantity"], v["actual_quantity"], v["excess_quantity"]) == (
+        str(count),
+        str(size * count),
+        str(excess),
+    )
+    assert (
+        priced(
+            line("42", "м"),
+            o | {"price_unit": "м", "order_increment": D(5), "minimum_order_quantity": D(50)},
+        )["actual_quantity"]
+        == "50"
+    )
+
+
+def test_sale_length_evidence_and_bare_numbers():
+    for label in ("боб.", "бобины", "бухт.", "рул."):
+        q = priced(line("22", "м"), seller(price_unit=f"{label} 10 м"))
+        assert q["supplier_quantity"] == "3" and q["actual_quantity"] == "30"
+    base = seller(
+        original_name="Металлорукав РЗ-ЦХ-18 (100)",
+        price_unit="шт.",
+        catalog_parameters=[{"name": "Длина упаковки", "value": "100", "unit": "м"}],
+    )
+    assert not priced(line("42", "м"), base)
+    assert (
+        priced(line("42", "м"), base | {"original_name": "Металлорукав Р3-ЦХ-18 20м"})[
+            "supplier_quantity"
+        ]
+        == "3"
+    )
+    assert (
+        priced(
+            line("42", "м"),
+            base
+            | {"catalog_parameters": [{"name": "Количество в бухте", "value": "100", "unit": "м"}]},
+        )["actual_quantity"]
+        == "100"
+    )
+    assert not priced(line("42", "м"), base | {"original_name": "Металлорукав 20 м или 50 м"})

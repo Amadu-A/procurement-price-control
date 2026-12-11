@@ -1,73 +1,133 @@
 # app/domain/specification_candidates.py
-"""Адресные условия для полнотекстового поля карточки и индексируемых артикулов."""
+"""Адресные поисковые обозначения и их подтверждённые варианты для PostgreSQL."""
 
 import re
 
 from app.domain.characteristics import dictionary, key
 from app.domain.specification_characteristic_matching import organization
+from app.domain.specification_evidence import comparable
 
 MODEL = re.compile(
     r"(?<!\w)(?:[а-яa-z]{2,}[-/][\w./-]*\d[\w./-]*|[а-яa-z]{2,}\d+[\w./-]*)(?!\w)", re.I
 )
+KINDS = {
+    "счетчик воды": ("водосчетчик", "счетчик", "сч. воды"),
+    "устройство отборное": ("пито", "устройство отборное"),
+    "трубка пито": ("пито",),
+    "шайба": ("шайба", "шайбы"),
+    "гайка": ("гайка", "гайки"),
+    "болт": ("болт", "болты"),
+    "металлорукав": ("металлорукав", "рукав металлический"),
+    "датчик давления": ("датчик",),
+    "комплект термометров": ("термометр", "термометров"),
+}
+
+
+def token_pattern(text):
+    pieces = re.findall(r"[а-яёa-z]+|\d+(?:[.,]\d+)?|[^\s\w]", key(text))
+    parts = []
+    for word in pieces:
+        if word == "-":
+            parts.append("[-‐‑– ]*")
+        elif word in {"м", "m"} and len(pieces) > 1:
+            parts.append("[мm]")
+        else:
+            parts.append(
+                re.escape(word).replace("е", "[её]").replace(r"\.", "[.,]")
+                if any(c.isalnum() for c in word)
+                else re.escape(word)
+            )
+    return r"(?<![[:alnum:]_])" + r"[[:space:]]*".join(parts) + r"(?![[:alnum:]_])"
+
+
+def index_spellings(anchor):
+    """Даёт GIN непрерывную основу слова или целые варианты короткого обозначения."""
+    words = re.findall(r"[а-яa-z]{3,}", key(anchor))
+    if words:
+        stem = max(words, key=len)
+        return {stem, stem.replace("е", "ё")}
+    compact = re.sub(r"\s+", "", key(anchor))
+    return {compact.replace("-", sep) for sep in ("-", " ", "‑", "–", "")}
 
 
 def search_terms(row, facts):
     d = dictionary()
     by_role = {d.definitions[f["name"]].get("role"): f["value"] for f in facts}
-    name = row["name"]
     codes = list(
         dict.fromkeys(
             x.rstrip(".,;")
             for x in (
                 row.get("article", ""),
-                by_role.get("model", ""),
-                by_role.get("mark", ""),
-                by_role.get("designation", ""),
-                *(m[0] for m in MODEL.finditer(name)),
+                *(by_role.get(r, "") for r in ("model", "mark", "designation", "hose")),
+                *(m[0] for m in MODEL.finditer(row["name"])),
             )
             if len(x) >= 3 and not re.fullmatch(r"(?:ду|ру|dn|pn|гост)\d+", x, re.I)
         )
     )
+    kind = key(by_role.get("type", ""))
     brand = organization(row.get("brand") or "")
-    plans = [(name, ())] if len(name.strip()) >= 5 else []
-    for code in codes[:4]:
-        plans.append((code, ()))
-    if mark := by_role.get("hose"):
-        size = mark.rpartition("-")[2]
-        plans.extend((label, (size,)) for label in ("металлорукав", "рукав металлический"))
-    if cable := by_role.get("cable_mark"):
-        stem = re.split(r"нг", cable, flags=re.I)[0]
-        if re.fullmatch(r"[АК]?ВВГнг-LS", cable, re.I):
-            plans.append((stem + "-нг ls", (by_role.get("cores", ""),)))
-        plans.append((stem, (by_role.get("section", "").replace(".", ","),)))
-        if "." in by_role.get("section", ""):
-            plans.append((stem, (by_role["section"],)))
-    kind = by_role.get("type", "")
-    terms = [
-        by_role[k]
-        for k in ("dn", "pn", "steel", "thread", "standard", "diameter", "execution_number")
-        if by_role.get(k)
-    ]
-    if kind and (terms or brand):
-        forms = {
-            "Счетчик воды": ["счетчик", "счётчик", "водосчетчик"],
-            "Трубка Пито": ["пито"],
-            "Датчик давления": ["датчик"],
-            "Устройство отборное": ["пито"],
-        }
-        for stem in forms.get(kind, [kind]):
-            if terms:
-                plans.append((stem, tuple(terms[:2])))
-            if brand:
-                plans.append((stem, (brand,)))
+    family = list(KINDS.get(kind, (kind,) if kind else ()))
+    if kind == "окраска":
+        family = ["эмаль", "краска"] if by_role.get("mark") else []
+    anchors = list(codes)
+    hints = list(codes)
+    if mark := by_role.get("cable_mark"):
+        for suffix in (
+            mark,
+            re.sub(r"нг-?", "-нг ", mark, flags=re.I),
+            re.sub(r"нг-?", "нг", mark, flags=re.I),
+        ):
+            anchors.append(suffix)
+            hints.append(suffix)
     if brand:
         relation = next(
             (r for r in d.data["normalization"]["brand_relations"] if r["organization"] == brand),
-            None,
+            {},
         )
-        plans.append(((relation["series"] if relation else brand), tuple(terms[:1])))
-    return codes, list(
-        dict.fromkeys(
-            (key(a), tuple(key(t) for t in filters if t)) for a, filters in plans if len(a) >= 3
-        )
-    )[:10]
+        anchors.append(relation.get("series", brand))
+        hints.extend([brand, *(relation[r] for r in ("manufacturer", "series") if r in relation)])
+    hints.extend(family)
+    for f in facts:
+        role = d.definitions[f["name"]].get("role")
+        value = comparable(f)[0]
+        if role in {"dn", "pn"}:
+            hints.extend(
+                prefix + value for prefix in (("ду", "dn") if role == "dn" else ("ру", "pn"))
+            )
+        elif role in {"standard", "thread", "steel", "execution", "material", "series", "mark"}:
+            hints.append(value)
+    scalar = [
+        dict(name=f["name"], value=f["value"], unit=f["unit"])
+        for f in facts
+        if d.definitions[f["name"]].get("role")
+        in {
+            "type",
+            "thread",
+            "standard",
+            "dn",
+            "pn",
+            "steel",
+            "length",
+            "pitch",
+            "cores",
+            "section",
+            "nominal_flow",
+            "max_flow",
+            "material",
+            "execution",
+            "mark",
+            "series",
+        }
+    ]
+    # Специфическая модель/марка приоритетна, широкий род изделия нужен для типоразмеров без модели.
+    specific = any(by_role.get(k) for k in ("model", "mark", "cable_mark", "hose")) or brand
+    if (not specific or by_role.get("hose")) and family:
+        anchors = family
+    if not anchors:
+        anchors.extend(re.findall(r"[\w-]{3,64}", row["name"])[:1])
+    return codes, dict(
+        anchors=list(dict.fromkeys(a for a in anchors if 3 <= len(a) <= 128)),
+        hints=list(dict.fromkeys(h for h in hints if 2 <= len(h) <= 128)),
+        identifiers=list(dict.fromkeys(c for c in codes if len(c) <= 128)),
+        facts=scalar,
+    )

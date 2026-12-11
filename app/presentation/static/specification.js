@@ -78,6 +78,9 @@ if (form) {
                     result.querySelector("[data-ratio]").max = p.total || 1;
                     result.querySelector("[data-ratio]").value = p.priced;
                     result.querySelector("[data-summary]").textContent = p.priced + " из " + p.total;
+                    const estimates = result.querySelector("[data-estimates]");
+                    estimates.hidden = p.preliminary_priced == null;
+                    estimates.textContent = estimates.hidden ? "" : "По предварительному соответствию — " + p.preliminary_priced + " · С неподтверждённым НДС — " + p.unknown_vat_priced;
                     filename.textContent = data.filename;
                     count.textContent = "Номенклатурных позиций: " + p.total;
                     result.querySelector("[data-warning]").textContent = [p.warning,p.quote_errors ? "Ошибок уточнения цен: " + p.quote_errors : ""].filter(Boolean).join(". ");

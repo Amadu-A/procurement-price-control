@@ -133,6 +133,18 @@ class Dictionary:
             return name, value, raw_unit.strip(), "Неизвестная единица измерения"
         if unit and unit not in item["units"]:
             return name, value, unit, "Единица не подтверждена для характеристики"
+        if kind in {"number", "range", "measurement"} and len(value) <= 100:
+            labeled = re.fullmatch(r"(.+?)\s*([а-яА-Яa-zA-Z°][^\s\d]*[²³]?)", value)
+            if labeled and self.unit(labeled[2])[0] in item["units"]:
+                magnitude, explicit = labeled[1].strip(), self.unit(labeled[2])[0]
+                if NUM.fullmatch(magnitude) or RANGE.fullmatch(magnitude):
+                    if unit and explicit != unit:
+                        return name, value, unit, "Единица в значении отличается от единицы поля"
+                    value, unit = magnitude, explicit
+            if not unit and (NUM.fullmatch(value) or RANGE.fullmatch(value)):
+                unit = item.get("implicit_units", {}).get(key(raw_name)) or item.get(
+                    "implicit_unit"
+                )
         if key(value) in item.get("missing_size", []):
             return name, value, unit, "Размер в указанной системе не приведён"
         if unit == "дюйм" and item.get("fractional_inches"):
@@ -207,7 +219,8 @@ class Dictionary:
             if role == "steel" and re.fullmatch(
                 r"(?:сталь\s+|ст\.?\s*)\d+[а-яa-z\d]*", value, re.I
             ):
-                value = "Ст." + re.sub(r"^(?:сталь\s+|ст\.?\s*)", "", value, flags=re.I).upper()
+                grade = re.sub(r"^(?:сталь\s+|ст\.?\s*)", "", value, flags=re.I).upper()
+                value = "Ст." + grade if grade.isdecimal() else grade
             if role == "hose" and (
                 match := re.fullmatch(self.data["normalization"]["hose_pattern"], value, re.I)
             ):

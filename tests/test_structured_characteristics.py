@@ -339,3 +339,108 @@ def test_shared_reference_never_overrules_different_sku_or_explicit_material():
     wanted = validate_row(source, [])[0]
     choice, _ = evaluate(source, {"verified": wanted}, [("p", 0.9)], {"p": merged})
     assert choice[-1] == ["ref"]
+
+
+def assess_one(query, name, fields=()):
+    candidate = card(name, ["one"], [snapshot("one", fields)] if fields else [])
+    choice, report = evaluate(
+        query, {"verified": validate_row(query, [])[0]}, [("p", 0.8)], {"p": candidate}
+    )
+    decision = report[0]["offers"][0]
+    assert bool(choice) == decision["accepted"]
+    return decision
+
+
+def test_preliminary_flange_requires_core_dimensions_and_no_conflict():
+    q = row("Фланец стальной плоский Ду65 Ру16 Ст.35")
+    base = "Фланец сталь плоский DN65 PN16"
+    preliminary = assess_one(q, base)
+    assert preliminary["match_status"] == "preliminary"
+    assert preliminary["unconfirmed_characteristics"] == [
+        {"name": "Марка стали", "required_value": "Ст.35", "candidate_value": None}
+    ]
+    assert "подтвердить Ст.35" in preliminary["technical_comment"]
+    assert assess_one(q, base + " сталь 35")["match_status"] == "exact"
+    assert assess_one(q, base + " Ст.20")["match_status"] == "conflict"
+    assert (
+        assess_one(q, base, [("Материал", "нержавеющая сталь 12Х18Н10Т", "")])["match_status"]
+        == "conflict"
+    )
+    assert assess_one(q, base.replace("PN16", ""))["match_status"] == "insufficient"
+    assert assess_one(q, base.replace("PN16", "PN25"))["match_status"] == "conflict"
+    candidates = {s: card(base + " " + s, [s], []) for s in ("Альфа", "Бета")}
+    result, log = evaluate(
+        q, {"verified": validate_row(q, [])[0]}, [(s, 0.8) for s in candidates], candidates
+    )
+    assert result and all(c["offers"][0]["accepted"] for c in log)
+
+
+def test_legacy_physical_values_and_literal_codes():
+    from app.domain.specification_evidence import comparable
+
+    def value(name, v, u):
+        return comparable(dict(name=name, value=v, unit=u))
+
+    assert value("Длина", "80", "мм") == value("Длина", "0.08", "м")
+    assert value("Длина", "100", "см") == value("Длина", "1", "м")
+    assert value("Диапазон измерения давления", "1.600–2.500", "МПа") == value(
+        "Диапазон измерения давления", "16–25", "бар"
+    )
+    assert value("Шаг резьбы", "2.500", None) == value("Шаг резьбы", "2.5", "мм")
+    assert value("Класс прочности", "04", None) != value("Класс прочности", "4", None)
+    assert value("Поле допуска резьбы", "6H", None) != value("Поле допуска резьбы", "6h", None)
+    assert dictionary().fact("Напряжение", "12–24 В", "В")[0]["value"] == "12–24"
+    assert dictionary().fact("Напряжение", "12 кВ", "В")[1]
+
+
+def test_compound_fastener_designations_and_conflicting_constructions():
+    q = row("Шайба исполнение 1 класс точности А ф16мм А16.04.20 ГОСТ 11371-78")
+    plain = "Плоская шайба М16 DIN 125"
+    std = [("ГОСТ", "11371-78", "")]
+    assert assess_one(q, plain, std)["match_status"] == "preliminary"
+    assert (
+        assess_one(q, plain, std + [("Внутренний диаметр", "17.5", "мм")])["match_status"]
+        == "conflict"
+    )
+    assert (
+        assess_one(q, plain, std + [("Материал", "нержавеющая сталь А2", "")])["match_status"]
+        == "conflict"
+    )
+    assert not assess_one(q, plain + " аналог ГОСТ 11371-78")["accepted"]
+    assert not assess_one(q, "Увеличенная шайба М16 DIN 9021", std)["accepted"]
+    assert not assess_one(q, plain, [("ГОСТ", "6958-78/11371-78", "")])["accepted"]
+    assert assess_one(q, "Шайба А16.04.20 ГОСТ 11371-78")["match_status"] == "exact"
+    bolt = row("Болт с шестигранной головкой класс точности А М16-6gх70.88 ГОСТ 7798-70")
+    diag = assess_one(bolt, bolt["name"])
+    assert diag["match_status"] == "conflict" and "устанавливает класс В" in diag["reasons"][0]
+    assert {"6g", "8.8", "0.07", "М16"} <= {f["value"] for f in validate_row(bolt, [])[0]}
+    nut = row("Гайка шестигранная М20 М20-6H.25 стандартный шаг ГОСТ 5927-70")
+    assert (
+        next(
+            f["value"] for f in validate_row(nut, [])[0] if f["name"] == "Группа материала крепежа"
+        )
+        == "25"
+    )
+    d = assess_one(
+        nut,
+        "Гайка шестигранная М20 ГОСТ 5927-70",
+        [("Шаг резьбы", "2.500", ""), ("Покрытие", "цинк", "")],
+    )
+    assert "pitch" in d["confirmed_roles"] and d["match_status"] == "conflict"
+
+
+def test_material_only_and_meter_range():
+    q = row("Окраска опор в 2 слоя ПФ-115") | {"unit": "кг"}
+    d = assess_one(q, "Эмаль ПФ-115 зеленая", [("Цвет", "зеленый", "")])
+    assert d["match_status"] == "preliminary" and "стоимость материала" in d["technical_comment"]
+    assert d["unconfirmed_characteristics"][0]["candidate_value"] == "зеленый"
+    assert not assess_one(q, "Эмаль ПФ-116")["accepted"]
+    assert not assess_one(q | {"unit": "м²"}, "Эмаль ПФ-115")["accepted"]
+    assert not assess_one(q | {"name": "Окраска металла"}, "Эмаль ПФ-115")["accepted"]
+    q = row("Счетчик воды Ду32 Qn=6 м3/ч Qmax=12 м3/ч 0,12-12м3/ч")
+    d = assess_one(
+        q,
+        "Счетчик воды Ду32 Qn=6 м3/ч Qmax=12 м3/ч",
+        [("Расход минимальный", "0.18", "м³/ч"), ("Расход максимальный", "12", "м³/ч")],
+    )
+    assert d["match_status"] == "conflict" and "0.18" in str(d["reasons"])

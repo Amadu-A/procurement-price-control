@@ -16,6 +16,11 @@ _PACKS = {
     "упаковка": "упак.",
     "бухта": "бухта",
     "бухт.": "бухта",
+    "бобина": "бобина",
+    "боб.": "бобина",
+    "бобины": "бобина",
+    "бобина (бухта)": "бобина",
+    "катушка": "катушка",
     "короб": "коробка",
     "коробка": "коробка",
     "кор.": "коробка",
@@ -25,7 +30,7 @@ _PACKS = {
 }
 # Принимаем явно указанное содержимое упаковки, а не габариты или произвольные числа в названии.
 _CONTENT = re.compile(
-    r"(?<!\w)(бухта|рулон|упаковка|упак\.?|коробка|короб|пачка)\s*"
+    r"(?<!\w)(бобина(?:\s*\(бухта\))?|бобины|боб\.|бухта|бухт\.|катушка|рулон|рул\.|упаковка|упак\.?|коробка|короб|пачка)\s*"
     r"(?:[:(]\s*|по\s+)?(\d+(?:[.,]\d+)?)\s*(шт(?:ук[аи]?)?\.?|м(?:етр(?:а|ов)?)?|кг)(?![\w²³])",
     re.I,
 )
@@ -88,7 +93,9 @@ def parameters(offer: dict) -> dict[str, list]:
     return result
 
 
-def package(offer: dict, params: dict, price_unit: str) -> tuple[str, Decimal | None, str]:
+def package(
+    offer: dict, params: dict, price_unit: str, requested: str
+) -> tuple[str, Decimal | None, str]:
     kinds = {
         unit(f["value"]) for f in params.get("упаковка", []) if unit(f["value"]) in _PACKS.values()
     }
@@ -102,12 +109,73 @@ def package(offer: dict, params: dict, price_unit: str) -> tuple[str, Decimal | 
                 raise PriceUnavailable("В описании указаны альтернативные размеры упаковки")
             kinds.add(unit(m[1]))
             counts.add((number(m[2]), unit(m[3])))
+    name = str(offer.get("original_name") or "")
+    measured = requested == "м" and re.search(
+        r"\b(?:металлорукав|рукав металлический|кабель|провод|трос|шланг)\b", name, re.I
+    )
+    piece_or_pack = price_unit in {"шт.", *_PACKS.values()} or _CONTENT.fullmatch(price_unit)
+    if measured and piece_or_pack:
+        for label in (
+            "количество в бухте",
+            "длина бобины",
+            "длина бухты",
+            "длина изделия",
+            "длина металлорукава",
+            "длина намотки",
+        ):
+            for field in params.get(label, []):
+                if unit(field.get("unit")) == "м":
+                    counts.add((number(field["value"]), "м"))
+        # Только самостоятельная длина товара в метрах, без габаритов и кодов.
+        for m in re.finditer(
+            r"(?<![\w.,×хx/–—-])(\d+(?:[.,]\d+)?)\s*м(?:етр(?:а|ов)?)?(?![\w²³/])", name, re.I
+        ):
+            if re.search(
+                r"(?:габарит\w*|упаковки|диаметр\w*|радиус\w*|высот\w*|глубин\w*|ширин\w*|расстояни\w*|до|от|[×хx/–—-]|\bили)\s*[:=]?\s*$",
+                name[: m.start()],
+                re.I,
+            ):
+                raise PriceUnavailable(
+                    "Назначение длины или вариант намотки в описании не подтверждены"
+                )
+            counts.add((number(m[1]), "м"))
+        if counts and not kinds:
+            kinds.add("бухта")
+    if (
+        requested in {"кг", "г", "л"}
+        and piece_or_pack
+        and re.search(r"\b(?:эмаль|краска|грунтовка)\b", name, re.I)
+    ):
+        for field in params.get("вес нетто" if requested != "л" else "объём", []) + params.get(
+            "фасовка", []
+        ):
+            if unit(field.get("unit")) == requested:
+                counts.add((number(field["value"]), requested))
+        if counts and not kinds:
+            kinds.add("упак.")
+    if (
+        requested == "шт."
+        and price_unit == "шт."
+        and re.search(r"\b(?:шайб[аы]|болт[ы]?|гайк[аи]|винт[ы]?)\b", name, re.I)
+    ):
+        # Фасовка в штуках и количество в наименовании подтверждают продажу набора.
+        for field in params.get("фасовка", []) + params.get("количество в упаковке", []):
+            size = number(field["value"])
+            if (
+                size
+                and unit(field.get("unit")) == "шт."
+                and re.search(r"(?<![\w.,])" + re.escape(display(size)) + r"\s*шт\b", name, re.I)
+            ):
+                counts.add((size, "шт."))
+                kinds.add("упак.")
+    if len(kinds) > 1 and kinds <= {"бобина", "бухта", "катушка"}:
+        kinds = {price_unit if price_unit in kinds else "бобина" if "бобина" in kinds else "бухта"}
     kind = next(iter(kinds)) if len(kinds) == 1 else ""
     for key in ("количество в упаковке", "длина в бухте", "длина намотки", "длина кабеля в бухте"):
         for field in params.get(key, []):
             if unit(field.get("unit")):
                 counts.add((number(field["value"]), unit(field["unit"])))
-    if kind in {"бухта", "рулон"}:
+    if kind in {"бобина", "катушка", "бухта", "рулон"}:
         for field in params.get("длина", []):
             if unit(field.get("unit")) == "м":
                 counts.add((number(field["value"]), "м"))
@@ -142,7 +210,9 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
         raise PriceUnavailable(
             "Не подтверждена единица цены или количество, за которое указана цена"
         )
-    kind, size, content = package(offer, params, quoted)
+    if requested == quoted == "м" and not offer.get("pack_quantity"):
+        return same_units(wanted, requested, offer, basis, pack_step=None)
+    kind, size, content = package(offer, params, quoted, requested)
     label = _CONTENT.fullmatch(quoted.rstrip(")"))
     pack_price = unit(label[1]) if label else quoted
     container = kind and pack_price in {kind, "шт."}

@@ -11,6 +11,7 @@ from app.application.timing import timed
 from app.domain.characteristics import dictionary
 from app.domain.specification_article_matching import article, exact_match, possible_codes
 from app.domain.specification_prices import specification_costs
+from app.domain.specification_requirements import source_requirements
 
 EMPTY = dict.fromkeys(
     (
@@ -57,17 +58,60 @@ def matched_products(match):
         yield from match[4]
 
 
-def offers_for_rows(matched, offers):
+def offers_for_rows(matched, offers, assessments=None):
     """Передаёт штатному расчёту все подтверждённые варианты со своими условиями поставки."""
     return {
         k: [
-            offer
+            (offer | {"technical_match": assessments[k][str(offer["offer_id"])]})
+            if str(offer["offer_id"]) in (assessments or {}).get(k, {})
+            else offer
             for pid, _, allowed in matched_products(match)
             for offer in offers.get(pid, ())
             if allowed is None or str(offer["offer_id"]) in allowed
         ]
         for k, match in matched.items()
     }
+
+
+def unmatched_reason(row, extraction):
+    facts, _, _, problem = source_requirements(row, extraction["verified"])
+    if problem:
+        return ("conflict" if problem.startswith("Противоречие") else "insufficient"), problem
+    proposals = [(c, o) for c in extraction.get("candidates", []) for o in c["offers"]]
+    identifiers = {
+        f["name"]: f["value"]
+        for f in facts
+        if f["name"] in {"Марка", "Модель", "Марка кабеля", "Артикул"}
+    }
+    if identifiers and not any(
+        set(o.get("confirmed_roles", ())) & {"mark", "model", "article", "cable_mark"}
+        for _, o in proposals
+    ):
+        return (
+            "insufficient",
+            "В проверенных предложениях не подтверждено обозначение "
+            + ", ".join(identifiers.values()),
+        )
+    if proposals:
+        c, o = max(
+            proposals,
+            key=lambda pair: (
+                "type" in pair[1].get("confirmed_roles", ()),
+                len(pair[1].get("confirmed_roles", ())),
+                bool(pair[1].get("evidence_sources")),
+                -(len(pair[1].get("reasons", ()))),
+            ),
+        )
+        if "type" in o.get("confirmed_roles", ()) and o["reasons"]:
+            return o["match_status"], c["name"] + " — " + "; ".join(o["reasons"])
+    designations = [
+        f["value"]
+        for f in facts
+        if f["name"] in {"Марка", "Модель", "Марка кабеля", "Артикул", "Серия"}
+    ]
+    return "insufficient", "В проверенных предложениях не подтверждено изделие " + (
+        ", ".join(designations) if designations else row["name"]
+    )
 
 
 class SpecificationPricing:
@@ -179,7 +223,21 @@ class SpecificationPricing:
         ids = {pid for choice in matched.values() for pid, _, _ in matched_products(choice)}
         await stage("Уточнение цен", 0)
         offers, rules = await self.catalog.commercial(ids)
-        allowed_offers = offers_for_rows(matched, offers)
+        features_by_row = {
+            str(row["row_id"]): str(group[0]["row_id"])
+            for group in by_query.values()
+            for row in group
+        }
+        assessments = {
+            k: {
+                o["id"]: o
+                for c in state.get("features", {}).get(rep, {}).get("candidates", [])
+                for o in c["offers"]
+                if o["accepted"]
+            }
+            for k, rep in features_by_row.items()
+        }
+        allowed_offers = offers_for_rows(matched, offers, assessments)
         quote_errors = state.setdefault("quote_errors", {})
         if options["refresh"]:
             cutoff = datetime.now(UTC) - timedelta(hours=self.s.spec_quote_ttl_hours)
@@ -208,7 +266,7 @@ class SpecificationPricing:
                 await persist()
             if targets:
                 offers, rules = await self.catalog.commercial(ids)
-                allowed_offers = offers_for_rows(matched, offers)
+                allowed_offers = offers_for_rows(matched, offers, assessments)
         await stage("Формирование результата")
         context = {
             **options,
@@ -226,21 +284,21 @@ class SpecificationPricing:
             by_article=0,
             by_name=0,
             priced=0,
+            preliminary_priced=0,
+            unknown_vat_priced=0,
             warning=warning,
             quotes_checked=len(state.get("checked", [])),
             quote_errors=len(quote_errors),
         )
         costs = specification_costs(rows, {k: [k] for k in matched}, allowed_offers, rules, context)
-        features_by_row = {
-            str(row["row_id"]): str(group[0]["row_id"])
-            for group in by_query.values()
-            for row in group
-        }
         for r, item in zip(rows, doc["items"], strict=True):
             k = str(r["row_id"])
             price = {
                 **EMPTY,
                 "status": "not_found",
+                "match_status": "insufficient",
+                "unconfirmed_characteristics": [],
+                "estimation_reasons": [],
                 "is_estimated": False,
                 "warnings": [],
                 "discount_rule_ids": [],
@@ -258,8 +316,26 @@ class SpecificationPricing:
                     match_method=method,
                     similarity_score=score,
                     status="no_price",
+                    match_status="exact",
                     reason=reason,
                 )
+                if not result and (accepted := list(assessments.get(k, {}).values())):
+                    best = min(
+                        accepted,
+                        key=lambda o: (
+                            o["match_status"] != "exact",
+                            len(o["unconfirmed_characteristics"]),
+                        ),
+                    )
+                    price.update(
+                        match_status=best["match_status"],
+                        unconfirmed_characteristics=best["unconfirmed_characteristics"],
+                    )
+                    price["product_id"] = next(
+                        pid
+                        for pid, _, allowed in matched_products(matched[k])
+                        if best["id"] in allowed
+                    )
                 if result:
                     if len(matched[k]) > 4:
                         pid, score = next(
@@ -269,7 +345,24 @@ class SpecificationPricing:
                         )
                         price.update(product_id=pid, similarity_score=score)
                     price.update(result, status="matched", reason=None)
+                    if result["match_status"] == "preliminary":
+                        active = {str(o["offer_id"]) for o in allowed_offers[k]}
+                        for absent in assessments.get(k, {}).values():
+                            if absent["match_status"] == "exact" and absent["id"] not in active:
+                                price.setdefault("unpriced_exact_offers", []).append(
+                                    {
+                                        "offer_id": absent["id"],
+                                        "reason": "Нет действующего коммерческого предложения",
+                                    }
+                                )
+                        if absent_exact := price.get("unpriced_exact_offers"):
+                            if any(o["offer_id"] not in active for o in absent_exact):
+                                price["warnings"].append(
+                                    "У точного товара отсутствует действующее предложение поставщика."
+                                )
                     summary["priced"] += 1
+                    summary["preliminary_priced"] += result["match_status"] == "preliminary"
+                    summary["unknown_vat_priced"] += "unknown_vat" in result["estimation_reasons"]
             representative = features_by_row.get(k, k)
             extraction = state.get("features", {}).get(representative, {})
             verified = extraction.get("verified", [])
@@ -298,9 +391,7 @@ class SpecificationPricing:
                 elif extraction["status"] == "empty":
                     price["reason"] = "В исходной строке нет подтверждённых характеристик"
                 elif extraction.get("candidates") is not None:
-                    price["reason"] = (
-                        "Среди кандидатов поиска нет однозначно подтверждённого предложения"
-                    )
+                    price["match_status"], price["reason"] = unmatched_reason(r, extraction)
             item["pricing"] = price
         summary.update(unpriced=total - summary["priced"], processed=total, stage="Завершено")
         await self.documents.results(job, doc, indices)

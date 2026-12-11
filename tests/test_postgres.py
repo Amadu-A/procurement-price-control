@@ -2213,3 +2213,35 @@ async def test_price_only_preserves_structured_observation(flow, xlsx):
         {"row": ([code], [("Прибор измер", ())])}
     )
     assert str(product_id) in found["row"]
+
+
+async def test_postgres_word_boundaries_and_structured_ranking(flow):
+    from app.infrastructure.database.specification import candidate_query
+
+    _, container = flow
+    fact = {"name": "Условный проход", "value": "32", "unit": None}
+    target = uuid4()
+    fake = uuid4()
+    async with container.engine.connect() as conn:
+        entries = [(uuid4(), f"А трубка Пито серия {i}", []) for i in range(60)]
+        entries.extend(
+            [
+                (target, "Я трубка Пито", [fact]),
+                (fake, "Пропиточный лак для дома с питомцем", [fact]),
+            ]
+        )
+        await conn.execute(
+            insert(products),
+            [
+                dict(
+                    id=pid, identity_key=str(pid), name=name, attributes={"characteristics": facts}
+                )
+                for pid, name, facts in entries
+            ],
+        )
+        found = (
+            await conn.scalars(
+                candidate_query(dict(anchors=["пито"], hints=["пито"], facts=[fact]))
+            )
+        ).all()
+        assert target in found[:2] and fake not in found and len(found) == 24

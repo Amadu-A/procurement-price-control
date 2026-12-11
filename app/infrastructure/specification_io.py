@@ -26,6 +26,7 @@ OUTPUT_COLUMNS = {
     "AB": ("Кол-во поставщика", 22),
 }
 PACK_MARK = 'N("procurement-price-control:pack")=0'
+ESTIMATE_MARK = 'N("procurement-price-control:preliminary")=0'
 AUTHOR = "Контроль закупочных цен"
 MONEY_FORMAT = "#,##0.00##########"
 TEMPLATE = Path(__file__).resolve().parents[1] / "resources/specification_v1.xlsx"
@@ -346,32 +347,37 @@ def template(doc):
     return book
 
 
-def pack_highlight(sheet, rows):
+def price_highlights(sheet, packs, preliminary):
     # Отдельное правило сохраняет исходные заливки и удаляется при повторной обработке.
     formatting = sheet.conditional_formatting
     for existing in list(formatting):
         rules = formatting[existing]
-        other = [rule for rule in rules if rule.formula != [PACK_MARK]]
+        other = [rule for rule in rules if rule.formula not in ([PACK_MARK], [ESTIMATE_MARK])]
         if len(other) != len(rules):
             del formatting[str(existing.sqref)]
             for rule in other:
                 formatting.add(str(existing.sqref), rule)
-    if rows:
+    for rows, first, end, mark, color in (
+        (packs, "A", "AB", PACK_MARK, "FFFFF2CC"),
+        (preliminary, "I", "I", ESTIMATE_MARK, "FFFFF4C6"),
+    ):
+        if not rows:
+            continue
         chunks = []
         start = last = rows[0]
         for idx in rows[1:]:
             if idx != last + 1:
-                chunks.append(f"A{start}:AB{last}")
+                chunks.append(f"{first}{start}:{end}{last}")
                 start = idx
             last = idx
-        chunks.append(f"A{start}:AB{last}")
+        chunks.append(f"{first}{start}:{end}{last}")
         # Excel читает фон дифференциального стиля из bgColor, в том числе поверх заливки Mapper.
-        fill = PatternFill(patternType="solid", fgColor="FFFFF2CC", bgColor="FFFFF2CC")
+        fill = PatternFill(patternType="solid", fgColor=color, bgColor=color)
         existing_rules = [rule for group in formatting for rule in formatting[group]]
         if any(rule.priority <= 1 for rule in existing_rules):
             for rule in existing_rules:
                 rule.priority += 1
-        marker = FormulaRule(formula=[PACK_MARK], fill=fill)
+        marker = FormulaRule(formula=[mark], fill=fill)
         marker.priority = 1
         formatting.add(" ".join(chunks), marker)
 
@@ -391,7 +397,7 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
             sheet[letter + "1"] = header
             sheet[letter + "1"]._style = copy(sheet["S1"]._style)
             sheet.column_dimensions[letter].width = width
-        highlighted = []
+        highlighted, preliminary = [], []
         for i, item in zip(indexes, doc["items"], strict=True):
             price = item["pricing"]
             for col, key in enumerate(PRICES, 6):
@@ -457,6 +463,10 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
             if price["is_estimated"]:
                 details.append("Ориентировочная цена.")
             details.extend(price.get("warnings", []))
+            if price.get("match_status") == "preliminary":
+                preliminary.append(i)
+            if note:
+                details.append(note)
             annotate(ref, " ".join(details))
             annotate(sheet.cell(i, 9), " ".join(details))
             retail_tax = price.get("retail_vat_basis")
@@ -464,7 +474,7 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 sheet.cell(i, 11),
                 "Розничная цена, " + tax_labels[retail_tax] + "." if retail_tax else None,
             )
-        pack_highlight(sheet, highlighted)
+        price_highlights(sheet, highlighted, preliminary)
         temp = target.with_suffix(".part")
         book.save(temp)
         temp.replace(target)

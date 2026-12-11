@@ -13,6 +13,14 @@ from app.domain.specification_characteristic_matching import (
     essentials,
 )
 from app.domain.specification_evidence import cable_designations, comparable, interpreted
+from app.domain.specification_requirements import (
+    IDENTITY,
+    comment,
+    construction_conflict,
+    core_roles,
+    offer_evidence,
+    source_requirements,
+)
 
 
 def required_designations(row, wanted):
@@ -39,6 +47,18 @@ def matches_value(role, fact, options, requirements):
     if not options:
         return None
     if options == {v}:
+        return True
+    if (
+        role == "material"
+        and v == ("сталь", "")
+        and all(
+            re.fullmatch(
+                r"(?:(?:оцинкованная|углеродистая|нержавеющая|легированная)\s+)?сталь(?:\s+[\w.]+)?",
+                value,
+            )
+            for value, _ in options
+        )
+    ):
         return True
     if (
         role == "type"
@@ -73,63 +93,143 @@ def matches_value(role, fact, options, requirements):
     return False
 
 
-def reasons_for_offer(row, wanted, offer, primary, own, shared, residual):
+def assess(row, wanted, offer, primary, own, shared, residual, kind, material):
     d = dictionary()
     desc = offer.get("name") or ""
     text = canonical(desc + " " + str(offer.get("mpn") or ""))
-    if "изготовление по месту" in key(row.get("note", "")):
-        return False, ["Указано изготовление по месту по проекту"]
-    if row.get("brand") and not brand_agrees(row["brand"], offer):
-        if offer.get("brand") or offer.get("manufacturer"):
-            return False, ["Отличается бренд или производитель"]
-        return False, ["Не подтверждена организация или торговая марка"]
-    title = facts_by_name(f for f, _ in interpreted(desc, desc))
-    properties = facts_by_name(own)
-    if d.roles["cable_mark"] in {f["name"] for f in wanted}:
-        for value, _ in properties.get("Тип", set()):
-            if re.match(r"^[ак]?ввг", value, re.I):
-                mark = next((m for m, _ in cable_designations(value)), value)
+    req = {d.definitions[f["name"]].get("role"): comparable(f)[0] for f in wanted}
+    named_facts = [f for f, _ in interpreted(desc, desc)]
+    extras, sources = offer_evidence(offer, [*own, *named_facts], req, desc)
+    title = facts_by_name(named_facts)
+    properties = facts_by_name([*own, *extras])
+    if "cable_mark" in req:
+        for val, _ in properties.get("Тип", set()):
+            if re.match(r"^[ак]?ввг", val, re.I):
+                mark = next((m for m, _ in cable_designations(val)), val)
                 properties[d.roles["cable_mark"]].add((key(mark), ""))
     reference = facts_by_name(primary)
-    missing = ["Нет обозначения " + f for f in sorted(residual) if not contains(text, f)]
-    req = {d.definitions[f["name"]].get("role"): key(f["value"]) for f in wanted}
-    own_missing, reference_missing = [], []
-    for fact in wanted:
-        n = fact["name"]
+    confirmed = set()
+    missing, conflicts = [], []
+    unresolved = ["Нет обозначения " + f for f in sorted(residual) if not contains(text, f)]
+    if row.get("brand") and not brand_agrees(row["brand"], offer):
+        unresolved.append("Не подтверждена организация или торговая марка " + row["brand"])
+    if problem := construction_conflict(kind, req, properties, desc):
+        conflicts.append(problem)
+    for f in wanted:
+        n = f["name"]
         role = d.definitions[n].get("role")
-        local = matches_value(role, fact, properties[n], req)
-        named = matches_value(role, fact, title[n], req)
-        if role == "standard" and re.search(r"\b(?:аналог\w*|или)\s+(?:дин|din|гост)\b", key(desc)):
-            named = None
+        actual = title[n] | properties[n]
+        local = matches_value(role, f, properties[n], req)
+        named = matches_value(role, f, title[n], req)
+        if n in shared and not actual and matches_value(role, f, reference[n], req) is False:
+            local = False
+            actual = reference[n]
+        if role == "standard":
+            required = comparable(f)
+            direct = properties[n].copy()
+            if not re.search(
+                r"\b(?:аналог\w*|или|не по)\s+(?:дин|din|гост|iso)\b|(?:гост|din|iso)\s*[\d.-]+\s*/\s*(?:\d|гост|din|iso)",
+                key(desc),
+            ):
+                direct.update(title[n])
+            normative = {v for v in direct if "/" not in v[0] and v[0] not in {"нет", "-"}}
+            if required in normative:
+                family = required[0].split()[0]
+                incompatible = any(v != required and v[0].split()[0] == family for v in normative)
+                if required[0] == "гост 11371-78":
+                    incompatible |= any(
+                        re.fullmatch(r"din (9021|127|6798|6797|7980)", v[0]) for v in normative
+                    )
+                local, named = (False if incompatible else True), None
+            elif not normative or not any(
+                v[0].split()[0] == required[0].split()[0] for v in normative
+            ):
+                local = named = None
+        if role == "accuracy" and not actual:
+            standards = properties[d.roles["standard"]] | title[d.roles["standard"]]
+            values = {
+                key(d.data["normalization"]["standard_accuracy"][v])
+                for v, _ in standards
+                if v in d.data["normalization"]["standard_accuracy"]
+            }
+            if values:
+                actual = {(v, "") for v in values}
+                local = matches_value(role, f, actual, req)
+        if role == "type" and material:
+            named = (
+                any(v in {"эмаль", "краска", "грунтовка"} for v, _ in title[n])
+                if title[n]
+                else None
+            )
+        if role == "type" and kind == "устройство отборное" and "пито" in key(row["name"]):
+            named = any(v == "трубка пито" for v, _ in title[n]) if title[n] else None
         if False in (local, named):
-            return False, [
-                "Противоречие: "
-                + n
-                + " ("
-                + ", ".join(x[0] for x in sorted(properties[n] | title[n]))
-                + ")"
-            ]
-        if named is True:
+            values = ", ".join(" ".join(filter(None, v)) for v in sorted(actual))
+            conflicts.append(
+                f"Противоречие: {n} (требуется {f['value']}, у кандидата {values or desc})"
+            )
             continue
         if (
-            role == "type"
-            and not title[n]
-            and text.startswith(canonical(fact["value"]))
-            and contains(text, canonical(fact["value"]))
+            local
+            or named
+            or (n in shared and matches_value(role, f, reference[n], req) is True)
+            or (
+                role == "type"
+                and not title[n]
+                and text.startswith(canonical(f["value"]))
+                and contains(text, canonical(f["value"]))
+            )
+            or (role in {"brand", "maker", "organization"} and brand_agrees(f["value"], offer))
+            or (
+                role in {"mark", "model", "article", "designation", "series"}
+                and contains(text, canonical(f["value"]))
+            )
         ):
-            continue
-        if role in {"brand", "maker", "organization"} and brand_agrees(fact["value"], offer):
-            continue
-        if role in {"mark", "model", "article", "designation", "series"} and contains(
-            text, canonical(fact["value"])
-        ):
-            continue
-        if local is not True:
-            own_missing.append("Не подтверждено: " + n + " " + fact["value"])
-        if n not in shared or matches_value(role, fact, reference[n], req) is not True:
-            reference_missing.append("Не подтверждено: " + n + " " + fact["value"])
-    errors = missing + min((own_missing, reference_missing), key=len)
-    return not errors, errors
+            confirmed.add(role or n)
+        else:
+            missing.append(dict(name=n, required_value=f["value"], candidate_value=None))
+    if material and not any(f["name"] in {"Цвет", "Цвет RAL"} for f in wanted):
+        colors = properties.get("Цвет", set()) | properties.get("Цвет RAL", set())
+        missing.append(
+            dict(
+                name="Цвет материала",
+                required_value=None,
+                candidate_value=", ".join(v for v, _ in sorted(colors)) or None,
+            )
+        )
+    core = core_roles(kind)
+    missing_roles = {d.definitions.get(m["name"], {}).get("role") for m in missing}
+    sufficient = bool(core and core <= confirmed and not missing_roles & IDENTITY)
+    if "см. чертеж" in key(row.get("note") or "") and kind in {
+        "бобышка",
+        "проставка",
+        "устройство отборное",
+    }:
+        unresolved.append("Для проверки конструкции требуется указанный чертёж")
+    status = (
+        "conflict"
+        if conflicts
+        else "insufficient"
+        if unresolved
+        else "exact"
+        if not missing
+        else "preliminary"
+        if sufficient
+        else "insufficient"
+    )
+    return dict(
+        match_status=status,
+        accepted=status in {"exact", "preliminary"},
+        confirmed_roles=sorted(confirmed),
+        unconfirmed_characteristics=missing,
+        reasons=conflicts
+        + unresolved
+        + ["Не подтверждено: " + m["name"] + " " + str(m["required_value"] or "") for m in missing],
+        technical_comment=comment(row, kind, missing, material)
+        if status == "preliminary" or material
+        else "",
+        evidence_sources=sources,
+    )
 
 
 def evaluate(row, features, ranked, cards):
@@ -138,6 +238,7 @@ def evaluate(row, features, ranked, cards):
     specific = any(f["name"] != d.roles["type"] for f in wanted)
     typed = any(f["name"] == d.roles["type"] for f in wanted)
     residual = required_designations(row, wanted)
+    wanted, kind, material, problem = source_requirements(row, wanted)
     diagnostic = []
     accepted = []
     for pid, score in ranked:
@@ -186,8 +287,16 @@ def evaluate(row, features, ranked, cards):
                     ]
                 )
             )
-            ok, missing = (
-                reasons_for_offer(
+            if problem or not (typed and specific):
+                assessment = dict(
+                    accepted=False,
+                    match_status="conflict"
+                    if problem and problem.startswith("Противоречие")
+                    else "insufficient",
+                    reasons=[problem or "Недостаточно исходных признаков"],
+                )
+            else:
+                assessment = assess(
                     row,
                     wanted,
                     offer,
@@ -195,24 +304,48 @@ def evaluate(row, features, ranked, cards):
                     own,
                     shared if meta.get("authoritative") and same_variant else set(),
                     residual,
+                    kind,
+                    material,
                 )
-                if typed and specific
-                else (False, ["Недостаточно исходных признаков"])
-            )
-            report["offers"].append({"id": offer["id"], "accepted": ok, "reasons": missing})
-            if ok:
+            report["offers"].append({"id": offer["id"], **assessment})
+            if assessment["accepted"]:
                 matches.append(offer["id"])
         if matches:
-            signature = (
-                canonical(card.get("brand") or ""),
-                canonical(card.get("model") or ""),
-                essentials(card["name"]),
+            core = core_roles(kind)
+            identifying = core or {
+                "type",
+                "execution",
+                "dn",
+                "pn",
+                "length",
+                "diameter",
+                "thread",
+                "model",
+                "mark",
+                "series",
+            }
+            signature = tuple(
+                sorted(
+                    (f["name"], comparable(f))
+                    for f, _ in interpreted(card["name"], card["name"])
+                    if d.definitions[f["name"]].get("role") in identifying
+                )
             )
             roles = {d.definitions[f["name"]].get("role") for f in wanted}
-            if "hose" in roles or {"cable_mark", "cores", "section"} <= roles:
+            if core and core <= roles:
                 signature = tuple(sorted((f["name"], comparable(f)) for f in wanted))
             accepted.append((pid, score, matches, signature))
-    if not accepted or any(a[3] != accepted[0][3] for a in accepted):
+    if not accepted:
+        return None, diagnostic
+    if any(a[3] != accepted[0][3] for a in accepted):
+        for candidate in diagnostic:
+            for offer in candidate["offers"]:
+                if offer["accepted"]:
+                    offer.update(
+                        accepted=False,
+                        match_status="insufficient",
+                        reasons=["Исходные признаки не различают несколько исполнений"],
+                    )
         return None, diagnostic
     accepted.sort(key=lambda a: a[1] if a[1] is not None else -1, reverse=True)
     pid, score, allowed, _ = accepted[0]
