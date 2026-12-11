@@ -12,6 +12,23 @@ def belongs_to_item(row, fact):
     role = dictionary().definitions[fact["name"]].get("role")
     if fact["name"] == "Единица измерения" or role == "organization":
         return False
+    field = {"brand": "brand", "maker": "manufacturer", "article": "article", "mpn": "mpn"}.get(
+        role
+    )
+    if field:
+        value = key(fact["value"])
+        if value == key(row.get(field) or "") or value in {
+            "no name",
+            "noname",
+            "без бренда",
+            "не указан",
+            "неизвестно",
+            "н/д",
+            "n/a",
+            "—",
+            "-",
+        }:
+            return False
     evidence = fact["evidence"]
     title = row["name"]
     if role in {"cores", "section", "cable_mark"}:

@@ -107,6 +107,16 @@ def test_cable_mark_is_distinct_from_brand_and_flow_from_volume():
         assert {f["value"].replace(",", ".") for f in facts if f["name"] == "Объем"} == values
 
 
+def test_existing_identifiers_are_not_counted_as_new_technical_properties():
+    row = {"name": "Z-11", "brand": "No name", "article": "Z-11"}
+    raw = [
+        dict(name="Артикул", value="Z-11", unit=None, evidence="Z-11"),
+        dict(name="Бренд", value="No name", unit=None, evidence="No name"),
+    ]
+    facts, _ = validate_catalog_row(row, raw)
+    assert not facts
+
+
 @pytest.mark.asyncio
 async def test_partial_model_response_preserves_complete_rows():
     fields = dict(

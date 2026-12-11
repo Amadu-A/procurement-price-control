@@ -12,7 +12,7 @@ from app.domain.characteristics import dictionary, key
 from app.domain.specification_evidence import validate_row
 
 PROMPT_VERSION = 1
-VALIDATION_VERSION = 3
+VALIDATION_VERSION = 4
 FLANGE = {
     "Тип фланца": r"\bтип\s*(\d{2})\b",
     "Ряд фланца": r"\bряд\s*(\d+)\b",
