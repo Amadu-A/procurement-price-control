@@ -45,6 +45,8 @@ class Settings(BaseSettings):
     app_env: str
     api_port: int
     http_bind_ip: str
+    catalog_counts_ttl: int = Field(ge=1, le=3600)
+    catalog_choices_ttl: int = Field(ge=1, le=3600)
     http_host_port: str
     postgres_host: str
     postgres_port: int

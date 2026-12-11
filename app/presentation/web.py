@@ -121,30 +121,39 @@ async def home(
     product: UUID | None = None,
 ):
     catalog = c(request).catalog
-    result = await catalog.search(
-        q.strip(), supplier, maker, source, p, 50, selected_product=product
-    )
-    selection = result.pop("selection", {"detail": None, "selected": []})
     filters = {
         k: v
         for k, v in {"q": q, "supplier": supplier, "maker": maker, "source": source}.items()
         if v
     }
+    if product:
+        return page(
+            request,
+            "catalog",
+            "База цен",
+            standalone=True,
+            favicon=CATALOG_ICON,
+            detail_filters=urlencode({**filters, "p": p} if p != 1 else filters),
+            **drawer_context(await catalog.product_detail(product)),
+        )
+    totals = await catalog.totals()
+    result = await catalog.search(
+        q.strip(), supplier, maker, source, p, 50, unfiltered_total=totals["products"]
+    )
     return page(
         request,
         "catalog",
         "База цен",
         data=result,
         favicon=CATALOG_ICON,
-        totals=await catalog.totals(),
-        suppliers=await catalog.supplier_list(),
-        sources=await catalog.source_list(),
+        totals=totals,
+        suppliers=await catalog.supplier_choices(),
+        sources=await catalog.source_choices(),
         makers=await catalog.makers(),
         query=q,
         supplier=supplier,
         maker=maker,
         source=source,
-        **drawer_context(selection),
         pages=max(1, (result["total"] + 49) // 50),
         filters=urlencode(filters),
         detail_filters=urlencode({**filters, "p": p}),
@@ -226,8 +235,8 @@ async def prices(request: Request):
         request,
         "prices",
         "Прайсы",
-        suppliers=await catalog.supplier_list(),
-        sources=await catalog.source_list(),
+        suppliers=await catalog.supplier_choices() if request.session.get("operator") else [],
+        sources=await catalog.source_choices() if request.session.get("operator") else [],
         jobs=await catalog.job_list(),
     )
 
@@ -239,7 +248,7 @@ async def agreements(request: Request, supplier_id: UUID | None = None):
         "agreements",
         "Соглашения",
         rows=await c(request).agreements.list_current(supplier_id),
-        suppliers=await c(request).catalog.supplier_list(),
+        suppliers=await c(request).catalog.supplier_choices(),
     )
 
 

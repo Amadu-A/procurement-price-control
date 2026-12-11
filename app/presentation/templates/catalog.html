@@ -4,6 +4,7 @@
 {% from "catalog_row.html" import catalog_row %}
 {% block action %}<a class="button button--primary" href="/prices" title="Открыть раздел импорта и выбрать поставщика для загрузки">＋ Загрузить прайс</a>{% endblock %}
 {% block content %}
+{% if not standalone %}
 <dl class="stats">
   {% for field, label in [('products', 'Товары'), ('offers', 'Предложения'), ('suppliers', 'Поставщики')] %}
   <div class="panel stats__item"><dt>{{ label }}</dt><dd>{{ totals[field]|number }}</dd></div>
@@ -37,6 +38,7 @@
     </div>
   </nav>
 </section>
+{% endif %}
 <div data-catalog-drawer>{% if detail %}{{ product_drawer(detail,supplier_groups,articles,'/?' ~ detail_filters,operator) }}{% endif %}</div>
 <template id="drawer-pending">
   <aside class="panel drawer" id="offers" tabindex="-1" aria-label="Предложения товара" aria-busy="true">

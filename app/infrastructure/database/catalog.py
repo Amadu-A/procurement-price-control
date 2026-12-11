@@ -5,7 +5,7 @@ from datetime import timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from sqlalchemy import Numeric, and_, case, func, insert, or_, select, true, update
+from sqlalchemy import Numeric, and_, case, func, insert, or_, select, true, union_all, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -21,6 +21,7 @@ from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
 from app.domain.catalog import normalized
 from app.domain.xlsx_profile import normalize_unit
+from app.infrastructure.database.catalog_cache import CatalogCache
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.product_identity import canonical_id
 from app.infrastructure.database.schema import (
@@ -230,20 +231,58 @@ def quote(row, prefix: str = "") -> dict:
 
 
 class Catalog:
-    def __init__(self, engine: AsyncEngine) -> None:
+    def __init__(self, engine: AsyncEngine, counts_ttl: int, choices_ttl: int) -> None:
         self.engine = engine
         self.reader = engine.execution_options(isolation_level="REPEATABLE READ")
+        self.cache = CatalogCache(engine)
+        self.counts_ttl, self.choices_ttl = counts_ttl, choices_ttl
+
+    async def supplier_choices(self):
+        return await self.cache.get(
+            "suppliers",
+            self.choices_ttl,
+            lambda: self.rows(
+                select(suppliers.c.id, suppliers.c.name)
+                .where(suppliers.c.archived_at.is_(None))
+                .order_by(suppliers.c.name)
+                .limit(200)
+            ),
+        )
+
+    async def source_choices(self):
+        return await self.cache.get(
+            "sources",
+            self.choices_ttl,
+            lambda: self.rows(
+                select(
+                    sources.c.id,
+                    sources.c.name,
+                    sources.c.kind,
+                    sources.c.supplier_id,
+                    (sources.c.url.is_not(None) & sources.c.enabled).label("online"),
+                )
+                .order_by(sources.c.name)
+                .limit(300)
+            ),
+        )
+
+    async def offer_counts(self):
+        async def load():
+            async with self.engine.connect() as conn:
+                return dict(
+                    (
+                        await conn.execute(
+                            select(offers.c.supplier_id, func.count())
+                            .where(offers.c.is_available_in_source.is_(True))
+                            .group_by(offers.c.supplier_id)
+                        )
+                    ).all()
+                )
+
+        return await self.cache.get("offer_counts", self.counts_ttl, load)
 
     async def supplier_list(self, query: str = "") -> list[dict]:
-        counts = (
-            select(func.count())
-            .where(
-                offers.c.supplier_id == suppliers.c.id,
-                offers.c.is_available_in_source.is_(True),
-            )
-            .correlate(suppliers)
-            .scalar_subquery()
-        )
+        counts = await self.offer_counts()
         terms = (
             select(func.count())
             .where(
@@ -269,7 +308,6 @@ class Catalog:
                     await conn.execute(
                         select(
                             suppliers,
-                            counts.label("offer_count"),
                             terms.label("agreement_count"),
                             enabled.label("online"),
                         )
@@ -322,7 +360,10 @@ class Catalog:
             by_supplier = {}
             for row in sorted(snapshots, key=lambda r: r["rank"]):
                 by_supplier.setdefault(row["supplier_id"], []).append(dict(row))
-            return [{**r, "files": by_supplier.get(r["id"], [])} for r in rows]
+            return [
+                {**r, "offer_count": counts.get(r["id"], 0), "files": by_supplier.get(r["id"], [])}
+                for r in rows
+            ]
 
     async def change_supplier(
         self,
@@ -664,39 +705,81 @@ class Catalog:
             return [dict(row) for row in (await conn.execute(statement)).mappings()]
 
     async def totals(self) -> dict:
-        async with self.engine.connect() as conn:
-            return dict(
-                (
-                    await conn.execute(
-                        select(
-                            select(func.count())
-                            .select_from(products)
-                            .where(products.c.archived_at.is_(None))
-                            .scalar_subquery()
-                            .label("products"),
-                            select(func.count())
-                            .select_from(offers)
-                            .where(offers.c.is_available_in_source.is_(True))
-                            .scalar_subquery()
-                            .label("offers"),
-                            select(func.count())
-                            .select_from(suppliers)
-                            .where(suppliers.c.archived_at.is_(None))
-                            .scalar_subquery()
-                            .label("suppliers"),
-                        )
-                    )
+        async def load():
+            counts = await self.offer_counts()
+            async with self.engine.connect() as conn:
+                stmt = select(
+                    select(func.count())
+                    .select_from(products)
+                    .where(products.c.archived_at.is_(None))
+                    .scalar_subquery()
+                    .label("products"),
+                    select(func.count())
+                    .select_from(suppliers)
+                    .where(suppliers.c.archived_at.is_(None))
+                    .scalar_subquery()
+                    .label("suppliers"),
                 )
-                .mappings()
-                .one()
-            )
+                return {
+                    **(await conn.execute(stmt)).mappings().one(),
+                    "offers": sum(counts.values()),
+                }
+
+        return await self.cache.get("totals", self.counts_ttl, load)
 
     async def makers(self) -> list[dict]:
-        return await self.rows(
-            select(manufacturers.c.id, manufacturers.c.name)
-            .order_by(manufacturers.c.name)
-            .limit(300)
+        return await self.cache.get(
+            "makers",
+            self.choices_ttl,
+            lambda: self.rows(
+                select(manufacturers.c.id, manufacturers.c.name)
+                .order_by(manufacturers.c.name)
+                .limit(300)
+            ),
         )
+
+    @staticmethod
+    def text_matches(q):
+        term = like(q)
+        cols = [
+            offers.c[k]
+            for k in (
+                "source_item_key",
+                "supplier_article",
+                "mpn_raw",
+                "original_name",
+                "original_brand",
+                "ens_number",
+                "jde_number",
+                "sku",
+            )
+        ]
+        branches = [
+            select(products.c.id).where(
+                products.c.archived_at.is_(None), products.c.name.ilike(term)
+            ),
+            select(products.c.id).where(
+                products.c.archived_at.is_(None),
+                products.c.mpn.is_not(None),
+                products.c.mpn.ilike(term),
+            ),
+            select(offers.c.product_id).where(
+                offers.c.is_available_in_source.is_(True),
+                func.catalog_offer_text(*cols).ilike(term),
+                or_(*(col.ilike(term) for col in cols)),
+            ),
+        ]
+        try:
+            onec_guid = UUID(q)
+        except ValueError:
+            pass
+        else:
+            branches.append(
+                select(mappings.c.product_id).where(
+                    mappings.c.onec_guid == onec_guid, mappings.c.revoked_at.is_(None)
+                )
+            )
+        return union_all(*branches)
 
     async def search(
         self,
@@ -708,6 +791,7 @@ class Catalog:
         size: int,
         *,
         selected_product: UUID | None = None,
+        unfiltered_total: int | None = None,
     ) -> dict:
         filters = [products.c.archived_at.is_(None)]
         offer_filters = [
@@ -724,51 +808,25 @@ class Catalog:
         if supplier or source:
             filters.append(select(offers.c.id).where(*membership).exists())
         if q:
-            term = like(q)
-            identity_match = (
-                select(offers.c.id)
-                .where(
-                    *offer_filters,
-                    or_(
-                        *[
-                            offers.c[field].ilike(term)
-                            for field in (
-                                "source_item_key",
-                                "supplier_article",
-                                "mpn_raw",
-                                "original_name",
-                                "original_brand",
-                                "ens_number",
-                                "jde_number",
-                                "sku",
-                            )
-                        ]
-                    ),
-                )
-                .exists()
-            )
-            try:
-                onec_guid = UUID(q)
-            except ValueError:
-                onec_guid = None
-            filters.append(
-                or_(
-                    products.c.name.ilike(term),
-                    products.c.mpn.ilike(term),
-                    identity_match,
-                    select(mappings.c.id)
-                    .where(
-                        mappings.c.product_id == products.c.id,
-                        mappings.c.onec_guid == onec_guid,
-                        mappings.c.revoked_at.is_(None),
-                    )
-                    .exists()
-                    if onec_guid
-                    else False,
-                )
-            )
+            filters.append(products.c.id.in_(self.text_matches(q)))
+        unfiltered = not (q or supplier or source or maker)
+        total = unfiltered_total if unfiltered else None
+        if unfiltered and total is None:
+            total = (await self.totals())["products"]
+        # Широкие поля и производитель нужны лишь после отсечения строк предыдущих страниц.
+        ids = (
+            select(products.c.id, products.c.name)
+            .where(*filters)
+            .order_by(products.c.name, products.c.id)
+            .offset((page - 1) * size)
+            .limit(size)
+            .subquery()
+        )
         async with self.reader.connect() as conn:
-            total = await conn.scalar(select(func.count()).select_from(products).where(*filters))
+            if total is None:
+                total = await conn.scalar(
+                    select(func.count()).select_from(products).where(*filters)
+                )
             rows = (
                 (
                     await conn.execute(
@@ -780,13 +838,12 @@ class Catalog:
                             products.c.unit,
                             manufacturers.c.name.label("manufacturer"),
                         )
-                        .outerjoin(manufacturers, products.c.manufacturer_id == manufacturers.c.id)
-                        .where(
-                            *filters,
+                        .select_from(
+                            ids.join(products, products.c.id == ids.c.id).outerjoin(
+                                manufacturers, products.c.manufacturer_id == manufacturers.c.id
+                            )
                         )
-                        .order_by(products.c.name, products.c.id)
-                        .offset((page - 1) * size)
-                        .limit(size)
+                        .order_by(ids.c.name, ids.c.id)
                     )
                 )
                 .mappings()

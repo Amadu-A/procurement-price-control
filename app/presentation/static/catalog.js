@@ -3,8 +3,8 @@ import {api} from "./api.js";
 
 export function initializeCatalog() {
     const table = document.querySelector("[data-catalog]");
-    if (!table) return;
     const host = document.querySelector("[data-catalog-drawer]");
+    if (!host) return;
     const pending = document.querySelector("#drawer-pending");
     let active = new URL(location.href).searchParams.get("product");
     let controller;
@@ -26,12 +26,17 @@ export function initializeCatalog() {
 
     function close(restoreFocus) {
         if (!active) return;
+        if (!table) {
+            location.assign(listUrl());
+            return;
+        }
         clear();
         history.replaceState(history.state, "", listUrl());
         if (restoreFocus) (trigger?.isConnected ? trigger : table.querySelector(".catalog-name"))?.focus({preventScroll: true});
     }
 
     function synchronizeRow(id, canonical, template, url) {
+        if (!table) return;
         const rows = Array.from(table.querySelectorAll("tr[data-product-id]"))
             .filter(row => row.dataset.productId === id || row.dataset.productId === canonical);
         const previous = rows.find(row => row.dataset.productId === id) || rows[0];

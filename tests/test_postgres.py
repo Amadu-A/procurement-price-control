@@ -1548,6 +1548,11 @@ async def test_vi_offer_fields_versions_and_safe_links(flow, xlsx):
 async def test_whole_card_under_supplier_and_source_filters(flow, xlsx, monkeypatch):
     """Фильтр отбирает карточки, но все их действующие поставщики участвуют в счётчике и ценах."""
     client, container = flow
+    from app.infrastructure.database.catalog import Catalog
+
+    other_process = Catalog(container.engine, 60, 300)
+    old_totals = await other_process.totals()
+    await other_process.supplier_choices()
     code = "FX-" + uuid4().hex[:12]
     pairs = []
     for n in range(1, 4):
@@ -1568,6 +1573,8 @@ async def test_whole_card_under_supplier_and_source_filters(flow, xlsx, monkeypa
         pairs.append((supplier["id"], source["id"]))
         job = ok(await upload(client, source["id"], book), 202)
         assert (await consume(container, job["id"]))["status"] == "succeeded"
+        assert (await other_process.totals())["offers"] == old_totals["offers"] + n
+        assert any(str(s["id"]) == supplier["id"] for s in await other_process.supplier_choices())
         for flt in ({}, {"supplier": supplier["id"]}, {"source": pairs[0][1]}):
             page = ok(await client.get("/api/v1/products", params={"q": code, **flt}))
             assert len(page["items"]) == 1
@@ -1581,6 +1588,22 @@ async def test_whole_card_under_supplier_and_source_filters(flow, xlsx, monkeypa
     )
     assert [p["id"] for p in cross_search["items"]] == [card["id"]]
     api = "/api/v1/products/" + card["id"] + "/offers"
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Открытие ссылки из Excel повторно читает каталог")
+
+    with monkeypatch.context() as patch:
+        for method in (
+            "search",
+            "totals",
+            "makers",
+            "supplier_choices",
+            "source_choices",
+            "history",
+        ):
+            patch.setattr(container.catalog, method, unexpected)
+        direct = await client.get("/", params={"product": card["id"]})
+        assert direct.status_code == 200 and f'data-product-id="{card["id"]}"' in direct.text
     before = ok(await client.get(api))
     retry = ok(await upload(client, source["id"], book), 202)
     assert (await consume(container, retry["id"]))["progress"]["unchanged_file"]

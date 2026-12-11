@@ -88,7 +88,9 @@ class Container:
         self.jobs = JobRepository(
             self.engine, settings.job_timeout_seconds, settings.vi_catalog_timeout_seconds
         )
-        self.catalog = Catalog(self.engine)
+        self.catalog = Catalog(
+            self.engine, settings.catalog_counts_ttl, settings.catalog_choices_ttl
+        )
         self.agreements = AgreementRepository(self.engine)
         self.procurement = ProcurementRepository(self.engine, self.agreements)
         self.onec = OneCRepository(self.engine)

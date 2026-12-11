@@ -5,7 +5,7 @@
 <form class="panel form" data-upload>
   <div class="form__row">
     <label>Поставщик <select data-supplier required><option value="">Выберите поставщика</option>{% for supplier in suppliers %}<option value="{{ supplier.id }}">{{ supplier.name }}</option>{% endfor %}</select></label>
-    <label>Серия прайса <select name="source_id" data-source required><option value="">Выберите источник</option>{% for source in sources if source.kind == 'xlsx' %}<option value="{{ source.id }}" data-owner="{{ source.supplier_id }}" data-online="{{ 'yes' if source.url and source.enabled else 'no' }}" hidden disabled>{{ source.name }}</option>{% endfor %}</select></label>
+    <label>Серия прайса <select name="source_id" data-source required><option value="">Выберите источник</option>{% for source in sources if source.kind == 'xlsx' %}<option value="{{ source.id }}" data-owner="{{ source.supplier_id }}" data-online="{{ 'yes' if source.online else 'no' }}" hidden disabled>{{ source.name }}</option>{% endfor %}</select></label>
   </div>
   <label class="drop-zone" data-drop><span class="drop-zone__icon" aria-hidden="true">⇧</span><strong>Перетащите прайс-лист сюда</strong><span class="muted">XLSX, XLS, CSV или PDF</span><input name="file" type="file" accept=".xlsx,.xls,.csv,.pdf" data-file></label>
   <div class="form__actions">
