@@ -348,7 +348,7 @@ class Catalog:
                 .all()
             )
             same_file = func.row_number().over(
-                partition_by=(sources.c.supplier_id, price_lists.c.path),
+                partition_by=(price_lists.c.source_id, price_lists.c.path),
                 order_by=(price_lists.c.accepted_at.desc(), price_lists.c.id),
             )
             files = (
@@ -356,6 +356,7 @@ class Catalog:
                     price_lists.c.id,
                     price_lists.c.filename,
                     price_lists.c.price_date,
+                    price_lists.c.source_id,
                     sources.c.supplier_id,
                     price_lists.c.accepted_at,
                     same_file.label("file_rank"),
@@ -368,19 +369,25 @@ class Catalog:
                 .subquery()
             )
             rank = func.row_number().over(
-                partition_by=files.c.supplier_id,
+                partition_by=files.c.source_id,
                 order_by=(files.c.accepted_at.desc(), files.c.id),
             )
             distinct_files = (
                 select(files, rank.label("rank")).where(files.c.file_rank == 1).subquery()
             )
             snapshots = (
-                (await conn.execute(select(distinct_files).where(distinct_files.c.rank <= 2)))
+                (
+                    await conn.execute(
+                        select(distinct_files)
+                        .where(distinct_files.c.rank <= 2)
+                        .order_by(distinct_files.c.accepted_at.desc(), distinct_files.c.id)
+                    )
+                )
                 .mappings()
                 .all()
             )
             by_supplier = {}
-            for row in sorted(snapshots, key=lambda r: r["rank"]):
+            for row in snapshots:
                 by_supplier.setdefault(row["supplier_id"], []).append(dict(row))
             return [
                 {**r, "offer_count": counts.get(r["id"], 0), "files": by_supplier.get(r["id"], [])}

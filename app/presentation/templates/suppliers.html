@@ -25,7 +25,7 @@
       <div>
         <h2>{{ row.name }}</h2>
         <p>{{ row.offer_count|number }} предложений</p>
-        <span class="muted">{{ row.files|length }} прайса · {{ row.agreement_count }} соглашений</span>
+        <span class="muted">Прайсы · {{ row.files|length }} &nbsp; Соглашения · {{ row.agreement_count }}</span>
       </div>
       <div>
         <span class="badge {% if row.online %}badge--succeeded{% endif %}" data-supplier-connection-badge>

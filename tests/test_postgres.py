@@ -2579,6 +2579,12 @@ async def test_econ_identity_partial_series_and_revisions(flow):
     changed = pdf.replace(b"40.11", b"45.22").replace(b"01.06.2026", b"02.06.2026")
     await publish(first, changed)
     assert await active(sid) == four
+    current_supplier = next(
+        s for s in ok(await client.get("/api/v1/suppliers")) if s["id"] == str(sid)
+    )
+    assert sorted(f["source_id"] for f in current_supplier["files"]) == sorted(
+        [first["id"], first["id"], second["id"]]
+    )
     oid, pid = original["Ф999.015"]
     async with c.engine.connect() as conn:
         actual = (
