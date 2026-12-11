@@ -218,7 +218,12 @@ def price_options(row, prefix="") -> list[dict]:
     add("price_without_vat", "Цена без НДС", listed_date)
     if choices and choices[0]["field"] == "price_with_vat":
         choices[0]["secondary"] = value("price_without_vat")
-    add("listed_price", "Цена каталога" if vi else "Цена по прайсу", listed_date, unit=not vi)
+    if not (
+        document_date
+        and value("vat_mode") == "included"
+        and value("listed_price") == value("price_with_vat")
+    ):
+        add("listed_price", "Цена каталога" if vi else "Цена по прайсу", listed_date, unit=not vi)
     if region_ok:
         add(
             "retail_price",

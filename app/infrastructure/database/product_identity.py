@@ -2,6 +2,7 @@
 """Планирование и атомарное применение идентичности товаров в существующем каталоге."""
 
 import asyncio
+import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -20,9 +21,9 @@ from app.application.timing import timed
 from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.domain.catalog import normalized
 from app.domain.product_identity import FIELDS, Evidence, conflict, group_products, known
+from app.domain.xlsx_profile import RASHWORK_PROFILES
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
-from app.infrastructure.database.rashwork_offers import candidate_products
 from app.infrastructure.database.schema import (
     allocations,
     candidates,
@@ -38,6 +39,45 @@ type Key = tuple[UUID, str]
 _ZERO = UUID(int=0)
 _ATTRS = tuple(k for k in FIELDS if k not in {"name", "article", "mpn", "manufacturer", "unit"})
 _LOCK = 7142800650331
+
+
+async def candidate_products(conn, source, incoming):
+    """Читает целиком карточки кандидатов по кодам и упоминаниям для локальной поставки."""
+    codes = sorted(
+        {normalized(v.get(k)) for _, v, _ in incoming for k in ("article", "mpn")} - {""}
+    )
+    brands = {normalized(v["brand"]) for _, v, _ in incoming if v.get("brand")}
+    if source["config"].get("parser") in RASHWORK_PROFILES:
+        brands.update(("рашворк", "rushwork", "плеск", "plesk", "valtec"))
+    found = set()
+    # Крупные регулярные выражения ограничиваем пакетами. Литеральные знаки артикула сохраняются.
+    for start in range(0, len(codes), 128):
+        batch = codes[start : start + 128]
+        pattern = (
+            r"(?:^|[^[:alnum:]_])(?:"
+            + "|".join(re.escape(c) for c in batch)
+            + r")(?:$|[^[:alnum:]_])"
+        )
+        rows = await conn.scalars(
+            text("""
+            SELECT id FROM products WHERE archived_at IS NULL AND normalized_mpn=ANY(CAST(:codes AS text[]))
+            UNION SELECT product_id FROM supplier_offers
+                WHERE supplier_id=:supplier OR lower(mpn_raw)=ANY(CAST(:codes AS text[]))
+                  OR lower(supplier_article)=ANY(CAST(:codes AS text[]))
+                  OR (original_name ~* :pattern AND
+                      (original_brand IS NULL OR lower(original_brand)=ANY(CAST(:brands AS text[]))
+                       OR original_name ~* :brand_pattern))
+        """),
+            {
+                "codes": batch,
+                "pattern": pattern,
+                "supplier": source["supplier_id"],
+                "brands": sorted(brands),
+                "brand_pattern": "|".join(re.escape(b) for b in sorted(brands)) or "(?!)",
+            },
+        )
+        found.update(rows)
+    return list(found)
 
 
 def elapsed(start: float) -> float:

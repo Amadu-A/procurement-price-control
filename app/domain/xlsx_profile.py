@@ -4,6 +4,9 @@
 import re
 import unicodedata
 
+RASHWORK_PROFILES = frozenset({"rashwork_comparison", "rashwork_catalog"})
+ECON_PROFILE = "econ_pdf"
+
 PRICE_FIELDS = frozenset(
     {
         "listed_price",

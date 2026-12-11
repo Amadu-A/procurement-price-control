@@ -141,7 +141,9 @@ class ImportPrice:
 
         await progress(job, stage="Чтение товарных строк")
         parse_start = monotonic()
-        task = asyncio.create_task(asyncio.to_thread(self.parse, path, source, checkpoint))
+        task = asyncio.create_task(
+            asyncio.to_thread(self.parse, path, {**source, "filename": filename}, checkpoint)
+        )
         try:
             while not task.done():
                 done, _ = await asyncio.wait({task}, timeout=2)

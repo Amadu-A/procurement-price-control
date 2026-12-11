@@ -1,7 +1,6 @@
 # app/infrastructure/database/rashwork_offers.py
 """Сверка двух частичных серий одного поставщика внутри транзакции публикации."""
 
-import re
 from collections import Counter, defaultdict
 
 from sqlalchemy import text
@@ -85,39 +84,3 @@ async def reconcile(conn, source, rows):
             promotions,
         )
     return history, len(promotions)
-
-
-async def candidate_products(conn, source, incoming):
-    """Читает целиком карточки кандидатов по кодам и упоминаниям для локальной поставки."""
-    codes = sorted(
-        {normalized(v.get(k)) for _, v, _ in incoming for k in ("article", "mpn")} - {""}
-    )
-    found = set()
-    # Крупные регулярные выражения ограничиваем пакетами. Литеральные знаки артикула сохраняются.
-    for start in range(0, len(codes), 128):
-        batch = codes[start : start + 128]
-        pattern = (
-            r"(?:^|[^[:alnum:]_])(?:"
-            + "|".join(re.escape(c) for c in batch)
-            + r")(?:$|[^[:alnum:]_])"
-        )
-        rows = await conn.scalars(
-            text("""
-            SELECT id FROM products WHERE archived_at IS NULL AND normalized_mpn=ANY(CAST(:codes AS text[]))
-            UNION SELECT product_id FROM supplier_offers
-                WHERE supplier_id=:supplier OR lower(mpn_raw)=ANY(CAST(:codes AS text[]))
-                  OR lower(supplier_article)=ANY(CAST(:codes AS text[]))
-                  OR (original_name ~* :pattern AND
-                      (original_brand IS NULL OR lower(original_brand)=ANY(CAST(:brands AS text[]))
-                       OR original_name ~* :brand_pattern))
-        """),
-            {
-                "codes": batch,
-                "pattern": pattern,
-                "supplier": source["supplier_id"],
-                "brands": ["рашворк", "rushwork", "плеск", "plesk", "valtec"],
-                "brand_pattern": "рашворк|rushwork|плеск|plesk|valtec",
-            },
-        )
-        found.update(rows)
-    return list(found)

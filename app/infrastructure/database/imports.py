@@ -16,6 +16,7 @@ from app.application.vi_openapi import MOSCOW, quote_values
 from app.domain.catalog import fingerprint, normalized
 from app.domain.completeness import issues
 from app.domain.product_identity import known
+from app.domain.xlsx_profile import RASHWORK_PROFILES
 from app.infrastructure.database.characteristics import refresh_file_changes
 from app.infrastructure.database.enrichment_jobs import enqueue_cards, invalidate_changed
 from app.infrastructure.database.product_identity import ProductIdentityRepository
@@ -222,7 +223,7 @@ class Publisher:
             "unchanged_prices": 0,
         }
         historical = {}
-        if source["config"].get("parser"):
+        if source["config"].get("parser") in RASHWORK_PROFILES:
             historical, promoted = await reconcile(conn, source, parsed.rows)
             totals["matched_series_offers"] = promoted + len(historical)
         incoming = [

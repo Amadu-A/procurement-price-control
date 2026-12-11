@@ -42,7 +42,7 @@
         {% if offer.source_kind == 'openapi' and offer.terms_wholesale_price is none %}{{ entry('Оптовая цена','Не обновлена') }}{% endif %}
         {{ entry('Код для заказа',offer.raw_item_code or offer.sku) }}
         {% if offer.terms_source_terms %}
-          {{ entry('Скидка в цене','%g'|format(offer.terms_source_terms.discount_percent|float) ~ ' %') }}
+          {% if offer.terms_source_terms.discount_percent is defined %}{{ entry('Скидка в цене','%g'|format(offer.terms_source_terms.discount_percent|float) ~ ' %') }}{% endif %}
           {% if offer.terms_vat_rate is not none %}{{ entry('Ставка НДС','%g'|format(offer.terms_vat_rate) ~ ' %') }}{% endif %}
           {% if offer.terms_source_terms.rub_per_cny %}{{ entry('Курс прайса',offer.terms_source_terms.rub_per_cny ~ ' ₽/CNY') }}{% endif %}
         {% endif %}

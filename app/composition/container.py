@@ -11,6 +11,7 @@ from app.application.product_indexing import ProductIndexing
 from app.application.specification_name_matching import SpecificationNames
 from app.application.specification_pricing import SpecificationPricing
 from app.application.supplier_connections import SupplierConnections
+from app.domain.xlsx_profile import ECON_PROFILE, RASHWORK_PROFILES
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
 from app.infrastructure.database.connection import database
@@ -27,6 +28,8 @@ from app.infrastructure.database.specification_jobs import SpecificationJobs
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
 from app.infrastructure.sources.browser import BrowserPublication
+from app.infrastructure.sources.econ import VERSION as ECON_VERSION
+from app.infrastructure.sources.econ import parse_econ
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
 from app.infrastructure.sources.http import SupplierHTTP
 from app.infrastructure.sources.price_formats import tabular_price
@@ -149,10 +152,12 @@ class Container:
                 return parse_catalog(path, source, checkpoint)
             if source["kind"] == "web":
                 return parse_web(path, source["config"])
+            if source["config"].get("parser") == ECON_PROFILE:
+                return parse_econ(path, source, checkpoint, settings)
             with tabular_price(path, settings, source["config"], checkpoint) as (table, extension):
                 if source["adapter"] == "santech":
                     parsed = santech.parse(table, checkpoint)
-                elif source["config"].get("parser"):
+                elif source["config"].get("parser") in RASHWORK_PROFILES:
                     parsed = RashworkParser(settings).parse_configured(
                         table, source["config"], checkpoint
                     )
@@ -166,7 +171,9 @@ class Container:
                 return VI_VERSION
             if source["kind"] == "web":
                 return WEB_VERSION
-            if source["config"].get("parser"):
+            if source["config"].get("parser") == ECON_PROFILE:
+                return ECON_VERSION
+            if source["config"].get("parser") in RASHWORK_PROFILES:
                 return RASHWORK_VERSION
             return SANTECH_VERSION if source["adapter"] == "santech" else XLSX_VERSION
 

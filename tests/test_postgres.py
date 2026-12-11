@@ -2519,3 +2519,88 @@ async def test_postgres_word_boundaries_and_structured_ranking(flow):
         )
         ranked = (await conn.scalars(candidate_query(plan))).all()
         assert target in ranked[:2] and generic.isdisjoint(ranked)
+
+
+@pytest.mark.asyncio
+async def test_econ_identity_partial_series_and_revisions(flow):
+    from app.infrastructure.database.enrichment_inputs import inputs
+    from tests.test_econ import FIXTURE
+
+    client, c = flow
+    supplier, first = await create_supplier(client, "Контроль ЭКОН")
+    other, third = await create_supplier(client, "Другой поставщик ЭКОН")
+    sid = UUID(supplier["id"])
+    second = ok(
+        await client.post(
+            f"/api/v1/suppliers/{sid}/sources",
+            json={"code": "econ_valves_filters", "name": "Дополнительные фильтры"},
+        ),
+        201,
+    )
+    for src in (first, second, third):
+        data = ok(
+            await client.patch(
+                "/api/v1/sources/" + src["id"],
+                json={"config": {"parser": "econ_pdf"}, "full_catalog": False},
+            )
+        )
+        assert data["config"]["structured_only"]
+
+    async def publish(source, data):
+        response = await client.post(
+            "/api/v1/price-lists/upload",
+            data={"source_id": source["id"]},
+            files={"file": ("Исходный прайс.pdf", data, "application/pdf")},
+        )
+        job = await consume(c, ok(response, 202)["id"])
+        assert job["status"] == "succeeded", job["error"]
+        return job["progress"]
+
+    async def active(supplier_id):
+        async with c.engine.connect() as conn:
+            rows = await conn.execute(
+                select(offers.c.mpn_raw, offers.c.id, offers.c.product_id).where(
+                    offers.c.supplier_id == supplier_id, offers.c.is_available_in_source
+                )
+            )
+            return {r.mpn_raw: (r.id, r.product_id) for r in rows}
+
+    pdf = FIXTURE.read_bytes()
+    await publish(first, pdf)
+    original = await active(sid)
+    assert len(original) == 2
+    await publish(second, pdf.replace(b".015", b".115").replace(b".020", b".120"))
+    four = await active(sid)
+    assert len(four) == 4 and original.items() <= four.items()
+    await publish(third, pdf)
+    matching = await active(UUID(other["id"]))
+    assert {k: v[1] for k, v in matching.items()} == {k: v[1] for k, v in original.items()}
+    assert (await publish(first, pdf))["unchanged_file"]
+    changed = pdf.replace(b"40.11", b"45.22").replace(b"01.06.2026", b"02.06.2026")
+    await publish(first, changed)
+    assert await active(sid) == four
+    oid, pid = original["Ф999.015"]
+    async with c.engine.connect() as conn:
+        actual = (
+            await conn.execute(
+                select(
+                    versions.c.listed_price,
+                    versions.c.price_with_vat,
+                    versions.c.currency,
+                    versions.c.vat_mode,
+                    versions.c.vat_rate,
+                )
+                .where(versions.c.offer_id == oid)
+                .order_by(versions.c.listed_price)
+            )
+        ).all()
+        assert actual == [
+            (Decimal(v), Decimal(v), "EUR", "included", None) for v in ("40.11", "45.22")
+        ]
+        assert not await inputs(conn, [pid], offer_ids=[oid])
+        assert (
+            await conn.scalar(
+                select(func.count()).select_from(observations).where(observations.c.offer_id == oid)
+            )
+            == 2
+        )
