@@ -229,8 +229,19 @@ async def test_catalog_enrichment_import_batches_and_checkpoints(flow, xlsx, mon
     await store.control("resume", pending["job_id"])
     monkeypatch.setattr(c.models, "extract_catalog", model)
     assert await c.catalog_enrichment.step()
+    # Новый прайс может прийти между записью пакета и завершением того же задания.
+    rows[0][1] = rows[0][1].replace("Ру16", "Ру10")
+    await publish(rows)
+    again = await store.control("status", auto=True)
+    assert again["job_id"] == pending["job_id"] and again["progress"]["selected"] == 2
+    assert await c.catalog_enrichment.step()
     assert not await c.catalog_enrichment.step()
-    assert calls[-1] == 1
+    assert calls == [100, 100, 50, 1, 1]
+    async with c.engine.connect() as conn:
+        fresh = await conn.scalar(select(products.c.attributes).where(products.c.id == pid))
+        assert [
+            f["value"] for f in fresh["characteristics"] if f["name"] == "Номинальное давление"
+        ] == ["10"]
     manual = await store.start(5, UUID(supplier["id"]), True)
     assert (await store.start(5, UUID(supplier["id"]), True))["job_id"] == manual["job_id"]
     assert not await c.catalog_enrichment.step()

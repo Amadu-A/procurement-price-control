@@ -64,7 +64,7 @@ async def add_items(conn, jid, ids):
     return len(result.all())
 
 
-async def enqueue_new(conn, ids):
+async def enqueue_cards(conn, ids, *, technical_change=False):
     if not ids:
         return
     eligible = list(
@@ -77,6 +77,19 @@ async def enqueue_new(conn, ids):
     if eligible:
         jid = await register(conn, "auto")
         n = await add_items(conn, jid, eligible)
+        if technical_change:
+            # Новая редакция уже завершённой позиции — отдельная единица работы в том же задании.
+            reopened = await conn.execute(
+                text("""UPDATE catalog_enrichment_items i
+                    SET status='pending', attempts=0, partial=NULL, reason=NULL
+                    WHERE i.job_id=:job AND i.product_id=ANY(CAST(:ids AS uuid[]))
+                    AND i.status<>'pending' AND NOT EXISTS (
+                        SELECT 1 FROM catalog_enrichment_items other
+                        WHERE other.product_id=i.product_id AND other.status='pending')
+                    RETURNING i.product_id"""),
+                dict(job=jid, ids=eligible),
+            )
+            n += len(reopened.all())
         await conn.execute(
             text("""UPDATE processing_jobs SET progress=jsonb_set(progress,'{selected}',
             to_jsonb(coalesce((progress->>'selected')::int,0)+:n)) WHERE id=:job"""),
@@ -110,7 +123,7 @@ async def invalidate_changed(conn, source_id):
             )
             ids = {r["product_id"] for r in stale}
             await refresh_products(conn, ids)
-            await enqueue_new(conn, ids)
+            await enqueue_cards(conn, ids, technical_change=True)
 
 
 class EnrichmentJobs:

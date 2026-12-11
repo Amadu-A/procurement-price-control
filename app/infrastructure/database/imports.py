@@ -17,7 +17,7 @@ from app.domain.catalog import fingerprint, normalized
 from app.domain.completeness import issues
 from app.domain.product_identity import known
 from app.infrastructure.database.characteristics import refresh_file_changes
-from app.infrastructure.database.enrichment_jobs import enqueue_new, invalidate_changed
+from app.infrastructure.database.enrichment_jobs import enqueue_cards, invalidate_changed
 from app.infrastructure.database.product_identity import ProductIdentityRepository
 from app.infrastructure.database.schema import (
     observations,
@@ -302,7 +302,7 @@ class Publisher:
         ):
             await invalidate_changed(conn, source["id"])
             for batch in batched(new_cards, 500):
-                await enqueue_new(conn, batch)
+                await enqueue_cards(conn, batch)
         totals["supplier_products"] = await conn.scalar(
             select(
                 func.count(
