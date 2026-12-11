@@ -30,6 +30,8 @@ from app.infrastructure.sources.browser import BrowserPublication
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
 from app.infrastructure.sources.http import SupplierHTTP
 from app.infrastructure.sources.price_formats import tabular_price
+from app.infrastructure.sources.rashwork import VERSION as RASHWORK_VERSION
+from app.infrastructure.sources.rashwork import RashworkParser
 from app.infrastructure.sources.santech.parser import VERSION as SANTECH_VERSION
 from app.infrastructure.sources.santech.parser import SantechParser
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import VERSION as VI_VERSION
@@ -150,6 +152,10 @@ class Container:
             with tabular_price(path, settings, source["config"], checkpoint) as (table, extension):
                 if source["adapter"] == "santech":
                     parsed = santech.parse(table, checkpoint)
+                elif source["config"].get("parser"):
+                    parsed = RashworkParser(settings).parse_configured(
+                        table, source["config"], checkpoint
+                    )
                 else:
                     parsed = generic.parse_configured(table, source["config"], checkpoint)
                 parsed.counts["file_format"] = extension
@@ -160,6 +166,8 @@ class Container:
                 return VI_VERSION
             if source["kind"] == "web":
                 return WEB_VERSION
+            if source["config"].get("parser"):
+                return RASHWORK_VERSION
             return SANTECH_VERSION if source["adapter"] == "santech" else XLSX_VERSION
 
         self.import_price = ImportPrice(

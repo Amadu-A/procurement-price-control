@@ -15,6 +15,7 @@ _LAYOUT = (
     "ignored_columns",
     "notes_sheet",
     "price_region",
+    "parser",
 )
 
 
@@ -44,6 +45,8 @@ def import_hashes(source: dict, algorithm: str) -> dict[str, str]:
             }
             if positions := config.get("column_positions"):
                 identity["positions"] = {k: positions[k] for k in key_fields if k in positions}
+            if config.get("parser"):
+                identity["parser"] = config["parser"]
         if tax_fields := (config.get("pricing") or {}).get("vat_by_field"):
             profile["vat_by_field"] = tax_fields
         if commercial := {k: v for k, v in config.get("commercial", {}).items() if v is not None}:

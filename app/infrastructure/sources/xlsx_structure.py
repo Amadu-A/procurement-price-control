@@ -98,6 +98,7 @@ class SheetStructure:
     width: int
     merges: list[Merge]
     hyperlinks: dict[str, str] = field(default_factory=dict)
+    outlines: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,11 +114,14 @@ def structure(
     sheet: ReadOnlyWorksheet,
     settings: Settings,
     checkpoint: Callable[[int, int | None], None],
+    *,
+    outlines: bool = False,
 ) -> SheetStructure:
     """Читает действительные координаты, даже если декларация dimension неверна."""
     rows, width = 0, 0
     merges: list[Merge] = []
     hyperlinks = {}
+    levels = {}
     ids = {}
     directory, filename = posixpath.split(sheet._worksheet_path)
     rel_path = posixpath.join(directory, "_rels", filename + ".rels")
@@ -145,6 +149,8 @@ def structure(
                 rows = max(rows, row)
             elif element.tag == _TAG + "row" and element.get("r"):
                 rows = max(rows, int(element.get("r")))
+                if outlines and element.get("outlineLevel"):
+                    levels[int(element.get("r"))] = int(element.get("outlineLevel"))
                 if rows % 512 == 0:
                     checkpoint(0, None)
             elif element.tag == _TAG + "hyperlink":
@@ -173,7 +179,7 @@ def structure(
             if parent is not None:
                 while element.getprevious() is not None:
                     del parent[0]
-    return SheetStructure(rows, width, merges, hyperlinks)
+    return SheetStructure(rows, width, merges, hyperlinks, levels)
 
 
 def resolve(parts: list[str], explicit: dict[str, str]) -> str | None:

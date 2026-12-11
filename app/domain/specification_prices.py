@@ -142,6 +142,14 @@ def source_tariffs(offer: dict, context: dict):
                 return tax(offer, field, amount, desired), r, "contract", False
     if wholesale and contract:
         return tax(offer, "wholesale_price", wholesale, desired), r, "contract", api
+    terms = offer.get("source_terms") or {}
+    if not api and offer.get("discount_included") and terms.get("discount_percent") is not None:
+        field = "price_without_vat" if desired == "without_vat" else "price_with_vat"
+        if desired == "without_vat" and (net := number(terms.get("retail_without_vat_rub"))):
+            r = tax(offer, "price_without_vat", net, desired)
+        for candidate in (field, "listed_price"):
+            if amount := number(offer.get(candidate)):
+                return tax(offer, candidate, amount, desired), r, "discounted_retail", False
     if r:
         return r, r, "retail", api
     # Налоговые колонки основного тарифа — его собственные представления.
@@ -183,6 +191,8 @@ class AdjustedPrice:
 def apply_agreement(base, kind, units, offer, rules, context, supplier_extra):
     subtotal = base.amount * units.price_factor * units.quantity
     regular = AdjustedPrice(base, kind, subtotal)
+    if kind == "discounted_retail":
+        regular.percent = Decimal(offer["source_terms"]["discount_percent"])
     if kind == "contract":
         return regular
     eligible = discount_candidates(

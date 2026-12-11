@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "normalization": {
     "catalog_text": {
       "labels": [
@@ -1314,6 +1314,11 @@
     ]
   },
   "characteristics": [
+    {"name":"Размер монтажного квадрата","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":"мм"},
+    {"name":"Монтажное присоединение ISO 5211","aliases":[],"value_type":"designation","units":[],"canonical_unit":null},
+    {"name":"Производитель привода","aliases":[],"value_type":"string","units":[],"canonical_unit":null},
+    {"name":"Модель привода","aliases":[],"value_type":"designation","units":[],"canonical_unit":null},
+    {"name":"Номинальное давление фланцев","aliases":[],"value_type":"number","units":[],"canonical_unit":null},
     {"name":"% спирта","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"1 мл","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"10 А","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},

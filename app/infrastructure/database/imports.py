@@ -19,6 +19,7 @@ from app.domain.product_identity import known
 from app.infrastructure.database.characteristics import refresh_file_changes
 from app.infrastructure.database.enrichment_jobs import enqueue_cards, invalidate_changed
 from app.infrastructure.database.product_identity import ProductIdentityRepository
+from app.infrastructure.database.rashwork_offers import reconcile
 from app.infrastructure.database.schema import (
     observations,
     offers,
@@ -220,6 +221,10 @@ class Publisher:
             "changed_prices": 0,
             "unchanged_prices": 0,
         }
+        historical = {}
+        if source["config"].get("parser"):
+            historical, promoted = await reconcile(conn, source, parsed.rows)
+            totals["matched_series_offers"] = promoted + len(historical)
         incoming = [
             (
                 (source["id"], item_key(row)),
@@ -227,7 +232,7 @@ class Publisher:
                 {"missing_order_brand": True} if not row["values"].get("brand") else {},
             )
             for row in parsed.rows
-            if row["primary"]
+            if row["primary"] and item_key(row) not in historical
         ]
         identity_start = perf_counter()
         plan, old = await self.identity.plan(conn, incoming, source)
@@ -247,8 +252,35 @@ class Publisher:
             quotes = {
                 r.source_item_key: r for r in await conn.execute(observed_quotes(source["id"]))
             }
-        for batch in batched((r for r in parsed.rows if r["primary"]), self.batch_size):
+        for batch in batched(
+            (r for r in parsed.rows if r["primary"] and item_key(r) not in historical),
+            self.batch_size,
+        ):
             await self.apply_batch(conn, source, batch, links, totals, targets, saved, quotes)
+        if historical:
+            for row in parsed.rows:
+                key = item_key(row)
+                if key not in historical:
+                    continue
+                facts[key] = known(row["values"])
+                commercial = price_record(row["values"], "price_list")
+                commercial["source_terms"] = row["raw"]["source_terms"]
+                digest = commercial_hash(commercial)
+                ident = historical[key]
+                previous = await conn.scalar(
+                    select(versions.c.id)
+                    .where(versions.c.offer_id == ident, versions.c.value_hash == digest)
+                    .limit(1)
+                )
+                version = previous or uuid4()
+                if previous is None:
+                    await conn.execute(
+                        insert(versions).values(
+                            id=version, offer_id=ident, value_hash=digest, **commercial
+                        )
+                    )
+                    totals["new_versions"] += 1
+                links[key] = ident, version
         del saved, targets
         for batch in batched(parsed.rows, self.batch_size):
             await conn.execute(
@@ -294,11 +326,15 @@ class Publisher:
                 .values(is_available_in_source=False, updated_at=func.now())
             )
         await refresh_file_changes(conn, price_id, previous_id)
-        if source["kind"] != "openapi" and not await conn.scalar(
-            text(
-                "SELECT EXISTS(SELECT 1 FROM supplier_sources WHERE supplier_id=:supplier AND adapter='vi_openapi')"
-            ),
-            {"supplier": source["supplier_id"]},
+        if (
+            not source["config"].get("structured_only")
+            and source["kind"] != "openapi"
+            and not await conn.scalar(
+                text(
+                    "SELECT EXISTS(SELECT 1 FROM supplier_sources WHERE supplier_id=:supplier AND adapter='vi_openapi')"
+                ),
+                {"supplier": source["supplier_id"]},
+            )
         ):
             await invalidate_changed(conn, source["id"])
             for batch in batched(new_cards, 500):
@@ -378,6 +414,8 @@ class Publisher:
             if not old:
                 new_offers.append(offer_values)
             commercial = price_record(val, "web" if source["kind"] == "web" else "price_list")
+            if row["raw"].get("source_terms"):
+                commercial["source_terms"] = row["raw"]["source_terms"]
             descriptive = {
                 f: row["raw"][f]
                 for f in ("available_quantity", "lead_time_days")

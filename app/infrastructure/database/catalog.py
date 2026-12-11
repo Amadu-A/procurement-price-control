@@ -1,7 +1,7 @@
 # app/infrastructure/database/catalog.py
 """Чтение каталога и управление поставщиками и источниками."""
 
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -79,6 +79,7 @@ def price_observations(owner, at=None, *, specification=False):
     listed = (
         select(
             price_lists.c.price_date,
+            observations.c.source_id.label("observed_source"),
             price_lists.c.summary["published_on"].astext.label("published_on"),
             price_lists.c.summary["price_region"].astext.label("price_region"),
             observations.c.observed_at.label("catalog_seen"),
@@ -100,8 +101,19 @@ def price_observations(owner, at=None, *, specification=False):
         .select_from(
             observations.join(price_lists, price_lists.c.id == observations.c.price_list_id)
         )
-        .where(*conditions, observations.c.price_list_id.is_not(None))
-        .order_by(observations.c.id.desc())
+        .where(
+            *conditions,
+            observations.c.price_list_id.is_not(None),
+            *([observations.c.source_id == owner.c.source_id] if at is None else []),
+        )
+        .order_by(
+            *(
+                [(observations.c.offer_version_id == versions.c.id).desc()]
+                if at is not None
+                else []
+            ),
+            observations.c.id.desc(),
+        )
         .limit(1)
         .correlate_except(observations, price_lists)
         .lateral()
@@ -142,6 +154,8 @@ def price_options(row, prefix="") -> list[dict]:
         return row.get(prefix + key)
 
     vi = row.get("source_kind") == "openapi"
+    source_terms = value("source_terms") or {}
+    document_date = source_terms.get("price_date")
     listed_date = (
         (row.get("catalog_seen") if prefix == "terms_" else None)
         or row.get("price_date")
@@ -155,7 +169,9 @@ def price_options(row, prefix="") -> list[dict]:
         amount = value(key)
         if amount is None:
             return
-        if prefix == "terms_" and "confirmed_" + key in row:
+        if document_date:
+            when = date.fromisoformat(document_date)
+        elif prefix == "terms_" and "confirmed_" + key in row:
             when = row["confirmed_" + key]
         currency = value("currency")
         if (
@@ -208,7 +224,8 @@ def price_options(row, prefix="") -> list[dict]:
             "retail_price",
             "Розничная цена",
             api_date,
-            tax=not vi and row.get("purchase_price_field") == "retail_price",
+            tax=not vi
+            and (bool(source_terms) or row.get("purchase_price_field") == "retail_price"),
         )
     return choices
 
@@ -1153,10 +1170,11 @@ class Catalog:
     async def history(self, offer_id: UUID) -> list[dict]:
         """Читает зарегистрированные версии и их фактическую налоговую базу."""
         listed, api = price_observations(offers, versions.c.created_at)
+        filed_by = sources.alias("filed_by")
         rows = await self.rows(
             select(
                 versions,
-                sources.c.name.label("source_name"),
+                func.coalesce(filed_by.c.name, sources.c.name).label("source_name"),
                 sources.c.kind.label("source_kind"),
                 sources.c.config["region_id"].astext.label("region_id"),
                 listed.c.price_date,
@@ -1169,6 +1187,7 @@ class Catalog:
             .join(offers, offers.c.id == versions.c.offer_id)
             .join(sources, sources.c.id == offers.c.source_id)
             .outerjoin(listed, true())
+            .outerjoin(filed_by, filed_by.c.id == listed.c.observed_source)
             .outerjoin(api, true())
             .where(versions.c.offer_id == offer_id)
             .order_by(versions.c.created_at.desc(), versions.c.id)

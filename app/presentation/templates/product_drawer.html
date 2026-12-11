@@ -41,6 +41,11 @@
         {% endfor %}
         {% if offer.source_kind == 'openapi' and offer.terms_wholesale_price is none %}{{ entry('Оптовая цена','Не обновлена') }}{% endif %}
         {{ entry('Код для заказа',offer.raw_item_code or offer.sku) }}
+        {% if offer.terms_source_terms %}
+          {{ entry('Скидка в цене','%g'|format(offer.terms_source_terms.discount_percent|float) ~ ' %') }}
+          {% if offer.terms_vat_rate is not none %}{{ entry('Ставка НДС','%g'|format(offer.terms_vat_rate) ~ ' %') }}{% endif %}
+          {% if offer.terms_source_terms.rub_per_cny %}{{ entry('Курс прайса',offer.terms_source_terms.rub_per_cny ~ ' ₽/CNY') }}{% endif %}
+        {% endif %}
         {% if offer.source_kind == 'openapi' %}{{ entry('Регион каталога','Москва') }}
           {% if offer.quote_region and offer.quote_region != '0c5b2444-70a0-4932-980c-b4dc0d3f02b5' %}{{ entry('Регион оптовой цены',offer.quote_region) }}{% endif %}
         {% else %}{{ entry('Регион цены',offer.price_region) }}{% endif %}

@@ -214,6 +214,8 @@ class AuthFormConfig(Input):
 
 
 class SourceConfig(Input):
+    parser: Literal["rashwork_comparison", "rashwork_catalog"] | None = None
+    structured_only: bool = False
     region_id: UUID | None = None
     quote_skus: list[Annotated[str, StringConstraints(pattern=r"^[0-9]{1,18}$")]] | None = Field(
         default=None, max_length=20
@@ -250,6 +252,8 @@ class SourceConfig(Input):
 
     @model_validator(mode="after")
     def workbook_layout(self):
+        if self.parser:
+            self.structured_only = True
         if self.header_end_row is not None and (
             self.header_row is None or self.header_end_row < self.header_row
         ):

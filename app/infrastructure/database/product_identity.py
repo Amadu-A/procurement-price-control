@@ -22,6 +22,7 @@ from app.domain.catalog import normalized
 from app.domain.product_identity import FIELDS, Evidence, conflict, group_products, known
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
+from app.infrastructure.database.rashwork_offers import candidate_products
 from app.infrastructure.database.schema import (
     allocations,
     candidates,
@@ -101,7 +102,7 @@ LEFT JOIN LATERAL (
               'mark',original_payload->'mark','technical_characteristics',original_payload->'technical_characteristics',
               'category_path',CASE WHEN o.original_brand IS NULL THEN original_payload->'_groups' END))
               || coalesce(original_payload->'_identity','{}'::jsonb) AS facts
-    FROM price_list_items WHERE offer_id=o.id AND is_primary AND price_list_id IS NOT NULL
+    FROM price_list_items WHERE offer_id=o.id AND source_id=o.source_id AND is_primary AND price_list_id IS NOT NULL
     ORDER BY id DESC LIMIT 1
 ) i ON true
 """
@@ -340,6 +341,9 @@ class ProductIdentityRepository:
         self, conn: AsyncConnection, incoming: list | None = None, source: dict | None = None
     ) -> tuple[Plan, dict]:
         """Пакетно получает карточки, последние исходные признаки и защищённые связи."""
+        scope = None
+        if source and source.get("config", {}).get("parser") and incoming is not None:
+            scope = await candidate_products(conn, source, incoming)
         cards = {
             r["id"]: dict(r)
             for r in (
@@ -352,11 +356,26 @@ class ProductIdentityRepository:
                         manufacturers.c.name.label("manufacturer"),
                     )
                     .outerjoin(manufacturers)
-                    .where(products.c.archived_at.is_(None))
+                    .where(
+                        products.c.archived_at.is_(None),
+                        *(
+                            [products.c.id == any_(bindparam("scope", type_=ARRAY(Uuid)))]
+                            if scope is not None
+                            else []
+                        ),
+                    ),
+                    {"scope": scope} if scope is not None else {},
                 )
             ).mappings()
         }
-        raw = (await conn.execute(text(_LOAD))).mappings().all()
+        query = (
+            _LOAD if scope is None else _LOAD + " WHERE o.product_id=ANY(CAST(:scope AS uuid[]))"
+        )
+        raw = (
+            (await conn.execute(text(query), {"scope": scope} if scope is not None else {}))
+            .mappings()
+            .all()
+        )
         mappings_by_product = defaultdict(set)
         for pid, guid, characteristic in await conn.execute(
             select(

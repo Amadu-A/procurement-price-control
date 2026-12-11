@@ -332,6 +332,7 @@ versions = Table(
     Column("order_increment", money),
     Column("available_quantity", money),
     Column("discount_included", Boolean),
+    Column("source_terms", JSONB(none_as_null=True)),
     Column("payment_terms", Text),
     Column("delivery_terms", Text),
     Column("lead_time_days", Integer),

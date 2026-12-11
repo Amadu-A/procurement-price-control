@@ -147,7 +147,7 @@ function initializeEditor(form) {
             let data;
             if (form.hasAttribute("data-supplier-editor")) {
                 data = {connection};
-                for (const field of ["name", "inn", "kpp", "website_url"]) {
+                for (const field of ["name", "inn", "kpp", "website_url", "legal_name", "email", "phone", "notes"]) {
                     data[field] = fields[field].value.trim() || null;
                 }
             } else {

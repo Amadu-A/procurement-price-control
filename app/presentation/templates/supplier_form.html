@@ -14,6 +14,13 @@
 <label>Адрес сайта
   <input name="website_url" type="url" maxlength="1500" placeholder="https://supplier.ru" value="{{ row.website_url or '' if row else '' }}">
 </label>
+<details class="supplier-form__advanced">
+  <summary>Реквизиты и контакты</summary>
+  <label>Полное наименование<input name="legal_name" value="{{ row.legal_name or '' if row else '' }}"></label>
+  <label>Электронная почта<input type="email" name="email" value="{{ row.email or '' if row else '' }}"></label>
+  <label>Телефон<input type="tel" name="phone" value="{{ row.phone or '' if row else '' }}"></label>
+  <label>Примечание<textarea name="notes">{{ row.notes or '' if row else '' }}</textarea></label>
+</details>
 {% endmacro %}
 
 {% macro connection_fields(source, key) %}
@@ -128,9 +135,11 @@
   <form class="form" data-json="/api/v1/sources/{{ source.id }}" data-method="PATCH">
     <label>Название источника<input name="name" required maxlength="240" value="{{ source.name }}"></label>
     {% if source.kind != 'openapi' %}
+    {% if source.url %}
     <label><input type="checkbox" name="respect_robots_txt" {% if source.config.get('respect_robots_txt', false) %}checked{% endif %}>
       Учитывать robots.txt
     </label>
+    {% endif %}
     <label><input type="checkbox" name="full_catalog" {% if source.full_catalog %}checked{% endif %}>
       Источник содержит полный каталог серии
     </label>

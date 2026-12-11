@@ -8,7 +8,9 @@ from app.domain.catalog_enrichment import input_hash
 from app.domain.characteristics import dictionary, key
 
 OTHER = """s.archived_at IS NULL AND NOT EXISTS
-    (SELECT 1 FROM supplier_sources vi WHERE vi.supplier_id=o.supplier_id AND vi.adapter='vi_openapi')"""
+    (SELECT 1 FROM supplier_sources vi WHERE vi.supplier_id=o.supplier_id AND vi.adapter='vi_openapi')
+    AND NOT EXISTS (SELECT 1 FROM supplier_sources src WHERE src.id=o.source_id
+                    AND src.config->>'structured_only'='true')"""
 ELIGIBLE = f"""p.archived_at IS NULL AND EXISTS
     (SELECT 1 FROM supplier_offers o JOIN suppliers s ON s.id=o.supplier_id WHERE o.product_id=p.id
      AND o.is_available_in_source AND {OTHER} AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid)))
@@ -20,6 +22,7 @@ ELIGIBLE = f"""p.archived_at IS NULL AND EXISTS
                  ELSE p.attributes @? '$.characteristics[*] ? (@.name != "Единица измерения")' END)"""
 UNPROCESSED = """NOT EXISTS (SELECT 1 FROM supplier_offers done WHERE done.product_id=p.id
     AND done.is_available_in_source AND done.characteristic_extraction IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM supplier_sources src WHERE src.id=done.source_id AND src.config->>'structured_only'='true')
     AND NOT (done.characteristic_extraction ? 'stale'))"""
 
 CATEGORY = """CASE WHEN p.name ~* 'флан(ец|цы)' THEN 'фланцы'

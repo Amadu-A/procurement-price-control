@@ -136,6 +136,88 @@ async def consume(container, job_id):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("main_first", [False, True])
+async def test_rashwork_partial_series_preserve_identity_and_prices(flow, main_first):
+    from app.domain.specification_prices import source_tariffs
+    from app.infrastructure.database.enrichment_inputs import inputs
+    from tests.test_rashwork import sample
+
+    client, c = flow
+    supplier, first = await create_supplier(client, "Сверка двух прайсов")
+    sid = UUID(supplier["id"])
+    second = ok(
+        await client.post(
+            f"/api/v1/suppliers/{sid}/sources",
+            json={"code": "partial", "name": "Датированная серия"},
+        ),
+        201,
+    )
+    for source, parser in ((first, "rashwork_comparison"), (second, "rashwork_catalog")):
+        ok(
+            await client.patch(
+                "/api/v1/sources/" + source["id"],
+                json={"config": {"parser": parser}, "full_catalog": False},
+            )
+        )
+    tag = "200-050-" + str(uuid4().int % 10000000000)
+
+    async def publish(main, **kwargs):
+        data = sample(main, tag=tag, **kwargs)
+        job = await consume(
+            c, ok(await upload(client, (second if main else first)["id"], data), 202)["id"]
+        )
+        assert job["status"] == "succeeded", job["error"]
+        return data
+
+    await publish(main_first)
+    async with c.engine.connect() as conn:
+        oid, pid = (
+            await conn.execute(
+                select(offers.c.id, offers.c.product_id).where(offers.c.supplier_id == sid)
+            )
+        ).one()
+    await publish(not main_first)
+    await publish(False, retail=200)
+    last = await publish(True, rate=14)
+    job = await consume(c, ok(await upload(client, second["id"], last), 202)["id"])
+    assert job["progress"]["unchanged_file"]
+    async with c.engine.connect() as conn:
+        actual = (
+            await conn.execute(
+                select(offers.c.id, offers.c.product_id, offers.c.sku).where(
+                    offers.c.supplier_id == sid
+                )
+            )
+        ).one()
+        assert actual == (oid, pid, "00000241")
+        assert (
+            await conn.scalar(
+                select(func.count()).select_from(versions).where(versions.c.offer_id == oid)
+            )
+            == 4
+        )
+        assert (
+            await conn.scalar(
+                select(func.count()).select_from(observations).where(observations.c.offer_id == oid)
+            )
+            == 4
+        )
+        assert not await inputs(conn, [pid], offer_ids=[oid])
+    grouped, _ = await c.spec_catalog.commercial([pid])
+    offer = next(o for o in grouped[str(pid)] if o["supplier_id"] == sid)
+    assert offer["source_terms"]["discount_percent"] == "35"
+    assert offer["price_date"].isoformat() == "2026-08-18"
+    gross, retail, kind, _ = source_tariffs(offer, {"tax_comparison_mode": "estimate"})
+    assert (gross.amount, retail.amount, kind) == (
+        Decimal("1110.20"),
+        Decimal("1708"),
+        "discounted_retail",
+    )
+    net, *_ = source_tariffs(offer, {"tax_comparison_mode": "without_vat"})
+    assert net.amount == 910
+
+
+@pytest.mark.asyncio
 async def test_catalog_enrichment_import_batches_and_checkpoints(flow, xlsx, monkeypatch):
     from app.application.specification_name_matching import SearchUnavailable
     from app.infrastructure.database.characteristics import refresh_products
