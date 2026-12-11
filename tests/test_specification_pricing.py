@@ -6,9 +6,12 @@ from datetime import date
 from decimal import Decimal as D
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from openpyxl import load_workbook
+from openpyxl.comments import Comment
+from openpyxl.styles import PatternFill
 
 from app.application.specification_name_matching import SpecificationNames, validate_features
 from app.domain.specification_article_matching import article, exact_match
@@ -240,7 +243,7 @@ def test_round_trip_preserves_origin(tmp_path):
     )
     assert s["M2"].value == "Бренд" and s["T2"].data_type == "s"
     assert (s["H2"].value, s["I2"].value, s["K2"].value, s["L2"].value) == (0.1, 900, 1000, 1800)
-    assert s["Z2"].value == "Цена по прайсу — Поставщик" and s["J2"].value.date() == date(
+    assert s["AB2"].value == "Цена по прайсу — Поставщик" and s["J2"].value.date() == date(
         2026, 12, 9
     )
     assert src.read_bytes() == original
@@ -248,6 +251,91 @@ def test_round_trip_preserves_origin(tmp_path):
     book.save(src)
     with pytest.raises(ValueError, match="Z"):
         inspect_file(src, src.name, 50, 1_000_000)
+
+
+def test_upgrade_old_price_columns_and_replace_output_on_repeat(tmp_path):
+    ids = [("0003", "004A"), ("0004", None), (None, "0005"), (None, None), ("007", "007")]
+    doc = {"items": [{"Caption": "Исходное имя", "Article": "Из спецификации"} for _ in ids]}
+    legacy = tmp_path / "legacy.xlsx"
+    book = template(doc)
+    sheet = book.active
+    for address, value in {
+        "Z1": "Источник цены",
+        "AA1": "Ед. изм. поставщика",
+        "AB1": "Кол-во поставщика",
+        "Z2": "Старая цена",
+        "AA2": "Старая единица",
+        "AB2": 77,
+        "I2": 123,
+        "AB9": 99,
+        "I9": 999,
+    }.items():
+        sheet[address] = value
+    sheet["Z2"].hyperlink = "https://old.example/"
+    sheet["AA2"].fill = PatternFill("solid", fgColor="FF123456")
+    sheet["AA2"].comment = Comment("Примечание к единице", "Оператор")
+    book.save(legacy)
+    book.close()
+    items, indices = inspect_file(legacy, legacy.name, 50, 1_000_000)
+    assert set(items["items"][0]["original_columns"]).isdisjoint({"I", "Z", "AA", "AB"})
+    for i, (item, (code, mpn)) in enumerate(zip(items["items"], ids, strict=True)):
+        item["pricing"] = priced([offer()]) | dict(
+            product_name=f"Карточка {i}",
+            product_article=code,
+            product_mpn=mpn,
+            product_card_url=f"https://catalog.example/?product={UUID(int=i + 1)}",
+            source_url="https://supplier.example/price" if i == 0 else None,
+        )
+    out = tmp_path / "new.xlsx"
+    export(legacy, items, indices, out)
+    book = load_workbook(out)
+    sheet = book.active
+    assert sheet.max_column == 31 and sheet["Z2"].value == "Карточка 0"
+    assert [sheet[f"AA{i}"].value for i in indices] == [
+        "0003 / 004A",
+        "0004",
+        "0005",
+        None,
+        "007 / 007",
+    ]
+    assert all(sheet[f"AA{i}"].number_format == "@" for i in indices)
+    assert sheet["AB2"].hyperlink.target == "https://supplier.example/price"
+    assert sheet["AB3"].value == "Цена по прайсу — Поставщик" and sheet["AB3"].hyperlink is None
+    assert (
+        sheet["AC2"].value
+        == sheet["AC2"].hyperlink.target
+        == items["items"][0]["pricing"]["product_card_url"]
+    )
+    assert (
+        sheet["AD2"].fill.fgColor.rgb == "FF123456"
+        and sheet["AD2"].comment.text == "Примечание к единице"
+    )
+    assert sheet["AA2"].comment is None and sheet["AE9"].value is None and sheet["I9"].value is None
+    book.close()
+    reread, same = inspect_file(out, out.name, 50, 1_000_000)
+    assert (
+        same == indices
+        and reread["items"][0]["original_columns"] == items["items"][0]["original_columns"]
+    )
+    items["items"][0]["pricing"] = {"status": "not_found", "reason": "Совпадений нет"}
+    final = tmp_path / "repeated.xlsx"
+    export(out, items, indices, final)
+    book = load_workbook(final)
+    assert book.active.max_column == 31
+    assert all(cell.value is None and cell.hyperlink is None for cell in book.active["Z2:AE2"][0])
+    assert book.active["AB2"].comment is None and book.active["I2"].comment.text == "Совпадений нет"
+    book.close()
+
+
+def test_catalog_origin_uses_configured_publication(settings):
+    settings.http_bind_ip = "2001:db8::3"
+    settings.http_host_port = "8123"
+    assert settings.catalog_origin == "http://[2001:db8::3]:8123"
+    settings.http_bind_ip = "0.0.0.0"
+    with pytest.raises(ValueError, match="APP_PUBLIC_ORIGIN"):
+        _ = settings.catalog_origin
+    settings.app_public_origin = "https://catalog.example"
+    assert settings.catalog_origin == "https://catalog.example"
 
 
 async def test_grounded_fields_survive_unsupported_model_property_without_retry():

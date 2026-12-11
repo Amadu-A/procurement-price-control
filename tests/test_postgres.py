@@ -9,11 +9,13 @@ import re
 from base64 import b64encode
 from datetime import timedelta
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from openpyxl import load_workbook
 from sqlalchemy import func, insert, select, update
 
 from app.application.source_ports import SourceDownload, SourceFormatError
@@ -258,7 +260,6 @@ async def test_current_web_valtec_matches_original_rows(flow):
     from zipfile import ZipFile
 
     from lxml import etree
-    from openpyxl import load_workbook
     from openpyxl.utils.cell import range_boundaries
 
     from app.infrastructure.sources.santech.rules import prices
@@ -2058,6 +2059,7 @@ async def test_specification_job_api_and_product_changes(flow):
     supplier, source = await create_supplier(client)
     product_id, offer_id, version_id = uuid4(), uuid4(), uuid4()
     code = "00" + uuid4().hex[:12]
+    unpriced_id = uuid4()
     async with c.engine.begin() as conn:
         await conn.execute(
             insert(products).values(
@@ -2070,14 +2072,24 @@ async def test_specification_job_api_and_product_changes(flow):
             )
         )
         await conn.execute(
+            insert(products).values(
+                id=unpriced_id,
+                identity_key=code + "-нет",
+                name="Адаптер без цены",
+                attributes={"brand": "Завод"},
+                mpn=code + "-нет",
+            )
+        )
+        await conn.execute(
             insert(offers).values(
                 id=offer_id,
                 product_id=product_id,
                 supplier_id=UUID(supplier["id"]),
                 source_id=UUID(source["id"]),
                 source_item_key=code,
-                supplier_article=code,
-                original_name="Адаптер " + code,
+                supplier_article="0007-П",
+                mpn_raw="0008-М",
+                original_name="Наименование в прайсе поставщика",
             )
         )
         await conn.execute(
@@ -2122,6 +2134,7 @@ async def test_specification_job_api_and_product_changes(flow):
         "items": [
             item,
             item,
+            item | {"source": item["source"] | {"Article": code + "-нет"}},
             item | {"source": item["source"] | {"Article": "несуществующий-" + code}},
         ],
     }
@@ -2138,14 +2151,48 @@ async def test_specification_job_api_and_product_changes(flow):
     assert claimed and not claimed[1]
     await c.spec_pricing.execute(claimed[0])
     state = ok(await client.get(uri))["progress"]
-    assert (state["by_article"], state["priced"], state["unpriced"]) == (2, 2, 1)
+    assert (state["by_article"], state["priced"], state["unpriced"]) == (3, 2, 2)
     data = ok(await client.get(uri + "/result.json"))
     assert data["items"][0]["source"] == item["source"] and data["items"][0]["onec"] == item["onec"]
     assert (
         data["items"][0]["pricing"]["total"] == "692.00"
         and data["items"][-1]["pricing"]["status"] == "not_found"
     )
-    assert (await client.get(uri + "/result.xlsx")).content.startswith(b"PK")
+    chosen, _, unpriced, missing = [r["pricing"] for r in data["items"]]
+    assert chosen["product_id"] == str(product_id) and chosen["offer_id"] == str(offer_id)
+    assert (chosen["product_name"], chosen["product_article"], chosen["product_mpn"]) == (
+        "Адаптер " + code,
+        "0007-П",
+        "0008-М",
+    )
+    assert chosen["product_card_url"] == f"{c.settings.catalog_origin}/?product={product_id}"
+    assert unpriced["status"] == "no_price" and unpriced["source_description"] is None
+    assert (unpriced["product_name"], unpriced["product_article"], unpriced["product_mpn"]) == (
+        "Адаптер без цены",
+        None,
+        code + "-нет",
+    )
+    assert unpriced["product_card_url"] == f"{c.settings.catalog_origin}/?product={unpriced_id}"
+    assert all(
+        missing[k] is None
+        for k in ("product_name", "product_article", "product_mpn", "product_card_url")
+    )
+    book = load_workbook(BytesIO((await client.get(uri + "/result.xlsx")).content))
+    sheet = book.active
+    assert (sheet["Z2"].value, sheet["AA2"].value, sheet["AC2"].hyperlink.target) == (
+        chosen["product_name"],
+        "0007-П / 0008-М",
+        chosen["product_card_url"],
+    )
+    assert tuple(cell.value for cell in sheet["Z4:AC4"][0]) == (
+        unpriced["product_name"],
+        code + "-нет",
+        None,
+        unpriced["product_card_url"],
+    )
+    assert sheet["AC4"].hyperlink.target == unpriced["product_card_url"]
+    assert all(cell.value is None and cell.hyperlink is None for cell in sheet["Z5:AE5"][0])
+    book.close()
     assert (
         await client.get(uri, headers={"X-API-Key": c.settings.onec_api_key.get_secret_value()})
     ).status_code == 404

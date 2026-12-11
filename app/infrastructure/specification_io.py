@@ -21,10 +21,14 @@ from openpyxl.utils.exceptions import InvalidFileException
 from app.application.supplier_enrichment import product_url
 
 OUTPUT_COLUMNS = {
-    "Z": ("Источник цены", 44),
-    "AA": ("Ед. изм. поставщика", 25),
-    "AB": ("Кол-во поставщика", 22),
+    "Z": ("Наименование товара", 64),
+    "AA": ("Артикул/MPN", 32),
+    "AB": ("Источник цены", 44),
+    "AC": ("Ссылка на карточку товара", 56),
+    "AD": ("Ед. изм. поставщика", 25),
+    "AE": ("Кол-во поставщика", 22),
 }
+LEGACY_COLUMNS = {"Z": "AB", "AA": "AD", "AB": "AE"}
 PACK_MARK = 'N("procurement-price-control:pack")=0'
 ESTIMATE_MARK = 'N("procurement-price-control:preliminary")=0'
 AUTHOR = "Контроль закупочных цен"
@@ -129,13 +133,22 @@ def rows(document: dict, maximum: int) -> list[dict]:
     return result
 
 
+def legacy_columns(sheet):
+    return any(
+        sheet[old + "1"].value == OUTPUT_COLUMNS[new][0] for old, new in LEGACY_COLUMNS.items()
+    )
+
+
 def spec_sheet(book):
     found = [s for s in book.worksheets if tuple(c.value for c in s[1][2:14]) == HEADERS]
     if len(found) != 1:
         raise ValueError("Ожидается один лист шаблона Extracting/Mapper с графами C:N")
     sheet = found[0]
+    legacy = legacy_columns(sheet)
     for letter, (header, _) in OUTPUT_COLUMNS.items():
         title = sheet[letter + "1"]
+        if legacy:
+            header = OUTPUT_COLUMNS[LEGACY_COLUMNS[letter]][0] if letter in LEGACY_COLUMNS else None
         if title.value not in (None, header) or (
             title.value is None
             and any(
@@ -191,6 +204,7 @@ def inspect_file(
         raise ValueError("Повреждённая книга XLSX") from exc
     try:
         sheet = spec_sheet(book)
+        previous_export = any(sheet[k + "1"].value is not None for k in OUTPUT_COLUMNS)
         indexes = []
         items = []
         for index in range(2, sheet.max_row + 1):
@@ -201,6 +215,7 @@ def inspect_file(
                 get_column_letter(c): json_scalar(sheet.cell(index, c).value)
                 for c in range(1, sheet.max_column + 1)
                 if sheet.cell(index, c).value is not None
+                and not (previous_export and (6 <= c <= 12 or 26 <= c <= 31))
             }
             code = sheet.cell(index, 14)
             if (
@@ -358,7 +373,7 @@ def price_highlights(sheet, packs, preliminary):
             for rule in other:
                 formatting.add(str(existing.sqref), rule)
     for rows, first, end, mark, color in (
-        (packs, "A", "AB", PACK_MARK, "FFFFF2CC"),
+        (packs, "A", "AE", PACK_MARK, "FFFFF2CC"),
         (preliminary, "I", "I", ESTIMATE_MARK, "FFFFF4C6"),
     ):
         if not rows:
@@ -393,10 +408,30 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
     book = load_workbook(path) if path.suffix == ".xlsx" else template(doc)
     try:
         sheet = spec_sheet(book)
+        if legacy_columns(sheet):
+            for old, new in reversed(LEGACY_COLUMNS.items()):
+                shift = sheet[new + "1"].column - sheet[old + "1"].column
+                sheet.move_range(f"{old}1:{old}{sheet.max_row}", cols=shift)
+                if old in sheet.column_dimensions:
+                    sheet.column_dimensions[new].width = sheet.column_dimensions[old].width
+        # Удалённая номенклатурная строка может ещё содержать результаты предыдущего запуска.
+        active_rows = set(indexes)
+        for i in range(2, sheet.max_row + 1):
+            if i not in active_rows and (
+                any(sheet[k + str(i)].value is not None for k in OUTPUT_COLUMNS)
+                or (sheet.cell(i, 9).comment and sheet.cell(i, 9).comment.author == AUTHOR)
+            ):
+                for col in (*range(6, 13), *range(26, 32)):
+                    cell = sheet.cell(i, col)
+                    cell.hyperlink = None
+                    cell.value = None
+                    annotate(cell, None)
         for letter, (header, width) in OUTPUT_COLUMNS.items():
-            sheet[letter + "1"] = header
-            sheet[letter + "1"]._style = copy(sheet["S1"]._style)
-            sheet.column_dimensions[letter].width = width
+            title = sheet[letter + "1"]
+            if title.value is None:
+                title.value = header
+                title._style = copy(sheet["S1"]._style)
+                sheet.column_dimensions[letter].width = width
         highlighted, preliminary = [], []
         for i, item in zip(indexes, doc["items"], strict=True):
             price = item["pricing"]
@@ -420,14 +455,22 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 else:
                     cell.value = Decimal(value)
                     cell.number_format = "#,##0.00" if key == "total" else MONEY_FORMAT
-            ref = sheet.cell(i, 26)
-            ref.hyperlink = None
-            ref.comment = None
+            name, identifiers, ref, card, label, count = sheet[f"Z{i}:AE{i}"][0]
+            for cell in (name, identifiers, ref, card, label, count):
+                cell.hyperlink = None
+                annotate(cell, None)
+            literal(name, price.get("product_name"))
+            codes = (price.get("product_article"), price.get("product_mpn"))
+            literal(identifiers, " / ".join(code for code in codes if code) or None)
+            identifiers.number_format = "@"
+            card_url = product_url(price.get("product_card_url"))
+            literal(card, card_url)
+            if card_url:
+                card.hyperlink = card_url
             url = product_url(price.get("source_url"))
             literal(ref, url or price.get("source_description"))
             if url:
                 ref.hyperlink = url
-            label, count = sheet.cell(i, 27), sheet.cell(i, 28)
             literal(label, price.get("supplier_unit"))
             qty = price.get("supplier_quantity")
             count.value = Decimal(qty) if qty is not None else None

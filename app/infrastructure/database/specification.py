@@ -268,6 +268,42 @@ class SpecificationCatalog:
             rules = await self.agreements.effective_rules(conn, supplier_ids)
         return grouped, rules
 
+    async def export_products(self, selections: set[tuple[str, str | None]]) -> dict:
+        """Читает реквизиты выбранных пар карточка–предложение одним запросом по UUID."""
+        product_ids = {UUID(pid) for pid, _ in selections}
+        offer_ids = {UUID(oid) for _, oid in selections if oid}
+        stmt = (
+            select(
+                products.c.id,
+                products.c.name,
+                products.c.mpn,
+                offers.c.id.label("offer_id"),
+                offers.c.supplier_article,
+                offers.c.mpn_raw,
+            )
+            .select_from(
+                products.outerjoin(
+                    offers, (offers.c.product_id == products.c.id) & offers.c.id.in_(offer_ids)
+                )
+            )
+            .where(products.c.id.in_(product_ids))
+        )
+        result = {}
+        async with self.engine.connect() as conn:
+            for row in await conn.execute(stmt):
+                pid = str(row.id)
+                if (pid, None) in selections:
+                    result[pid, None] = dict(
+                        product_name=row.name, product_article=None, product_mpn=row.mpn
+                    )
+                if row.offer_id:
+                    result[pid, str(row.offer_id)] = dict(
+                        product_name=row.name,
+                        product_article=row.supplier_article,
+                        product_mpn=row.mpn_raw or row.mpn,
+                    )
+        return result
+
     async def page(self, after, limit):
         stmt = (
             select(products.c.id)

@@ -381,12 +381,15 @@ def test_export_control_total_and_reprocessing(tmp_path):
     export(out, json.loads(json.dumps(doc)), indices, final)
     wb = load_workbook(final)
     s = wb.active
-    assert [s[c + "1"].value for c in ("Z", "AA", "AB")] == [
+    assert [s[c + "1"].value for c in ("Z", "AA", "AB", "AC", "AD", "AE")] == [
+        "Наименование товара",
+        "Артикул/MPN",
         "Источник цены",
+        "Ссылка на карточку товара",
         "Ед. изм. поставщика",
         "Кол-во поставщика",
     ]
-    assert s.max_column == 28 and sum(s[f"L{i}"].value for i in (2, 3, 4)) == 96300
+    assert s.max_column == 31 and sum(s[f"L{i}"].value for i in (2, 3, 4)) == 96300
     for i, item in enumerate(items[:4], 2):
         p = item["pricing"]
         assert (
@@ -394,22 +397,22 @@ def test_export_control_total_and_reprocessing(tmp_path):
             and s[f"N{i}"].value == "0007"
             and s[f"U{i}"].value == "000001"
         )
-        assert s[f"AA{i}"].value == p["supplier_unit"]
-        assert D(str(s[f"AB{i}"].value)) == D(p["supplier_quantity"])
+        assert s[f"AD{i}"].value == p["supplier_unit"]
+        assert D(str(s[f"AE{i}"].value)) == D(p["supplier_quantity"])
         for col, key in (("I", "purchase_price"), ("K", "retail_price"), ("L", "total")):
             assert D(str(s[f"{col}{i}"].value)) == D(p[key])
         assert D(str(s[f"H{i}"].value)) * 100 == D(p["discount_percent"])
     assert s["H4"].number_format == "0%" and s["H6"].value is None
-    assert s["Z6"].value is None and "Валюта" in s["I6"].comment.text
+    assert s["AB6"].value is None and "Валюта" in s["I6"].comment.text
     assert (
-        "800" in s["AB2"].comment.text
-        and "143" in s["AB2"].comment.text
-        and s["AB3"].comment is None
+        "800" in s["AE2"].comment.text
+        and "143" in s["AE2"].comment.text
+        and s["AE3"].comment is None
     )
     formats = [(g.sqref, r) for g in s.conditional_formatting for r in s.conditional_formatting[g]]
     assert len(formats) == 2
     (bounds, marker), (_, original_rule) = sorted(formats, key=lambda pair: pair[1].priority)
-    assert "C2" in bounds and "C3" not in bounds and marker.priority == 1
+    assert "C2" in bounds and "AE2" in bounds and "C3" not in bounds and marker.priority == 1
     assert (
         original_rule.formula == ["1=1"]
         and original_rule.stopIfTrue
@@ -462,7 +465,7 @@ def test_preliminary_after_commercial_applicability_and_before_cost_comparison(t
     sheet = book.active
     assert "Ст.35" in sheet["I2"].comment.text and "Излишек" in sheet["I2"].comment.text
     assert (
-        "Излишек" in sheet["AB2"].comment.text
+        "Излишек" in sheet["AE2"].comment.text
         and sheet["D2"].value == "м"
         and sheet["E2"].value == 42
     )

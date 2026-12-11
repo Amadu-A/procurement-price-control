@@ -16,6 +16,10 @@ from app.domain.specification_requirements import source_requirements
 EMPTY = dict.fromkeys(
     (
         "product_id",
+        "product_name",
+        "product_article",
+        "product_mpn",
+        "product_card_url",
         "supplier_id",
         "supplier_name",
         "offer_id",
@@ -291,6 +295,7 @@ class SpecificationPricing:
             quote_errors=len(quote_errors),
         )
         costs = specification_costs(rows, {k: [k] for k in matched}, allowed_offers, rules, context)
+        export_rows = []
         for r, item in zip(rows, doc["items"], strict=True):
             k = str(r["row_id"])
             price = {
@@ -363,6 +368,10 @@ class SpecificationPricing:
                     summary["priced"] += 1
                     summary["preliminary_priced"] += result["match_status"] == "preliminary"
                     summary["unknown_vat_priced"] += "unknown_vat" in result["estimation_reasons"]
+                if result or all(
+                    pid == price["product_id"] for pid, _, _ in matched_products(matched[k])
+                ):
+                    export_rows.append(price)
             representative = features_by_row.get(k, k)
             extraction = state.get("features", {}).get(representative, {})
             verified = extraction.get("verified", [])
@@ -393,6 +402,15 @@ class SpecificationPricing:
                 elif extraction.get("candidates") is not None:
                     price["match_status"], price["reason"] = unmatched_reason(r, extraction)
             item["pricing"] = price
+        if export_rows:
+            selected = await self.catalog.export_products(
+                {(p["product_id"], p["offer_id"]) for p in export_rows}
+            )
+            origin = self.s.catalog_origin
+            for price in export_rows:
+                pid = price["product_id"]
+                if fields := selected.get((pid, price["offer_id"])):
+                    price.update(fields, product_card_url=f"{origin}/?product={pid}")
         summary.update(unpriced=total - summary["priced"], processed=total, stage="Завершено")
         await self.documents.results(job, doc, indices)
         await self.jobs.finish(job, summary | {"result_path": str(job["lease_token"])})

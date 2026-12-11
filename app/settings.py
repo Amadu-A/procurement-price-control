@@ -3,6 +3,7 @@
 
 from base64 import b64decode
 from binascii import Error as DecodeError
+from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -136,6 +137,19 @@ class Settings(BaseSettings):
         value = getattr(self, name).get_secret_value()
         if value.strip().lower() in _REJECTED or len(value.strip()) < 16:
             raise ValueError(f"Переменная {name.upper()} должна содержать реальный секрет")
+
+    @property
+    def catalog_origin(self) -> str:
+        """Адрес карточек для документов, которые открываются вне веб-интерфейса."""
+        if self.app_public_origin:
+            return self.app_public_origin
+        address = ip_address(self.http_bind_ip.strip("[]"))
+        if address.is_unspecified:
+            raise ValueError(
+                "Для ссылок на карточки при публикации на всех IP укажите APP_PUBLIC_ORIGIN"
+            )
+        host = f"[{address}]" if address.version == 6 else str(address)
+        return f"http://{host}:{self.http_host_port or self.api_port}"
 
     @property
     def database_url(self) -> URL:
