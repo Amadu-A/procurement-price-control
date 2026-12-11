@@ -3,6 +3,7 @@
 
 from pathlib import Path
 
+from app.application.catalog_enrichment import CatalogEnrichment
 from app.application.import_price import ImportPrice
 from app.application.mapper_matching import MapperMatching
 from app.application.offer_quote import RefreshOfferQuote
@@ -13,6 +14,7 @@ from app.application.supplier_connections import SupplierConnections
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
 from app.infrastructure.database.connection import database
+from app.infrastructure.database.enrichment_jobs import EnrichmentJobs
 from app.infrastructure.database.import_store import ImportStore
 from app.infrastructure.database.imports import Publisher
 from app.infrastructure.database.jobs import JobRepository
@@ -112,6 +114,8 @@ class Container:
         self.spec_catalog = SpecificationCatalog(self.engine, self.agreements)
         self.vectors = ProductVectors(settings)
         self.models = SharedModels(settings)
+        self.enrichment_jobs = EnrichmentJobs(self.engine, settings)
+        self.catalog_enrichment = CatalogEnrichment(self.enrichment_jobs, self.models, settings)
         self.indexing = ProductIndexing(
             self.spec_catalog, self.spec_jobs, self.models, self.vectors, settings
         )

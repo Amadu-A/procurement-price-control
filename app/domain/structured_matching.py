@@ -93,7 +93,7 @@ def matches_value(role, fact, options, requirements):
     return False
 
 
-def assess(row, wanted, offer, primary, own, shared, residual, kind, material):
+def assess(row, wanted, offer, primary, own, shared, residual, kind, material, disputed=()):
     d = dictionary()
     desc = offer.get("name") or ""
     text = canonical(desc + " " + str(offer.get("mpn") or ""))
@@ -117,6 +117,9 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material):
         conflicts.append(problem)
     for f in wanted:
         n = f["name"]
+        if n in disputed:
+            conflicts.append(f"Противоречие источников характеристики {n}")
+            continue
         role = d.definitions[n].get("role")
         actual = title[n] | properties[n]
         local = matches_value(role, f, properties[n], req)
@@ -257,8 +260,9 @@ def evaluate(row, features, ranked, cards):
         refs = defaultdict(list)
         for src in card["provenance"].get("sources", []):
             refs[src["signature"][0]].append(src)
-        common = card["common"]
         meta = card["provenance"]
+        text_names = set(meta.get("text_names", ()))
+        common = [f for f in card["common"] if f["name"] not in text_names]
         shared = {
             f["name"]
             for f in common
@@ -287,6 +291,13 @@ def evaluate(row, features, ranked, cards):
                     ]
                 )
             )
+            for extraction in meta.get("text_sources", ()):
+                if extraction["offer_id"] == str(offer["id"]):
+                    own.extend(
+                        f
+                        for f in extraction["facts"]
+                        if f["name"] not in meta.get("text_conflicts", ())
+                    )
             if problem or not (typed and specific):
                 assessment = dict(
                     accepted=False,
@@ -306,6 +317,7 @@ def evaluate(row, features, ranked, cards):
                     residual,
                     kind,
                     material,
+                    meta.get("text_conflicts", ()),
                 )
             report["offers"].append({"id": offer["id"], **assessment})
             if assessment["accepted"]:

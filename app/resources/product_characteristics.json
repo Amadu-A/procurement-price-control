@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "normalization": {
     "multiplication_signs": [
       "x",
@@ -11979,6 +11979,7 @@
     {"name":"Тип фильтрующего элемента","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип фитинга","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип фланца","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Исполнение уплотнительной поверхности","aliases":["Исп. уплотнительной поверхности"],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип фокусировки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип фрезы","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип фумиганта","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},

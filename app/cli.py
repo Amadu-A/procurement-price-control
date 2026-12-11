@@ -67,6 +67,20 @@ async def execute(args) -> int:
                     )
                 }
             )
+        elif args.command == "enrich-characteristics":
+            if args.action == "start":
+                output(
+                    await container.enrichment_jobs.start(args.limit, args.supplier, args.sample)
+                )
+            else:
+                output(
+                    await container.enrichment_jobs.control(
+                        args.action,
+                        args.job_id,
+                        auto=args.auto,
+                        retry_failed=getattr(args, "retry_failed", False),
+                    )
+                )
         elif args.command == "characteristic-inventory":
             output(await inventory(container.engine, args.output))
         elif args.command == "normalize-characteristics":
@@ -152,6 +166,29 @@ def main() -> int:
         "characteristic-inventory", help="Обследовать сохранённые параметры в JSONL"
     ).add_argument("--output", required=True, type=Path)
     modes.add_parser("job").add_argument("id", type=UUID)
+    actions = modes.add_parser(
+        "enrich-characteristics", help="Фоновое извлечение характеристик карточек"
+    ).add_subparsers(dest="action", required=True)
+    start = actions.add_parser("start", help="Зарегистрировать задание и вернуть управление")
+    start.add_argument("--limit", type=int, help="Максимум карточек для этого задания")
+    start.add_argument("--supplier", type=UUID, help="UUID поставщика")
+    start.add_argument(
+        "--sample",
+        action="store_true",
+        help="Равномерно выбрать изделия разных категорий в пределах --limit",
+    )
+    for name in ("status", "pause", "resume"):
+        action = actions.add_parser(name)
+        action.add_argument("--job-id", type=UUID)
+        action.add_argument(
+            "--auto", action="store_true", help="Задание вновь импортированных карточек"
+        )
+        if name == "resume":
+            action.add_argument(
+                "--retry-failed",
+                action="store_true",
+                help="Повторить технически неуспешные позиции",
+            )
     import_santech = modes.add_parser("import-santech")
     import_santech.add_argument("file", type=Path)
     import_santech.add_argument("--received-at", type=parse_timestamp)

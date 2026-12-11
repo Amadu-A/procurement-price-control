@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     spec_index_alias: str = "procurement_products_active"
     spec_vlm_batch: int = Field(default=10, ge=1, le=200)
     spec_vlm_tokens: int = Field(default=24576, ge=512, le=32768)
+    catalog_vlm_batch: int = Field(default=100, ge=1, le=100)
+    catalog_vlm_max_tokens: int = Field(default=32768, ge=1024, le=65536)
+    catalog_vlm_timeout: int = Field(default=600, ge=30, le=1800)
+    catalog_vlm_interval: int = Field(default=5, ge=1, le=120)
     spec_model_timeout: int = Field(default=180, ge=10, le=900)
     spec_embedding_batch: int = Field(default=32, ge=1, le=96)
     spec_top_k: int = Field(default=50, ge=1, le=100)

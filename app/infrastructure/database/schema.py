@@ -135,11 +135,13 @@ jobs = Table(
     created(),
     updated(),
     CheckConstraint(
-        "status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')", name="ck_job_status"
+        "status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled') OR "
+        "(kind='catalog_enrich' AND status='paused')",
+        name="ck_job_status",
     ),
     CheckConstraint(
         "(kind IN ('upload','refresh','offer_quote') AND source_id IS NOT NULL) OR "
-        "(kind IN ('spec_pricing','product_index') AND source_id IS NULL)",
+        "(kind IN ('spec_pricing','product_index','catalog_enrich') AND source_id IS NULL)",
         name="ck_job_kind",
     ),
     CheckConstraint("(kind = 'offer_quote') = (offer_id IS NOT NULL)", name="ck_job_offer"),
@@ -164,6 +166,43 @@ index_changes = Table(
     Column(
         "changed_at", DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
     ),
+)
+
+enrichment_items = Table(
+    "catalog_enrichment_items",
+    metadata,
+    Column("job_id", Uuid, ForeignKey("processing_jobs.id"), primary_key=True),
+    Column("product_id", Uuid, ForeignKey("products.id"), primary_key=True),
+    Column("status", Text, nullable=False, server_default="pending"),
+    Column("attempts", Integer, nullable=False, server_default="0"),
+    Column("reason", Text),
+    Column("partial", JSONB),
+    CheckConstraint("status IN ('pending','enriched','empty','skipped','failed')"),
+)
+Index(
+    "uq_enrichment_pending_product",
+    enrichment_items.c.product_id,
+    unique=True,
+    postgresql_where=enrichment_items.c.status == "pending",
+)
+Index(
+    "ix_enrichment_batch",
+    enrichment_items.c.job_id,
+    enrichment_items.c.attempts.desc(),
+    enrichment_items.c.product_id,
+    postgresql_where=enrichment_items.c.status == "pending",
+)
+Index(
+    "uq_enrichment_active_mode",
+    jobs.c.parameters["mode"].astext,
+    unique=True,
+    postgresql_where=text("kind='catalog_enrich' AND status IN ('queued','running','paused')"),
+)
+Index(
+    "uq_enrichment_running",
+    jobs.c.kind,
+    unique=True,
+    postgresql_where=text("kind='catalog_enrich' AND status='running'"),
 )
 
 outbox = Table(
@@ -259,6 +298,7 @@ offers = Table(
     Column("original_manufacturer", Text),
     Column("original_brand", Text),
     Column("source_group_path", Text),
+    Column("characteristic_extraction", JSONB),
     Column("product_url", Text),
     Column("current_version_id", Uuid, index=True),
     Column("is_available_in_source", Boolean, nullable=False, server_default=text("true")),

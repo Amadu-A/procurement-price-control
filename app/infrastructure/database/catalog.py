@@ -1095,7 +1095,7 @@ class Catalog:
         rows = (
             await conn.execute(
                 select(
-                    offers,
+                    *(column for column in offers.c if column.name != "characteristic_extraction"),
                     suppliers.c.name.label("supplier_name"),
                     sources.c.name.label("source_name"),
                     sources.c.kind.label("source_kind"),

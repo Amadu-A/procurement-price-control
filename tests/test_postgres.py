@@ -136,6 +136,108 @@ async def consume(container, job_id):
 
 
 @pytest.mark.asyncio
+async def test_catalog_enrichment_import_batches_and_checkpoints(flow, xlsx, monkeypatch):
+    from app.application.specification_name_matching import SearchUnavailable
+    from app.infrastructure.database.characteristics import refresh_products
+
+    client, c = flow
+    supplier, source = await create_supplier(client, "Контроль обогащения")
+    tag = uuid4().hex[:9]
+    header = ["Код", "Наименование", "Артикул производителя", "Производитель", "Цена"]
+    rows = [
+        [f"{i:04}", f"Фланец плоский Ду {i + 1} Ру25", f"{tag}-{i}", "Завод проверки", 11]
+        for i in range(250)
+    ]
+
+    async def publish(rows, data=None):
+        job = await consume(
+            c, ok(await upload(client, source["id"], data or xlsx([header, *rows])), 202)["id"]
+        )
+        assert job["status"] == "succeeded", job["error"]
+        return job["progress"]
+
+    assert (await publish(rows))["new_products"] == 250
+    store = c.enrichment_jobs
+    task = await store.control("status", auto=True)
+    ident = task["job_id"]
+    assert task["progress"]["selected"] == 250
+    calls = []
+
+    async def model(items):
+        calls.append(len(items))
+        return {
+            "content": json.dumps(
+                {"items": [{"row_id": r["row_id"], "characteristics": []} for r in items]}
+            ),
+            "usage": {"prompt_tokens": 30, "completion_tokens": 15},
+            "finish": "stop",
+        }
+
+    monkeypatch.setattr(c.models, "extract_catalog", model)
+    assert await c.catalog_enrichment.step()
+    assert (await store.control("pause", ident))["status"] == "paused"
+    assert not await c.catalog_enrichment.step()
+    assert (await store.control("resume", ident))["progress"]["processed"] == 100
+    claimed = await store.claim()
+    assert claimed and not await store.claim()
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(jobs)
+            .where(jobs.c.id == ident)
+            .values(lease_until=func.now() - timedelta(seconds=1))
+        )
+    await c.jobs.recover()
+    while await c.catalog_enrichment.step():
+        pass
+    assert calls == [100, 100, 50]
+    state = await store.control("status", ident)
+    assert state["status"] == "succeeded" and state["progress"]["enriched"] == 250
+    async with c.engine.begin() as conn:
+        pid, snapshot = (
+            await conn.execute(
+                select(offers.c.product_id, offers.c.characteristic_extraction).where(
+                    offers.c.source_id == UUID(source["id"]), offers.c.mpn_raw == rows[0][2]
+                )
+            )
+        ).one()
+        assert (await refresh_products(conn, [pid]))["updated"] == 0
+        assert snapshot["input"]["name"] == rows[0][1]
+        attrs = await conn.scalar(select(products.c.attributes).where(products.c.id == pid))
+        assert (
+            attrs["characteristic_provenance"]["text_sources"][0]["offer_id"]
+            == snapshot["offer_id"]
+        )
+    rows[0][-1] = 13
+    new_price = xlsx([header, *rows])
+    assert (await publish(rows, new_price))["new_products"] == 0
+    assert not await c.catalog_enrichment.step() and calls == [100, 100, 50]
+    assert (await publish(rows, new_price))["unchanged_file"]
+    rows[0][1] = rows[0][1].replace("Ру25", "Ру16")
+    await publish(rows)
+    pending = await store.control("status", auto=True)
+    assert pending["progress"]["selected"] == 1
+    async with c.engine.connect() as conn:
+        old = await conn.scalar(select(products.c.attributes).where(products.c.id == pid))
+        assert all(f["name"] != "Номинальное давление" for f in old["characteristics"])
+
+    async def offline(rows):
+        raise SearchUnavailable("Остановлен тестовый VLM")
+
+    monkeypatch.setattr(c.models, "extract_catalog", offline)
+    assert await c.catalog_enrichment.step()
+    assert (await store.control("status", pending["job_id"]))["progress"]["processed"] == 0
+    await store.control("resume", pending["job_id"])
+    monkeypatch.setattr(c.models, "extract_catalog", model)
+    assert await c.catalog_enrichment.step()
+    assert not await c.catalog_enrichment.step()
+    assert calls[-1] == 1
+    manual = await store.start(5, UUID(supplier["id"]), True)
+    assert (await store.start(5, UUID(supplier["id"]), True))["job_id"] == manual["job_id"]
+    assert not await c.catalog_enrichment.step()
+    assert (await store.control("status", manual["job_id"]))["progress"]["selected"] == 0
+
+
+@pytest.mark.asyncio
 async def test_schedule_downloads_new_publication_into_same_series(flow, monkeypatch):
     client, container = flow
     day = 3

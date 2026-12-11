@@ -41,3 +41,18 @@ fi
 На Windows запустите `.\ops\check-quality.ps1`, на Linux — `bash scripts/test.sh`. Для отдельного прогона PostgreSQL смотрите [приёмку](docs/ACCEPTANCE.md). Состояние проекта проверяется командой `bash scripts/compose.sh ps`. Отчёт по каталогу — `bash scripts/compose.sh exec -T procurement-api python -m app.cli report`.
 
 См. [архитектуру](docs/architecture.md), [БД](docs/database.md) и [контракт 1С](docs/1C_INTEGRATION.md).
+
+### Извлечение характеристик каталога
+
+На aistation команды выполняются из `~/projects/procurement-price-control`. Первоначальный обход запускает оператор. Команда `start` возвращает UUID задания сразу после регистрации в PostgreSQL. Существующий worker сохраняет результаты после каждого пакета. При повторном запуске с теми же параметрами возвращается активное задание.
+
+```bash
+bash scripts/compose.sh exec -T procurement-api python -m app.cli enrich-characteristics start
+bash scripts/compose.sh exec -T procurement-api python -m app.cli enrich-characteristics status
+bash scripts/compose.sh exec -T procurement-api python -m app.cli enrich-characteristics pause
+bash scripts/compose.sh exec -T procurement-api python -m app.cli enrich-characteristics resume
+```
+
+`start --limit 1000 --sample` выбирает контрольную выборку разных групп. Флаг `--supplier UUID` ограничивает выбор одним поставщиком. `--job-id UUID` указывает конкретное задание для просмотра или управления. Приостановка вступает в силу после текущего пакета. Число выбранных, обработанных, пустых и технически неуспешных позиций, запросы, токены и время доступны в поле `progress`. После исправления причины ошибки используйте `resume --job-id UUID --retry-failed`.
+
+Импорт нового прайса ставит новые подходящие карточки в независимое задание. Команда `status --auto` показывает его состояние. Изменение только цены сохраняет исходный технический хеш. Пакеты используют параметры `CATALOG_VLM_BATCH`, `CATALOG_VLM_MAX_TOKENS`, `CATALOG_VLM_TIMEOUT` и `CATALOG_VLM_INTERVAL` из `.env.example`. Одновременно выполняется один пакет каталога, пользовательские задания спецификаций имеют приоритет между пакетами.

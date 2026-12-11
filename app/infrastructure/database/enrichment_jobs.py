@@ -1,0 +1,455 @@
+# app/infrastructure/database/enrichment_jobs.py
+"""Долговременная очередь карточек и управление фоновым обогащением."""
+
+import json
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+from sqlalchemy import text
+
+from app.domain.catalog_characteristics import triplet
+from app.domain.catalog_enrichment import PROMPT_VERSION
+from app.domain.characteristics import dictionary
+from app.infrastructure.database.characteristics import refresh_products
+from app.infrastructure.database.enrichment_inputs import ELIGIBLE, inputs, next_products
+from app.infrastructure.database.jobs import Conflict, log
+from app.infrastructure.database.product_identity import catalog_lock
+
+KIND = "catalog_enrich"
+ACTIVE = "('queued','running','paused')"
+GUARD = "SELECT pg_advisory_xact_lock(hashtextextended('catalog enrichment registration',0))"
+
+
+async def register(conn, mode, options=None):
+    await conn.execute(text(GUARD))
+    current = (
+        (
+            await conn.execute(
+                text(f"""SELECT id,parameters FROM processing_jobs WHERE kind=:kind
+        AND parameters->>'mode'=:mode AND status IN {ACTIVE} FOR UPDATE"""),
+                dict(kind=KIND, mode=mode),
+            )
+        )
+        .mappings()
+        .first()
+    )
+    params = {"mode": mode, **(options or {})}
+    if current:
+        if current["parameters"] != params:
+            raise Conflict("Уже зарегистрировано задание с другими параметрами")
+        return current["id"]
+    jid = uuid4()
+    await conn.execute(
+        text("""INSERT INTO processing_jobs(id,kind,actor,status,parameters,progress)
+        VALUES(:id,:kind,:actor,'queued',CAST(:params AS jsonb),'{"selected": 0,"processed": 0}'::jsonb)"""),
+        dict(
+            id=jid,
+            kind=KIND,
+            actor="import" if mode == "auto" else "cli",
+            params=json.dumps(params),
+        ),
+    )
+    return jid
+
+
+async def add_items(conn, jid, ids):
+    if not ids:
+        return 0
+    result = await conn.execute(
+        text("""INSERT INTO catalog_enrichment_items(job_id,product_id)
+        SELECT :job,id FROM unnest(CAST(:ids AS uuid[])) AS id
+        ON CONFLICT DO NOTHING RETURNING product_id"""),
+        dict(job=jid, ids=ids),
+    )
+    return len(result.all())
+
+
+async def enqueue_new(conn, ids):
+    if not ids:
+        return
+    eligible = list(
+        await conn.scalars(
+            text(f"""SELECT p.id FROM products p WHERE p.id=ANY(CAST(:ids AS uuid[]))
+        AND {ELIGIBLE}"""),
+            dict(ids=list(ids), supplier=None),
+        )
+    )
+    if eligible:
+        jid = await register(conn, "auto")
+        n = await add_items(conn, jid, eligible)
+        await conn.execute(
+            text("""UPDATE processing_jobs SET progress=jsonb_set(progress,'{selected}',
+            to_jsonb(coalesce((progress->>'selected')::int,0)+:n)) WHERE id=:job"""),
+            dict(job=jid, n=n),
+        )
+
+
+async def invalidate_changed(conn, source_id):
+    """Проверяет только ранее извлечённые источники. Коммерческие поля в хеш не входят."""
+    after = None
+    while True:
+        rows = (
+            await conn.execute(
+                text("""SELECT id,product_id FROM supplier_offers WHERE source_id=:source
+            AND characteristic_extraction IS NOT NULL AND NOT (characteristic_extraction ? 'stale')
+            AND is_available_in_source AND (CAST(:after AS uuid) IS NULL OR id>:after)
+            ORDER BY id LIMIT 500"""),
+                dict(source=source_id, after=after),
+            )
+        ).all()
+        if not rows:
+            break
+        after = rows[-1].id
+        selected = await inputs(conn, [r.product_id for r in rows], offer_ids=[r.id for r in rows])
+        stale = [v for v in selected.values() if v["previous"]["hash"] != v["hash"]]
+        if stale:
+            await conn.execute(
+                text("""UPDATE supplier_offers SET characteristic_extraction=characteristic_extraction
+                 || '{"stale": true}'::jsonb WHERE id=ANY(CAST(:ids AS uuid[]))"""),
+                dict(ids=[r["offer_id"] for r in stale]),
+            )
+            ids = {r["product_id"] for r in stale}
+            await refresh_products(conn, ids)
+            await enqueue_new(conn, ids)
+
+
+class EnrichmentJobs:
+    def __init__(self, engine, settings):
+        self.engine, self.s = engine, settings
+
+    async def start(self, limit=None, supplier=None, sample=False):
+        if limit is not None and limit <= 0 or sample and (not limit or limit > 10000):
+            raise ValueError("Для выборки задайте положительный лимит до 10000 товаров")
+        async with self.engine.begin() as conn:
+            jid = await register(
+                conn,
+                "initial",
+                dict(limit=limit, supplier=str(supplier) if supplier else None, sample=sample),
+            )
+            return dict(
+                (
+                    await conn.execute(
+                        text("""SELECT id AS job_id,status,parameters,progress
+                FROM processing_jobs WHERE id=:id"""),
+                        dict(id=jid),
+                    )
+                )
+                .mappings()
+                .one()
+            )
+
+    async def control(self, action, jid=None, *, auto=False, retry_failed=False):
+        async with self.engine.begin() as conn:
+            await conn.execute(text(GUARD))
+            row = (
+                (
+                    await conn.execute(
+                        text("""SELECT * FROM processing_jobs WHERE kind=:kind AND
+               ((CAST(:job AS uuid) IS NOT NULL AND id=:job) OR (CAST(:job AS uuid) IS NULL AND parameters->>'mode'=:mode))
+               ORDER BY created_at DESC LIMIT 1 FOR UPDATE"""),
+                        dict(kind=KIND, job=jid, mode="auto" if auto else "initial"),
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                if action != "status":
+                    raise ValueError("Задание обогащения не найдено")
+                return {"status": "not_started"}
+            job = dict(row)
+            progress = dict(job["progress"])
+            state = job["status"]
+            if action == "pause" and state in ("queued", "running"):
+                progress["pause_requested"] = True
+                if state == "queued":
+                    state = "paused"
+            if action == "resume":
+                if retry_failed:
+                    if state == "running":
+                        raise Conflict("Дождитесь завершения пакета перед повтором ошибок")
+                    if await conn.scalar(
+                        text(f"""SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE kind=:kind
+                        AND parameters->>'mode'=:mode AND id<>:job AND status IN {ACTIVE})"""),
+                        dict(kind=KIND, mode=job["parameters"]["mode"], job=job["id"]),
+                    ):
+                        raise Conflict("Уже активно другое задание в этом режиме")
+                    reset = await conn.execute(
+                        text("""UPDATE catalog_enrichment_items i SET status='pending',attempts=0,reason=NULL
+                        WHERE job_id=:job AND status='failed' AND NOT EXISTS (SELECT 1 FROM catalog_enrichment_items j
+                        WHERE j.product_id=i.product_id AND j.status='pending') RETURNING product_id"""),
+                        dict(job=job["id"]),
+                    )
+                    n = len(reset.all())
+                    progress["failed"] = max(0, progress.get("failed", 0) - n)
+                    progress["processed"] = max(0, progress.get("processed", 0) - n)
+                    if n:
+                        state = "queued"
+                if state == "paused":
+                    state = "queued"
+                progress.pop("pause_requested", None)
+                progress.pop("retry_at", None)
+                progress.pop("service_failures", None)
+            if action != "status":
+                await conn.execute(
+                    text("""UPDATE processing_jobs SET status=CAST(:state AS varchar),progress=CAST(:progress AS jsonb),
+                     error=NULL,finished_at=CASE WHEN CAST(:state AS varchar)='queued' THEN NULL ELSE finished_at END,updated_at=now() WHERE id=:id"""),
+                    dict(id=job["id"], state=state, progress=json.dumps(progress)),
+                )
+            return dict(
+                job_id=job["id"],
+                status=state,
+                parameters=job["parameters"],
+                progress=progress,
+                error=job["error"] if action == "status" else None,
+                lease_until=job["lease_until"],
+            )
+
+    async def claim(self):
+        async with self.engine.begin() as conn:
+            if not await conn.scalar(
+                text(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended('catalog enrichment registration',0))"
+                )
+            ):
+                return None
+            await conn.execute(
+                text("""UPDATE processing_jobs SET status=CASE WHEN progress->>'pause_requested'='true'
+                THEN 'paused' ELSE 'queued' END,lease_token=NULL,lease_until=NULL WHERE kind=:kind AND status='running'
+                AND lease_until<now()"""),
+                dict(kind=KIND),
+            )
+            busy = await conn.scalar(
+                text("""SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE
+                (kind=:kind AND status='running') OR (kind='spec_pricing' AND status IN ('queued','running')))"""),
+                dict(kind=KIND),
+            )
+            if busy:
+                return None
+            row = (
+                (
+                    await conn.execute(
+                        text("""SELECT * FROM processing_jobs WHERE kind=:kind AND status='queued'
+                AND coalesce((progress->>'retry_at')::timestamptz,'-infinity')<=now()
+                ORDER BY updated_at,created_at LIMIT 1 FOR UPDATE SKIP LOCKED"""),
+                        dict(kind=KIND),
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if not row:
+                return None
+            job = dict(row)
+            params = job["parameters"]
+            state = dict(job["progress"])
+            size = self.s.catalog_vlm_batch
+
+            async def pending():
+                return (
+                    await conn.execute(
+                        text("""SELECT product_id,attempts FROM catalog_enrichment_items
+                    WHERE job_id=:job AND status='pending' ORDER BY attempts DESC,product_id LIMIT :size"""),
+                        dict(job=job["id"], size=size),
+                    )
+                ).all()
+
+            batch = await pending()
+            if not batch and params["mode"] == "initial" and not state.get("scan_done"):
+                remaining = params["limit"] - state["selected"] if params.get("limit") else size
+                count = remaining if params.get("sample") else min(size, remaining)
+                ids = await next_products(
+                    conn, state.get("after"), count, params.get("supplier"), params.get("sample")
+                )
+                state["selected"] += await add_items(conn, job["id"], ids)
+                if ids:
+                    state["after"] = str(ids[-1])
+                state["scan_done"] = (
+                    len(ids) < count
+                    or bool(params.get("sample"))
+                    or (params.get("limit") is not None and state["selected"] >= params["limit"])
+                )
+                batch = await pending()
+            if not batch:
+                complete = params["mode"] == "auto" or state.get("scan_done")
+                await self._release(conn, job["id"], state, "succeeded" if complete else "queued")
+                return None
+            if batch[0].attempts:
+                batch = [r for r in batch if r.attempts][: max(1, size // 2)]
+            ids = [r.product_id for r in batch]
+            job["lease_token"] = uuid4()
+            job["progress"] = state
+            await conn.execute(
+                text("""UPDATE processing_jobs SET status='running',lease_token=:token,lease_until=:until,
+                started_at=coalesce(started_at,now()),progress=CAST(:state AS jsonb),updated_at=now() WHERE id=:job"""),
+                dict(
+                    job=job["id"],
+                    token=job["lease_token"],
+                    until=datetime.now(UTC) + timedelta(seconds=self.s.catalog_vlm_timeout + 90),
+                    state=json.dumps(state),
+                ),
+            )
+            data = await inputs(conn, ids, params.get("supplier"))
+            job["retry"] = bool(batch[0].attempts)
+            return job, {i: data.get(i) for i in ids}
+
+    async def _release(self, conn, jid, progress, status, error=None):
+        await conn.execute(
+            text("""UPDATE processing_jobs SET status=CAST(:status AS varchar),progress=CAST(:progress AS jsonb),error=:error,
+            lease_token=NULL,lease_until=NULL,updated_at=clock_timestamp(),
+            finished_at=CASE WHEN CAST(:status AS varchar)='succeeded' THEN clock_timestamp() ELSE NULL END WHERE id=:job"""),
+            dict(
+                job=jid,
+                status=status,
+                progress=json.dumps(progress, ensure_ascii=False),
+                error=error,
+            ),
+        )
+
+    async def locked(self, conn, job):
+        row = (
+            await conn.execute(
+                text("""SELECT progress FROM processing_jobs WHERE id=:id AND status='running'
+            AND lease_token=:token FOR UPDATE"""),
+                dict(id=job["id"], token=job["lease_token"]),
+            )
+        ).first()
+        if not row:
+            raise Conflict("Аренда пакета утрачена")
+        return dict(row.progress)
+
+    async def interrupted(self, job):
+        async with self.engine.begin() as conn:
+            p = await self.locked(conn, job)
+            await self._release(
+                conn, job["id"], p, "paused" if p.get("pause_requested") else "queued"
+            )
+
+    async def unavailable(self, job, error, seconds):
+        async with self.engine.begin() as conn:
+            p = await self.locked(conn, job)
+            failures = p.get("service_failures", 0) + 1
+            p.update(
+                service_failures=failures,
+                retry_at=(datetime.now(UTC) + timedelta(seconds=30 * failures)).isoformat(),
+            )
+            p["requests"] = p.get("requests", 0) + 1
+            p["service_retries"] = p.get("service_retries", 0) + int(failures > 1)
+            p["seconds"] = round(p.get("seconds", 0) + seconds, 3)
+            await self._release(
+                conn,
+                job["id"],
+                p,
+                "paused" if failures >= 3 or p.get("pause_requested") else "queued",
+                error,
+            )
+
+    async def save(self, job, items, ready, metrics):
+        async with self.engine.begin() as conn:
+            await catalog_lock(conn)
+            p = await self.locked(conn, job)
+            current = await inputs(conn, list(items), job["parameters"].get("supplier"))
+            updated = []
+            for pid, (state, payload) in ready.items():
+                src = items[pid]
+                actual = current.get(pid)
+                if not actual:
+                    state, payload = "skipped", None
+                elif not src or (src["hash"], src["offer_id"]) != (
+                    actual["hash"],
+                    actual["offer_id"],
+                ):
+                    state, payload = "retry", "Технический источник изменился во время запроса"
+                item = (
+                    (
+                        await conn.execute(
+                            text("""SELECT attempts,partial FROM catalog_enrichment_items
+                    WHERE job_id=:job AND product_id=:pid FOR UPDATE"""),
+                            dict(job=job["id"], pid=pid),
+                        )
+                    )
+                    .mappings()
+                    .one()
+                )
+                partial = item["partial"] or {}
+                facts = {
+                    triplet(f): f
+                    for f in partial.get("facts", [])
+                    if actual and partial.get("hash") == actual["hash"]
+                }
+                reason = None
+                if isinstance(payload, dict):
+                    facts.update({triplet(f): f for f in payload["facts"]})
+                if state == "retry":
+                    reason = payload if isinstance(payload, str) else "Неполная структура полей"
+                    if item["attempts"] + 1 >= 3:
+                        state = "failed"
+                if state in ("enriched", "empty"):
+                    state = "enriched" if facts else "empty"
+                if state in ("enriched", "empty") or (
+                    state == "failed"
+                    and facts
+                    and src
+                    and actual
+                    and src["hash"] == actual["hash"]
+                    and src["offer_id"] == actual["offer_id"]
+                ):
+                    source = dict(
+                        hash=src["hash"],
+                        offer_id=str(src["offer_id"]),
+                        source_id=str(src["source_id"]),
+                        supplier_id=str(src["supplier_id"]),
+                        dictionary_version=dictionary().version,
+                        prompt_version=PROMPT_VERSION,
+                        model=self.s.spec_vlm_model,
+                        extracted_at=datetime.now(UTC).isoformat(),
+                        facts=list(facts.values()),
+                        issues=payload["issues"] if isinstance(payload, dict) else [reason],
+                        incomplete=state == "failed",
+                        input=src["fields"],
+                    )
+                    await conn.execute(
+                        text(
+                            "UPDATE supplier_offers SET characteristic_extraction=CAST(:value AS jsonb) WHERE id=:offer"
+                        ),
+                        dict(offer=src["offer_id"], value=json.dumps(source, ensure_ascii=False)),
+                    )
+                    updated.append(pid)
+                    p["facts"] = p.get("facts", 0) + len(facts)
+                await conn.execute(
+                    text("""UPDATE catalog_enrichment_items SET status=:status,reason=:reason,attempts=attempts+1,
+                    partial=CAST(:partial AS jsonb) WHERE job_id=:job AND product_id=:pid"""),
+                    dict(
+                        job=job["id"],
+                        pid=pid,
+                        status="pending" if state == "retry" else state,
+                        reason=reason,
+                        partial=json.dumps(
+                            {"hash": src["hash"], "facts": list(facts.values())}
+                            if state in ("retry", "failed") and facts and src
+                            else {}
+                        ),
+                    ),
+                )
+                if state != "retry":
+                    p["processed"] = p.get("processed", 0) + 1
+                    p[state] = p.get(state, 0) + 1
+            if updated:
+                await refresh_products(conn, updated)
+            for key in ("requests", "prompt_tokens", "completion_tokens", "seconds", "incomplete"):
+                p[key] = round(p.get(key, 0) + metrics[key], 3)
+            p["retries"] = p.get("retries", 0) + int(job["retry"] and metrics["requests"] > 0)
+            p["last_batch"] = metrics
+            p.pop("service_failures", None)
+            p.pop("retry_at", None)
+            await log(
+                conn,
+                "catalog_enrich_batch",
+                job["actor"],
+                "succeeded",
+                job_id=job["id"],
+                details={**metrics, "retry": job["retry"]},
+            )
+            await self._release(
+                conn, job["id"], p, "paused" if p.get("pause_requested") else "queued"
+            )

@@ -244,6 +244,7 @@ class JobRepository:
                         update(jobs)
                         .where(
                             jobs.c.id == job_id,
+                            jobs.c.kind != "catalog_enrich",
                             jobs.c.status == "queued",
                         )
                         .values(
@@ -397,6 +398,7 @@ class JobRepository:
                 (
                     await conn.execute(
                         select(jobs.c.id, jobs.c.source_id).where(
+                            jobs.c.kind != "catalog_enrich",
                             jobs.c.status == "running",
                             jobs.c.lease_until < func.now(),
                         )

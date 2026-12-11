@@ -127,12 +127,24 @@ async def run() -> None:
                     async with asyncio.TaskGroup() as tasks:
                         tasks.create_task(consume(container, queue))
                         tasks.create_task(dispatch(container, publisher))
+                        tasks.create_task(enrich_catalog(container))
                     raise ConnectionError("Канал обработчика закрылся")
             except Exception as error:
                 logger.warning("Обработчик переподключается, тип ошибки %s", type(error).__name__)
                 await asyncio.sleep(5)
     finally:
         await container.engine.dispose()
+
+
+async def enrich_catalog(container: Container) -> None:
+    """Арендует один зарегистрированный пакет, пропуская вперёд пользовательские задания."""
+    while True:
+        try:
+            worked = await container.catalog_enrichment.step()
+        except Exception as error:
+            logger.error("Ошибка фонового пакета характеристик (%s)", type(error).__name__)
+            worked = True
+        await asyncio.sleep(container.settings.catalog_vlm_interval if worked else 3)
 
 
 if __name__ == "__main__":

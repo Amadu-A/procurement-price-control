@@ -7,7 +7,7 @@ from time import perf_counter
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -17,6 +17,7 @@ from app.domain.catalog import fingerprint, normalized
 from app.domain.completeness import issues
 from app.domain.product_identity import known
 from app.infrastructure.database.characteristics import refresh_file_changes
+from app.infrastructure.database.enrichment_jobs import enqueue_new, invalidate_changed
 from app.infrastructure.database.product_identity import ProductIdentityRepository
 from app.infrastructure.database.schema import (
     observations,
@@ -232,7 +233,8 @@ class Publisher:
         plan, old = await self.identity.plan(conn, incoming, source)
         await self.identity.apply(conn, plan, old, "import")
         totals["identity_seconds"] = round(perf_counter() - identity_start, 3)
-        totals["new_products"] = len(plan.cards.keys() - old.keys())
+        new_cards = plan.cards.keys() - old.keys()
+        totals["new_products"] = len(new_cards)
         totals["merged_products"] = len(plan.redirects)
         facts = {key[1]: context["_identity"] for key, _, context in incoming}
         targets = plan.targets
@@ -292,6 +294,15 @@ class Publisher:
                 .values(is_available_in_source=False, updated_at=func.now())
             )
         await refresh_file_changes(conn, price_id, previous_id)
+        if source["kind"] != "openapi" and not await conn.scalar(
+            text(
+                "SELECT EXISTS(SELECT 1 FROM supplier_sources WHERE supplier_id=:supplier AND adapter='vi_openapi')"
+            ),
+            {"supplier": source["supplier_id"]},
+        ):
+            await invalidate_changed(conn, source["id"])
+            for batch in batched(new_cards, 500):
+                await enqueue_new(conn, batch)
         totals["supplier_products"] = await conn.scalar(
             select(
                 func.count(

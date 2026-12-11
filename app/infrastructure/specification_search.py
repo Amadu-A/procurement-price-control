@@ -73,20 +73,40 @@ class SharedModels:
         }
 
     async def extract(self, rows, mode="selected"):
+        return await self._chat(
+            inputs(rows),
+            prompt(rows, mode),
+            min(self.s.spec_vlm_tokens, max(768, 420 * len(rows))),
+            self.s.spec_model_timeout,
+        )
+
+    async def extract_catalog(self, rows):
+        system = prompt(rows, "selected") + (
+            "\nТип фланца|literal|\nРяд фланца|literal|\nИсполнение уплотнительной поверхности|literal|"
+            "\nИзвлеки свойства каждого конкретного предложения. Категория и имя общей карточки дают контекст. "
+            "Доказательство — цитата из имени, описания или технического поля этого предложения. "
+            "Для фланца с явной маркировкой тип, ряд и исполнение поверхности укажи раздельно. "
+            "Коммерческие условия пропускай. Запиши по одному объекту на каждый row_id."
+        )
+        return await self._chat(
+            rows, system, self.s.catalog_vlm_max_tokens, self.s.catalog_vlm_timeout
+        )
+
+    async def _chat(self, rows, system, tokens, timeout):
         data = await request(
             "POST",
             self.s.spec_vlm_url + "/chat/completions",
-            timeout=self.s.spec_model_timeout,
+            timeout=timeout,
             payload={
                 "model": self.s.spec_vlm_model,
                 "temperature": 0,
-                "max_tokens": min(self.s.spec_vlm_tokens, max(768, 420 * len(rows))),
+                "max_tokens": tokens,
                 "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [
-                    {"role": "system", "content": prompt(rows, mode)},
+                    {"role": "system", "content": system},
                     {
                         "role": "user",
-                        "content": json.dumps({"items": inputs(rows)}, ensure_ascii=False),
+                        "content": json.dumps({"items": rows}, ensure_ascii=False),
                     },
                 ],
                 "response_format": {
@@ -97,6 +117,8 @@ class SharedModels:
         )
         try:
             choice = data["choices"][0]
+            if not isinstance(choice["message"]["content"], str):
+                raise TypeError()
             return {
                 "content": choice["message"]["content"],
                 "finish": choice["finish_reason"],

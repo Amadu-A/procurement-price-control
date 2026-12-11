@@ -10,6 +10,7 @@ from time import monotonic
 from sqlalchemy import text
 
 from app.domain.catalog_characteristics import compose, raw_parameters
+from app.domain.catalog_enrichment import merge_text_sources
 from app.domain.characteristics import NUM, dictionary
 
 
@@ -95,25 +96,48 @@ async def refresh_products(conn, ids):
     metrics = Counter()
     for batch in batched(ids, 500):
         args = {"ids": list(batch), "fields": file_fields()}
-        previous = dict(
-            (
-                await conn.execute(
-                    text("""
-            SELECT id,attributes->'characteristic_provenance' FROM products
+        previous = (
+            await conn.execute(
+                text("""
+            SELECT id,attributes->'characteristic_provenance' AS meta,
+                CASE WHEN attributes->'characteristic_provenance' ? 'text_sources'
+                     THEN attributes->'characteristics' END AS old_facts FROM products
             WHERE id=ANY(CAST(:ids AS uuid[])) AND archived_at IS NULL"""),
-                    args,
-                )
-            ).all()
-        )
+                args,
+            )
+        ).all()
+        extracted = defaultdict(list)
+        for pid, source in await conn.execute(
+            text("""
+            SELECT o.product_id,o.characteristic_extraction - 'input' - 'issues'
+            FROM supplier_offers o JOIN suppliers s ON s.id=o.supplier_id
+            WHERE o.product_id=ANY(CAST(:ids AS uuid[])) AND o.is_available_in_source
+              AND s.archived_at IS NULL AND o.characteristic_extraction IS NOT NULL
+              AND NOT (o.characteristic_extraction ? 'stale') ORDER BY o.id"""),
+            args,
+        ):
+            extracted[pid].append(source)
         groups = await read_sources(conn, args)
         updates = []
-        for pid, metadata in previous.items():
+        for pid, metadata, old_facts in previous:
             metrics["processed"] += 1
-            patch = compose(groups[pid], metadata or {})
+            metadata = metadata or {}
+            if extracted[pid] or metadata.get("text_sources"):
+                patch = compose(groups[pid], {})
+                facts, meta = merge_text_sources(
+                    patch["characteristics"], patch["characteristic_provenance"], extracted[pid]
+                )
+                patch = (
+                    {"characteristics": facts, "characteristic_provenance": meta}
+                    if meta != metadata or facts != old_facts
+                    else None
+                )
+            else:
+                patch = compose(groups[pid], metadata)
             if patch is not None:
                 updates.append({"id": str(pid), "patch": patch})
                 metadata = patch["characteristic_provenance"]
-            if metadata["sources"]:
+            if metadata["sources"] or any(src["facts"] for src in metadata.get("text_sources", ())):
                 metrics["with_characteristics"] += 1
             else:
                 metrics["without_characteristics"] += 1
