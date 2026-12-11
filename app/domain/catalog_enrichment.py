@@ -7,10 +7,12 @@ import re
 from collections import defaultdict
 
 from app.domain.catalog_characteristics import objects, triplet
+from app.domain.catalog_text import literal_facts, literal_proposal
 from app.domain.characteristics import dictionary, key
 from app.domain.specification_evidence import validate_row
 
 PROMPT_VERSION = 1
+VALIDATION_VERSION = 2
 FLANGE = {
     "Тип фланца": r"\bтип\s*(\d{2})\b",
     "Ряд фланца": r"\bряд\s*(\d+)\b",
@@ -56,6 +58,14 @@ def validate_catalog_row(row, proposals):
                 fact, issue = dictionary().fact(name, found[1])
                 if not issue:
                     facts.append(dict(**fact, evidence=found[0], origin="rule"))
+    for f in literal_facts(row["name"]):
+        if f["name"] == "Материал":
+            facts = [
+                old
+                for old in facts
+                if old["name"] != "Материал" or old["evidence"] not in f["evidence"]
+            ]
+        facts.append(f)
     grounded = {triplet(f): f for f in facts}
     unresolved = []
     for issue in issues:
@@ -77,6 +87,10 @@ def validate_catalog_row(row, proposals):
             continue
         k = triplet(fact)
         if k in grounded:
+            continue
+        literal = literal_proposal(row, proposal, grounded.values())
+        if literal:
+            grounded[triplet(literal)] = dict(**literal, origin="vlm", evidence=evidence)
             continue
         # Проверка подписанного значения по всему фрагменту, включая единицу измерения.
         labels = [n, *d.definitions[n]["aliases"]]

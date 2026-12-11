@@ -34,6 +34,34 @@ def test_flange_proof_and_damaged_response():
     assert read_answer(None) == []
 
 
+def test_catalog_title_count_colour_and_component_evidence():
+    name = (
+        'Радиатор трубчатый 24 секции боковая подводка ВР G 3/4" RAL 9005 (черный) без кронштейнов'
+    )
+    proposals = [
+        dict(name="Тип изделия", value="Радиатор", unit=None, evidence="Радиатор трубчатый"),
+        dict(name="Боковая подводка", value="true", unit=None, evidence="боковая подводка"),
+        dict(name="Длина", value="250", unit="мм", evidence="24 секции"),
+    ]
+    facts, issues = validate_catalog_row({"name": name}, proposals)
+    values = {f["name"]: f["value"] for f in facts}
+    assert values["Тип изделия"] == "Радиатор" and values["Количество секций"] == "24"
+    assert (
+        values["Боковая подводка"] == "да"
+        and values["Цвет RAL"] == "9005"
+        and values["Цвет"] == "черный"
+    )
+    assert values["Резьба"] == "G 3/4" and "Длина" not in values and issues
+    for title in ("Радиатор без боковой подводки", "Радиатор. Боковая подводка отсутствует"):
+        facts, _ = validate_catalog_row(
+            {"name": title},
+            [dict(name="Боковая подводка", value="true", unit=None, evidence=title)],
+        )
+        assert not any(f["name"] == "Боковая подводка" for f in facts)
+    facts, _ = validate_catalog_row({"name": "Клапан чугунный с рукояткой из пластика"}, [])
+    assert {f["value"] for f in facts if f["name"] == "Материал"} == {"чугун"}
+
+
 def test_reference_precedes_text_and_conflicts_cannot_confirm():
     def fact(val):
         return {"name": "Материал", "value": val, "unit": None}

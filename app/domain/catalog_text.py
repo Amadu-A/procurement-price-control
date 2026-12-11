@@ -1,0 +1,101 @@
+# app/domain/catalog_text.py
+"""Однозначные обозначения из исходных названий товаров и проверка цитат модели."""
+
+import re
+from functools import cache
+
+from app.domain.characteristics import dictionary, key
+
+
+@cache
+def patterns():
+    rules = dictionary().data["normalization"]["catalog_text"]
+    labels = [(x["name"], re.compile(x["pattern"], re.I), x.get("unit")) for x in rules["labels"]]
+    materials = [
+        (v, re.compile(r"(?<!\w)(?:" + s + r")(?!\w)", re.I)) for v, s in rules["materials"].items()
+    ]
+    colors = [
+        (v, re.compile(r"(?<!\w)" + s + r"(?:ый|ий|ая|яя|ое|ее|ые|ие|ого|ом|ой)(?!\w)", re.I))
+        for v, s in rules["colors"].items()
+    ]
+    return labels, materials, colors
+
+
+def literal_facts(name):
+    """Не приписывает материал ручки, манжеты или диска всему изделию."""
+    d = dictionary()
+    labels, materials, colors = patterns()
+
+    def fact(label, value, unit, match):
+        normalized, issue = d.fact(label, value, unit)
+        if not issue:
+            return dict(**normalized, evidence=match[0], origin="rule")
+
+    for label, pattern, unit in labels:
+        for match in pattern.finditer(name):
+            if f := fact(label, next(v for v in match.groups() if v is not None), unit, match):
+                yield f
+    body = re.split(
+        r"\s+(?:для|из\s+комплекта|с(?:о)?\s+(?=\w)|диск\s|манжета\s|рукоятка\s|флажок\s)",
+        name,
+        maxsplit=1,
+        flags=re.I,
+    )[0]
+    material = []
+    for value, pattern in materials:
+        if (match := pattern.search(body)) and not any(
+            start <= match.start() and end >= match.end() for start, end in material
+        ):
+            if f := fact("Материал", value, None, match):
+                material.append(match.span())
+                yield f
+    # Цвет основной отделки может следовать за указанием комплектации.
+    for value, pattern in colors:
+        for match in pattern.finditer(name):
+            if match.start() >= len(body) and not re.search(
+                r"RAL[- ]?\d{4}\s*\(\s*$", name[: match.start()], re.I
+            ):
+                continue
+            if re.match(r"\s+(?:чугун|ручк|флаж|рукоятк|маховик|рычаг)", name[match.end() :], re.I):
+                continue
+            if f := fact("Цвет", value, None, match):
+                yield f
+
+
+def literal_proposal(row, proposal, existing):
+    """Проверяет тип по началу названия, логический флаг по явной формулировке."""
+    n, value, unit, evidence = (proposal[k] for k in ("name", "value", "unit", "evidence"))
+    d = dictionary()
+    if unit or n not in d.definitions:
+        return None
+    title = row["name"].strip()
+    if n == d.roles["type"] and not any(f["name"] == n for f in existing):
+        if (
+            re.fullmatch(r"[А-Яа-яЁёA-Za-z]+(?:[ -][А-Яа-яЁёA-Za-z]+){0,2}", value)
+            and re.match(re.escape(value) + r"(?!\w)", title, re.I)
+            and re.match(re.escape(value) + r"(?!\w)", evidence, re.I)
+            and not re.match(r"(?:без|для|под|при|комплектующе[ей])\b", value, re.I)
+        ):
+            return d.fact(n, value)[0]
+    if key(value) not in {"true", "есть", "да"} or not re.search(
+        r"(?<!\w)" + re.escape(n) + r"(?!\w)", evidence, re.I
+    ):
+        return None
+    # Одинаковое название свойства под отрицанием не подтверждает его наличие.
+    for source in (title, row.get("note") or ""):
+        pos = source.find(evidence)
+        if pos < 0:
+            continue
+        start = source.lower().find(n.lower(), pos)
+        if start < pos or start >= pos + len(evidence):
+            continue
+        if re.search(
+            r"\b(?:без|нет|не|отсутств\w*)\W+(?:\w+\W+){0,2}$",
+            source[max(0, start - 40) : start],
+            re.I,
+        ):
+            continue
+        if re.match(r"\s*(?::|—|-)?\s*(?:нет|отсутств\w*)\b", source[start + len(n) :], re.I):
+            continue
+        return d.fact(n, "да")[0]
+    return None

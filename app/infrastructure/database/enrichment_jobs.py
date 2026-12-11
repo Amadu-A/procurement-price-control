@@ -8,7 +8,7 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from app.domain.catalog_characteristics import triplet
-from app.domain.catalog_enrichment import PROMPT_VERSION
+from app.domain.catalog_enrichment import PROMPT_VERSION, VALIDATION_VERSION
 from app.domain.characteristics import dictionary
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.enrichment_inputs import ELIGIBLE, inputs, next_products
@@ -401,6 +401,7 @@ class EnrichmentJobs:
                         supplier_id=str(src["supplier_id"]),
                         dictionary_version=dictionary().version,
                         prompt_version=PROMPT_VERSION,
+                        validation_version=VALIDATION_VERSION,
                         model=self.s.spec_vlm_model,
                         extracted_at=datetime.now(UTC).isoformat(),
                         facts=list(facts.values()),
