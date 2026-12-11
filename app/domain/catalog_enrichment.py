@@ -7,12 +7,12 @@ import re
 from collections import defaultdict
 
 from app.domain.catalog_characteristics import objects, triplet
-from app.domain.catalog_text import literal_facts, literal_proposal
+from app.domain.catalog_text import belongs_to_item, literal_facts, literal_proposal
 from app.domain.characteristics import dictionary, key
 from app.domain.specification_evidence import validate_row
 
 PROMPT_VERSION = 1
-VALIDATION_VERSION = 2
+VALIDATION_VERSION = 3
 FLANGE = {
     "Тип фланца": r"\bтип\s*(\d{2})\b",
     "Ряд фланца": r"\bряд\s*(\d+)\b",
@@ -66,7 +66,7 @@ def validate_catalog_row(row, proposals):
                 if old["name"] != "Материал" or old["evidence"] not in f["evidence"]
             ]
         facts.append(f)
-    grounded = {triplet(f): f for f in facts}
+    grounded = {triplet(f): f for f in facts if belongs_to_item(row, f)}
     unresolved = []
     for issue in issues:
         proposal = issue.get("proposal") if isinstance(issue, dict) else None
@@ -106,7 +106,7 @@ def validate_catalog_row(row, proposals):
             grounded[k] = dict(**fact, origin="vlm", evidence=evidence)
         else:
             unresolved.append(issue)
-    return list(grounded.values()), unresolved
+    return [f for f in grounded.values() if belongs_to_item(row, f)], unresolved
 
 
 def read_answer(content):

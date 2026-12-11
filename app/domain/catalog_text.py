@@ -7,6 +7,54 @@ from functools import cache
 from app.domain.characteristics import dictionary, key
 
 
+def belongs_to_item(row, fact):
+    """Отличает само изделие от покрытия, упаковки и перечисленных комплектующих."""
+    role = dictionary().definitions[fact["name"]].get("role")
+    if fact["name"] == "Единица измерения" or role == "organization":
+        return False
+    evidence = fact["evidence"]
+    title = row["name"]
+    if role in {"cores", "section", "cable_mark"}:
+        head = re.split(r"[;(]|\s+(?:для|под|без|с|со)\s+", title, maxsplit=1, flags=re.I)[0]
+        return bool(
+            re.search(r"\b(?:кабел[ьяи]|провод(?:а)?|шнур|патч[- ]корд)\b(?![- ]канал)", head, re.I)
+        )
+    if role in {"mark", "model", "designation", "series"}:
+        primary = re.split(
+            r"\s+с(?:о)?\s+(?:электро|пневмо)?приводом\b", title, maxsplit=1, flags=re.I
+        )[0]
+        if primary != title and evidence in title and evidence not in primary:
+            return False
+    if role == "type":
+        head = re.split(r"[;(\[]|\s+(?:для|под|без|с|со|из)\s+", title, maxsplit=1, flags=re.I)[0]
+        pos = head.casefold().find(evidence.casefold())
+        # Цитата VLM может содержать всю исходную строку.
+        if pos < 0:
+            pos = (
+                head.casefold().find(fact["value"].casefold())
+                if fact["value"].casefold() in evidence.casefold()
+                else -1
+            )
+        return pos >= 0 and len(re.findall(r"[\w-]+", head[:pos])) <= 3
+    if role == "thread" and re.match(r"^[мm]\s*\d", key(fact["value"])):
+        source = title if evidence in title else row.get("note", "")
+        pos = source.find(evidence)
+        if pos < 0:
+            return False
+        prefix = source[:pos]
+        if re.search(r"(?:под|для)\s+(?:анод|диск|насадк|аксессуар)\w*\s*$", prefix, re.I):
+            return False
+        return bool(
+            re.search(
+                r"резьб|болт|гайк|шпильк|винт|шайб|метчик|плашк|калибр|фитинг|муфт|штуцер|ниппел|футорк|переходник",
+                title,
+                re.I,
+            )
+            or re.search(r"резьб\w*\s*[:=]?\s*$", prefix, re.I)
+        )
+    return True
+
+
 @cache
 def patterns():
     rules = dictionary().data["normalization"]["catalog_text"]
@@ -43,7 +91,18 @@ def literal_facts(name):
     )[0]
     material = []
     for value, pattern in materials:
-        if (match := pattern.search(body)) and not any(
+        match = pattern.search(body)
+        if not match:
+            match = next(
+                (
+                    m
+                    for m in pattern.finditer(name)
+                    if re.search(r",\s*$", name[: m.start()])
+                    and re.match(r"\s*(?:,|$)", name[m.end() :])
+                ),
+                None,
+            )
+        if match and not any(
             start <= match.start() and end >= match.end() for start, end in material
         ):
             if f := fact("Материал", value, None, match):
@@ -52,6 +111,10 @@ def literal_facts(name):
     # Цвет основной отделки может следовать за указанием комплектации.
     for value, pattern in colors:
         for match in pattern.finditer(name):
+            if re.search(r"[а-яё]/\s*$", name[: match.start()], re.I) or re.match(
+                r"\s*/[а-яё]", name[match.end() :], re.I
+            ):
+                continue
             if match.start() >= len(body) and not re.search(
                 r"RAL[- ]?\d{4}\s*\(\s*$", name[: match.start()], re.I
             ):

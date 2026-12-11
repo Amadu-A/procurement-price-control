@@ -62,6 +62,25 @@ def test_catalog_title_count_colour_and_component_evidence():
     assert {f["value"] for f in facts if f["name"] == "Материал"} == {"чугун"}
 
 
+def test_type_of_accessory_and_pack_unit_do_not_describe_product():
+    for name, kind, wrong in (
+        ("Сварочный аппарат (160 А; кабель 2,5 м)", "Сварочный аппарат", "Кабель"),
+        ("Дюбель для кабель-канала 6x45, 50 шт.", "Дюбель", "Кабель"),
+        ("Экран под ванну 1700 МДФ белая эмаль", "Экран", "Эмаль"),
+    ):
+        facts, _ = validate_catalog_row(
+            {"name": name}, [dict(name="Тип изделия", value=kind, unit=None, evidence=name)]
+        )
+        assert any(f["value"] == kind for f in facts)
+        assert all(f["value"] != wrong and f["name"] != "Единица измерения" for f in facts)
+        if kind == "Дюбель":
+            assert not {"Сечение жилы кабеля", "Марка кабеля", "Количество жил"} & {
+                f["name"] for f in facts
+            }
+    facts, _ = validate_catalog_row({"name": "Коронка биметаллическая М42 Cobalt 8% 182 мм"}, [])
+    assert not any(f["name"] == "Резьба" for f in facts)
+
+
 def test_reference_precedes_text_and_conflicts_cannot_confirm():
     def fact(val):
         return {"name": "Материал", "value": val, "unit": None}
