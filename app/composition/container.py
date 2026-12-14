@@ -20,8 +20,10 @@ from app.domain.xlsx_profile import (
     KATVUL_PROFILE,
     KFLEX_PROFILE,
     KRATS_PROFILE,
+    LD_PRIDE_PROFILE,
     RASHWORK_PROFILES,
     VECTOR_PROFILE,
+    VZLET_ARMATURA_PROFILE,
 )
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
@@ -57,6 +59,8 @@ from app.infrastructure.sources.kflex import VERSION as KFLEX_VERSION
 from app.infrastructure.sources.kflex import KflexParser
 from app.infrastructure.sources.krats import VERSION as KRATS_VERSION
 from app.infrastructure.sources.krats import KratsParser
+from app.infrastructure.sources.ld_pride import VERSION as LD_PRIDE_VERSION
+from app.infrastructure.sources.ld_pride import LdPrideParser
 from app.infrastructure.sources.price_formats import tabular_price
 from app.infrastructure.sources.rashwork import VERSION as RASHWORK_VERSION
 from app.infrastructure.sources.rashwork import RashworkParser
@@ -67,6 +71,8 @@ from app.infrastructure.sources.vector_boilers import parse_vector
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import VERSION as VI_VERSION
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import parse_catalog
 from app.infrastructure.sources.vseinstrumenti.openapi import OpenAPI
+from app.infrastructure.sources.vzlet_armatura import VERSION as VZLET_ARMATURA_VERSION
+from app.infrastructure.sources.vzlet_armatura import VzletArmaturaParser
 from app.infrastructure.specification_io import SpecificationDocuments
 from app.infrastructure.specification_search import ProductVectors, SharedModels
 from app.infrastructure.storage import Storage, digest, safe_name
@@ -190,6 +196,7 @@ class Container:
                 KFLEX_PROFILE: KflexParser,
                 KATVUL_PROFILE: KatvulParser,
                 EKOMERA_PROFILE: EkomeraParser,
+                VZLET_ARMATURA_PROFILE: VzletArmaturaParser,
             }.get(source["config"].get("parser"))
             if excel_profile:
                 parsed = excel_profile(settings).parse_configured(
@@ -202,6 +209,10 @@ class Container:
             with tabular_price(path, settings, source["config"], checkpoint) as (table, extension):
                 if source["adapter"] == "santech":
                     parsed = santech.parse(table, checkpoint)
+                elif source["config"].get("parser") == LD_PRIDE_PROFILE:
+                    parsed = LdPrideParser(settings).parse_configured(
+                        table, source["config"], checkpoint
+                    )
                 elif source["config"].get("parser") in EFI_PROFILES:
                     parsed = EfiParser(settings).parse_configured(
                         table, source["config"], checkpoint
@@ -224,6 +235,10 @@ class Container:
                 return ECON_VERSION
             if source["config"].get("parser") == VECTOR_PROFILE:
                 return VECTOR_VERSION
+            if source["config"].get("parser") == LD_PRIDE_PROFILE:
+                return LD_PRIDE_VERSION
+            if source["config"].get("parser") == VZLET_ARMATURA_PROFILE:
+                return VZLET_ARMATURA_VERSION
             if source["config"].get("parser") == KRATS_PROFILE:
                 return KRATS_VERSION
             if source["config"].get("parser") == IMPULS_PROFILE:

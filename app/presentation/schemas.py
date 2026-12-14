@@ -231,9 +231,12 @@ class SourceConfig(Input):
             "katvul_xlsx",
             "ekomera_xlsx",
             "vector_boilers_doc",
+            "ld_pride_xls",
+            "vzlet_armatura_xlsx",
         ]
         | None
     ) = None
+    kit_price_role: Literal["unconfirmed", "purchase", "internal_sale"] | None = None
     structured_only: bool = False
     region_id: UUID | None = None
     quote_skus: list[Annotated[str, StringConstraints(pattern=r"^[0-9]{1,18}$")]] | None = Field(
@@ -271,6 +274,10 @@ class SourceConfig(Input):
 
     @model_validator(mode="after")
     def workbook_layout(self):
+        if self.kit_price_role and self.parser != "vzlet_armatura_xlsx":
+            raise ValueError("Назначение цены калькуляции относится только к комплектам ВЗЛЕТ")
+        if self.kit_price_role == "purchase" and not self.commercial.currency:
+            raise ValueError("Подтвердите валюту цены поставки")
         if self.parser and self.parser not in {
             IMPULS_PROFILE,
             "ekomera_xlsx",

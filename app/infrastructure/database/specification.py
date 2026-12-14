@@ -10,9 +10,15 @@ from sqlalchemy import case, delete, func, or_, select, text, true, tuple_
 from app.application.supplier_enrichment import product_url
 from app.application.vi_openapi import MOSCOW
 from app.domain.catalog import fingerprint
+from app.domain.ld_fittings import ld_source_key
 from app.domain.specification_article_matching import article
 from app.domain.specification_candidates import index_spellings, token_pattern
-from app.infrastructure.database.catalog import current_source, like, price_observations
+from app.infrastructure.database.catalog import (
+    current_source,
+    ld_fitting_products,
+    like,
+    price_observations,
+)
 from app.infrastructure.database.schema import (
     index_changes,
     manufacturers,
@@ -64,6 +70,14 @@ class SpecificationCatalog:
             queries = list(codes)
             for i in range(0, len(queries), 512):
                 keys = queries[i : i + 512]
+                spellings = defaultdict(list)
+                for code in keys:
+                    if normalized := ld_source_key(code):
+                        spellings[normalized].append(code)
+                if spellings:
+                    for key, ident in await conn.execute(ld_fitting_products(list(spellings))):
+                        for spelling in spellings[key]:
+                            found[spelling].add(str(ident))
                 for col in (products.c.mpn, offers.c.mpn_raw, offers.c.supplier_article):
                     code = func.spec_article(col)
                     stmt = select(code, products.c.id).where(

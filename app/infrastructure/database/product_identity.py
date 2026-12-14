@@ -20,6 +20,7 @@ from app.application.source_ports import SourceFormatError
 from app.application.timing import timed
 from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.domain.catalog import normalized
+from app.domain.ld_fittings import ld_marking
 from app.domain.product_identity import FIELDS, CodeIndex, Evidence, conflict, group_products, known
 from app.domain.xlsx_profile import (
     EFI_PROFILES,
@@ -28,8 +29,10 @@ from app.domain.xlsx_profile import (
     IMPULS_PROFILE,
     KATVUL_PROFILE,
     KFLEX_PROFILE,
+    LD_PRIDE_PROFILE,
     RASHWORK_PROFILES,
     VECTOR_PROFILE,
+    VZLET_ARMATURA_PROFILE,
 )
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
@@ -57,6 +60,22 @@ async def candidate_products(conn, source, incoming):
     )
     brands = {normalized(v["brand"]) for _, v, _ in incoming if v.get("brand")}
     profile = source["config"].get("parser")
+    if profile in (LD_PRIDE_PROFILE, VZLET_ARMATURA_PROFILE):
+        condition = (
+            "original_name ~* 'LD[.][0-9]+[.]' OR mpn_raw ~* '^LD[.][0-9]+[.]' OR supplier_article ~* '^LD[.][0-9]+[.]'"
+            if profile == LD_PRIDE_PROFILE
+            else "original_name ILIKE '%арматур%' AND (original_name ILIKE '%ТЭР%' OR original_name ILIKE '%ЭР%ЭМ%' OR original_name ILIKE '%взл%т%')"
+        )
+        return list(
+            await conn.scalars(
+                text(
+                    "SELECT DISTINCT product_id FROM supplier_offers WHERE supplier_id=:supplier OR ("
+                    + condition
+                    + ")"
+                ),
+                {"supplier": source["supplier_id"]},
+            )
+        )
     if profile == VECTOR_PROFILE:
         return list(
             await conn.scalars(
@@ -344,6 +363,8 @@ def make_plan(
 
     preserve_existing = (source.get("config") or {}).get("parser") in {
         *EFI_PROFILES,
+        LD_PRIDE_PROFILE,
+        VZLET_ARMATURA_PROFILE,
         VECTOR_PROFILE,
         EKOMERA_PROFILE,
         GAZOVIK_PROFILE,
@@ -361,6 +382,23 @@ def make_plan(
         changes_existing = preserve_existing and (
             len(ids) > 1 or any(len(memberships[pid]) > 1 for pid in ids)
         )
+        if (
+            n not in rejected
+            and len(ids) > 1
+            and (source.get("config") or {}).get("parser") == LD_PRIDE_PROFILE
+            and all(len(memberships[pid]) == 1 for pid in ids)
+        ):
+            # Несколько старых карточек с одним подтвержденным полным кодом.
+            # Новое предложение дополняет старейшую, прежние связи и UUID сохраняются.
+            marks = {ld_marking(Evidence.from_values(entries[k].values).values) for k in group}
+            if len(marks) == 1 and None not in marks:
+                target = min(ids, key=lambda pid: (catalog[pid]["created_at"], pid))
+                attach = tuple(k for k in group if entries[k].product in (None, target))
+                assign(attach, [target], entries, catalog, plan)
+                for k in group:
+                    if entries[k].product and entries[k].product != target:
+                        plan.targets[k] = entries[k].product
+                continue
         if n in rejected or changes_existing:
             for k in group:
                 if entries[k].product:

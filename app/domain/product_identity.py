@@ -9,6 +9,7 @@ from functools import lru_cache
 from itertools import combinations, product
 
 from app.domain.catalog import normalized
+from app.domain.ld_fittings import fitting_conflict, ld_marking, normalize_ld
 from app.domain.xlsx_profile import normalize_unit
 
 FIELDS = (
@@ -99,6 +100,20 @@ def boiler_marking(facts: Mapping) -> tuple | None:
     return None
 
 
+def meter_kit_marking(facts: Mapping) -> tuple | None:
+    """Без артикула считаем только подтверждённые исполнения комплектов заданного изготовителя."""
+    if (
+        "арматуры" not in facts.get("name", "")
+        or "комплект" not in facts.get("name", "")
+        or not re.fullmatch(r"[1-4](?:-ф)?", facts.get("execution", ""))
+    ):
+        return None
+    fields = ("manufacturer", "execution", "size", "variant", "configuration")
+    if all(facts.get(k) for k in fields):
+        return ("vzlet_meter_kit", *(facts[k] for k in fields))
+    return None
+
+
 def known(values: Mapping) -> dict[str, str]:
     """Отбирает исходные непустые значения без подмены колонок."""
     result = {
@@ -129,6 +144,7 @@ class Evidence:
     def from_values(cls, values: Mapping, source: Hashable | None = None) -> "Evidence":
         """Нормализует фактические признаки одного предложения, сохраняя границы полей."""
         facts = {k: normalized(v) for k, v in known(values).items()}
+        normalize_ld(facts)
         if vector_boiler(facts):
             facts["manufacturer"] = "ооо «вектор»"
             facts["model"] = facts["model"].replace(",", ".")
@@ -277,6 +293,9 @@ def decision(a: Evidence, b: Evidence, code: str, strong: bool) -> str:
     if reason := conflict(a, b):
         return reason
     left, right = a.values, b.values
+    if (mark := ld_marking(left)) and (other := ld_marking(right)):
+        if mark != other or fitting_conflict(left, right):
+            return "execution"
     if vector_boiler(left) or vector_boiler(right):
         marking = boiler_marking(left)
         if not marking or marking != boiler_marking(right):
@@ -419,14 +438,26 @@ def group_products(
     candidates = set()
     marks = defaultdict(list)
     for ident, record in records.items():
-        if mark := cutwool_marking(record.values) or boiler_marking(record.values):
+        if (
+            mark := cutwool_marking(record.values)
+            or boiler_marking(record.values)
+            or ld_marking(record.values)
+            or meter_kit_marking(record.values)
+        ):
             marks[mark].append(ident)
-    for marked in marks.values():
+    for marking, marked in marks.items():
         if len(marked) > _LIMIT:
             continue
         for a, b in combinations(marked, 2):
             left, right = records[a], records[b]
-            if left.source != right.source and not conflict(left, right):
+            if marking[0] == "ld" and fitting_conflict(left.values, right.values):
+                continue
+            same_publication = (
+                marking[0] == "ld"
+                and left.values.get("name") == right.values.get("name")
+                and left.codes == right.codes
+            )
+            if (left.source != right.source or same_publication) and not conflict(left, right):
                 edges[a].add(b)
                 edges[b].add(a)
                 candidates.update((a, b))

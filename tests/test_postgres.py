@@ -2974,3 +2974,104 @@ async def test_vector_doc_history_and_atomic_publication(flow):
     (current,) = [f for f in files if f["is_current"]]
     response = await client.get(f"/api/v1/price-lists/{current['id']}/file")
     assert response.content == changed and current["price_date"] is None
+
+
+@pytest.mark.asyncio
+async def test_meter_kits_reprice_and_resolve_conflict(flow, xlsx):
+    from tests.test_ld_vzlet import HEADERS
+
+    client, container = flow
+    _, source = await create_supplier(client, "Испытание комплектов арматуры")
+    sid = source["id"]
+    config = {"parser": "vzlet_armatura_xlsx", "commercial": {"currency": "RUB"}}
+    ok(await client.patch("/api/v1/sources/" + sid, json={"config": config, "full_catalog": False}))
+    names = [f"К-т арматуры №3 Ду {dn} для ТЭР (нерж. сталь)" for dn in (40, 50, 80)]
+
+    def workbook(second_name):
+        return xlsx(
+            [
+                HEADERS,
+                [None, names[0], 3000, "=E2/C2", 8300, None],
+                [None, second_name, 4000, 2.65, 10600, None],
+                [None, names[2], 5000, 3, 15000, None],
+            ]
+        )
+
+    async def publish(body):
+        job = await consume(container, ok(await upload(client, sid, body), 202)["id"])
+        assert job["status"] == "succeeded", job["error"]
+        return job["progress"]
+
+    async def snapshot():
+        async with container.engine.connect() as conn:
+            return {
+                r.source_item_key: r
+                for r in await conn.execute(
+                    select(
+                        offers.c.source_item_key,
+                        offers.c.id,
+                        offers.c.product_id,
+                        offers.c.is_available_in_source,
+                        versions.c.listed_price,
+                        versions.c.source_terms,
+                    )
+                    .join(versions, versions.c.id == offers.c.current_version_id)
+                    .where(offers.c.source_id == UUID(sid))
+                )
+            }
+
+    original = workbook(names[0])
+    assert (await publish(original))["product_rows"] == 3
+    prior = await snapshot()
+    blocked, single = sorted(prior)
+    assert not prior[blocked].is_available_in_source
+    assert prior[blocked].source_terms["conflicting_prices"] == {"2": "8300", "3": "10600"}
+    assert prior[single].listed_price is None and prior[single].is_available_in_source
+    assert (await publish(original))["unchanged_file"]
+    config["kit_price_role"] = "purchase"
+    ok(await client.patch("/api/v1/sources/" + sid, json={"config": config}))
+    await publish(original)
+    confirmed = await snapshot()
+    assert confirmed[single].listed_price == 15000 and confirmed[blocked].listed_price is None
+    await publish(workbook(names[1]))
+    resolved = await snapshot()
+    assert len(resolved) == 3 and all(r.is_available_in_source for r in resolved.values())
+    assert sorted(r.listed_price for r in resolved.values()) == [8300, 10600, 15000]
+    for key in prior:
+        assert (
+            resolved[key].id == prior[key].id and resolved[key].product_id == prior[key].product_id
+        )
+    history = ok(await client.get(f"/api/v1/offers/{prior[single].id}/history"))
+    assert {"private_calculation", "cost_without_vat", "coefficient"}.isdisjoint(
+        word for record in history for word in (*record, *(record.get("source_terms") or {}))
+    )
+    assert len(history) >= 2
+
+
+@pytest.mark.asyncio
+async def test_ld_source_article_search_and_specification(flow, xlsx):
+    client, container = flow
+    _, source = await create_supplier(client, "Испытание латунных фитингов")
+    sid = source["id"]
+    ok(
+        await client.patch(
+            "/api/v1/sources/" + sid,
+            json={"config": {"parser": "ld_pride_xls"}, "full_catalog": False},
+        )
+    )
+    code = "LD.65.999.65х28.0"
+    book = xlsx(
+        [
+            [None, "Цены указаны на 01.10.2026"],
+            [None, "Номенклатура", "Артикул", "Латунь 48,5%", "Розничные"],
+            [None, 'Муфта переходная DN65х28 (2" ВР х 1" ВР) латунь', code, 74.18, 144],
+        ]
+    )
+    result = await consume(container, ok(await upload(client, sid, book), 202)["id"])
+    assert result["status"] == "succeeded", result["error"]
+    spellings = {code.replace("х", ch).lower() for ch in ("x", "х", "×")}
+    matches = await container.spec_catalog.articles(spellings)
+    for spelling in spellings:
+        page = ok(await client.get("/api/v1/products", params={"q": spelling, "source": sid}))
+        assert page["total"] == 1 and matches[spelling] == {page["items"][0]["id"]}
+    assert not await container.spec_catalog.articles({code.lower().removesuffix(".0")})

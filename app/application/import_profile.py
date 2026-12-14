@@ -16,6 +16,7 @@ _LAYOUT = (
     "notes_sheet",
     "price_region",
     "parser",
+    "kit_price_role",
 )
 
 

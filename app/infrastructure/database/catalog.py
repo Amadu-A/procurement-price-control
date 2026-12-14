@@ -20,8 +20,9 @@ from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
 from app.domain.catalog import normalized
+from app.domain.ld_fittings import ld_source_key
 from app.domain.specification_quantities import number
-from app.domain.xlsx_profile import normalize_unit
+from app.domain.xlsx_profile import LD_PRIDE_PROFILE, normalize_unit
 from app.infrastructure.database.catalog_cache import CatalogCache
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.product_identity import canonical_id
@@ -69,6 +70,19 @@ _QUOTE_COLUMNS = (
 
 def like(value: str) -> str:
     return "%" + value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def ld_fitting_products(keys):
+    """Использует индекс ключа источника, сохраняя исходные варианты артикула на карточке."""
+    return (
+        select(offers.c.source_item_key, offers.c.product_id)
+        .join(sources, sources.c.id == offers.c.source_id)
+        .where(
+            sources.c.config["parser"].astext == LD_PRIDE_PROFILE,
+            offers.c.source_item_key.in_(keys),
+            offers.c.is_available_in_source,
+        )
+    )
 
 
 def price_observations(owner, at=None, *, specification=False):
@@ -806,6 +820,8 @@ class Catalog:
                 or_(*(col.ilike(term) for col in cols)),
             ),
         ]
+        if key := ld_source_key(q):
+            branches.append(ld_fitting_products([key]).with_only_columns(offers.c.product_id))
         try:
             onec_guid = UUID(q)
         except ValueError:

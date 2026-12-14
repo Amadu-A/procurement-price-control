@@ -14,6 +14,8 @@ KFLEX_PROFILE = "kflex_xlsx"
 KATVUL_PROFILE = "katvul_xlsx"
 EKOMERA_PROFILE = "ekomera_xlsx"
 VECTOR_PROFILE = "vector_boilers_doc"
+LD_PRIDE_PROFILE = "ld_pride_xls"
+VZLET_ARMATURA_PROFILE = "vzlet_armatura_xlsx"
 
 PRICE_FIELDS = frozenset(
     {
