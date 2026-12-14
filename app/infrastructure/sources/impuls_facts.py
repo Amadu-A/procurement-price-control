@@ -24,6 +24,9 @@ _BRANDS = (
     "ENERGOFLOOR",
     "ITAP",
     "Sanha",
+    "WATERSTRY",
+    "AQUASEGMENTUM",
+    "Canature",
 )
 _BRAND = re.compile(r"(?<!\w)(" + "|".join(map(re.escape, _BRANDS)) + r")(?!\w)", re.I)
 _SPELLINGS = {brand.casefold(): brand for brand in _BRANDS}
@@ -31,8 +34,10 @@ _NUM = r"\d+(?:[.,]\d+)?"
 _UNIT = r"м[²2]|м|л|шт|кг"
 _BASIS = re.compile(rf"(?:\(\s*1\s*({_UNIT})\.?\s*\)|(?:цена\s+)?за\s+1\s*({_UNIT})\b)", re.I)
 _PACK = re.compile(
-    rf"(?:в\s+упаковке|бухта|мешок)\s+(?:{_NUM}\s*кг\s*/\s*)?({_NUM})\s*({_UNIT})(?!\w)"
-    rf"|({_NUM})\s*({_UNIT})\s*/\s*(?:мешок|упаковк\w*)",
+    rf"(?:в\s+упаковке|бухта|мешок)\s*(?:{_NUM}\s*кг\s*/\s*)?({_NUM})\s*({_UNIT})(?!\w)"
+    rf"|({_NUM})\s*({_UNIT})\s*/\s*(?:мешок|упаковк\w*)"
+    rf"|({_NUM})\s*(L)\s*/\s*bag\b"
+    r"|\(\s*(\d{2,}|[2-9])\s*(шт)\.?\s*\)",
     re.I,
 )
 _INCH = r'(?<![\w/])(\d+(?:\s+\d+)?/\d+|\d+)\s*["″”]'
@@ -46,7 +51,7 @@ def brand_of(name: str, groups: list[str], article: str | None) -> str | None:
     primary = name
     # Марка насоса или совместимого агрегата не обозначает марку всей сборки.
     primary = re.split(
-        r"[, ](?:[сc]\s+|и\s+)?насосом\b|\s+для\s+(?:насосов|клапанов|баков)\s",
+        r"[, ](?:[сc]\s+|и\s+)?насосом\b|\s+для\s+(?:насосов|клапанов|баков)\s|\s+на основе\s",
         primary,
         maxsplit=1,
         flags=re.I,
@@ -68,7 +73,8 @@ def sale_terms(name: str) -> tuple[str | None, str | None, str | None]:
     if not package:
         return unit, None, None
     count, content = (v for v in package.groups() if v)
-    return unit, count.replace(",", "."), normalize_unit(content.replace("м2", "м²"))
+    content = "л" if content.lower() == "l" else normalize_unit(content.replace("м2", "м²"))
+    return unit, count.replace(",", "."), content
 
 
 def equipment_facts(name: str) -> Iterator[tuple[str, str, str | None]]:

@@ -21,7 +21,7 @@ from app.application.timing import timed
 from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.domain.catalog import normalized
 from app.domain.product_identity import FIELDS, Evidence, conflict, group_products, known
-from app.domain.xlsx_profile import RASHWORK_PROFILES
+from app.domain.xlsx_profile import IMPULS_PROFILE, RASHWORK_PROFILES
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.schema import (
@@ -284,15 +284,24 @@ def make_plan(
             rejected.update(related)
             pending.extend(related)
 
+    preserve_existing = (source.get("config") or {}).get("parser") == IMPULS_PROFILE
+    incoming_keys = {key for key, _, _ in incoming} if preserve_existing else set()
     for n, group in enumerate(groups.members):
-        if n in rejected:
+        if preserve_existing and incoming_keys.isdisjoint(group):
+            continue
+        ids = {entries[k].product for k in group} - {None}
+        # Загрузка частичного персонального прайса может только дополнить однозначную
+        # существующую карточку. Перенос старых предложений относится к консолидации каталога.
+        changes_existing = preserve_existing and (
+            len(ids) > 1 or any(len(memberships[pid]) > 1 for pid in ids)
+        )
+        if n in rejected or changes_existing:
             for k in group:
                 if entries[k].product:
                     plan.targets[k] = entries[k].product
                 else:
                     assign((k,), (), entries, catalog, plan)
             continue
-        ids = {entries[k].product for k in group} - {None}
         incumbents = sorted(
             (p for p in ids if keepers[p] in group), key=lambda p: (catalog[p]["created_at"], p)
         )

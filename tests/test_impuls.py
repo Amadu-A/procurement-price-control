@@ -17,6 +17,7 @@ from app.domain.characteristics import dictionary
 from app.domain.pricing import applies, commercial_quantity
 from app.domain.product_identity import Evidence
 from app.domain.specification_quantities import PriceUnavailable, order_units
+from app.infrastructure.database.product_identity import Item, make_plan
 from app.infrastructure.sources.impuls import ImpulsParser, original_currency
 from app.infrastructure.sources.impuls_facts import brand_of, sale_terms
 from app.infrastructure.sources.santech.rules import identifier
@@ -127,8 +128,11 @@ def test_unknown_currency_masks_and_package_evidence():
     assert brand_of("Теплоноситель DIXIS", ["Теплоноситель NIXIEGEL"], None) == "DIXIS"
     assert sale_terms("Сорбент ( 1 л ) (мешок 17 кг/28,3л)") == ("л", "28.3", "л")
     assert sale_terms("Смола (1 л.) (25л/мешок)") == ("л", "25", "л")
+    assert sale_terms("Смола (1 л.) (25L/Bag)") == ("л", "25", "л")
     assert sale_terms("Трос (1 м.) (бухта 250 м.)") == ("м", "250", "м")
     assert sale_terms("Труба (в упаковке 22 м.)") == (None, "22", "м")
+    assert sale_terms("Трубка (в упаковке132 м.)") == (None, "132", "м")
+    assert sale_terms("Зажимы (100 шт.)") == (None, "100", "шт.")
     assert sale_terms("Мат (1 м²)")[0] == "м²"
     offer = dict(
         source_terms={"pack_informational": True},
@@ -143,6 +147,28 @@ def test_unknown_currency_masks_and_package_evidence():
     )
     with pytest.raises(PriceUnavailable):
         order_units({"quantity": "2", "unit": "шт."}, offer)
+
+
+def test_partial_import_preserves_other_offers_and_reuses_only_one_incumbent():
+    supplier = uuid4()
+    source = {"supplier_id": supplier, "config": {"parser": "impuls_personal_price"}}
+    old = [uuid4() for _ in range(5)]
+    cards = {pid: {"created_at": date.today(), "attributes": {}} for pid in old}
+
+    def item(code):
+        return {"name": "Клапан " + code, "article": code, "mpn": code, "brand": "Завод"}
+
+    entries = {}
+    for pid, code in zip(
+        [*old, old[3]], ["A-01", "A-01", "B-01", "C-01", "D-01", "E-01"], strict=True
+    ):
+        entries[uuid4(), code] = Item(pid, uuid4(), uuid4(), item(code))
+    incoming = [((supplier, code), item(code), {}) for code in ("A-01", "B-01", "C-01")]
+    plan = make_plan(cards, entries, incoming, source, {}, {}, set(), set(), [])
+    assert not plan.moves and not plan.redirects
+    assert plan.targets[supplier, "B-01"] == old[2]
+    assert plan.targets[supplier, "A-01"] not in old and plan.targets[supplier, "C-01"] not in old
+    assert old[4] not in plan.cards
 
 
 def test_original_personal_price(settings):
