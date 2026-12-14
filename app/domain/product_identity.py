@@ -64,6 +64,23 @@ _EXECUTION = (
     re.compile(r"\b(несъ[её]мн|съ[её]мн)(?:ый|ая|ое|ого|ой|ым)\b"),
 )
 _BRAND_SECTION = re.compile(r"^\s*(?:бренд|марка(?:\s*\(бренд\))?)\s*:\s*(.+?)\s*$", re.I)
+_CUTWOOL_MARK = re.compile(
+    r"(?<![\w-])(?:cutwool[®\s]*)?((?:cl|mt|mp)(?:-[a-z]+)*(?:\s+(?:outside|\(нф\)))?)"
+    r"\s+[мm](\d+)\s*[-–]\s*(\d+)\.(\d+)\.(\d+)(?![\w./-])"
+)
+
+
+def cutwool_marking(facts):
+    """Принимает только полную маркировку производителя с тремя размерами и известным брендом."""
+    brand = facts.get("brand", "")
+    fields = [facts.get(k, "") for k in ("mpn", "model", "name")]
+    if brand not in ("", "cutwool") or not (brand or any("cutwool" in value for value in fields)):
+        return None
+    for value in fields:
+        if match := _CUTWOOL_MARK.search(value):
+            if not _REFERENCE.search(value[: match.start()]):
+                return match.groups()
+    return None
 
 
 def known(values: Mapping) -> dict[str, str]:
@@ -377,6 +394,19 @@ def group_products(
     rejected = Counter()
     compared = 0
     candidates = set()
+    marks = defaultdict(list)
+    for ident, record in records.items():
+        if mark := cutwool_marking(record.values):
+            marks[mark].append(ident)
+    for marked in marks.values():
+        if len(marked) > _LIMIT:
+            continue
+        for a, b in combinations(marked, 2):
+            left, right = records[a], records[b]
+            if left.source != right.source and not conflict(left, right):
+                edges[a].add(b)
+                edges[b].add(a)
+                candidates.update((a, b))
     for code, explicit in sorted(anchors.items()):
         mentioned = named.get(code, {})
         bucket = explicit | mentioned.keys()

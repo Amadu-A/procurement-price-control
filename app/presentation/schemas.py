@@ -227,6 +227,8 @@ class SourceConfig(Input):
             "efi_standard",
             "efi_personal",
             "gazovik_xlsx",
+            "kflex_xlsx",
+            "katvul_xlsx",
         ]
         | None
     ) = None

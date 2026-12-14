@@ -55,6 +55,8 @@ def display(value: Decimal) -> str:
 
 def unit(value) -> str:
     name = normalize_unit(str(value or "")).casefold()
+    if header_key(name) in {"кв м", "кв метр", "квадратный метр"}:
+        return "м²"
     if header_key(name) in {
         "м",
         "п м",
@@ -194,6 +196,50 @@ def package(
     return kind, size, content
 
 
+def documented_package(wanted, requested, quoted, basis, offer, terms):
+    """Использует подтверждённое содержимое и исходную цену упаковки конкретного предложения."""
+    data = terms.get("package_conversion") or {}
+    size = number(data.get("quantity"))
+    kind, content = unit(data.get("unit")), unit(data.get("content_unit"))
+    piece = number(terms.get("piece_length_m"))
+    if requested == "шт." and quoted == "м" and piece:
+        bought = commercial_quantity(wanted, {"order_increment": ONE})
+        check_stock(offer, bought * piece)
+        return OrderUnits(
+            requested, bought, piece, bought, bought - wanted, piece / basis, None, True
+        )
+    if not size or not kind or not content:
+        return None
+    if requested == kind and quoted == content:
+        # Покупатель явно запросил упаковки. В исходной единице доступна также покупка без округления.
+        bought = commercial_quantity(
+            wanted * size, {**offer, "pack_quantity": size, "source_terms": {}}
+        )
+        count = bought / size
+        check_stock(offer, bought)
+        factor = size / basis
+        package_price, listed = number(data.get("price")), number(offer.get("listed_price"))
+        if package_price and listed:
+            factor = package_price / listed
+        return OrderUnits(kind, count, size, count, count - wanted, factor, None, True)
+    if requested == content and quoted == kind:
+        count = commercial_quantity(
+            wanted / size, {**offer, "pack_quantity": ONE, "source_terms": {}}
+        )
+        check_stock(offer, count)
+        return OrderUnits(
+            kind,
+            count,
+            size,
+            count * size,
+            count * size - wanted,
+            ONE / basis,
+            f"Цена за целую упаковку по {display(size)} {content}.",
+            True,
+        )
+    return None
+
+
 def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderUnits:
     wanted = number(row["quantity"])
     requested = unit(row["unit"])
@@ -210,7 +256,12 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
         raise PriceUnavailable(
             "Не подтверждена единица цены или количество, за которое указана цена"
         )
-    informational = (offer.get("source_terms") or {}).get("pack_informational")
+    terms = offer.get("source_terms") or {}
+    if requested != quoted and (terms.get("package_conversion") or terms.get("piece_length_m")):
+        converted = documented_package(wanted, requested, quoted, basis, offer, terms)
+        if converted is not None:
+            return converted
+    informational = terms.get("pack_informational")
     if requested == quoted and (
         informational or (quoted == "м" and not offer.get("pack_quantity"))
     ):

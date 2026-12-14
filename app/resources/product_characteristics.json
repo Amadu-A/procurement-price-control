@@ -1,5 +1,5 @@
 {
-  "version": 10,
+  "version": 11,
   "normalization": {
     "catalog_text": {
       "labels": [
@@ -1319,6 +1319,15 @@
     ]
   },
   "characteristics": [
+    {"name":"Металлический хомут","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Товарная линейка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Негорючее исполнение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Армирование покрытия","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Конструктивное примечание","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Применение на открытом воздухе","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Наличие стеклоткани","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Внутренний диаметр изоляции","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
+    {"name":"Площадь упаковки","aliases":[],"value_type":"number","units":["м²"],"canonical_unit":"м²"},
     {"name":"Варианты рабочего давления","aliases":[],"value_type":"literal","units":["кгс/см²"],"canonical_unit":null},
     {"name":"Варианты входного давления","aliases":[],"value_type":"literal","units":["МПа"],"canonical_unit":null},
     {"name":"Варианты комплектации","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -2559,7 +2568,7 @@
     {"name":"Верхний слой гидроизоляции","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Верхняя сторона","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Верхняя тяга","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Вес","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
+    {"name":"Вес","aliases":[],"value_type":"number","units":["кг","г"],"canonical_unit":"кг"},
     {"name":"Вес (вес продукта)","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
     {"name":"Вес 1 гантели","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
     {"name":"Вес 1 гусеницы","aliases":[],"value_type":"number","units":["кг"],"canonical_unit":"кг"},
@@ -3845,7 +3854,7 @@
     {"name":"Диаметр и тип крепления для ручки/черенка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Диаметр иглы","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
     {"name":"Диаметр изделия","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
-    {"name":"Диаметр изолируемой трубы","aliases":[],"value_type":"literal","units":["дюйм"],"canonical_unit":null},
+    {"name":"Диаметр изолируемой трубы","aliases":[],"value_type":"literal","units":["дюйм","мм"],"canonical_unit":null},
     {"name":"Диаметр индентора","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Диаметр кабельного отверстия","aliases":[],"value_type":"number","units":["дюйм"],"canonical_unit":"дюйм"},
     {"name":"Диаметр кабеля","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
@@ -8364,7 +8373,7 @@
     {"name":"Объем топлива","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Объем топливного бака","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Объем травосборника","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
-    {"name":"Объем упаковки","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
+    {"name":"Объем упаковки","aliases":[],"value_type":"number","units":["л","м³"],"canonical_unit":"л"},
     {"name":"Объем фильтрующих мешков","aliases":[],"value_type":"number","units":["л"],"canonical_unit":"л"},
     {"name":"Объем флакона","aliases":[],"value_type":"number","units":["мл"],"canonical_unit":"мл"},
     {"name":"Объем холодильника","aliases":[],"value_type":"literal","units":["л"],"canonical_unit":null},

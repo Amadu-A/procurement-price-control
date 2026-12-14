@@ -20,8 +20,15 @@ from app.application.source_ports import SourceFormatError
 from app.application.timing import timed
 from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.domain.catalog import normalized
-from app.domain.product_identity import FIELDS, Evidence, conflict, group_products, known
-from app.domain.xlsx_profile import EFI_PROFILES, GAZOVIK_PROFILE, IMPULS_PROFILE, RASHWORK_PROFILES
+from app.domain.product_identity import FIELDS, CodeIndex, Evidence, conflict, group_products, known
+from app.domain.xlsx_profile import (
+    EFI_PROFILES,
+    GAZOVIK_PROFILE,
+    IMPULS_PROFILE,
+    KATVUL_PROFILE,
+    KFLEX_PROFILE,
+    RASHWORK_PROFILES,
+)
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.schema import (
@@ -47,6 +54,44 @@ async def candidate_products(conn, source, incoming):
         {normalized(v.get(k)) for _, v, _ in incoming for k in ("article", "mpn")} - {""}
     )
     brands = {normalized(v["brand"]) for _, v, _ in incoming if v.get("brand")}
+    profile = source["config"].get("parser")
+    if profile == KATVUL_PROFILE:
+        return list(
+            await conn.scalars(
+                text("""
+            SELECT DISTINCT product_id FROM supplier_offers WHERE supplier_id=:supplier
+              OR lower(original_brand)='cutwool' OR original_name ILIKE '%CUTWOOL%'
+              OR mpn_raw ILIKE '%CUTWOOL%'
+        """),
+                {"supplier": source["supplier_id"]},
+            )
+        )
+    if profile == KFLEX_PROFILE:
+        found = set(
+            await conn.scalars(
+                text("""
+            SELECT id FROM products WHERE archived_at IS NULL AND normalized_mpn=ANY(CAST(:codes AS text[]))
+            UNION SELECT product_id FROM supplier_offers WHERE supplier_id=:supplier
+                OR lower(mpn_raw)=ANY(CAST(:codes AS text[])) OR lower(supplier_article)=ANY(CAST(:codes AS text[]))
+        """),
+                {"codes": codes, "supplier": source["supplier_id"]},
+            )
+        )
+        # Один проход по названиям допустимых кандидатов независимо от количества артикулов.
+        index = CodeIndex(set(codes))
+        stream = await conn.stream(
+            text("""
+            SELECT product_id,original_name FROM supplier_offers WHERE original_brand IS NULL
+              OR lower(original_brand)=ANY(CAST(:brands AS text[])) OR original_name ~* :brand_pattern
+        """),
+            {
+                "brands": sorted(brands),
+                "brand_pattern": "|".join(re.escape(b) for b in sorted(brands)) or "(?!)",
+            },
+        )
+        async for part in stream.partitions(2048):
+            found.update(pid for pid, name in part if index.mentions(normalized(name)))
+        return list(found)
     if source["config"].get("parser") in RASHWORK_PROFILES:
         brands.update(("рашворк", "rushwork", "плеск", "plesk", "valtec"))
     found = set()
@@ -287,6 +332,8 @@ def make_plan(
     preserve_existing = (source.get("config") or {}).get("parser") in {
         *EFI_PROFILES,
         GAZOVIK_PROFILE,
+        KFLEX_PROFILE,
+        KATVUL_PROFILE,
         IMPULS_PROFILE,
     }
     incoming_keys = {key for key, _, _ in incoming} if preserve_existing else set()

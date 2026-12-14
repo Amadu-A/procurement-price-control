@@ -10,6 +10,8 @@ KRATS_PROFILE = "krats_membrane_tanks"
 IMPULS_PROFILE = "impuls_personal_price"
 EFI_PROFILES = frozenset({"efi_balancing", "efi_special", "efi_standard", "efi_personal"})
 GAZOVIK_PROFILE = "gazovik_xlsx"
+KFLEX_PROFILE = "kflex_xlsx"
+KATVUL_PROFILE = "katvul_xlsx"
 
 PRICE_FIELDS = frozenset(
     {

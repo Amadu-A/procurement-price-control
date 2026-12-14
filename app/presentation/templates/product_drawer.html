@@ -54,7 +54,12 @@
         {% if offer.delivery_dates %}{% for key,label in [('pickup','Самовывоз'),('courier','Курьерская доставка')] %}{% if offer.delivery_dates.get(key) %}{{ entry(label,offer.delivery_dates[key][:10].split('-')|reverse|join('.')) }}{% endif %}{% endfor %}{% endif %}
         {% if group.offers|length > 1 %}{{ entry('Артикул',offer.supplier_article) }}{% endif %}
         {{ entry('ЕНС',offer.ens_number) }}{{ entry('JDE',offer.jde_number) }}
-        {% if offer.terms_pack_quantity is not none %}{{ entry('Упаковка','%g'|format(offer.terms_pack_quantity)) }}{% endif %}
+        {% set terms = offer.terms_source_terms or {} %}
+        {% if terms.package_conversion %}
+          {{ entry('В упаковке',terms.package_conversion.quantity|replace('.',',') ~ ' ' ~ terms.package_conversion.content_unit) }}
+          {% if terms.pack_price %}{{ entry('Цена упаковки',amount(terms.pack_price,offer.terms_currency)) }}{% endif %}
+        {% elif offer.terms_pack_quantity is not none %}{{ entry('Упаковка','%g'|format(offer.terms_pack_quantity)) }}
+        {% elif terms.source_multiple and terms.packaging_kind == 'упак' %}{{ entry('Кратность по прайсу',terms.source_multiple|replace('.',',')) }}{% endif %}
         {{ entry('Категория',offer.source_group_path) }}{{ entry('Оплата',offer.terms_payment_terms) }}{{ entry('Доставка',offer.terms_delivery_terms) }}
         {% if offer.source_kind != 'openapi' and offer.last_checked_at %}{{ entry('Успешная проверка',offer.last_checked_at.strftime('%d.%m.%Y')) }}{% endif %}
       </dl>

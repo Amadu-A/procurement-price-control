@@ -16,6 +16,8 @@ from app.domain.xlsx_profile import (
     EFI_PROFILES,
     GAZOVIK_PROFILE,
     IMPULS_PROFILE,
+    KATVUL_PROFILE,
+    KFLEX_PROFILE,
     KRATS_PROFILE,
     RASHWORK_PROFILES,
 )
@@ -45,6 +47,10 @@ from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, Generi
 from app.infrastructure.sources.http import SupplierHTTP
 from app.infrastructure.sources.impuls import VERSION as IMPULS_VERSION
 from app.infrastructure.sources.impuls import ImpulsParser
+from app.infrastructure.sources.katvul import VERSION as KATVUL_VERSION
+from app.infrastructure.sources.katvul import KatvulParser
+from app.infrastructure.sources.kflex import VERSION as KFLEX_VERSION
+from app.infrastructure.sources.kflex import KflexParser
 from app.infrastructure.sources.krats import VERSION as KRATS_VERSION
 from app.infrastructure.sources.krats import KratsParser
 from app.infrastructure.sources.price_formats import tabular_price
@@ -173,10 +179,14 @@ class Container:
                 KRATS_PROFILE: KratsParser,
                 IMPULS_PROFILE: ImpulsParser,
                 GAZOVIK_PROFILE: GazovikParser,
+                KFLEX_PROFILE: KflexParser,
+                KATVUL_PROFILE: KatvulParser,
             }.get(source["config"].get("parser"))
             if excel_profile:
                 parsed = excel_profile(settings).parse_configured(
-                    path, source["config"], checkpoint
+                    path,
+                    {**source["config"], "original_filename": source.get("filename") or path.name},
+                    checkpoint,
                 )
                 parsed.counts["file_format"] = "xlsx"
                 return parsed
@@ -211,6 +221,10 @@ class Container:
                 return EFI_VERSION
             if source["config"].get("parser") == GAZOVIK_PROFILE:
                 return GAZOVIK_VERSION
+            if source["config"].get("parser") == KFLEX_PROFILE:
+                return KFLEX_VERSION
+            if source["config"].get("parser") == KATVUL_PROFILE:
+                return KATVUL_VERSION
             if source["config"].get("parser") in RASHWORK_PROFILES:
                 return RASHWORK_VERSION
             return SANTECH_VERSION if source["adapter"] == "santech" else XLSX_VERSION
