@@ -244,6 +244,13 @@ class Publisher:
         totals["merged_products"] = len(plan.redirects)
         facts = {key[1]: context["_identity"] for key, _, context in incoming}
         targets = plan.targets
+        # Парсеры с полным набором полей направляют в очередь только сложные описания.
+        if parsed.counts.get("selective_enrichment"):
+            new_cards = {
+                targets[source["id"], item_key(row)]
+                for row in parsed.rows
+                if row["primary"] and row["raw"].get("needs_enrichment")
+            } & new_cards
         del incoming, plan, old
         saved = (
             await self.saved_versions(conn, source["id"]) if source["kind"] == "openapi" else None

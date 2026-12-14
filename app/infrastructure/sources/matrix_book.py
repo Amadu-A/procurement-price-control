@@ -72,6 +72,7 @@ class Grid:
     def __init__(self, sheet, shape, limit: int):
         self.title = sheet.title.strip()
         self.height = shape.rows
+        self.hidden_rows = shape.hidden_rows
         self.width = shape.width
         self.merge_count = len(shape.merges)
         self.spans = {}

@@ -189,14 +189,16 @@ def price_options(row, prefix="") -> list[dict]:
             when = date.fromisoformat(document_date)
         elif prefix == "terms_" and "confirmed_" + key in row:
             when = row["confirmed_" + key]
-        currency = value("currency")
+        currency = (source_terms.get("currency_by_field") or {}).get(key) or value("currency")
         if (
             vi
             and key in {"wholesale_price", "retail_price"}
             and (row.get("quote_region") != MOSCOW or currency != "RUB")
         ):
             currency = None
-        mode = value("vat_mode") if tax else "unknown"
+        mode = (source_terms.get("vat_by_field") or {}).get(
+            key, value("vat_mode") if tax else "unknown"
+        )
         note = []
         if not currency:
             note.append("Валюта не указана")
@@ -262,9 +264,10 @@ def quote(row, prefix: str = "") -> dict:
     if choices:
         return choices[0]
     return {
-        "label": (row.get(prefix + "source_terms") or {}).get("price_status_label", "По запросу")
-        if row.get(prefix + "price_status") == "on_request"
-        else "Цена не указана",
+        "label": (row.get(prefix + "source_terms") or {}).get("price_status_label")
+        or (
+            "По запросу" if row.get(prefix + "price_status") == "on_request" else "Цена не указана"
+        ),
         "amount": None,
         "secondary": None,
         "unit": None,

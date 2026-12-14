@@ -99,6 +99,8 @@ def tax(offer: dict, field: str, amount: Decimal, desired: str) -> Tariff:
 
 
 def source_tariffs(offer: dict, context: dict):
+    if (offer.get("source_terms") or {}).get("unconfirmed_client_prices"):
+        raise PriceUnavailable("Розница и акция для клиента не подтверждены как закупочная цена")
     desired = context["tax_comparison_mode"]
     api = offer.get("source_kind") == "openapi"
     observed = offer.get("quote_seen")

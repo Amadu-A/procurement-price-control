@@ -49,6 +49,7 @@ from app.infrastructure.sources.efi import VERSION as EFI_VERSION
 from app.infrastructure.sources.efi import EfiParser
 from app.infrastructure.sources.ekomera import VERSION as EKOMERA_VERSION
 from app.infrastructure.sources.ekomera import EkomeraParser
+from app.infrastructure.sources.electropompa import ElectropompaParser
 from app.infrastructure.sources.gazovik import VERSION as GAZOVIK_VERSION
 from app.infrastructure.sources.gazovik import GazovikParser
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
@@ -63,15 +64,18 @@ from app.infrastructure.sources.katvul import VERSION as KATVUL_VERSION
 from app.infrastructure.sources.katvul import KatvulParser
 from app.infrastructure.sources.kflex import VERSION as KFLEX_VERSION
 from app.infrastructure.sources.kflex import KflexParser
+from app.infrastructure.sources.kipa import KipaParser
 from app.infrastructure.sources.krats import VERSION as KRATS_VERSION
 from app.infrastructure.sources.krats import KratsParser
 from app.infrastructure.sources.ld_pride import VERSION as LD_PRIDE_VERSION
 from app.infrastructure.sources.ld_pride import LdPrideParser
 from app.infrastructure.sources.price_formats import tabular_price
+from app.infrastructure.sources.pumpman import PumpmanParser
 from app.infrastructure.sources.rashwork import VERSION as RASHWORK_VERSION
 from app.infrastructure.sources.rashwork import RashworkParser
 from app.infrastructure.sources.santech.parser import VERSION as SANTECH_VERSION
 from app.infrastructure.sources.santech.parser import SantechParser
+from app.infrastructure.sources.shimge import ShimgeParser
 from app.infrastructure.sources.vector_boilers import VERSION as VECTOR_VERSION
 from app.infrastructure.sources.vector_boilers import parse_vector
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import VERSION as VI_VERSION
@@ -95,6 +99,14 @@ class SourceDownloader:
     def download(self, source, path, previous):
         client = self.vi if source["kind"] == "openapi" else self.websites
         return client.download(source, path, previous)
+
+
+PUMP_PARSERS = {
+    "pumpman": PumpmanParser,
+    "shimge": ShimgeParser,
+    "kipa_xlsx": KipaParser,
+    "electropompa": ElectropompaParser,
+}
 
 
 class Container:
@@ -199,6 +211,7 @@ class Container:
                 KRATS_PROFILE: KratsParser,
                 IMPULS_PROFILE: ImpulsParser,
                 IMP_PUMPS_PROFILE: ImpPumpsParser,
+                **PUMP_PARSERS,
                 GAZOVIK_PROFILE: GazovikParser,
                 KFLEX_PROFILE: KflexParser,
                 KATVUL_PROFILE: KatvulParser,
@@ -253,6 +266,8 @@ class Container:
                 return IMPULS_VERSION
             if source["config"].get("parser") == IMP_PUMPS_PROFILE:
                 return IMP_PUMPS_VERSION
+            if profile := PUMP_PARSERS.get(source["config"].get("parser")):
+                return profile.version
             if source["config"].get("parser") in EFI_PROFILES:
                 return EFI_VERSION
             if source["config"].get("parser") == GAZOVIK_PROFILE:

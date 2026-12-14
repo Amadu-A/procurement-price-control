@@ -1,5 +1,5 @@
 {
-  "version": 15,
+  "version": 16,
   "normalization": {
     "catalog_text": {
       "labels": [
@@ -185,6 +185,7 @@
           "mV"
         ]
       ],
+      "л.с.": ["horsepower","1",["HP"]],
       "Вт": [
         "power",
         "1",
@@ -1320,6 +1321,10 @@
   },
   "characteristics": [
     {"name":"Тип ротора","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Гарантия","aliases":["Срок гарантии"],"value_type":"literal","units":["лет"],"canonical_unit":null},
+    {"name":"Тип рабочего колеса","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Режущий диск","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Рубашка охлаждения","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Материал патрубков","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Ток при соединении звездой","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
     {"name":"Ток при соединении треугольником","aliases":[],"value_type":"number","units":["А"],"canonical_unit":"А"},
@@ -1330,7 +1335,7 @@
     {"name":"Размер направляющих муфты","aliases":[],"value_type":"number","units":["дюйм"],"canonical_unit":"дюйм"},
     {"name":"Мощность по режимам","aliases":[],"value_type":"literal","units":["Вт"],"canonical_unit":null},
     {"name":"Ток по режимам","aliases":[],"value_type":"literal","units":["А"],"canonical_unit":null},
-    {"name":"Максимальный расход по режимам","aliases":[],"value_type":"literal","units":["м³/ч"],"canonical_unit":null},
+    {"name":"Максимальный расход по режимам","aliases":[],"value_type":"literal","units":["м³/ч","л/мин"],"canonical_unit":null},
     {"name":"Максимальный напор по режимам","aliases":[],"value_type":"literal","units":["м"],"canonical_unit":null},
     {"name":"Автоматика","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Второй условный проход","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},

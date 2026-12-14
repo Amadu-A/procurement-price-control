@@ -3153,6 +3153,40 @@ async def test_grandfar_parallel_observations_and_price_history(flow, xlsx):
 
 
 @pytest.mark.asyncio
+async def test_manual_publication_repeat_and_history(flow):
+    from tests.test_pump_books import encode, shimbook
+
+    client, container = flow
+    _, src = await create_supplier(client, "Тест серии SHIMGE")
+    sid = src["id"]
+    ok(
+        await client.patch(
+            "/api/v1/sources/" + sid, json={"config": {"parser": "shimge"}, "full_catalog": False}
+        )
+    )
+
+    async def publish(body):
+        job = await consume(container, ok(await upload(client, sid, body), 202)["id"])
+        assert job["status"] == "succeeded", job.get("error")
+        return job["progress"]
+
+    original = encode(shimbook())
+    first = await publish(original)
+    assert first["new_offers"] == 8
+    async with container.engine.connect() as conn:
+        assert (
+            await conn.scalar(
+                select(func.count(offers.c.product_id.distinct())).where(
+                    offers.c.source_id == UUID(sid)
+                )
+            )
+            == 8
+        )
+    assert (await publish(original))["new_versions"] == 0
+    changed = await publish(encode(shimbook(73)))
+    assert changed["new_versions"] == 1 and changed["new_offers"] == changed["new_products"] == 0
+
+
 async def test_imp_pumps_publication_discount_history_and_distinct_articles(flow):
     from tests.test_imp_pumps import PROFILE, book
 
