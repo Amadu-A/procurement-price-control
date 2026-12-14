@@ -297,6 +297,11 @@ class Publisher:
                         "source_item_key": item_key(row),
                         "original_payload": {
                             **row["raw"],
+                            **(
+                                {"_available": False}
+                                if row["values"].get("is_available_in_source") is False
+                                else {}
+                            ),
                             **({"_identity": facts[item_key(row)]} if row["primary"] else {}),
                             "_groups": row["values"].get("category_path", []),
                             **(
@@ -406,7 +411,9 @@ class Publisher:
                 "sku": val.get("sku"),
                 "ens_number": val.get("ens_number"),
                 "jde_number": val.get("jde_number"),
-                "original_name": val["name"],
+                "original_name": row["raw"].get("name")
+                if val.get("is_available_in_source") is False
+                else val["name"],
                 "original_manufacturer": val.get("manufacturer"),
                 "original_brand": val.get("brand"),
                 "source_group_path": " / ".join(val.get("category_path", [])) or None,
@@ -446,7 +453,11 @@ class Publisher:
                     totals["changed_prices"] += 1
             links[key] = (ident, version_id)
             updates.append(
-                {**offer_values, "current_version_id": version_id, "is_available_in_source": True}
+                {
+                    **offer_values,
+                    "current_version_id": version_id,
+                    "is_available_in_source": val.get("is_available_in_source", True),
+                }
             )
         if new_offers:
             await conn.execute(insert(offers), new_offers)

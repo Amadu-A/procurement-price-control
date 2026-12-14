@@ -2811,3 +2811,86 @@ async def test_krats_repeat_and_moc_only_revision(flow, tmp_path):
             else:
                 assert len(history) == 1 and history[0]["price_status"] == "on_request"
                 assert history[0]["listed_price"] is None
+
+
+@pytest.mark.asyncio
+async def test_ekomera_partial_withdrawal_and_return(flow):
+    from tests.test_ekomera import workbook
+
+    client, c = flow
+    _, source = await create_supplier(client, "Контроль ЭКОМЕРА")
+    _, other = await create_supplier(client, "Второй продавец приборов")
+    for src in (source, other):
+        ok(
+            await client.patch(
+                "/api/v1/sources/" + src["id"],
+                json={
+                    "full_catalog": False,
+                    "config": {"parser": "ekomera_xlsx", "structured_only": True},
+                },
+            )
+        )
+    code = "TEST-" + uuid4().hex[:8]
+    name = "Манометр Экомера МД93-63мм 0..10бар G1/4"
+    a = [code, name, 100, 89]
+    b = [code + "-B", "Гильза L100", None, None]
+
+    async def publish(src, lines):
+        data = workbook([(0, ["Приборы"]), *((1, row) for row in lines)])
+        job = await consume(c, ok(await upload(client, src["id"], data), 202)["id"])
+        assert job["status"] == "succeeded", job["error"]
+
+    async def snapshot(src):
+        async with c.engine.connect() as conn:
+            return {
+                r.source_item_key: r
+                for r in await conn.execute(
+                    select(
+                        offers.c.source_item_key,
+                        offers.c.id,
+                        offers.c.product_id,
+                        offers.c.is_available_in_source,
+                        versions.c.price_with_vat,
+                        versions.c.retail_price,
+                    )
+                    .join(versions, versions.c.id == offers.c.current_version_id)
+                    .where(offers.c.source_id == UUID(src["id"]))
+                )
+            }
+
+    await publish(source, [a, b])
+    await publish(other, [a])
+    first = (await snapshot(source))[code]
+    await publish(source, [[code, name + " выведен", 100, 89]])
+    after = await snapshot(source)
+    withdrawn = after[code]
+    assert withdrawn.id == first.id and withdrawn.product_id == first.product_id
+    assert (withdrawn.is_available_in_source, withdrawn.price_with_vat, withdrawn.retail_price) == (
+        False,
+        89,
+        100,
+    )
+    assert after[code + "-B"].is_available_in_source
+    remaining, _ = await c.spec_catalog.commercial([first.product_id])
+    assert [str(o["source_id"]) for o in remaining[str(first.product_id)]] == [other["id"]]
+    await publish(source, [[code, name, 100, 88]])
+    restored = (await snapshot(source))[code]
+    assert restored.id == first.id and restored.product_id == first.product_id
+    assert restored.is_available_in_source and restored.price_with_vat == 88
+    async with c.engine.connect() as conn:
+        assert (
+            await conn.scalar(
+                select(func.count())
+                .select_from(observations)
+                .where(observations.c.offer_id == first.id)
+            )
+            == 3
+        )
+    solo = after[code + "-B"]
+    for title, expected in (("Гильза L100 выведен", False), ("Гильза L100", True)):
+        await publish(source, [[code + "-B", title, None, None]])
+        async with c.engine.connect() as conn:
+            attrs = await conn.scalar(
+                select(products.c.attributes).where(products.c.id == solo.product_id)
+            )
+            assert bool(attrs["characteristics"]) == expected

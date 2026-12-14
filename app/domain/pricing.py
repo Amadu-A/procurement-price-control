@@ -115,6 +115,16 @@ def apply_discounts(
     return result, [str(rule["id"]) for rule in rules], False
 
 
+def needs_public_retail(offer: dict, context: dict) -> bool:
+    """Розница из персонального прайса при отсутствии применимой персональной цены."""
+    if not (offer.get("source_terms") or {}).get("personal_price_without_recipient"):
+        return False
+    return offer.get("purchase_price_field") == "retail_price" or any(
+        context.get(key) and offer.get(key) != context[key]
+        for key in ("organization_guid", "contract_guid")
+    )
+
+
 def estimate(
     quantity: Decimal,
     unit: str | None,
@@ -176,6 +186,10 @@ def estimate(
         "price_with_vat" if field == "price_without_vat" else "price_without_vat"
     )
     mode, rate = offer.get("vat_mode"), offer.get("vat_rate")
+    public_retail = needs_public_retail(offer, context)
+    if public_retail:
+        retail = offer.get("retail_price")
+        price, alternative = (retail, None) if field == "price_with_vat" else (None, retail)
     if confirmed_api:
         # API сообщает договорную цену без подтверждения налоговой базы.
         price, alternative, mode, rate = None, None, "unknown", None
@@ -201,7 +215,7 @@ def estimate(
             for v in (
                 price,
                 wholesale if chosen_wholesale else None,
-                offer.get("listed_price"),
+                None if public_retail else offer.get("listed_price"),
                 alternative,
             )
             if v is not None
@@ -246,7 +260,9 @@ def estimate(
         "unit_price": goods / purchase if goods is not None else None,
         "price_basis": field if price is not None else None,
         "source_price": known_price,
-        "commercial_price_type": "wholesale_price"
+        "commercial_price_type": "retail_price"
+        if public_retail
+        else "wholesale_price"
         if chosen_wholesale
         else "listed_price"
         if api_catalog

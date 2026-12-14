@@ -1,5 +1,5 @@
 {
-  "version": 11,
+  "version": 12,
   "normalization": {
     "catalog_text": {
       "labels": [
@@ -1319,6 +1319,31 @@
     ]
   },
   "characteristics": [
+    {"name":"Наличие переходника","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Наличие фланца","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Нижний предел измерения давления","aliases":[],"value_type":"number","units":["МПа","кПа","бар","кгс/см²"],"canonical_unit":null},
+    {"name":"Верхний предел измерения давления","aliases":[],"value_type":"number","units":["МПа","кПа","бар","кгс/см²"],"canonical_unit":null},
+    {"name":"Дополнительная шкала давления","aliases":[],"value_type":"range","units":["МПа","кПа","бар","кгс/см²"],"canonical_unit":null},
+    {"name":"Длина измерительного элемента","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":null},
+    {"name":"Диаметр совместимого прибора","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":null},
+    {"name":"Размер разделителя","aliases":[],"value_type":"literal","units":["дюйм","мм"],"canonical_unit":null},
+    {"name":"Единица шкалы давления","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Первое присоединение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Второе присоединение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Расположение штуцера","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Электроконтактное исполнение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Гидрозаполнение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Возможность гидрозаполнения","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Экономичное исполнение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Резьба переходника","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Расположение измерительного элемента","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Диапазон дифференциала","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Тип мембраны","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Присоединение разделителя","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Модель манометра","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Бренд манометра","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Коррозионностойкое исполнение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Резьба манометра","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Металлический хомут","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Товарная линейка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Негорючее исполнение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
@@ -4209,7 +4234,7 @@
     {"name":"Диапазон измерения влажности (воздух)","aliases":[],"value_type":"literal","units":["%"],"canonical_unit":null},
     {"name":"Диапазон измерения влажности (древесина)","aliases":[],"value_type":"literal","units":["%"],"canonical_unit":null},
     {"name":"Диапазон измерения влажности (стройматериалы)","aliases":[],"value_type":"literal","units":["%"],"canonical_unit":null},
-    {"name":"Диапазон измерения давления","aliases":[],"value_type":"range","units":["МПа","бар","кПа"],"canonical_unit":"МПа","role":"pressure_range"},
+    {"name":"Диапазон измерения давления","aliases":[],"value_type":"range","units":["МПа","бар","кПа","кгс/см²"],"canonical_unit":"МПа","role":"pressure_range"},
     {"name":"Диапазон измерения диаметра","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},
     {"name":"Диапазон измерения магнитного поля","aliases":[],"value_type":"literal","units":["мкТл"],"canonical_unit":null},
     {"name":"Диапазон измерения окружности","aliases":[],"value_type":"literal","units":["мм"],"canonical_unit":null},

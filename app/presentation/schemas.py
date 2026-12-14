@@ -229,6 +229,7 @@ class SourceConfig(Input):
             "gazovik_xlsx",
             "kflex_xlsx",
             "katvul_xlsx",
+            "ekomera_xlsx",
         ]
         | None
     ) = None
@@ -271,6 +272,7 @@ class SourceConfig(Input):
     def workbook_layout(self):
         if self.parser and self.parser not in {
             IMPULS_PROFILE,
+            "ekomera_xlsx",
             "gazovik_xlsx",
             "efi_standard",
             "efi_special",

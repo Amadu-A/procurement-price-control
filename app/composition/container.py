@@ -14,6 +14,7 @@ from app.application.supplier_connections import SupplierConnections
 from app.domain.xlsx_profile import (
     ECON_PROFILE,
     EFI_PROFILES,
+    EKOMERA_PROFILE,
     GAZOVIK_PROFILE,
     IMPULS_PROFILE,
     KATVUL_PROFILE,
@@ -41,6 +42,8 @@ from app.infrastructure.sources.econ import VERSION as ECON_VERSION
 from app.infrastructure.sources.econ import parse_econ
 from app.infrastructure.sources.efi import VERSION as EFI_VERSION
 from app.infrastructure.sources.efi import EfiParser
+from app.infrastructure.sources.ekomera import VERSION as EKOMERA_VERSION
+from app.infrastructure.sources.ekomera import EkomeraParser
 from app.infrastructure.sources.gazovik import VERSION as GAZOVIK_VERSION
 from app.infrastructure.sources.gazovik import GazovikParser
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
@@ -181,6 +184,7 @@ class Container:
                 GAZOVIK_PROFILE: GazovikParser,
                 KFLEX_PROFILE: KflexParser,
                 KATVUL_PROFILE: KatvulParser,
+                EKOMERA_PROFILE: EkomeraParser,
             }.get(source["config"].get("parser"))
             if excel_profile:
                 parsed = excel_profile(settings).parse_configured(
@@ -223,6 +227,8 @@ class Container:
                 return GAZOVIK_VERSION
             if source["config"].get("parser") == KFLEX_PROFILE:
                 return KFLEX_VERSION
+            if source["config"].get("parser") == EKOMERA_PROFILE:
+                return EKOMERA_VERSION
             if source["config"].get("parser") == KATVUL_PROFILE:
                 return KATVUL_VERSION
             if source["config"].get("parser") in RASHWORK_PROFILES:

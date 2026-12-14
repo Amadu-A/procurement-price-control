@@ -12,6 +12,7 @@ EFI_PROFILES = frozenset({"efi_balancing", "efi_special", "efi_standard", "efi_p
 GAZOVIK_PROFILE = "gazovik_xlsx"
 KFLEX_PROFILE = "kflex_xlsx"
 KATVUL_PROFILE = "katvul_xlsx"
+EKOMERA_PROFILE = "ekomera_xlsx"
 
 PRICE_FIELDS = frozenset(
     {

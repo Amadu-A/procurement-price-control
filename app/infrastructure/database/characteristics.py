@@ -153,15 +153,16 @@ async def refresh_file_changes(conn, price_id, previous_id):
     field = projection("i.original_payload")
     stmt = text(f"""
         WITH fresh AS (
-            SELECT i.offer_id,{field} AS value FROM price_list_items i
+            SELECT i.offer_id,{field} AS value,i.original_payload->'_available' AS availability FROM price_list_items i
             WHERE i.price_list_id=:current AND i.is_primary
         ), old AS (
-            SELECT i.offer_id,{field} AS value FROM price_list_items i
+            SELECT i.offer_id,{field} AS value,i.original_payload->'_available' AS availability FROM price_list_items i
             WHERE i.price_list_id=:previous AND i.is_primary
         )
         SELECT DISTINCT o.product_id FROM fresh FULL JOIN old USING(offer_id)
         JOIN supplier_offers o ON o.id=coalesce(fresh.offer_id,old.offer_id)
         WHERE fresh.value IS DISTINCT FROM old.value
+           OR fresh.availability IS DISTINCT FROM old.availability
            OR (fresh.offer_id IS NULL AND NOT o.is_available_in_source)
            OR (fresh.offer_id IS NOT NULL AND old.offer_id IS NULL)
     """)

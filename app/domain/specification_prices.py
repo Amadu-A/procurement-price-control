@@ -6,7 +6,13 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 
-from app.domain.pricing import HUNDRED, applies, apply_discounts, discount_candidates
+from app.domain.pricing import (
+    HUNDRED,
+    applies,
+    apply_discounts,
+    discount_candidates,
+    needs_public_retail,
+)
 from app.domain.specification_quantities import PriceUnavailable, display, number, order_units
 
 CENT = Decimal(".01")
@@ -118,6 +124,10 @@ def source_tariffs(offer: dict, context: dict):
     if role == "retail_price" and not retail and not api:
         retail = number(offer.get("listed_price"))
     r = tax(offer, "retail_price", retail, desired) if retail else None
+    if needs_public_retail(offer, context):
+        if r:
+            return r, r, "retail", False
+        raise PriceUnavailable("Получатель персональной цены не подтверждён для этой закупки")
     contract = bool(
         (regional and wholesale == number(offer.get("observed_wholesale")))
         or (

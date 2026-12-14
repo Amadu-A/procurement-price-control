@@ -23,6 +23,7 @@ from app.domain.catalog import normalized
 from app.domain.product_identity import FIELDS, CodeIndex, Evidence, conflict, group_products, known
 from app.domain.xlsx_profile import (
     EFI_PROFILES,
+    EKOMERA_PROFILE,
     GAZOVIK_PROFILE,
     IMPULS_PROFILE,
     KATVUL_PROFILE,
@@ -66,7 +67,7 @@ async def candidate_products(conn, source, incoming):
                 {"supplier": source["supplier_id"]},
             )
         )
-    if profile == KFLEX_PROFILE:
+    if profile in {KFLEX_PROFILE, EKOMERA_PROFILE}:
         found = set(
             await conn.scalars(
                 text("""
@@ -331,6 +332,7 @@ def make_plan(
 
     preserve_existing = (source.get("config") or {}).get("parser") in {
         *EFI_PROFILES,
+        EKOMERA_PROFILE,
         GAZOVIK_PROFILE,
         KFLEX_PROFILE,
         KATVUL_PROFILE,
