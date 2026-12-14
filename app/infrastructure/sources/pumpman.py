@@ -185,7 +185,10 @@ class Sheet:
         elif pump or "pumpman" in key(name):
             brand = "PUMPMAN"
         series = re.match(r"^\d*([A-Za-zА-Яа-я]+)", code) if pump else None
-        kind = "Насосная станция" if re.search("станци", name, re.I) else "Насос" if pump else None
+        # Упоминание насосной станции в назначении фильтра не определяет тип самого изделия.
+        kind = None
+        if pump:
+            kind = "Насосная станция" if "насосная станция" in key(name) else "Насос"
         f = equipment(brand, code, series[1] if series else None, kind)
         if pump:
             for field, label, unit in (
@@ -267,12 +270,18 @@ class Sheet:
             f.add("Тип изделия", "Гидроаккумулятор")
             if liters := re.search(r"(\d+)[ -]*литр", name, re.I):
                 f.add("Объем гидроаккумулятора", liters[1], "л")
+        elif key(name).startswith("комплект оголовка"):
+            f.add("Тип изделия", "Комплект оголовка")
         else:
             for label in (
                 "Фильтр",
                 "Мембрана",
                 "Фланец",
                 "Реле давления",
+                "Реле защиты от сухого хода",
+                "Муфта соединительная",
+                "Комплект для монтажа",
+                "Крышка на скважину",
                 "Оголовок",
                 "Контроллер давления",
                 "Частотный преобразователь",
@@ -358,7 +367,7 @@ class Sheet:
 
 
 class PumpmanParser(GenericParser):
-    version = "pumpman-xlsx-v1"
+    version = "pumpman-xlsx-v2"
 
     def read_book(self, book, archive, config, checkpoint) -> SourcePriceList:
         cache = load_workbook(archive.filename, read_only=True, data_only=True, keep_links=False)

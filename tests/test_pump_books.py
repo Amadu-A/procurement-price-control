@@ -145,6 +145,16 @@ def pumpbook():
     return book
 
 
+def test_pumpman_accessory_does_not_inherit_station_type(settings, tmp_path):
+    book = pumpbook()
+    book["Автоматика Акваконтроль"].append(
+        ["Фильтр для насосов и насосных станций", "ФСТ", "", 80, 64, 0]
+    )
+    doc = parse(settings, tmp_path, book, "pumpman")
+    row = next(item for item in doc.rows if item["source_key"] == "ФСТ")
+    assert [a["value"] for a in row["raw"]["param"] if a["name"] == "Тип изделия"] == ["Фильтр"]
+
+
 def test_pumpman_gross_caches_conditions_and_boxes(settings, tmp_path):
     doc = parse(settings, tmp_path, pumpbook(), "pumpman", commercial={"vat_rate": "22"})
     assert doc.counts["computed"] == 3 and doc.counts["volume_errors"] == 1
