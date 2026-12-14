@@ -86,6 +86,8 @@ class Settings(BaseSettings):
     http_timeout_seconds: int = Field(gt=0, le=120)
     supplier_browser_url: str
     price_pdf_max_pages: int = Field(ge=1, le=1000)
+    price_doc_timeout_seconds: int = Field(ge=1, le=120)
+    price_doc_max_text_bytes: int = Field(ge=1024, le=33554432)
     job_timeout_seconds: int = Field(ge=60)
     staging_retention_hours: int = Field(ge=1)
 

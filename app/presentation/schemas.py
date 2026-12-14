@@ -230,6 +230,7 @@ class SourceConfig(Input):
             "kflex_xlsx",
             "katvul_xlsx",
             "ekomera_xlsx",
+            "vector_boilers_doc",
         ]
         | None
     ) = None

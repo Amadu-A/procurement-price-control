@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
 from io import StringIO
+from mmap import ACCESS_READ, mmap
 from pathlib import Path
 from struct import error as BinaryFormatError
 from tempfile import TemporaryDirectory
@@ -17,7 +18,7 @@ from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment
 from openpyxl.worksheet.cell_range import CellRange
-from xlrd.compdoc import CompDocError
+from xlrd.compdoc import CompDoc, CompDocError
 
 from app.application.source_ports import SourceFormatError
 from app.infrastructure.sources.pdf_prices import PDF_LOCK, pdf_rows
@@ -55,11 +56,43 @@ def csv_layout(sample: bytes) -> tuple[str, str]:
     raise SourceFormatError("Не удалось распознать табличный CSV", 200)
 
 
-def file_format(sample: bytes) -> str:
+@contextmanager
+def compound_document(path: Path):
+    """Читает каталог потоков OLE, в том числе расположенный в конце файла."""
+    try:
+        with path.open("rb") as stream, mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
+            if data[28:34] not in {b"\xfe\xff\x09\x00\x06\x00", b"\xfe\xff\x0c\x00\x06\x00"}:
+                raise SourceFormatError("Повреждён заголовок OLE", 200)
+            yield CompDoc(data, logfile=StringIO())
+    except SourceFormatError:
+        raise
+    except (
+        CompDocError,
+        BinaryFormatError,
+        ValueError,
+        IndexError,
+        AssertionError,
+        RecursionError,
+    ) as error:
+        raise SourceFormatError("Повреждён контейнер OLE", 200) from error
+
+
+def compound_format(document: CompDoc) -> str:
+    streams = {n.name.casefold() for n in document.dirlist if n.parent == 0 and n.etype == 2}
+    word, excel = "worddocument" in streams, bool({"workbook", "book"} & streams)
+    if word == excel:
+        raise SourceFormatError("Не удалось различить потоки Word DOC и Excel XLS", 200)
+    return "doc" if word else "xls"
+
+
+def file_format(path: Path) -> str:
+    with path.open("rb") as stream:
+        sample = stream.read(65536)
     if sample.startswith(b"PK\x03\x04"):
         return "xlsx"
     if sample.startswith(_OLE):
-        return "xls"
+        with compound_document(path) as document:
+            return compound_format(document)
     if sample.lstrip().startswith(b"%PDF-"):
         return "pdf"
     csv_layout(sample)
@@ -169,14 +202,14 @@ class RowWriter:
 
 @contextmanager
 def tabular_price(path: Path, settings, config: dict, checkpoint: Callable):
-    with path.open("rb") as stream:
-        sample = stream.read(65536)
-    extension = file_format(sample)
+    if path.stat().st_size > settings.upload_max_bytes:
+        raise SourceFormatError("Прайс превышает допустимый размер")
+    extension = file_format(path)
     if extension == "xlsx":
         yield path, extension
         return
-    if path.stat().st_size > settings.upload_max_bytes:
-        raise SourceFormatError("Прайс превышает допустимый размер")
+    if extension == "doc":
+        raise SourceFormatError("Для Word DOC укажите профиль соответствующего поставщика")
     inspect_document(path, extension, settings.price_pdf_max_pages)
     with TemporaryDirectory() as folder:
         converted = Path(folder) / "price.xlsx"
@@ -186,7 +219,8 @@ def tabular_price(path: Path, settings, config: dict, checkpoint: Callable):
             if extension == "xls":
                 writer.xls(path)
             elif extension == "csv":
-                encoding, sep = csv_layout(sample)
+                with path.open("rb") as stream:
+                    encoding, sep = csv_layout(stream.read(65536))
                 with path.open(encoding=encoding, newline="") as text:
                     writer.text_rows(
                         csv.reader(text, delimiter=sep, strict=True), config.get("sheet") or "Прайс"

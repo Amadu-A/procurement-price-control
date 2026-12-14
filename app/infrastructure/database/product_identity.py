@@ -29,6 +29,7 @@ from app.domain.xlsx_profile import (
     KATVUL_PROFILE,
     KFLEX_PROFILE,
     RASHWORK_PROFILES,
+    VECTOR_PROFILE,
 )
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
@@ -56,6 +57,17 @@ async def candidate_products(conn, source, incoming):
     )
     brands = {normalized(v["brand"]) for _, v, _ in incoming if v.get("brand")}
     profile = source["config"].get("parser")
+    if profile == VECTOR_PROFILE:
+        return list(
+            await conn.scalars(
+                text("""
+            SELECT DISTINCT product_id FROM supplier_offers WHERE supplier_id=:supplier
+              OR lower(original_manufacturer) LIKE '%вектор%'
+              OR (original_name ILIKE '%кот%л%' AND original_name ILIKE '%вектор%')
+        """),
+                {"supplier": source["supplier_id"]},
+            )
+        )
     if profile == KATVUL_PROFILE:
         return list(
             await conn.scalars(
@@ -332,6 +344,7 @@ def make_plan(
 
     preserve_existing = (source.get("config") or {}).get("parser") in {
         *EFI_PROFILES,
+        VECTOR_PROFILE,
         EKOMERA_PROFILE,
         GAZOVIK_PROFILE,
         KFLEX_PROFILE,

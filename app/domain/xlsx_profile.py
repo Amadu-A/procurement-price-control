@@ -13,6 +13,7 @@ GAZOVIK_PROFILE = "gazovik_xlsx"
 KFLEX_PROFILE = "kflex_xlsx"
 KATVUL_PROFILE = "katvul_xlsx"
 EKOMERA_PROFILE = "ekomera_xlsx"
+VECTOR_PROFILE = "vector_boilers_doc"
 
 PRICE_FIELDS = frozenset(
     {

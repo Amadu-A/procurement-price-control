@@ -1,5 +1,5 @@
 {
-  "version": 12,
+  "version": 13,
   "normalization": {
     "catalog_text": {
       "labels": [
@@ -1319,6 +1319,9 @@
     ]
   },
   "characteristics": [
+    {"name":"Автоматика","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Дополнительная комплектация","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Модель механической топки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Наличие переходника","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Наличие фланца","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Нижний предел измерения давления","aliases":[],"value_type":"number","units":["МПа","кПа","бар","кгс/см²"],"canonical_unit":null},
@@ -1326,11 +1329,14 @@
     {"name":"Дополнительная шкала давления","aliases":[],"value_type":"range","units":["МПа","кПа","бар","кгс/см²"],"canonical_unit":null},
     {"name":"Длина измерительного элемента","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":null},
     {"name":"Диаметр совместимого прибора","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":null},
+    {"name":"Обозначение на логотипе прайса","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Размер разделителя","aliases":[],"value_type":"literal","units":["дюйм","мм"],"canonical_unit":null},
     {"name":"Единица шкалы давления","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Первое присоединение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Второе присоединение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Расположение штуцера","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Тип топочного устройства","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Шнековая подача топлива","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Электроконтактное исполнение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Гидрозаполнение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Возможность гидрозаполнения","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},

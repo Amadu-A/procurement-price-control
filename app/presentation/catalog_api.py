@@ -177,8 +177,10 @@ async def upload(
     idempotency_key: Idempotency = None,
 ) -> JobAccepted:
     user = actor(request)
-    if not file.filename or not file.filename.lower().endswith((".xlsx", ".xls", ".csv", ".pdf")):
-        raise HTTPException(422, "Выберите прайс XLSX, XLS, CSV или PDF")
+    if not file.filename or not file.filename.lower().endswith(
+        (".xlsx", ".xls", ".csv", ".pdf", ".doc")
+    ):
+        raise HTTPException(422, "Выберите прайс XLSX, XLS, CSV, PDF или DOC")
     from app.infrastructure.storage import safe_name
 
     ident = uuid4()

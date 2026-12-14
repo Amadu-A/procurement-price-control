@@ -83,6 +83,22 @@ def cutwool_marking(facts):
     return None
 
 
+def vector_boiler(facts: Mapping) -> bool:
+    """Модель КВ без производителя и исполнения не идентифицирует котёл."""
+    return facts.get("manufacturer") in {"ооо «вектор»", 'ооо "вектор"', "вектор"} and bool(
+        re.fullmatch(r"кв-\d+(?:[.,]\d+)?", facts.get("model", ""))
+    )
+
+
+def boiler_marking(facts: Mapping) -> tuple | None:
+    if not vector_boiler(facts):
+        return None
+    power = facts.get("technical_characteristics", "")
+    if facts.get("execution") and re.fullmatch(r"\d+(?:[.,]\d+)?\s+квт", power):
+        return ("vector_kv", facts["model"], power, facts["execution"])
+    return None
+
+
 def known(values: Mapping) -> dict[str, str]:
     """Отбирает исходные непустые значения без подмены колонок."""
     result = {
@@ -113,6 +129,9 @@ class Evidence:
     def from_values(cls, values: Mapping, source: Hashable | None = None) -> "Evidence":
         """Нормализует фактические признаки одного предложения, сохраняя границы полей."""
         facts = {k: normalized(v) for k, v in known(values).items()}
+        if vector_boiler(facts):
+            facts["manufacturer"] = "ооо «вектор»"
+            facts["model"] = facts["model"].replace(",", ".")
         if unit := facts.get("unit"):
             facts["unit"] = normalized(normalize_unit(unit))
         codes = {facts[k] for k in ("mpn", "article") if k in facts}
@@ -258,6 +277,10 @@ def decision(a: Evidence, b: Evidence, code: str, strong: bool) -> str:
     if reason := conflict(a, b):
         return reason
     left, right = a.values, b.values
+    if vector_boiler(left) or vector_boiler(right):
+        marking = boiler_marking(left)
+        if not marking or marking != boiler_marking(right):
+            return "insufficient_evidence"
     brands = {r[k] for r in (left, right) for k in ("brand", "manufacturer") if r.get(k)}
     an, bn = left.get("name", ""), right.get("name", "")
     if a.source is not None and a.source == b.source:
@@ -396,7 +419,7 @@ def group_products(
     candidates = set()
     marks = defaultdict(list)
     for ident, record in records.items():
-        if mark := cutwool_marking(record.values):
+        if mark := cutwool_marking(record.values) or boiler_marking(record.values):
             marks[mark].append(ident)
     for marked in marks.values():
         if len(marked) > _LIMIT:

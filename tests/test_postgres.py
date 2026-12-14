@@ -2894,3 +2894,83 @@ async def test_ekomera_partial_withdrawal_and_return(flow):
                 select(products.c.attributes).where(products.c.id == solo.product_id)
             )
             assert bool(attrs["characteristics"]) == expected
+
+
+@pytest.mark.asyncio
+async def test_vector_doc_history_and_atomic_publication(flow):
+    from tests.test_vector_boilers import original
+
+    binary = original().read_bytes()
+    client, container = flow
+    _, source = await create_supplier(client, "Испытание котлов ВЕКТОР")
+    sid = source["id"]
+    ok(
+        await client.patch(
+            "/api/v1/sources/" + sid,
+            json={
+                "config": {"parser": "vector_boilers_doc"},
+                "full_catalog": False,
+            },
+        )
+    )
+
+    async def publish(body):
+        response = await client.post(
+            "/api/v1/price-lists/upload",
+            data={"source_id": sid},
+            files={"file": ("котлы.doc", body, "application/msword")},
+        )
+        return await consume(container, ok(response, 202)["id"])
+
+    async def snapshot():
+        async with container.engine.connect() as conn:
+            return {
+                r.source_item_key: r
+                for r in await conn.execute(
+                    select(
+                        offers.c.source_item_key,
+                        offers.c.id,
+                        offers.c.product_id,
+                        versions.c.listed_price,
+                        versions.c.price_status,
+                        versions.c.source_terms,
+                    )
+                    .join(versions, versions.c.id == offers.c.current_version_id)
+                    .where(offers.c.source_id == UUID(sid))
+                )
+            }
+
+    first = await publish(binary)
+    assert first["status"] == "succeeded", first["error"]
+    initial = await snapshot()
+    assert len(initial) == len({r.product_id for r in initial.values()}) == 104
+    key = "vector:kv-0.1:100kw:coal"
+    assert initial[key].listed_price == 162000
+    compound = initial["vector:kv-0.6:600kw:auger_automation"]
+    assert compound.listed_price is None and compound.price_status == "missing"
+    assert compound.source_terms["components_rub"] == ["740000", "200000"]
+    repeat = await publish(binary)
+    assert repeat["progress"]["unchanged_file"]
+    assert (await publish(binary[:64]))["status"] in {"failed", "quarantined"}
+    assert await snapshot() == initial
+
+    token = "\x070.1\x07162\x07168\x07"
+    assert binary.count(token.encode("utf-16le")) == 1
+    for new_price in (163, 164):
+        changed = binary.replace(
+            token.encode("utf-16le"), token.replace("162", str(new_price)).encode("utf-16le")
+        )
+        result = await publish(changed)
+        assert result["status"] == "succeeded", result["error"]
+    latest = await snapshot()
+    assert {k: (r.id, r.product_id) for k, r in initial.items()} == {
+        k: (r.id, r.product_id) for k, r in latest.items()
+    }
+    assert latest[key].listed_price == 164000
+    history = ok(await client.get(f"/api/v1/offers/{initial[key].id}/history"))
+    assert sorted(Decimal(h["listed_price"]) for h in history) == [162000, 163000, 164000]
+    files = ok(await client.get("/api/v1/price-lists", params={"source_id": sid}))
+    assert len(files) == 3 and sum(f["retained"] for f in files) == 2
+    (current,) = [f for f in files if f["is_current"]]
+    response = await client.get(f"/api/v1/price-lists/{current['id']}/file")
+    assert response.content == changed and current["price_date"] is None

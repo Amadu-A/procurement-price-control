@@ -365,8 +365,7 @@ class SupplierHTTP:
                 if chosen.download and chosen.download.not_modified:
                     return replace(chosen.download, published_on=published_on)
                 if chosen.local_file:
-                    with chosen.local_file.open("rb") as stream:
-                        extension = file_format(stream.read(65536))
+                    extension = file_format(chosen.local_file)
                     filename = self.validate_file(chosen.local_file, extension, chosen.filename)
                     shutil.copyfile(chosen.local_file, path)
                     return replace(
@@ -512,11 +511,7 @@ class SupplierHTTP:
                         raise SourceAccessError("Ответ поставщика превышает допустимый размер", 200)
                     body.extend(part)
                 return Publication(bytes(body), file)
-            try:
-                extension = file_format(head) if kind == "xlsx" else None
-            except SourceFormatError:
-                extension = None
-            if not extension:
+            if kind != "xlsx":
                 raise SourceFormatError(
                     "Получен неподдерживаемый Content-Type или формат прайс-листа", 200
                 )
@@ -525,6 +520,12 @@ class SupplierHTTP:
                     stream.write(head)
                     for chunk in chunks:
                         stream.write(chunk)
+                try:
+                    extension = file_format(path)
+                except SourceFormatError as error:
+                    raise SourceFormatError(
+                        "Получен неподдерживаемый Content-Type или формат прайс-листа", 200
+                    ) from error
                 attachment = Message()
                 attachment["Content-Disposition"] = response.headers.get("content-disposition", "")
                 filename = attachment.get_filename() or unquote(
@@ -537,6 +538,10 @@ class SupplierHTTP:
             return replace(file, filename=filename)
 
     def validate_file(self, path, extension, name):
+        if extension == "doc":
+            raise SourceFormatError(
+                "Для Word DOC доступен ручной импорт по профилю поставщика", 200
+            )
         if extension == "xlsx":
             self.check_workbook(path)
         else:

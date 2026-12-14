@@ -21,6 +21,7 @@ from app.domain.xlsx_profile import (
     KFLEX_PROFILE,
     KRATS_PROFILE,
     RASHWORK_PROFILES,
+    VECTOR_PROFILE,
 )
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
@@ -61,6 +62,8 @@ from app.infrastructure.sources.rashwork import VERSION as RASHWORK_VERSION
 from app.infrastructure.sources.rashwork import RashworkParser
 from app.infrastructure.sources.santech.parser import VERSION as SANTECH_VERSION
 from app.infrastructure.sources.santech.parser import SantechParser
+from app.infrastructure.sources.vector_boilers import VERSION as VECTOR_VERSION
+from app.infrastructure.sources.vector_boilers import parse_vector
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import VERSION as VI_VERSION
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import parse_catalog
 from app.infrastructure.sources.vseinstrumenti.openapi import OpenAPI
@@ -178,6 +181,8 @@ class Container:
                 return parse_web(path, source["config"])
             if source["config"].get("parser") == ECON_PROFILE:
                 return parse_econ(path, source, checkpoint, settings)
+            if source["config"].get("parser") == VECTOR_PROFILE:
+                return parse_vector(path, source, checkpoint, settings)
             excel_profile = {
                 KRATS_PROFILE: KratsParser,
                 IMPULS_PROFILE: ImpulsParser,
@@ -217,6 +222,8 @@ class Container:
                 return WEB_VERSION
             if source["config"].get("parser") == ECON_PROFILE:
                 return ECON_VERSION
+            if source["config"].get("parser") == VECTOR_PROFILE:
+                return VECTOR_VERSION
             if source["config"].get("parser") == KRATS_PROFILE:
                 return KRATS_VERSION
             if source["config"].get("parser") == IMPULS_PROFILE:
