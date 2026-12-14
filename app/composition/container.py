@@ -11,7 +11,7 @@ from app.application.product_indexing import ProductIndexing
 from app.application.specification_name_matching import SpecificationNames
 from app.application.specification_pricing import SpecificationPricing
 from app.application.supplier_connections import SupplierConnections
-from app.domain.xlsx_profile import ECON_PROFILE, KRATS_PROFILE, RASHWORK_PROFILES
+from app.domain.xlsx_profile import ECON_PROFILE, IMPULS_PROFILE, KRATS_PROFILE, RASHWORK_PROFILES
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
 from app.infrastructure.database.connection import database
@@ -32,6 +32,8 @@ from app.infrastructure.sources.econ import VERSION as ECON_VERSION
 from app.infrastructure.sources.econ import parse_econ
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
 from app.infrastructure.sources.http import SupplierHTTP
+from app.infrastructure.sources.impuls import VERSION as IMPULS_VERSION
+from app.infrastructure.sources.impuls import ImpulsParser
 from app.infrastructure.sources.krats import VERSION as KRATS_VERSION
 from app.infrastructure.sources.krats import KratsParser
 from app.infrastructure.sources.price_formats import tabular_price
@@ -156,8 +158,13 @@ class Container:
                 return parse_web(path, source["config"])
             if source["config"].get("parser") == ECON_PROFILE:
                 return parse_econ(path, source, checkpoint, settings)
-            if source["config"].get("parser") == KRATS_PROFILE:
-                parsed = KratsParser(settings).parse_configured(path, source["config"], checkpoint)
+            excel_profile = {KRATS_PROFILE: KratsParser, IMPULS_PROFILE: ImpulsParser}.get(
+                source["config"].get("parser")
+            )
+            if excel_profile:
+                parsed = excel_profile(settings).parse_configured(
+                    path, source["config"], checkpoint
+                )
                 parsed.counts["file_format"] = "xlsx"
                 return parsed
             with tabular_price(path, settings, source["config"], checkpoint) as (table, extension):
@@ -181,6 +188,8 @@ class Container:
                 return ECON_VERSION
             if source["config"].get("parser") == KRATS_PROFILE:
                 return KRATS_VERSION
+            if source["config"].get("parser") == IMPULS_PROFILE:
+                return IMPULS_VERSION
             if source["config"].get("parser") in RASHWORK_PROFILES:
                 return RASHWORK_VERSION
             return SANTECH_VERSION if source["adapter"] == "santech" else XLSX_VERSION

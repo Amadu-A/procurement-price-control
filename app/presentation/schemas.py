@@ -9,7 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 
 from app.application.supplier_enrichment import supplier_url
-from app.domain.xlsx_profile import header_key
+from app.domain.xlsx_profile import IMPULS_PROFILE, header_key
 
 Code = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
@@ -151,7 +151,7 @@ class CategoryConfig(Input):
     mode: Literal["none", "columns", "hierarchical_rows"]
     name_field: ColumnName = "name"
     code_field: ColumnName | None = None
-    level_method: Literal["indent", "column"] = "indent"
+    level_method: Literal["indent", "column", "outline"] = "indent"
     indent_step: int = Field(default=1, ge=1, le=20)
     level_field: ColumnName = "category_level"
     skip_category_only: bool = False
@@ -215,7 +215,13 @@ class AuthFormConfig(Input):
 
 class SourceConfig(Input):
     parser: (
-        Literal["rashwork_comparison", "rashwork_catalog", "econ_pdf", "krats_membrane_tanks"]
+        Literal[
+            "rashwork_comparison",
+            "rashwork_catalog",
+            "econ_pdf",
+            "krats_membrane_tanks",
+            "impuls_personal_price",
+        ]
         | None
     ) = None
     structured_only: bool = False
@@ -255,7 +261,7 @@ class SourceConfig(Input):
 
     @model_validator(mode="after")
     def workbook_layout(self):
-        if self.parser:
+        if self.parser and self.parser != IMPULS_PROFILE:
             self.structured_only = True
         if self.header_end_row is not None and (
             self.header_row is None or self.header_end_row < self.header_row

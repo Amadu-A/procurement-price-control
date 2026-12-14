@@ -74,7 +74,7 @@ def key(value) -> str:
 HEADERS = {key(label): field for field, labels in HEADER_ALIASES.items() for label in labels}
 
 
-def identifier(cell) -> str | None:
+def identifier(cell, *, literal_format: bool = True) -> str | None:
     """Сохраняет знаки текста и ведущие нули явно заданной числовой маски Excel."""
     value = cell.value
     if value is None or value == "":
@@ -82,6 +82,15 @@ def identifier(cell) -> str | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool) and int(value) == value:
         digits = str(int(value))
         mask = getattr(cell, "number_format", "") or ""
+        if literal_format and value >= 0:
+            literal = r'(?:"[^"]*"|\\.)'
+            match = re.fullmatch(rf"({literal}*)(0+)({literal}*)", mask)
+            if match and (match[1] or match[3]):
+
+                def unquote(part: str) -> str:
+                    return "".join(a or b for a, b in re.findall(r'"([^"]*)"|\\(.)', part))
+
+                return unquote(match[1]) + digits.zfill(len(match[2])) + unquote(match[3])
         if value >= 0 and re.fullmatch(r"0+(?:-0+)*", mask):
             padded = iter(digits.zfill(mask.count("0")))
             if len(digits) <= mask.count("0"):

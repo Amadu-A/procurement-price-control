@@ -79,6 +79,10 @@ def known(values: Mapping) -> dict[str, str]:
             if match and normalized(match[1]) not in _EMPTY:
                 result["brand"] = match[1].strip()
                 break
+    labels = {normalized(result[k]) for k in ("brand", "manufacturer") if k in result}
+    for code_field in ("article", "mpn"):
+        if code_field in result and normalized(result[code_field]) in labels:
+            del result[code_field]
     return result
 
 

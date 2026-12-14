@@ -14,7 +14,12 @@ SCALE = Decimal(100_000_000)
 
 
 def commercial_quantity(quantity: Decimal, offer: dict) -> Decimal:
-    increments = [offer[k] for k in ("pack_quantity", "order_increment") if offer.get(k)]
+    steps = (
+        ("order_increment",)
+        if (offer.get("source_terms") or {}).get("pack_informational")
+        else ("pack_quantity", "order_increment")
+    )
+    increments = [offer[k] for k in steps if offer.get(k)]
     minimum = max(quantity, offer.get("minimum_order_quantity") or ZERO)
     if not increments:
         return minimum
@@ -23,6 +28,10 @@ def commercial_quantity(quantity: Decimal, offer: dict) -> Decimal:
 
 
 def applies(terms: dict, context: dict, day: date) -> bool:
+    if (terms.get("source_terms") or {}).get("personal_recipient") and any(
+        context.get(key) and not terms.get(key) for key in ("organization_guid", "contract_guid")
+    ):
+        return False
     if terms.get("valid_from") and terms["valid_from"] > day:
         return False
     if terms.get("valid_until") and terms["valid_until"] < day:

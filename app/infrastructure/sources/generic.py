@@ -38,7 +38,7 @@ from app.infrastructure.sources.xlsx_structure import (
     structure,
 )
 
-XLSX_VERSION = "generic-xlsx-v5"
+XLSX_VERSION = "generic-xlsx-v6"
 WEB_VERSION = "generic-web-v1"
 _QUANTITIES = {
     "pack_quantity",
@@ -259,7 +259,13 @@ class GenericParser(SantechParser):
         selected = []
         used_cells = 0
         for sheet in sheets:
-            shape = structure(archive, sheet, self.settings, checkpoint)
+            shape = structure(
+                archive,
+                sheet,
+                self.settings,
+                checkpoint,
+                outlines=(config.get("categories") or {}).get("level_method") == "outline",
+            )
             used_cells += shape.rows * shape.width
             if used_cells > self.settings.upload_max_cells:
                 raise SourceFormatError("Превышен общий лимит ячеек Excel")
@@ -475,7 +481,10 @@ class GenericParser(SantechParser):
                 if not config.get("categories"):
                     categories.section(str(present[0].value), sheet.title, n)
                 continue
-            raw = {field: identifier(cells[i]) for field, i in head.fields.items()}
+            raw = {
+                field: identifier(cells[i], literal_format=field in _ID_FIELDS)
+                for field, i in head.fields.items()
+            }
             if link_col and (target := shape.hyperlinks.get(f"{link_col}{n}")):
                 raw["info_url"] = target
             if (
@@ -496,6 +505,18 @@ class GenericParser(SantechParser):
             if not raw.get("name"):
                 raise SourceFormatError(f"{sheet.title}:{n}: не удалось распознать строку")
             row = product_row(raw, config, sheet.title, n, chosen)
+            for field in _ID_FIELDS & head.fields.keys():
+                cell = cells[head.fields[field]]
+                if (
+                    cell.data_type == "n"
+                    and cell.value is not None
+                    and raw[field] != str(cell.value)
+                ):
+                    row["raw"].setdefault("excel_identifiers", {})[field] = {
+                        "value": str(cell.value),
+                        "number_format": cell.number_format,
+                        "display": raw[field],
+                    }
             if variant_grid and not config.get("key_field") and raw.get("article"):
                 row["source_key"] = fingerprint(
                     [

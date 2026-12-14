@@ -210,8 +210,13 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
         raise PriceUnavailable(
             "Не подтверждена единица цены или количество, за которое указана цена"
         )
-    if requested == quoted == "м" and not offer.get("pack_quantity"):
+    informational = (offer.get("source_terms") or {}).get("pack_informational")
+    if requested == quoted and (
+        informational or (quoted == "м" and not offer.get("pack_quantity"))
+    ):
         return same_units(wanted, requested, offer, basis, pack_step=None)
+    if informational:
+        raise PriceUnavailable("Количество в упаковке указано справочно, пересчёт не подтверждён")
     kind, size, content = package(offer, params, quoted, requested)
     label = _CONTENT.fullmatch(quoted.rstrip(")"))
     pack_price = unit(label[1]) if label else quoted

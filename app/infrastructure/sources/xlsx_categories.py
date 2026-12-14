@@ -20,6 +20,7 @@ class Categories:
     def __init__(self, config: dict, header: Header, shape: SheetStructure) -> None:
         self.config = config.get("categories") or {}
         self.fields = header.fields
+        self.outlines = shape.outlines
         self.levels = self.config.get("columns") or [
             name for name in CAT_COLUMNS if name in self.fields
         ]
@@ -61,6 +62,8 @@ class Categories:
             if self.config.get("level_method", "indent") == "indent":
                 cell = cells[self.fields[name_field]]
                 depth = Decimal(str(cell.alignment.indent)) / self.config.get("indent_step", 1) + 1
+            elif self.config.get("level_method") == "outline":
+                depth = Decimal(self.outlines.get(row, 0) + 1)
             else:
                 depth = Decimal(raw.get(self.config.get("level_field", "category_level")) or "")
             if not depth.is_finite() or depth != int(depth) or not 1 <= depth <= 32:
