@@ -5,6 +5,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal
 from functools import lru_cache
 from itertools import combinations, product
 
@@ -288,11 +289,56 @@ def matching_variant(spec: Mapping, other: Mapping, code: str, brands: set[str])
     return len(words.intersection(re.findall(r"[^\W\d_]{4,}", other_title))) >= 2
 
 
+def grandfar_conflict(spec: Mapping, other: Mapping, code: str) -> bool:
+    """Проверяет полное обозначение и явно указанные исполнения насоса в чужом названии."""
+    if (
+        spec.get("brand") != "grandfar"
+        or spec.get("manufacturer") != "grandfar group"
+        or not spec.get("model")
+    ):
+        return False
+    title = other.get("name", "")
+    if code != spec.get("model") or (not code.endswith("*") and code + "*" in title):
+        return True
+    if not (
+        other.get("brand") == "grandfar"
+        or other.get("manufacturer") == "grandfar group"
+        or re.search(r"\bgrandfar\b", title)
+    ):
+        return True
+    if re.search(r"\bнасос\b" if code.startswith("acs-") else r"\bмуфта\b", title):
+        return True
+    text = remove_literal(title, code)
+    if variant := spec.get("variant"):
+        voltage = re.findall(r"\b(\d{3})\s*[вv]\b", text)
+        if voltage and set(voltage) != {variant.split()[0]}:
+            return True
+    power = spec.get("configuration", "")
+    if re.fullmatch(r"\d+(?:\.\d+)? вт", power):
+        for value, prefix in re.findall(r"\b(\d+(?:[.,]\d+)?)\s*(к?)вт\b", text):
+            if Decimal(value.replace(",", ".")) * (1000 if prefix else 1) != Decimal(
+                power.split()[0]
+            ):
+                return True
+    if size := spec.get("size"):
+        pairs = re.findall(r"\b(\d+)\s*[хx×]\s*(\d+)\s*мм\b", text)
+        if pairs and any(f"{a}×{b} мм" != size for a, b in pairs):
+            return True
+    wheel = spec.get("execution", "")
+    if wheel.startswith("материал рабочего колеса"):
+        material = re.search(r"рабочее колесо(?: из)?\s*[:–-]?\s*(чугун|нержав)", text)
+        if material and material[1] not in wheel:
+            return True
+    return False
+
+
 def decision(a: Evidence, b: Evidence, code: str, strong: bool) -> str:
     """Применяет матрицу к двум предложениям с общим полным кодом."""
     if reason := conflict(a, b):
         return reason
     left, right = a.values, b.values
+    if grandfar_conflict(left, right, code) or grandfar_conflict(right, left, code):
+        return "execution"
     if (mark := ld_marking(left)) and (other := ld_marking(right)):
         if mark != other or fitting_conflict(left, right):
             return "execution"

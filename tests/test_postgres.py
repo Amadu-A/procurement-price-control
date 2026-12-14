@@ -3075,3 +3075,78 @@ async def test_ld_source_article_search_and_specification(flow, xlsx):
         page = ok(await client.get("/api/v1/products", params={"q": spelling, "source": sid}))
         assert page["total"] == 1 and matches[spelling] == {page["items"][0]["id"]}
     assert not await container.spec_catalog.articles({code.lower().removesuffix(".0")})
+
+
+@pytest.mark.asyncio
+async def test_grandfar_parallel_observations_and_price_history(flow, xlsx):
+    from tests.test_grandfar import HEADERS, PROFILE, PUMP, UNITS
+
+    client, container = flow
+    _, source = await create_supplier(client, "Испытание GRANDFAR")
+    sid = source["id"]
+    config = {**PROFILE, "structured_only": True}
+    ok(await client.patch("/api/v1/sources/" + sid, json={"config": config, "full_catalog": False}))
+
+    async def publish(data):
+        job = await consume(container, ok(await upload(client, sid, data), 202)["id"])
+        assert job["status"] == "succeeded", job["error"]
+        return job["progress"]
+
+    def workbook(price):
+        line = [*PUMP[:-1], price]
+        return xlsx([HEADERS, UNITS, [*line, None, "ACS-50", "DN50", '1"', "#N/A"], line])
+
+    async def snapshot():
+        async with container.engine.connect() as conn:
+            return {
+                r.source_item_key: r
+                for r in await conn.execute(
+                    select(
+                        offers.c.source_item_key,
+                        offers.c.id,
+                        offers.c.product_id,
+                        offers.c.is_available_in_source,
+                        versions.c.listed_price,
+                        versions.c.currency,
+                        versions.c.vat_mode,
+                        versions.c.vat_rate,
+                        versions.c.price_with_vat,
+                        versions.c.price_without_vat,
+                        versions.c.price_status,
+                    )
+                    .join(versions, versions.c.id == offers.c.current_version_id)
+                    .where(offers.c.source_id == UUID(sid))
+                )
+            }
+
+    data = workbook(296)
+    first = await publish(data)
+    assert first["product_rows"] == 3 and first["new_offers"] == 2
+    original = await snapshot()
+    pump = original[PUMP[0]]
+    coupling = original["ACS-50"]
+    assert pump.price_with_vat == pump.listed_price == 296
+    assert (pump.currency, pump.vat_mode, pump.vat_rate) == ("USD", "included", None)
+    assert pump.price_without_vat is None
+    assert coupling.price_status == "invalid" and coupling.listed_price is None
+    assert coupling.is_available_in_source and coupling.product_id != pump.product_id
+    assert (await publish(data))["new_versions"] == 0
+    assert (await publish(workbook(300)))["new_versions"] == 1
+    after = await snapshot()
+    assert after[PUMP[0]].id == pump.id and after[PUMP[0]].product_id == pump.product_id
+    assert after[PUMP[0]].listed_price == 300 and after["ACS-50"] == coupling
+    async with container.engine.connect() as conn:
+        assert (
+            await conn.scalar(
+                select(func.count()).select_from(versions).where(versions.c.offer_id == pump.id)
+            )
+            == 2
+        )
+        assert (
+            await conn.scalar(
+                select(func.count())
+                .select_from(observations)
+                .where(observations.c.offer_id == pump.id)
+            )
+            == 4
+        )

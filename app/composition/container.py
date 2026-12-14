@@ -16,6 +16,7 @@ from app.domain.xlsx_profile import (
     EFI_PROFILES,
     EKOMERA_PROFILE,
     GAZOVIK_PROFILE,
+    GRANDFAR_PROFILE,
     IMPULS_PROFILE,
     KATVUL_PROFILE,
     KFLEX_PROFILE,
@@ -50,6 +51,8 @@ from app.infrastructure.sources.ekomera import EkomeraParser
 from app.infrastructure.sources.gazovik import VERSION as GAZOVIK_VERSION
 from app.infrastructure.sources.gazovik import GazovikParser
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
+from app.infrastructure.sources.grandfar import VERSION as GRANDFAR_VERSION
+from app.infrastructure.sources.grandfar import GrandfarParser
 from app.infrastructure.sources.http import SupplierHTTP
 from app.infrastructure.sources.impuls import VERSION as IMPULS_VERSION
 from app.infrastructure.sources.impuls import ImpulsParser
@@ -196,6 +199,7 @@ class Container:
                 KFLEX_PROFILE: KflexParser,
                 KATVUL_PROFILE: KatvulParser,
                 EKOMERA_PROFILE: EkomeraParser,
+                GRANDFAR_PROFILE: GrandfarParser,
                 VZLET_ARMATURA_PROFILE: VzletArmaturaParser,
             }.get(source["config"].get("parser"))
             if excel_profile:
@@ -251,6 +255,8 @@ class Container:
                 return KFLEX_VERSION
             if source["config"].get("parser") == EKOMERA_PROFILE:
                 return EKOMERA_VERSION
+            if source["config"].get("parser") == GRANDFAR_PROFILE:
+                return GRANDFAR_VERSION
             if source["config"].get("parser") == KATVUL_PROFILE:
                 return KATVUL_VERSION
             if source["config"].get("parser") in RASHWORK_PROFILES:

@@ -26,6 +26,7 @@ from app.domain.xlsx_profile import (
     EFI_PROFILES,
     EKOMERA_PROFILE,
     GAZOVIK_PROFILE,
+    GRANDFAR_PROFILE,
     IMPULS_PROFILE,
     KATVUL_PROFILE,
     KFLEX_PROFILE,
@@ -98,7 +99,7 @@ async def candidate_products(conn, source, incoming):
                 {"supplier": source["supplier_id"]},
             )
         )
-    if profile in {KFLEX_PROFILE, EKOMERA_PROFILE}:
+    if profile in {KFLEX_PROFILE, EKOMERA_PROFILE, GRANDFAR_PROFILE}:
         found = set(
             await conn.scalars(
                 text("""
@@ -367,6 +368,7 @@ def make_plan(
         VZLET_ARMATURA_PROFILE,
         VECTOR_PROFILE,
         EKOMERA_PROFILE,
+        GRANDFAR_PROFILE,
         GAZOVIK_PROFILE,
         KFLEX_PROFILE,
         KATVUL_PROFILE,

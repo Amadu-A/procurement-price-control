@@ -238,7 +238,7 @@ def price_options(row, prefix="") -> list[dict]:
     if choices and choices[0]["field"] == "price_with_vat":
         choices[0]["secondary"] = value("price_without_vat")
     if not (
-        document_date
+        (document_date or source_terms.get("single_gross_price"))
         and value("vat_mode") == "included"
         and value("listed_price") == value("price_with_vat")
     ):
