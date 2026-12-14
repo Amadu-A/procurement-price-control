@@ -21,7 +21,7 @@ from app.application.timing import timed
 from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.domain.catalog import normalized
 from app.domain.product_identity import FIELDS, Evidence, conflict, group_products, known
-from app.domain.xlsx_profile import IMPULS_PROFILE, RASHWORK_PROFILES
+from app.domain.xlsx_profile import EFI_PROFILES, GAZOVIK_PROFILE, IMPULS_PROFILE, RASHWORK_PROFILES
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.schema import (
@@ -284,7 +284,11 @@ def make_plan(
             rejected.update(related)
             pending.extend(related)
 
-    preserve_existing = (source.get("config") or {}).get("parser") == IMPULS_PROFILE
+    preserve_existing = (source.get("config") or {}).get("parser") in {
+        *EFI_PROFILES,
+        GAZOVIK_PROFILE,
+        IMPULS_PROFILE,
+    }
     incoming_keys = {key for key, _, _ in incoming} if preserve_existing else set()
     for n, group in enumerate(groups.members):
         if preserve_existing and incoming_keys.isdisjoint(group):

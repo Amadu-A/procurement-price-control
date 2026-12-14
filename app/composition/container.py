@@ -11,7 +11,14 @@ from app.application.product_indexing import ProductIndexing
 from app.application.specification_name_matching import SpecificationNames
 from app.application.specification_pricing import SpecificationPricing
 from app.application.supplier_connections import SupplierConnections
-from app.domain.xlsx_profile import ECON_PROFILE, IMPULS_PROFILE, KRATS_PROFILE, RASHWORK_PROFILES
+from app.domain.xlsx_profile import (
+    ECON_PROFILE,
+    EFI_PROFILES,
+    GAZOVIK_PROFILE,
+    IMPULS_PROFILE,
+    KRATS_PROFILE,
+    RASHWORK_PROFILES,
+)
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
 from app.infrastructure.database.connection import database
@@ -30,6 +37,10 @@ from app.infrastructure.source_credentials import CredentialsCipher
 from app.infrastructure.sources.browser import BrowserPublication
 from app.infrastructure.sources.econ import VERSION as ECON_VERSION
 from app.infrastructure.sources.econ import parse_econ
+from app.infrastructure.sources.efi import VERSION as EFI_VERSION
+from app.infrastructure.sources.efi import EfiParser
+from app.infrastructure.sources.gazovik import VERSION as GAZOVIK_VERSION
+from app.infrastructure.sources.gazovik import GazovikParser
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
 from app.infrastructure.sources.http import SupplierHTTP
 from app.infrastructure.sources.impuls import VERSION as IMPULS_VERSION
@@ -158,9 +169,11 @@ class Container:
                 return parse_web(path, source["config"])
             if source["config"].get("parser") == ECON_PROFILE:
                 return parse_econ(path, source, checkpoint, settings)
-            excel_profile = {KRATS_PROFILE: KratsParser, IMPULS_PROFILE: ImpulsParser}.get(
-                source["config"].get("parser")
-            )
+            excel_profile = {
+                KRATS_PROFILE: KratsParser,
+                IMPULS_PROFILE: ImpulsParser,
+                GAZOVIK_PROFILE: GazovikParser,
+            }.get(source["config"].get("parser"))
             if excel_profile:
                 parsed = excel_profile(settings).parse_configured(
                     path, source["config"], checkpoint
@@ -170,6 +183,10 @@ class Container:
             with tabular_price(path, settings, source["config"], checkpoint) as (table, extension):
                 if source["adapter"] == "santech":
                     parsed = santech.parse(table, checkpoint)
+                elif source["config"].get("parser") in EFI_PROFILES:
+                    parsed = EfiParser(settings).parse_configured(
+                        table, source["config"], checkpoint
+                    )
                 elif source["config"].get("parser") in RASHWORK_PROFILES:
                     parsed = RashworkParser(settings).parse_configured(
                         table, source["config"], checkpoint
@@ -190,6 +207,10 @@ class Container:
                 return KRATS_VERSION
             if source["config"].get("parser") == IMPULS_PROFILE:
                 return IMPULS_VERSION
+            if source["config"].get("parser") in EFI_PROFILES:
+                return EFI_VERSION
+            if source["config"].get("parser") == GAZOVIK_PROFILE:
+                return GAZOVIK_VERSION
             if source["config"].get("parser") in RASHWORK_PROFILES:
                 return RASHWORK_VERSION
             return SANTECH_VERSION if source["adapter"] == "santech" else XLSX_VERSION

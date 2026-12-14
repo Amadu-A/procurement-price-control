@@ -136,6 +136,149 @@ async def consume(container, job_id):
 
 
 @pytest.mark.asyncio
+async def test_manual_series_matrix_observations_and_reupload(flow, tmp_path):
+    from openpyxl import Workbook
+
+    client, container = flow
+    supplier = ok(
+        await client.post(
+            "/api/v1/suppliers",
+            json={
+                "name": "Проверка ручных серий",
+                "create_default_source": False,
+            },
+        ),
+        201,
+    )
+    sid = supplier["id"]
+    ok(await client.patch(f"/api/v1/suppliers/{sid}", json={"connection": {"url": None}}))
+    assert ok(await client.get(f"/api/v1/suppliers/{sid}/sources")) == []
+    source = ok(
+        await client.post(
+            f"/api/v1/suppliers/{sid}/sources",
+            json={
+                "name": "Матрица",
+                "code": "matrix",
+                "config": {"parser": "gazovik_xlsx", "structured_only": True},
+            },
+        ),
+        201,
+    )
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "MADAS_2"
+    sheet.append(["Точную цену уточняйте, указаны в евро!"])
+    sheet.append(["Дроссельные заслонки RGSF производства MADAS"])
+    sheet.append(["DN", "Код", "Цена с НДС, €", "Код", "Цена с НДС, €"])
+    tag = str(uuid4())[:8]
+    sheet.append([50, tag, "по запросу", tag, 54])
+    path = tmp_path / "matrix.xlsx"
+    book.save(path)
+    for repeat in (False, True):
+        job = await consume(
+            container, ok(await upload(client, source["id"], path.read_bytes()), 202)["id"]
+        )
+        assert job["status"] == "succeeded", job["error"]
+        assert bool(job["progress"].get("unchanged_file")) == repeat
+    async with container.engine.connect() as conn:
+        pairs = (
+            await conn.execute(
+                select(offers.c.id, offers.c.product_id).where(
+                    offers.c.source_id == UUID(source["id"])
+                )
+            )
+        ).all()
+        assert len(pairs) == len({row.product_id for row in pairs}) == 2
+        records = (
+            (
+                await conn.execute(
+                    select(observations.c.original_payload).where(
+                        observations.c.source_id == UUID(source["id"])
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert {r["price_cell"] for r in records} == {"C4", "E4"}
+        assert all(r["sheet"] == "MADAS_2" and r["row"] == 4 for r in records)
+
+    other = ok(
+        await client.post(
+            f"/api/v1/suppliers/{sid}/sources",
+            json={
+                "code": "efi_balancing",
+                "name": "Балансировка",
+                "config": {"parser": "efi_balancing"},
+            },
+        ),
+        201,
+    )
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Балансировочные клапаны муфт."
+    sheet.append(
+        [
+            "Ручная балансировка",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            "Введите скидку",
+            None,
+            0,
+        ]
+    )
+    sheet.append(
+        [
+            "Изображение",
+            "Тип присоединения",
+            "DN",
+            "Kvs",
+            "Модификация",
+            "Код",
+            "Код с 2027 г.",
+            None,
+            "Цена руб. без НДС",
+        ]
+    )
+    sheet.append(
+        [
+            None,
+            "Резьба",
+            15,
+            2,
+            None,
+            "A-" + tag,
+            None,
+            None,
+            100,
+            "=I3*1.22",
+            "=ROUND(J3*(1-$L$1),2)",
+        ]
+    )
+    sheet.append(["Балансировочный прибор"])
+    sheet.append(
+        [None, "Измерительный прибор", None, None, None, "B-" + tag, None, None, "По запросу"]
+    )
+    book.save(path)
+    job = await consume(
+        container, ok(await upload(client, other["id"], path.read_bytes()), 202)["id"]
+    )
+    assert job["status"] == "succeeded", job["error"]
+    assert len(ok(await client.get(f"/api/v1/suppliers/{sid}/sources"))) == 2
+    for imported_source in (source, other):
+        response = await client.get(
+            "/api/v1/price-lists", params={"source_id": imported_source["id"]}
+        )
+        assert ok(response)[0]["retained"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("main_first", [False, True])
 async def test_rashwork_partial_series_preserve_identity_and_prices(flow, main_first):
     from app.domain.specification_prices import source_tariffs

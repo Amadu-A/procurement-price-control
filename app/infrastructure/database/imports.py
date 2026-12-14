@@ -431,6 +431,9 @@ class Publisher:
                 totals["unchanged_prices"] += 1
             else:
                 version_id = uuid4()
+                # В одном пакете бывают строки с особыми условиями и без них.
+                # Для INSERT набор колонок одинаков. Отпечаток выше сохраняет прежний формат.
+                commercial.setdefault("source_terms", None)
                 new_versions.append(
                     {
                         "id": version_id,

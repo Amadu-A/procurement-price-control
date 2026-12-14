@@ -50,11 +50,17 @@ async def get_suppliers(request: Request, q: str = Query("", max_length=240)) ->
 async def create_supplier(request: Request, body: SupplierCreate) -> dict:
     user = actor(request)
     container = c(request)
-    primary = await container.connections.primary(
-        None, body.connection.settings() if body.connection else {}
+    if body.connection and not body.create_default_source:
+        raise HTTPException(422, "Для настройки подключения включите основной источник")
+    primary = (
+        await container.connections.primary(
+            None, body.connection.settings() if body.connection else {}
+        )
+        if body.create_default_source
+        else None
     )
     return await container.catalog.change_supplier(
-        body.model_dump(exclude={"connection"}), user, primary=primary
+        body.model_dump(exclude={"connection", "create_default_source"}), user, primary=primary
     )
 
 
@@ -70,6 +76,8 @@ async def patch_supplier(request: Request, supplier_id: UUID, body: SupplierPatc
         if body.connection
         else None
     )
+    if primary and not primary.source_id and not primary.values.get("url"):
+        primary = None
     return await container.catalog.change_supplier(values, user, supplier_id, primary=primary)
 
 

@@ -62,6 +62,7 @@ class SupplierFields(Input):
 
 
 class SupplierCreate(SupplierFields):
+    create_default_source: bool = True
     slug: Code | None = None
     name: Label
 
@@ -221,6 +222,11 @@ class SourceConfig(Input):
             "econ_pdf",
             "krats_membrane_tanks",
             "impuls_personal_price",
+            "efi_balancing",
+            "efi_special",
+            "efi_standard",
+            "efi_personal",
+            "gazovik_xlsx",
         ]
         | None
     ) = None
@@ -261,7 +267,12 @@ class SourceConfig(Input):
 
     @model_validator(mode="after")
     def workbook_layout(self):
-        if self.parser and self.parser != IMPULS_PROFILE:
+        if self.parser and self.parser not in {
+            IMPULS_PROFILE,
+            "gazovik_xlsx",
+            "efi_standard",
+            "efi_special",
+        }:
             self.structured_only = True
         if self.header_end_row is not None and (
             self.header_row is None or self.header_end_row < self.header_row

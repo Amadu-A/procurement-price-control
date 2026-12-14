@@ -28,7 +28,10 @@ def commercial_quantity(quantity: Decimal, offer: dict) -> Decimal:
 
 
 def applies(terms: dict, context: dict, day: date) -> bool:
-    if (terms.get("source_terms") or {}).get("personal_recipient") and any(
+    source_terms = terms.get("source_terms") or {}
+    if source_terms.get("requires_recipient_match") and not terms.get("organization_guid"):
+        return False
+    if source_terms.get("personal_recipient") and any(
         context.get(key) and not terms.get(key) for key in ("organization_guid", "contract_guid")
     ):
         return False
