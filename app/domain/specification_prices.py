@@ -159,7 +159,12 @@ def source_tariffs(offer: dict, context: dict):
             r = tax(offer, "price_without_vat", net, desired)
         for candidate in (field, "listed_price"):
             if amount := number(offer.get(candidate)):
-                return tax(offer, candidate, amount, desired), r, "discounted_retail", False
+                kind = (
+                    "base"
+                    if terms.get("discount_basis") == "supplier_base"
+                    else "discounted_retail"
+                )
+                return tax(offer, candidate, amount, desired), r, kind, False
     # Налоговые колонки основного тарифа — его собственные представления.
     # Они не описывают розничную цену соседней колонки.
     preferred = (
@@ -206,8 +211,13 @@ class AdjustedPrice:
 def apply_agreement(base, kind, units, offer, rules, context, supplier_extra):
     subtotal = base.amount * units.price_factor * units.quantity
     regular = AdjustedPrice(base, kind, subtotal)
-    if kind == "discounted_retail":
-        regular.percent = Decimal(offer["source_terms"]["discount_percent"])
+    terms = offer.get("source_terms") or {}
+    if (
+        kind in {"discounted_retail", "base"}
+        and offer.get("discount_included")
+        and terms.get("discount_percent") is not None
+    ):
+        regular.percent = Decimal(terms["discount_percent"])
     if kind == "contract":
         return regular
     eligible = discount_candidates(

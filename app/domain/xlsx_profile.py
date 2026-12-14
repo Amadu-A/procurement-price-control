@@ -8,6 +8,7 @@ RASHWORK_PROFILES = frozenset({"rashwork_comparison", "rashwork_catalog"})
 ECON_PROFILE = "econ_pdf"
 KRATS_PROFILE = "krats_membrane_tanks"
 IMPULS_PROFILE = "impuls_personal_price"
+IMP_PUMPS_PROFILE = "imp_pumps"
 EFI_PROFILES = frozenset({"efi_balancing", "efi_special", "efi_standard", "efi_personal"})
 GAZOVIK_PROFILE = "gazovik_xlsx"
 KFLEX_PROFILE = "kflex_xlsx"

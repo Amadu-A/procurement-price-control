@@ -1,9 +1,10 @@
 # app/infrastructure/sources/matrix_book.py
 """Чтение ограниченных по размеру товарных матриц с сохранением геометрии Excel."""
 
+import re
 from collections import Counter
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from openpyxl.utils import column_index_from_string, get_column_letter
 
@@ -26,6 +27,35 @@ def money(value) -> Decimal:
 
 def cents(value: Decimal) -> str:
     return format(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
+
+
+def decimal(value, field: str) -> Decimal:
+    try:
+        result = Decimal(str(value).strip().replace(",", "."))
+        if not result.is_finite() or result < 0 or result >= 10**16:
+            raise InvalidOperation
+        return result
+    except InvalidOperation as exc:
+        raise ValueError(f"Некорректное значение {field}") from exc
+
+
+def formula(cell, expected: Decimal, pattern: str, cached) -> str:
+    """Проверяет разрешённую формулу и её кэш без выполнения выражений Excel."""
+    value = cell.value
+    if cell.data_type == "f":
+        if not re.fullmatch(pattern, str(value).replace(" ", "").upper()):
+            raise ValueError(f"Неизвестная формула {cell.coordinate}")
+        value = cached
+    if value is not None:
+        observed = decimal(value, cell.coordinate)
+        tolerance = max(Decimal("0.0000001"), expected * Decimal("0.00000000000001"))
+        if abs(expected - observed) > tolerance:
+            raise ValueError(f"Значение {cell.coordinate} расходится с расчётом")
+        if cents(observed) == cents(expected):
+            return cents(observed)
+    elif cell.data_type != "f":
+        raise ValueError("Отсутствует расчётное значение")
+    return cents(expected)
 
 
 @dataclass(frozen=True)

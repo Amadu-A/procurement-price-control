@@ -27,6 +27,7 @@ from app.domain.xlsx_profile import (
     EKOMERA_PROFILE,
     GAZOVIK_PROFILE,
     GRANDFAR_PROFILE,
+    IMP_PUMPS_PROFILE,
     IMPULS_PROFILE,
     KATVUL_PROFILE,
     KFLEX_PROFILE,
@@ -99,7 +100,7 @@ async def candidate_products(conn, source, incoming):
                 {"supplier": source["supplier_id"]},
             )
         )
-    if profile in {KFLEX_PROFILE, EKOMERA_PROFILE, GRANDFAR_PROFILE}:
+    if profile in {KFLEX_PROFILE, EKOMERA_PROFILE, GRANDFAR_PROFILE, IMP_PUMPS_PROFILE}:
         found = set(
             await conn.scalars(
                 text("""
@@ -373,6 +374,7 @@ def make_plan(
         KFLEX_PROFILE,
         KATVUL_PROFILE,
         IMPULS_PROFILE,
+        IMP_PUMPS_PROFILE,
     }
     incoming_keys = {key for key, _, _ in incoming} if preserve_existing else set()
     for n, group in enumerate(groups.members):

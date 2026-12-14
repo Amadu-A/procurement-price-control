@@ -11,6 +11,7 @@ from app.application.source_ports import SourceFormatError, SourcePriceList
 from app.domain.specification_prices import money
 from app.domain.xlsx_profile import header_key
 from app.infrastructure.sources.generic import GenericParser, product_row
+from app.infrastructure.sources.matrix_book import decimal, formula
 from app.infrastructure.sources.rashwork_facts import (
     DN,
     TYPE,
@@ -26,33 +27,6 @@ COMPARISON = "rashwork_comparison"
 CATALOG = "rashwork_catalog"
 VERSION = "rashwork-v1"
 CENT = Decimal("0.01")
-
-
-def decimal(value, field):
-    try:
-        result = Decimal(str(value).strip().replace(",", "."))
-        if not result.is_finite() or result < 0 or result >= 10**16:
-            raise InvalidOperation
-        return result
-    except InvalidOperation as exc:
-        raise ValueError(f"Некорректное значение {field}") from exc
-
-
-def formula(cell, expected, pattern, cached):
-    """Проверяет разрешённую формулу и её кэш без выполнения выражений Excel."""
-    value = cell.value
-    if cell.data_type == "f":
-        if not re.fullmatch(pattern, str(value).replace(" ", "").upper()):
-            raise ValueError(f"Неизвестная формула {cell.coordinate}")
-        value = cached
-    if value is not None:
-        observed = decimal(value, cell.coordinate)
-        tolerance = max(Decimal("0.0000001"), expected * Decimal("0.00000000000001"))
-        if abs(expected - observed) > tolerance:
-            raise ValueError(f"Значение {cell.coordinate} расходится с расчётом")
-    elif cell.data_type != "f":
-        raise ValueError("Отсутствует расчётное значение")
-    return str(money(expected))
 
 
 def divisor(cell, prefix):

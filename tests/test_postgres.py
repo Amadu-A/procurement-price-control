@@ -3150,3 +3150,75 @@ async def test_grandfar_parallel_observations_and_price_history(flow, xlsx):
             )
             == 4
         )
+
+
+@pytest.mark.asyncio
+async def test_imp_pumps_publication_discount_history_and_distinct_articles(flow):
+    from tests.test_imp_pumps import PROFILE, book
+
+    client, container = flow
+    _, source = await create_supplier(client, "Испытание индивидуального прайса IMP")
+    sid = source["id"]
+    ok(
+        await client.patch(
+            "/api/v1/sources/" + sid, json={"config": PROFILE, "full_catalog": False}
+        )
+    )
+
+    async def publish(body):
+        return await consume(container, ok(await upload(client, sid, body), 202)["id"])
+
+    async def snapshot():
+        async with container.engine.connect() as conn:
+            return {
+                r.source_item_key: r
+                for r in await conn.execute(
+                    select(
+                        offers.c.id,
+                        offers.c.source_item_key,
+                        offers.c.product_id,
+                        versions.c.price_with_vat,
+                        versions.c.price_without_vat,
+                        versions.c.valid_from,
+                        versions.c.currency,
+                        versions.c.discount_included,
+                        versions.c.vat_rate,
+                        versions.c.price_status,
+                        versions.c.retail_price,
+                        versions.c.source_terms,
+                    )
+                    .join(versions, versions.c.id == offers.c.current_version_id)
+                    .where(offers.c.source_id == UUID(sid))
+                )
+            }
+
+    body = book()
+    initial = await publish(body)
+    assert initial["status"] == "succeeded", initial["error"]
+    assert initial["progress"]["new_offers"] == 8
+    first = await snapshot()
+    pump = first["9876543210"]
+    assert pump.product_id != first["9876543210-1"].product_id
+    assert len(first) == 8 and "444000" not in first
+    assert pump.price_without_vat == 5103 and pump.price_with_vat == Decimal("6123.60")
+    assert pump.vat_rate == 20 and pump.discount_included and pump.retail_price is None
+    assert pump.currency == "RUB" and pump.valid_from.isoformat() == "2025-03-04"
+    assert first["Z-10"].price_status == first["Z-20"].price_status == "invalid"
+    assert first["CL 100-50/4/1.0Z"].price_status == "on_request"
+    assert first["NONE"].price_status == "missing"
+    assert (await publish(body))["progress"]["new_versions"] == 0
+    assert (await publish(book(caches={"J6": 1})))["status"] == "failed"
+    assert (await snapshot()) == first
+    changed = await publish(book(rate=96, discount=0.1, vat=12))
+    assert changed["status"] == "succeeded" and changed["progress"]["new_offers"] == 0
+    current = (await snapshot())["9876543210"]
+    assert current.product_id == pump.product_id and current.id == pump.id
+    assert current.price_without_vat == 7776 and current.price_with_vat == Decimal("8709.12")
+    assert current.source_terms["discount_percent"] == "10"
+    async with container.engine.connect() as conn:
+        assert (
+            await conn.scalar(
+                select(func.count()).select_from(versions).where(versions.c.offer_id == pump.id)
+            )
+            == 2
+        )

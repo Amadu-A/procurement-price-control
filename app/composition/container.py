@@ -17,6 +17,7 @@ from app.domain.xlsx_profile import (
     EKOMERA_PROFILE,
     GAZOVIK_PROFILE,
     GRANDFAR_PROFILE,
+    IMP_PUMPS_PROFILE,
     IMPULS_PROFILE,
     KATVUL_PROFILE,
     KFLEX_PROFILE,
@@ -54,6 +55,8 @@ from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, Generi
 from app.infrastructure.sources.grandfar import VERSION as GRANDFAR_VERSION
 from app.infrastructure.sources.grandfar import GrandfarParser
 from app.infrastructure.sources.http import SupplierHTTP
+from app.infrastructure.sources.imp_pumps import VERSION as IMP_PUMPS_VERSION
+from app.infrastructure.sources.imp_pumps import ImpPumpsParser
 from app.infrastructure.sources.impuls import VERSION as IMPULS_VERSION
 from app.infrastructure.sources.impuls import ImpulsParser
 from app.infrastructure.sources.katvul import VERSION as KATVUL_VERSION
@@ -195,6 +198,7 @@ class Container:
             excel_profile = {
                 KRATS_PROFILE: KratsParser,
                 IMPULS_PROFILE: ImpulsParser,
+                IMP_PUMPS_PROFILE: ImpPumpsParser,
                 GAZOVIK_PROFILE: GazovikParser,
                 KFLEX_PROFILE: KflexParser,
                 KATVUL_PROFILE: KatvulParser,
@@ -247,6 +251,8 @@ class Container:
                 return KRATS_VERSION
             if source["config"].get("parser") == IMPULS_PROFILE:
                 return IMPULS_VERSION
+            if source["config"].get("parser") == IMP_PUMPS_PROFILE:
+                return IMP_PUMPS_VERSION
             if source["config"].get("parser") in EFI_PROFILES:
                 return EFI_VERSION
             if source["config"].get("parser") == GAZOVIK_PROFILE:

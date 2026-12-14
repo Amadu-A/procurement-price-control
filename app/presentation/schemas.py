@@ -9,7 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 
 from app.application.supplier_enrichment import supplier_url
-from app.domain.xlsx_profile import IMPULS_PROFILE, header_key
+from app.domain.xlsx_profile import IMP_PUMPS_PROFILE, IMPULS_PROFILE, header_key
 
 Code = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
@@ -222,6 +222,7 @@ class SourceConfig(Input):
             "econ_pdf",
             "krats_membrane_tanks",
             "impuls_personal_price",
+            "imp_pumps",
             "efi_balancing",
             "efi_special",
             "efi_standard",
@@ -281,6 +282,7 @@ class SourceConfig(Input):
             raise ValueError("Подтвердите валюту цены поставки")
         if self.parser and self.parser not in {
             IMPULS_PROFILE,
+            IMP_PUMPS_PROFILE,
             "ekomera_xlsx",
             "gazovik_xlsx",
             "efi_standard",
