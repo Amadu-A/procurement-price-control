@@ -24,6 +24,27 @@ def groups(*rows):
     )
 
 
+@pytest.mark.parametrize(
+    ("model", "volts", "expected"), [("280A", 220, 2), ("280В", 380, 2), ("280В", 220, 1)]
+)
+def test_shimge_article_in_another_catalog_requires_same_execution(model, volts, expected):
+    source = dict(
+        brand="SHIMGE",
+        model="XP50-12F-280В",
+        mpn="XP50-12F-280В",
+        article="ТСК/12345",
+        variant="220 В",
+        name="XP50-12F-280В. Насос, 220В",
+    )
+    other = dict(
+        brand="SHIMGE",
+        article="A9331",
+        name=f"Насос XP50-12F-{model} PN10 1х{volts}В/50 Гц SHIMGE ТСК/12345",
+    )
+    for pair in permutations((source, other)):
+        assert len(groups(*pair).members) == expected
+
+
 def test_confirmed_order_pair_preserves_existing_article_group():
     label = {"name": NAME, "brand": "Завод"}
     old, api, other, extra = ("old", "01"), ("api", "01"), ("other", "40"), ("extra", "01")

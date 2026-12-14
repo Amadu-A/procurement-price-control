@@ -332,12 +332,33 @@ def grandfar_conflict(spec: Mapping, other: Mapping, code: str) -> bool:
     return False
 
 
+def shimge_conflict(spec: Mapping, other: Mapping, code: str) -> bool:
+    """Артикул дистрибьютора не заменяет полную модель и напряжение SHIMGE."""
+    model = spec.get("model")
+    if spec.get("brand") != "shimge" or not model or spec.get("mpn") != model:
+        return False
+    title = other.get("name", "")
+    if (
+        code == spec.get("article")
+        and model not in (other.get("model"), other.get("mpn"))
+        and remove_literal(title, model) == title
+    ):
+        return True
+    voltage = re.fullmatch(r"(\d{3}) в", spec.get("variant", ""))
+    if not voltage:
+        return False
+    stated = set(re.findall(r"(?<!\d)(\d{3})\s*[вv]\b", remove_literal(title, model)))
+    return bool(stated and voltage[1] not in stated)
+
+
 def decision(a: Evidence, b: Evidence, code: str, strong: bool) -> str:
     """Применяет матрицу к двум предложениям с общим полным кодом."""
     if reason := conflict(a, b):
         return reason
     left, right = a.values, b.values
     if grandfar_conflict(left, right, code) or grandfar_conflict(right, left, code):
+        return "execution"
+    if shimge_conflict(left, right, code) or shimge_conflict(right, left, code):
         return "execution"
     if (mark := ld_marking(left)) and (other := ld_marking(right)):
         if mark != other or fitting_conflict(left, right):
