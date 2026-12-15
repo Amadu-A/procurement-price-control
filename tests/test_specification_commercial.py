@@ -10,6 +10,7 @@ from openpyxl import load_workbook
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.styles import PatternFill
 
+from app.domain.pricing import commercial_quantity
 from app.domain.specification_prices import choose_price, specification_costs
 from app.infrastructure.sources.generic import product_row
 from app.infrastructure.specification_io import export, inspect_file, template
@@ -149,6 +150,28 @@ def test_pack_basis_stock_and_minimum():
     # Поштучная цена и обязательная упаковка не превращают цену одной штуки в цену коробки.
     q = priced(line("135"), seller(pack_quantity=D(50), retail_price=D(40)))
     assert (q["purchase_price"], q["total"]) == ("2000.00", "6000.00")
+
+
+def test_retail_piece_in_transport_box():
+    box = seller(
+        pack_quantity=D(30),
+        retail_price=D(322),
+        price_with_vat=D(322),
+        purchase_price_field="retail_price",
+        source_terms={"retail_only": True},
+    )
+    for qty in ("1", "31"):
+        result = priced(line(qty), box)
+        assert result["purchase_price"] == "322.00"
+        assert result["actual_quantity"] == qty and result["excess_quantity"] == "0"
+        assert result["supplier_unit"] == "шт." and result["is_estimated"]
+        assert D(result["total"]) == D(qty) * 322
+        assert commercial_quantity(D(qty), box) == D(qty)
+    limited = box | {"minimum_order_quantity": D(7), "order_increment": D(4)}
+    assert priced(line(), limited)["actual_quantity"] == "8"
+    required = box | {"source_terms": {"retail_only": True, "pack_informational": False}}
+    assert priced(line(), required)["actual_quantity"] == "30"
+    assert priced(line(), box | {"price_unit": "упак."})["actual_quantity"] == "30"
 
 
 def test_total_ranking_and_equal_cost_prefer_less_overage():

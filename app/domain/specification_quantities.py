@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 
-from app.domain.pricing import commercial_quantity
+from app.domain.pricing import commercial_quantity, informational_pack
 from app.domain.xlsx_profile import header_key, normalize_unit
 
 ONE = Decimal(1)
@@ -261,7 +261,7 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
         converted = documented_package(wanted, requested, quoted, basis, offer, terms)
         if converted is not None:
             return converted
-    informational = terms.get("pack_informational")
+    informational = informational_pack(offer)
     if requested == quoted and (
         informational or (quoted == "м" and not offer.get("pack_quantity"))
     ):

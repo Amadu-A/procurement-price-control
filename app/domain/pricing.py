@@ -13,11 +13,22 @@ HUNDRED = Decimal(100)
 SCALE = Decimal(100_000_000)
 
 
+def informational_pack(offer: dict) -> bool:
+    """Для розницы за штуку размер транспортной коробки сам по себе не задаёт кратность."""
+    terms = offer.get("source_terms") or {}
+    if "pack_informational" in terms:
+        return bool(terms["pack_informational"])
+    return bool(
+        terms.get("retail_only")
+        and offer.get("pack_quantity")
+        and normalize_unit(offer.get("price_unit") or "") == "шт."
+        and offer.get("price_quantity") == 1
+    )
+
+
 def commercial_quantity(quantity: Decimal, offer: dict) -> Decimal:
     steps = (
-        ("order_increment",)
-        if (offer.get("source_terms") or {}).get("pack_informational")
-        else ("pack_quantity", "order_increment")
+        ("order_increment",) if informational_pack(offer) else ("pack_quantity", "order_increment")
     )
     increments = [offer[k] for k in steps if offer.get(k)]
     minimum = max(quantity, offer.get("minimum_order_quantity") or ZERO)
