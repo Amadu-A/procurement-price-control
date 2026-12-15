@@ -8,6 +8,7 @@ from time import monotonic
 
 from app.application.timing import timed
 from app.domain.characteristics import dictionary
+from app.domain.energy_request import request as energy_request
 from app.domain.kpsr_request import request as valve_request
 from app.domain.specification_candidates import search_terms
 from app.domain.specification_characteristic_matching import canonical
@@ -88,7 +89,7 @@ class SpecificationNames:
             k = str(row["row_id"])
             if k in cache:
                 continue
-            if explicit := valve_request(row):
+            if explicit := valve_request(row) or energy_request(row):
                 cache[k] = {"verified": explicit[1], "attempts": [], "status": "extracted"}
                 continue
             facts, _ = validate_row(row, [])

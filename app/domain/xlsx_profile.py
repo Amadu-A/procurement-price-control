@@ -21,6 +21,15 @@ LD_PRIDE_PROFILE = "ld_pride_xls"
 VZLET_ARMATURA_PROFILE = "vzlet_armatura_xlsx"
 VZLET_TER_PROFILE = "vzlet_ter"
 KPSR_PROFILE = "kpsr_price"
+EQUIPMENT_PROFILES = frozenset(
+    [
+        "teplosila_xls",
+        "energotehnomash_xlsx",
+        "rosma_xls",
+        "temper_brass_xlsx",
+        "uralprompribor_pdf",
+    ]
+)
 
 PRICE_FIELDS = frozenset(
     {

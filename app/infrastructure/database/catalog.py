@@ -305,7 +305,11 @@ def price_options(row, prefix="") -> list[dict]:
         and value("listed_price") == value("price_with_vat")
     ):
         add("listed_price", "Цена каталога" if vi else "Цена по прайсу", listed_date, unit=not vi)
-    if region_ok:
+    if region_ok and not (
+        source_terms.get("retail_only")
+        and choices
+        and choices[0]["amount"] == value("retail_price")
+    ):
         add(
             "retail_price",
             "Розничная цена",

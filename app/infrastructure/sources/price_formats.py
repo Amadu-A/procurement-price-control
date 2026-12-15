@@ -175,6 +175,9 @@ class RowWriter:
                     or old.nrows * old.ncols + self.cells > self.settings.upload_max_cells
                 ):
                     raise SourceFormatError("Превышен лимит ячеек XLS")
+                for number, info in old.rowinfo_map.items():
+                    if info.outline_level and number < old.nrows:
+                        sheet.row_dimensions[number + 1].outlineLevel = info.outline_level
                 for row in old.get_rows():
                     cells = []
                     for item in row:
@@ -191,10 +194,12 @@ class RowWriter:
                             cell.alignment = Alignment(indent=indent)
                         cells.append(cell)
                     self.append(sheet, cells)
-                for r0, r1, c0, c1 in old.merged_cells:
-                    sheet.merged_cells.add(
-                        CellRange(min_row=r0 + 1, max_row=r1, min_col=c0 + 1, max_col=c1)
-                    )
+                # В XLS диапазоны уже заданы целиком. Попарная проверка в add
+                # для десятков тысяч объединений даёт квадратичное время.
+                sheet.merged_cells.ranges = {
+                    CellRange(min_row=r0 + 1, max_row=r1, min_col=c0 + 1, max_col=c1)
+                    for r0, r1, c0, c1 in old.merged_cells
+                }
                 book.unload_sheet(i)
         finally:
             book.release_resources()

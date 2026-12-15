@@ -4,6 +4,7 @@
 import re
 
 from app.domain.characteristics import dictionary, key
+from app.domain.energy_request import request as energy_request
 from app.domain.kpsr_request import request as valve_request
 from app.domain.specification_characteristic_matching import organization
 from app.domain.specification_evidence import comparable
@@ -53,7 +54,7 @@ def index_spellings(anchor):
 
 
 def search_terms(row, facts):
-    if explicit := valve_request(row):
+    if explicit := valve_request(row) or energy_request(row):
         family, fields = explicit
         return [], dict(
             anchors=[family],

@@ -73,6 +73,7 @@ class Grid:
         self.title = sheet.title.strip()
         self.height = shape.rows
         self.hidden_rows = shape.hidden_rows
+        self.outlines = shape.outlines
         self.width = shape.width
         self.merge_count = len(shape.merges)
         self.spans = {}
@@ -120,14 +121,14 @@ class Grid:
         }
 
 
-def grids(book, archive, settings, checkpoint, *, include_hidden=False):
+def grids(book, archive, settings, checkpoint, *, include_hidden=False, outlines=False):
     if len(book.worksheets) > settings.upload_max_sheets:
         raise SourceFormatError("Превышен лимит листов Excel")
     total = 0
     for sheet in book.worksheets:
         if not include_hidden and sheet.sheet_state != "visible":
             continue
-        shape = structure(archive, sheet, settings, checkpoint)
+        shape = structure(archive, sheet, settings, checkpoint, outlines=outlines)
         total += shape.rows * shape.width
         if total > settings.upload_max_cells:
             raise SourceFormatError("Превышен общий лимит ячеек Excel")

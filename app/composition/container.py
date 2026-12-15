@@ -52,6 +52,7 @@ from app.infrastructure.sources.efi import EfiParser
 from app.infrastructure.sources.ekomera import VERSION as EKOMERA_VERSION
 from app.infrastructure.sources.ekomera import EkomeraParser
 from app.infrastructure.sources.electropompa import ElectropompaParser
+from app.infrastructure.sources.energy import EnergyParser
 from app.infrastructure.sources.gazovik import VERSION as GAZOVIK_VERSION
 from app.infrastructure.sources.gazovik import GazovikParser
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
@@ -76,9 +77,13 @@ from app.infrastructure.sources.price_formats import tabular_price
 from app.infrastructure.sources.pumpman import PumpmanParser
 from app.infrastructure.sources.rashwork import VERSION as RASHWORK_VERSION
 from app.infrastructure.sources.rashwork import RashworkParser
+from app.infrastructure.sources.rosma import RosmaParser
 from app.infrastructure.sources.santech.parser import VERSION as SANTECH_VERSION
 from app.infrastructure.sources.santech.parser import SantechParser
 from app.infrastructure.sources.shimge import ShimgeParser
+from app.infrastructure.sources.temper import TemperParser
+from app.infrastructure.sources.teplosila import TeplosilaParser
+from app.infrastructure.sources.upp import UppParser
 from app.infrastructure.sources.vector_boilers import VERSION as VECTOR_VERSION
 from app.infrastructure.sources.vector_boilers import parse_vector
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import VERSION as VI_VERSION
@@ -202,6 +207,14 @@ class Container:
             self.catalog, self.downloader, cipher, Path(".tmp/temp/supplier-connections")
         )
 
+        equipment = {
+            "teplosila_xls": TeplosilaParser,
+            "energotehnomash_xlsx": EnergyParser,
+            "rosma_xls": RosmaParser,
+            "temper_brass_xlsx": TemperParser,
+            "uralprompribor_pdf": UppParser,
+        }
+
         def parse(path, source, checkpoint):
             if source["kind"] == "openapi":
                 return parse_catalog(path, source, checkpoint)
@@ -211,6 +224,17 @@ class Container:
                 return parse_econ(path, source, checkpoint, settings)
             if source["config"].get("parser") == VECTOR_PROFILE:
                 return parse_vector(path, source, checkpoint, settings)
+            if parser := equipment.get(source["config"].get("parser")):
+                config = {
+                    **source["config"],
+                    "original_filename": source.get("filename") or path.name,
+                }
+                if parser is UppParser:
+                    return parser(settings).parse_configured(path, config, checkpoint)
+                with tabular_price(path, settings, config, checkpoint) as (table, extension):
+                    parsed = parser(settings).parse_configured(table, config, checkpoint)
+                    parsed.counts["file_format"] = extension
+                    return parsed
             excel_profile = {
                 KRATS_PROFILE: KratsParser,
                 IMPULS_PROFILE: ImpulsParser,
@@ -254,6 +278,8 @@ class Container:
                 return parsed
 
         def algorithm(source: dict) -> str:
+            if parser := equipment.get(source["config"].get("parser")):
+                return parser.version
             if source["kind"] == "openapi":
                 return VI_VERSION
             if source["kind"] == "web":

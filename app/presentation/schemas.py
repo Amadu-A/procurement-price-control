@@ -248,6 +248,11 @@ class SourceConfig(Input):
             "vzlet_armatura_xlsx",
             "vzlet_ter",
             "kpsr_price",
+            "teplosila_xls",
+            "energotehnomash_xlsx",
+            "rosma_xls",
+            "temper_brass_xlsx",
+            "uralprompribor_pdf",
             "grandfar_xlsx",
         ]
         | None

@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from app.domain.catalog_characteristics import effective_values, objects, snapshot_values, triplet
 from app.domain.characteristics import dictionary, key
+from app.domain.energy_request import request as energy_request
 from app.domain.kpsr import KV, STAMP, TEMP
 from app.domain.kpsr import LIMIT as DRIVE_LIMIT
 from app.domain.kpsr_request import core as valve_core
@@ -108,7 +109,20 @@ def matches_value(role, fact, options, requirements):
     return False
 
 
-def assess(row, wanted, offer, primary, own, shared, residual, kind, material, disputed=()):
+def assess(
+    row,
+    wanted,
+    offer,
+    primary,
+    own,
+    shared,
+    residual,
+    kind,
+    material,
+    disputed=(),
+    *,
+    article_match=False,
+):
     d = dictionary()
     desc = offer.get("name") or ""
     text = canonical(desc + " " + str(offer.get("mpn") or ""))
@@ -116,7 +130,8 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material, d
     # У конфигурируемых изделий название сокращено. Проверяем исходное предложение.
     configured = str(offer.get("configuration_key") or "").startswith("ter-")
     valve = valve_core(kind)
-    named_facts = [] if configured or valve else [f for f, _ in interpreted(desc, desc)]
+    energy = kind == "энерготехномаш"
+    named_facts = [] if configured or valve or energy else [f for f, _ in interpreted(desc, desc)]
     extras, sources = offer_evidence(offer, [*own, *named_facts], req, desc)
     title = facts_by_name(named_facts)
     properties = facts_by_name([*own, *extras])
@@ -247,6 +262,8 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material, d
             )
         )
     core = valve_core(kind) or core_roles(kind)
+    if energy and any(m["name"] != "Пропускная способность Kvs" for m in missing):
+        unresolved.append("Не подтверждена комплектация клапана")
     if any(
         item["name"]
         in {
@@ -272,7 +289,9 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material, d
                 dict(name="Полная комплектация", required_value=None, candidate_value=None)
             )
     missing_roles = {d.definitions.get(m["name"], {}).get("role") for m in missing}
-    sufficient = bool(core and core <= confirmed and not missing_roles & IDENTITY)
+    sufficient = (
+        article_match or energy or bool(core and core <= confirmed and not missing_roles & IDENTITY)
+    )
     if "см. чертеж" in key(row.get("note") or "") and kind in {
         "бобышка",
         "проставка",
@@ -305,6 +324,73 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material, d
     )
 
 
+def offer_contexts(card):
+    """Изолирует собственные и общие факты для обоих способов подбора."""
+    refs = defaultdict(list)
+    for src in card["provenance"].get("sources", []):
+        refs[src["signature"][0]].append(src)
+    meta = card["provenance"]
+    text_names = set(meta.get("text_names", ()))
+    common = [f for f in card["common"] if f["name"] not in text_names]
+    shared = {
+        f["name"]
+        for f in common
+        if "упаков" not in key(f["name"])
+        and "фасовк" not in key(f["name"])
+        and f["name"] not in {"Единица измерения", "Длина бухты", "Комплектация", "Длина"}
+    }
+    shared.difference_update(meta.get("current_conflicts", meta.get("conflicts", [])))
+    shared.difference_update(meta.get("supplement_names", ()))
+    for offer in card["offer_facts"]:
+        if card.get("configuration_key"):
+            offer = dict(offer, configuration_key=card["configuration_key"])
+        primary_group = meta.get("reference_group")
+        same_variant = not (
+            primary_group
+            and offer.get("sku")
+            and str(offer.get("supplier_id")) == primary_group[0]
+            and str(offer["sku"]) != primary_group[1]
+        )
+        sources = refs[offer["id"]]
+        if sources and (group := sources[0].get("group")):
+            sources = [s for s in meta["sources"] if s.get("group") == group]
+        own = objects(
+            effective_values(
+                [
+                    (s.get("observed_at", ""), {triplet(f) for f in snapshot_values(common, s)})
+                    for s in sources
+                ]
+            )
+        )
+        for extraction in meta.get("text_sources", ()):
+            if extraction["offer_id"] == str(offer["id"]):
+                own.extend(
+                    f
+                    for f in extraction["facts"]
+                    if f["name"] not in meta.get("text_conflicts", ())
+                )
+        yield (
+            offer,
+            common,
+            own,
+            shared if meta.get("authoritative") and same_variant else set(),
+            meta.get("text_conflicts", ()),
+        )
+
+
+def article_options(row, card, options):
+    """Артикул подтверждает основное изделие, но не опции чужого предложения."""
+    wanted = [f for f, _ in options]
+    results = {}
+    for offer, common, own, shared, disputed in offer_contexts(card):
+        selection = assess(
+            row, wanted, offer, common, own, shared, set(), "", False, disputed, article_match=True
+        )
+        if selection["accepted"]:
+            results[offer["id"]] = selection
+    return results
+
+
 def evaluate(row, features, ranked, cards):
     wanted = features.get("verified", [])
     d = dictionary()
@@ -312,7 +398,7 @@ def evaluate(row, features, ranked, cards):
     typed = any(f["name"] == d.roles["type"] for f in wanted)
     residual = required_designations(row, wanted)
     wanted, kind, material, problem = source_requirements(row, wanted)
-    if explicit := valve_request(row):
+    if explicit := valve_request(row) or energy_request(row):
         family, wanted = explicit
         kind = key(family)
         typed = specific = True
@@ -332,50 +418,8 @@ def evaluate(row, features, ranked, cards):
             report["reason"] = "Карточка недоступна"
             continue
         report["name"] = card["name"]
-        refs = defaultdict(list)
-        for src in card["provenance"].get("sources", []):
-            refs[src["signature"][0]].append(src)
-        meta = card["provenance"]
-        text_names = set(meta.get("text_names", ()))
-        common = [f for f in card["common"] if f["name"] not in text_names]
-        shared = {
-            f["name"]
-            for f in common
-            if "упаков" not in key(f["name"])
-            and "фасовк" not in key(f["name"])
-            and f["name"] not in {"Единица измерения", "Длина бухты", "Комплектация", "Длина"}
-        }
-        shared.difference_update(meta.get("current_conflicts", meta.get("conflicts", [])))
-        shared.difference_update(meta.get("supplement_names", ()))
         matches = []
-        for offer in card["offer_facts"]:
-            if card.get("configuration_key"):
-                offer = dict(offer, configuration_key=card["configuration_key"])
-            primary_group = meta.get("reference_group")
-            same_variant = not (
-                primary_group
-                and offer.get("sku")
-                and str(offer.get("supplier_id")) == primary_group[0]
-                and str(offer["sku"]) != primary_group[1]
-            )
-            sources = refs[offer["id"]]
-            if sources and (group := sources[0].get("group")):
-                sources = [s for s in meta["sources"] if s.get("group") == group]
-            own = objects(
-                effective_values(
-                    [
-                        (s.get("observed_at", ""), {triplet(f) for f in snapshot_values(common, s)})
-                        for s in sources
-                    ]
-                )
-            )
-            for extraction in meta.get("text_sources", ()):
-                if extraction["offer_id"] == str(offer["id"]):
-                    own.extend(
-                        f
-                        for f in extraction["facts"]
-                        if f["name"] not in meta.get("text_conflicts", ())
-                    )
+        for offer, common, own, shared, disputed in offer_contexts(card):
             if problem or not (typed and specific):
                 assessment = dict(
                     accepted=False,
@@ -391,11 +435,11 @@ def evaluate(row, features, ranked, cards):
                     offer,
                     common,
                     own,
-                    shared if meta.get("authoritative") and same_variant else set(),
+                    shared,
                     residual,
                     kind,
                     material,
-                    meta.get("text_conflicts", ()),
+                    disputed,
                 )
             report["offers"].append({"id": offer["id"], **assessment})
             if assessment["accepted"]:

@@ -25,6 +25,7 @@ from app.domain.product_identity import FIELDS, CodeIndex, Evidence, conflict, g
 from app.domain.xlsx_profile import (
     EFI_PROFILES,
     EKOMERA_PROFILE,
+    EQUIPMENT_PROFILES,
     GAZOVIK_PROFILE,
     GRANDFAR_PROFILE,
     IMP_PUMPS_PROFILE,
@@ -138,6 +139,7 @@ async def candidate_products(conn, source, incoming):
         EKOMERA_PROFILE,
         GRANDFAR_PROFILE,
         IMP_PUMPS_PROFILE,
+        *EQUIPMENT_PROFILES,
         *PUMP_PROFILES,
     }:
         found = set(
@@ -417,6 +419,7 @@ def make_plan(
         KATVUL_PROFILE,
         IMPULS_PROFILE,
         IMP_PUMPS_PROFILE,
+        *EQUIPMENT_PROFILES,
         *PUMP_PROFILES,
     }
     incoming_keys = {key for key, _, _ in incoming} if preserve_existing else set()

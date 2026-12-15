@@ -3622,3 +3622,123 @@ async def test_imp_pumps_publication_discount_history_and_distinct_articles(flow
             )
             == 2
         )
+
+
+@pytest.mark.asyncio
+async def test_equipment_matrix_reparse_and_selection(flow, monkeypatch):
+    from datetime import date
+
+    from openpyxl import Workbook
+
+    from app.domain.energy_request import request
+    from app.domain.specification_candidates import search_terms
+    from app.domain.specification_prices import choose_price
+    from app.domain.structured_matching import evaluate
+    from app.infrastructure.sources.energy import EnergyParser
+
+    client, c = flow
+    before = await c.catalog.totals()
+    _, source = await create_supplier(client, "Тестовая матрица")
+    ok(
+        await client.patch(
+            "/api/v1/sources/" + source["id"],
+            json={"config": {"parser": "energotehnomash_xlsx"}, "full_catalog": False},
+        )
+    )
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "РК сталь 350С"
+    for addr, v in {
+        "A1": "Прайс-лист с 02.03.2026",
+        "H2": 30,
+        "A3": "Клапаны регулирующие с ЭИМ",
+        "A4": "Сталь 25Л, пар до 350С",
+        "C4": "Цена за ед., руб с НДС",
+        "C6": 40,
+        "D6": 32,
+        "E6": 50,
+        "C7": 1000,
+        "D7": 2000,
+        "E7": 3000,
+        "A8": "Трехпозиционные, 220В",
+        "B8": "LEA-2500-9",
+        "C8": 700,
+        "D8": 1400,
+        "A9": "Дилерская скидка - 30%",
+    }.items():
+        sheet[addr] = v
+    sheet.row_dimensions[7].hidden = True
+    buf = BytesIO()
+    book.save(buf)
+
+    async def publish():
+        job = await consume(c, ok(await upload(client, source["id"], buf.getvalue()), 202)["id"])
+        assert job["status"] == "succeeded", job["error"]
+        return job["progress"]
+
+    async def snapshot():
+        async with c.engine.connect() as conn:
+            return set(
+                (
+                    await conn.execute(
+                        select(
+                            offers.c.source_item_key,
+                            offers.c.id,
+                            offers.c.product_id,
+                            offers.c.current_version_id,
+                        ).where(offers.c.source_id == UUID(source["id"]))
+                    )
+                ).all()
+            )
+
+    assert (await publish())["new_offers"] == 2
+    original = await snapshot()
+    assert len(original) == 2 and (await publish())["unchanged_file"]
+    monkeypatch.setattr(EnergyParser, "version", "energotehnomash-v2-test")
+    stats = await publish()
+    assert (
+        stats["unchanged_prices"] == 2
+        and stats["new_versions"] == 0
+        and await snapshot() == original
+    )
+    assert (await c.catalog.totals())["suppliers"] == before["suppliers"] + 1
+    query = (
+        "Клапан регулирующий Энерготехномаш Ду40, сталь 25Л, пар до 350 °C, с приводом LEA-2500-9"
+    )
+    for text, expected in [
+        (query, "exact"),
+        (query + ", Kvy=25", "preliminary"),
+        (query.replace("Ду40", "Ду50"), None),
+        (query.replace("пар", "вода"), None),
+        (query.replace("350", "150"), None),
+    ]:
+        row = dict(name=text, brand="", article="", note="", quantity="1", unit="шт")
+        facts = request(row)[1]
+        ids = (await c.spec_catalog.additional_candidates({"1": search_terms(row, facts)}))["1"]
+        cards = await c.spec_catalog.cards(ids, structured=True)
+        choice, diag = evaluate(row, dict(verified=facts), [(i, None) for i in ids], cards)
+        if expected is None:
+            assert not choice
+            continue
+        assert choice, diag
+        valid = {o["id"]: o for r in diag for o in r["offers"] if o["accepted"]}
+        prices, rules = await c.spec_catalog.commercial([choice[0]])
+        estimates = [
+            o | dict(technical_match=valid[str(o["offer_id"])])
+            for o in prices[choice[0]]
+            if str(o["offer_id"]) in valid
+        ]
+        for mode, amount in [("with_vat", "700"), ("without_vat", "573.77")]:
+            picked = choose_price(
+                row,
+                estimates,
+                rules,
+                dict(
+                    tax_comparison_mode=mode,
+                    date=date(2026, 12, 15),
+                    comparison_currency="RUB",
+                    quote_errors={},
+                ),
+            )
+            assert picked and picked["match_status"] == expected
+            assert Decimal(picked["purchase_price"]).quantize(Decimal("0.01")) == Decimal(amount)

@@ -13,6 +13,7 @@ from app.domain.kpsr_request import requested_mark
 from app.domain.specification_article_matching import article, exact_match, possible_codes
 from app.domain.specification_prices import specification_costs
 from app.domain.specification_requirements import source_requirements
+from app.domain.structured_matching import article_options
 from app.domain.valve_requirements import requested
 
 EMPTY = dict.fromkeys(
@@ -66,6 +67,10 @@ def matched_products(match):
 
 def offers_for_rows(matched, offers, assessments=None):
     """Передаёт штатному расчёту все подтверждённые варианты со своими условиями поставки."""
+    assessments = dict(assessments or {})
+    for k, match in matched.items():
+        if len(match) > 5 and match[1] in {"article", "article_in_name"}:
+            assessments[k] = match[5]
     return {
         k: [
             (offer | {"technical_match": assessments[k][str(offer["offer_id"])]})
@@ -140,11 +145,18 @@ class SpecificationPricing:
             if any(requested(r) for r in rows)
             else await self.catalog.cards(ids)
         )
-        return {
-            str(r["row_id"]): [ident, "article" if r["article"] else "article_in_name", None]
-            for r in rows
-            if (ident := exact_match(r, hits, cards))
-        }
+        result = {}
+        for r in rows:
+            if not (ident := exact_match(r, hits, cards)):
+                continue
+            match = [ident, "article" if r["article"] else "article_in_name", None]
+            if (options := requested(r)) and cards[ident].get("offer_facts"):
+                selected = article_options(r, cards[ident], options)
+                if not selected:
+                    continue
+                match.extend([list(selected), [], selected])
+            result[str(r["row_id"])] = match
+        return result
 
     @timed
     async def execute(self, job):

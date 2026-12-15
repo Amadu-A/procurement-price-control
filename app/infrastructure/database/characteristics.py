@@ -13,7 +13,7 @@ from app.domain.catalog_characteristics import compose, raw_parameters
 from app.domain.catalog_enrichment import merge_text_sources
 from app.domain.characteristics import NUM, dictionary
 from app.domain.valve_requirements import SUPPLEMENT_VERSION
-from app.domain.xlsx_profile import KPSR_PROFILE
+from app.domain.xlsx_profile import EQUIPMENT_PROFILES, KPSR_PROFILE
 from app.infrastructure.database.rashwork_offers import CATALOG
 
 
@@ -62,7 +62,7 @@ async def read_sources(conn, args):
     for row in (
         await conn.execute(
             text(_LOAD.format(file=projection("i.original_payload"))),
-            {**args, "supplement_profiles": [CATALOG, KPSR_PROFILE]},
+            {**args, "supplement_profiles": [CATALOG, KPSR_PROFILE, *EQUIPMENT_PROFILES]},
         )
     ).mappings():
         if row["raw"]:
@@ -185,7 +185,7 @@ async def refresh_file_changes(conn, price_id, previous_id):
             "current": price_id,
             "previous": previous_id,
             "fields": file_fields(),
-            "supplement_profiles": [CATALOG, KPSR_PROFILE],
+            "supplement_profiles": [CATALOG, KPSR_PROFILE, *EQUIPMENT_PROFILES],
         },
     ) as cursor:
         async for batch in cursor.partitions(500):

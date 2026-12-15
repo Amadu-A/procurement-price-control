@@ -100,6 +100,8 @@ def tax(offer: dict, field: str, amount: Decimal, desired: str) -> Tariff:
 
 def source_tariffs(offer: dict, context: dict):
     if (offer.get("source_terms") or {}).get("unconfirmed_price"):
+        if offer["source_terms"].get("discount_basis") == "supplier_base":
+            raise PriceUnavailable("Дилерская цена не подтверждена поставщиком")
         if offer["source_terms"].get("base_without_vat"):
             raise PriceUnavailable("Не подтверждена закупочная скидка поставщика")
         raise PriceUnavailable("Аномально низкая цена поставщика требует подтверждения")
@@ -163,7 +165,8 @@ def source_tariffs(offer: dict, context: dict):
         field = "price_without_vat" if desired == "without_vat" else "price_with_vat"
         if desired == "without_vat" and (net := number(terms.get("retail_without_vat_rub"))):
             r = tax(offer, "price_without_vat", net, desired)
-        for candidate in (field, "listed_price"):
+        alternate = "price_with_vat" if desired == "without_vat" else "price_without_vat"
+        for candidate in (field, "listed_price", alternate):
             if amount := number(offer.get(candidate)):
                 kind = (
                     "base"
@@ -362,7 +365,17 @@ def price_offer(
         raise PriceUnavailable(base.warning or "Не подтверждена требуемая налоговая база")
     contract = total / units.quantity if kind == "contract" else None
     warnings = [base.warning] if base.warning else []
-    estimated = not base.comparable or kind in ("catalog", "wholesale") or applied.discount_unknown
+    retail_estimate = bool(
+        kind == "retail" and (offer.get("source_terms") or {}).get("retail_only")
+    )
+    if retail_estimate:
+        warnings.append("Использована розничная цена. Закупочные условия не подтверждены.")
+    estimated = (
+        not base.comparable
+        or kind in ("catalog", "wholesale")
+        or applied.discount_unknown
+        or retail_estimate
+    )
     if kind in ("catalog", "wholesale"):
         warnings.append("Ориентировочная стоимость по прайсу поставщика.")
     if applied.warning:
@@ -440,6 +453,7 @@ def price_offer(
         name
         for name, applies_here in (
             ("unknown_vat", not base.comparable),
+            ("retail_only", retail_estimate),
             ("unknown_discount", applied.discount_unknown),
             ("catalog_tariff", kind in ("catalog", "wholesale")),
             ("saved_quote", bool(err)),
