@@ -92,6 +92,20 @@ def test_coating_requires_complete_designation_and_mass_pack_is_not_piece():
         order_units(query("Болт М20"), offer(original_name="Болт М20 5 кг (примерно 21 шт.)"))
 
 
+def test_piece_pack_requires_agreement_of_label_and_count():
+    q = query("Гайка шестигранная М20-6H.25 ГОСТ 5927-70") | dict(quantity="32")
+    name = "Гайка М20, 50 шт."
+    params = [dict(name="Фасовка", value="50", unit="шт")]
+    package = offer(original_name=name, price_unit="уп", catalog_parameters=params)
+    units = order_units(q, package)
+    assert (units.quantity, units.actual, units.surplus) == (1, 50, 18)
+    with pytest.raises(PriceUnavailable):
+        order_units(q, package | dict(original_name="Гайка М20, 40 шт."))
+    match = assess_one(q, name, [("ГОСТ", "5927-70", ""), ("Материал", "углеродистая сталь", "")])
+    assert match["pricing_eligibility"] == "excluded" and "execution" in match["confirmed_roles"]
+    assert "13Х11Н2В2МФ" in str(match["reasons"])
+
+
 def test_source_conflict_does_not_short_circuit_technical_check_or_override_mapper(tmp_path):
     name = "Болт с шестигранной головкой класс точности А М20х80 М20-6gх80.88 ГОСТ 7798-70"
     r = query(name) | {"quantity": "48"}
@@ -118,7 +132,11 @@ def test_source_conflict_does_not_short_circuit_technical_check_or_override_mapp
     offers = {
         k: [
             offer(
-                offer_id=k, original_name=goods, retail_price=Decimal("2" if k == "weak" else "619")
+                offer_id=k,
+                original_name=goods,
+                sku="200",
+                card_model="0012",
+                retail_price=Decimal("2" if k == "weak" else "619"),
             )
         ]
         for k, _ in pairs
@@ -153,4 +171,7 @@ def test_source_conflict_does_not_short_circuit_technical_check_or_override_mapp
         assert book.sheetnames.count("Варианты подбора") == 1 and book.active.max_column == 31
         assert book.active["I2"].comment.text.count("Только для бюджета") == 1
         assert book["Варианты подбора"]["B2"].value == 0
+        assert book["Варианты подбора"]["F2"].value is None
+        assert book["Варианты подбора"]["U2"].value == "0012"
+        assert book["Варианты подбора"]["V2"].value == "200"
         book.close()

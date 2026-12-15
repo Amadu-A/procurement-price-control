@@ -244,6 +244,15 @@ def assess(
                 v[0].split()[0] == required[0].split()[0] for v in normative
             ):
                 local = named = None
+        if role == "execution" and kind == "гайка" and not actual:
+            # Форма однозначно следует только из прямого стандарта изделия.
+            standards = properties[d.roles["standard"]] | title[d.roles["standard"]]
+            if standards & {("гост 5927-70", ""), ("гост 5915-70", "")} and not re.search(
+                r"\b(?:аналог|или|не по)\b", key(desc)
+            ):
+                actual = {("шестигранный", "")}
+                local = matches_value(role, f, actual, req)
+                evidence.setdefault(n, {})["standard"] = ["шестигранный"]
         if role == "accuracy" and not actual:
             standards = properties[d.roles["standard"]] | title[d.roles["standard"]]
             values = {

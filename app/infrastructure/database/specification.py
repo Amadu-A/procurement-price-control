@@ -308,6 +308,7 @@ class SpecificationCatalog:
                         offers.c.product_url,
                         offers.c.supplier_article,
                         offers.c.mpn_raw,
+                        products.c.attributes["model"].astext.label("card_model"),
                         offers.c.source_group_path,
                         products.c.manufacturer_id,
                         products.c.unit.label("product_unit"),

@@ -16,7 +16,10 @@ function offerView(v) {
     const amount = value => Number(value).toLocaleString("ru-RU", {maximumFractionDigits: 8}) + " " + (v.currency || "");
     const cost = v.purchase_price ? amount(v.purchase_price) + " / " + (v.supplier_unit || "единица не подтверждена") : "Нет доступной цены";
     const order = v.supplier_quantity ? " × " + v.supplier_quantity + " = " + amount(v.total) : " · Партия не рассчитана";
-    section.append(link, element("small",[v.supplier_name,v.product_article,v.source].filter(Boolean).join(" · ")),
+    const codes = [v.supplier_name, v.product_article && "Артикул " + v.product_article,
+        v.product_model && v.product_model !== v.product_article && "Модель " + v.product_model,
+        v.supplier_sku && "SKU " + v.supplier_sku, v.source];
+    section.append(link, element("small",codes.filter(Boolean).join(" · ")),
         element("strong",status + " · " + cost + order));
     const pressure = v.evidence?.["Номинальное давление"];
     if (pressure) {
@@ -45,7 +48,7 @@ export function characteristicsPanel(panel) {
     function card(item) {
         const details = element("details");
         const title = element("summary");
-        title.append(element("small", "Позиция " + (item.row_id + 1)), element("strong", item.name),
+        title.append(element("small", "Позиция " + (item.row_id + 1) + (item.excel_row ? " · Строка " + item.excel_row : "")), element("strong", item.name),
             element("small", statuses[item.status] || "Характеристик: " + item.characteristics.length));
         const offers = item.pricing?.variants || [];
         if (offers.length) title.append(element("small","Предложений — " + offers.length));

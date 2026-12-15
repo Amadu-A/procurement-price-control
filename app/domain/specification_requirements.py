@@ -140,6 +140,15 @@ def offer_evidence(offer, facts, requirements, desc):
 
 
 def construction_conflict(kind, req, available, desc):
+    if (
+        kind == "гайка"
+        and req.get("material_group") == "25"
+        and any(
+            re.search(r"\bуглеродист\w*\s+стал", value)
+            for value, _ in available.get("Материал", ())
+        )
+    ):
+        return "Указана углеродистая сталь. Для группы 25 по ГОСТ 1759.0 требуется 13Х11Н2В2МФ"
     if kind == "шайба" and req.get("standard") == "гост 11371-78":
         if re.search(
             r"\b(?:увеличенн|кузовн|пружинн|стопорн|гровер|зубчат|тарельчат)\w*", key(desc)

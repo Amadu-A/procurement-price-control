@@ -43,6 +43,8 @@ VARIANT_HEADERS = (
     "Причина / комментарий",
     "Сопоставление 1С",
     "Основание проверки давления",
+    "Модель карточки",
+    "SKU поставщика",
 )
 OUTPUT_COLUMNS = {
     "Z": ("Наименование товара", 64),
@@ -401,7 +403,7 @@ def variants_sheet(book, doc, indexes):
     """Пересоздаём только собственный лист, пользовательские листы остаются без изменений."""
     if VARIANTS in book.sheetnames:
         old = book[VARIANTS]
-        if tuple(cell.value for cell in old[1]) != VARIANT_HEADERS:
+        if tuple(cell.value for cell in old[1]) not in (VARIANT_HEADERS, VARIANT_HEADERS[:20]):
             raise ValueError("Имя листа «Варианты подбора» уже занято")
         book.remove(old)
     if not any(i["pricing"].get("variants") for i in doc["items"]):
@@ -409,7 +411,30 @@ def variants_sheet(book, doc, indexes):
     sheet = book.create_sheet(VARIANTS)
     sheet.append(VARIANT_HEADERS)
     sheet.freeze_panes = "C2"
-    widths = (13, 16, 43, 52, 28, 22, 20, 18, 16, 10, 18, 12, 16, 24, 44, 44, 52, 52, 44, 43)
+    widths = (
+        13,
+        16,
+        43,
+        52,
+        28,
+        22,
+        20,
+        18,
+        16,
+        10,
+        18,
+        12,
+        16,
+        24,
+        44,
+        44,
+        52,
+        52,
+        44,
+        43,
+        30,
+        22,
+    )
     for cell, width in zip(sheet[1], widths, strict=True):
         sheet.column_dimensions[cell.column_letter].width = width
         cell.font = Font(bold=True, color="FFFFFF")
@@ -470,6 +495,8 @@ def variants_sheet(book, doc, indexes):
                 "\n".join(dict.fromkeys(v["reasons"] + v["warnings"])),
                 "\n".join(price.get("mapper_conflicts", [])),
                 "\n".join(pressure),
+                v.get("product_model"),
+                v.get("supplier_sku"),
             )
             line = sheet.max_row + 1
             for col, val in enumerate(values, 1):
@@ -488,7 +515,7 @@ def variants_sheet(book, doc, indexes):
             sheet.row_dimensions[line].height = min(
                 310, max(74, 16 * max(len(confirmed), len(missing), len(v["reasons"]) + 2))
             )
-    sheet.auto_filter.ref = f"A1:T{sheet.max_row}"
+    sheet.auto_filter.ref = f"A1:V{sheet.max_row}"
     if totals := doc.get("pricing_summary"):
         sheet.append([])
         for name, k in (

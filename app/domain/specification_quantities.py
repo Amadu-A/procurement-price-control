@@ -195,7 +195,12 @@ def package(
                 counts.add((number(field["value"]), requested))
         if counts and not kinds:
             kinds.add("упак.")
-    if requested == "шт." and price_unit == "шт." and _HARDWARE.search(name):
+    if (
+        requested == "шт."
+        and price_unit in {"шт.", "упак."}
+        and _HARDWARE.search(name)
+        and not mass_pack(offer)
+    ):
         # Фасовка в штуках и количество в наименовании подтверждают продажу набора.
         for field in params.get("фасовка", []) + params.get("количество в упаковке", []):
             size = number(field["value"])
