@@ -238,6 +238,26 @@ def test_verified_supplement_adds_only_missing_unambiguous_current_properties():
     assert "Материал диска" not in {f["name"] for f in updated["characteristics"]}
 
 
+def test_legacy_valve_labels_collapse_only_for_equal_values_of_the_same_sku():
+    from app.domain.catalog_characteristics import snapshot_values
+
+    old = snapshot("a", [("Степень защиты", "IP67", ""), ("Материал запорного органа", "CF8", "")])
+    old.update(supplement=True, observed_at="2026-01-01")
+    new = snapshot("a", [("Степень защиты IP", "IP67", ""), ("Материал шара", "CF8", "")])
+    new.update(supplement=True, observed_at="2026-02-01")
+    patch = compose([old, new], {})
+    fields = patch["characteristics"]
+    assert {f["name"] for f in fields} == {"Степень защиты IP", "Материал шара"}
+    meta = patch["characteristic_provenance"]
+    assert {f["name"] for f in snapshot_values(fields, meta["sources"][1])} == {
+        "Степень защиты",
+        "Материал запорного органа",
+    }
+    assert compose([old, new], meta) is None
+    old["raw"]["param"][0]["value"] = "IP65"
+    assert len(compose([old, new], meta)["characteristics"]) == 3
+
+
 def test_verified_fields_cannot_confirm_another_offer():
     reference = snapshot("ref", [("Давление", "16", "бар")]) | {"reference": True}
     supplier = snapshot("own", [("Материал", "сталь", "")]) | {"supplement": True}

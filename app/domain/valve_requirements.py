@@ -1,11 +1,12 @@
 # app/domain/valve_requirements.py
-"""Явные требования к исполнению арматуры в строке спецификации."""
+"""Признаки исполнения арматуры в каталоге и строке спецификации."""
 
 import re
 from functools import lru_cache
 
 from app.domain.characteristics import dictionary
 
+SUPPLEMENT_VERSION = "valve-v2"
 FLANGE = re.compile(r"фланц[а-я]*\s*(?:на\s*)?(?:PN|Ру)\s*(\d+)", re.I)
 LIMIT = "Максимальное рабочее давление"
 EQUIPMENT = re.compile(
@@ -50,3 +51,25 @@ def requirements(text: str, context: str):
 
 def requested(row):
     return [pair for k in ("name", "note") for pair in requirements(row.get(k) or "", row["name"])]
+
+
+def valve_properties(
+    values: set[tuple[str, str, str]], latest: set[tuple[str, str, str]]
+) -> set[tuple[str, str, str]]:
+    """Скрывает старое общее поле только при подтверждении его значения уточнённым полем."""
+    replacements = {
+        "Степень защиты": {"Степень защиты IP"},
+        "Материал запорного органа": {
+            "Материал клина",
+            "Материал шара",
+            "Материал клапанов",
+            "Материал пластин",
+        },
+        "Исполнение": {"Тип уплотнения"},
+    }
+    return {
+        (name, value, unit)
+        for name, value, unit in values
+        if (name, value, unit) in latest
+        or not any((specific, value, unit) in latest for specific in replacements.get(name, ()))
+    }

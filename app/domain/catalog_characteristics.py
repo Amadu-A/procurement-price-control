@@ -6,6 +6,7 @@ import json
 from collections import Counter, defaultdict
 
 from app.domain.characteristics import dictionary
+from app.domain.valve_requirements import SUPPLEMENT_VERSION, valve_properties
 
 
 def raw_parameters(raw: dict):
@@ -110,7 +111,7 @@ def compose(observations: list, previous: dict):
         )
         for s in previous["sources"]
     ] == [
-        (signature, group, reference, bool(row.get("supplement")))
+        (signature, group, reference, SUPPLEMENT_VERSION if row.get("supplement") else False)
         for signature, row, _, group, reference in records
     ]:
         return None
@@ -145,11 +146,13 @@ def compose(observations: list, previous: dict):
                 group=list(group),
                 reference=reference,
                 issues=issues,
-                **({"supplement": True} if row.get("supplement") else {}),
+                **({"supplement": SUPPLEMENT_VERSION} if row.get("supplement") else {}),
             )
         )
         snapshots.append(values)
     effective = {k: effective_values(observations) for k, observations in groups.items()}
+    for group in {tuple(s["group"]) for s in sources if s.get("supplement")}:
+        effective[group] = valve_properties(effective[group], groups[group][0][1])
     primary = effective.get(preferred, set())
     counts = Counter(t[0] for t in primary)
     primary = {t for t in primary if counts[t[0]] == 1}

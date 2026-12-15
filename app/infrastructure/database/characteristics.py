@@ -12,6 +12,7 @@ from sqlalchemy import text
 from app.domain.catalog_characteristics import compose, raw_parameters
 from app.domain.catalog_enrichment import merge_text_sources
 from app.domain.characteristics import NUM, dictionary
+from app.domain.valve_requirements import SUPPLEMENT_VERSION
 from app.infrastructure.database.rashwork_offers import CATALOG
 
 
@@ -205,12 +206,13 @@ async def refresh_missing_supplements(conn, price_id):
               SELECT 1 FROM jsonb_array_elements(
                   p.attributes#>'{characteristic_provenance,sources}'
               ) AS source
-              WHERE source->'signature'->>0=o.id::text AND source->>'supplement'='true'
+              WHERE source->'signature'->>0=o.id::text AND source->>'supplement'=:version
           )
         ORDER BY p.id
     """)
     updated = 0
-    async with conn.stream_scalars(statement, {"price": price_id, "profile": CATALOG}) as cursor:
+    params = {"price": price_id, "profile": CATALOG, "version": SUPPLEMENT_VERSION}
+    async with conn.stream_scalars(statement, params) as cursor:
         async for batch in cursor.partitions(500):
             updated += (await refresh_products(conn, batch))["updated"]
     return updated
