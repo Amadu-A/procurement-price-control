@@ -577,10 +577,17 @@ class ProductIdentityRepository:
 
     @timed
     async def plan(
-        self, conn: AsyncConnection, incoming: list | None = None, source: dict | None = None
+        self,
+        conn: AsyncConnection,
+        incoming: list | None = None,
+        source: dict | None = None,
+        *,
+        product_ids: set[UUID] | None = None,
     ) -> tuple[Plan, dict]:
-        """Пакетно получает карточки, последние исходные признаки и защищённые связи."""
-        scope = None
+        """Планирует импорт либо сверку карточек со всеми их исходными предложениями."""
+        if product_ids is not None and (incoming is not None or source is not None):
+            raise ValueError("Нельзя ограничить набор кандидатов во время импорта")
+        scope = list(product_ids) if product_ids is not None else None
         if source and source.get("config", {}).get("parser") and incoming is not None:
             scope = await candidate_products(conn, source, incoming)
         cards = {

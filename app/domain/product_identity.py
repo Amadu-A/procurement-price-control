@@ -117,6 +117,13 @@ def meter_kit_marking(facts: Mapping) -> tuple | None:
     return None
 
 
+_VEDA_DRIVE = re.compile(
+    r"^Преобразователь частоты (?:VEDA )?"
+    r"(VF-(?:11|51|101)-P[A-Z0-9]+-\d{4}(?:-[A-ZА-Я0-9]+){4,})(?=\s|$)",
+    re.I,
+)
+
+
 def known(values: Mapping) -> dict[str, str]:
     """Отбирает исходные непустые значения без подмены колонок."""
     result = {
@@ -137,6 +144,10 @@ def known(values: Mapping) -> dict[str, str]:
             if match and normalized(match[1]) not in _EMPTY:
                 result["brand"] = match[1].strip()
                 break
+    # У дистрибьютора код заказа может совпасть при разном токе в полном обозначении.
+    if "model" not in result and normalized(result.get("brand")) == "veda":
+        if drive := _VEDA_DRIVE.match(result.get("name", "")):
+            result["model"] = drive[1]
     labels = {normalized(result[k]) for k in ("brand", "manufacturer") if k in result}
     for code_field in ("article", "mpn"):
         if code_field in result and normalized(result[code_field]) in labels:

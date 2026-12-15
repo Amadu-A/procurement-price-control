@@ -3,10 +3,30 @@
 
 import pytest
 
+from app.domain.product_identity import Evidence, group_products, known
 from app.domain.specification_prices import source_tariffs
 from app.domain.specification_quantities import PriceUnavailable
 from app.infrastructure.sources.veda import VedaParser, option
 from tests.supplier_books import facts, original
+
+
+@pytest.mark.parametrize(
+    ("model", "marking", "expected"),
+    [
+        ("VF-101-P500-0860-A-T4-E20-N-H-D", "VF-101-P500-0870-A-T4-E20-N-H-D", 2),
+        ("VF-51-P7K5-0017-T4-E20-B-H", "VF-51-P7K5-0016-T4-E20-B-H", 2),
+        ("VF-51-P7K5-0017-T4-E20-B-H", "VF-51-P7K5-0017-T4-E20-B-H", 1),
+    ],
+)
+def test_complete_model_in_distributor_title(model, marking, expected):
+    common = {"brand": "VEDA", "article": "A1234"}
+    title = f"Преобразователь частоты {marking} с панелью управления VEDA A1234"
+    a = Evidence.from_values({**common, "mpn": model, "model": model}, "catalog")
+    b = Evidence.from_values({**common, "name": title}, "dealer")
+    assert len(group_products({"a": a, "b": b}).members) == expected
+    assert "model" not in known({**common, "name": "Пульт для " + title})
+    assert "model" not in known({**common, "name": "Преобразователь частоты VF-51"})
+    assert known({**common, "name": title, "model": model})["model"] == model
 
 
 def test_conditional_currency_not_comparable():
