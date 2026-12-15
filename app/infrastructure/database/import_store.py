@@ -11,6 +11,7 @@ from sqlalchemy import func, insert, select, update
 
 from app.application.import_price import ImportFile
 from app.application.source_ports import SourceDownload, SourceFormatError, SourcePriceList
+from app.domain.xlsx_profile import KFLEX_PROFILE
 from app.infrastructure.database.characteristics import refresh_missing_supplements
 from app.infrastructure.database.imports import Publisher, item_key, latest, verify_snapshot
 from app.infrastructure.database.jobs import Conflict, JobRepository
@@ -56,7 +57,7 @@ class ImportStore:
         reason: str,
     ) -> None:
         async with self.jobs.engine.begin() as conn:
-            if source["config"].get("parser") == CATALOG:
+            if source["config"].get("parser") in {CATALOG, KFLEX_PROFILE}:
                 await catalog_lock(conn)
             await self.lock_revision(conn, job, source)
             await self.mark_unchanged(conn, job, source, previous, download, reason)
@@ -77,9 +78,9 @@ class ImportStore:
                 )
             )
         summary = {**snapshot, reason: True}
-        if source["config"].get("parser") == CATALOG:
+        if source["config"].get("parser") in {CATALOG, KFLEX_PROFILE}:
             summary["refreshed_characteristics"] = await refresh_missing_supplements(
-                conn, previous["id"]
+                conn, previous["id"], source["config"]["parser"]
             )
         summary.update(
             new_products=0,

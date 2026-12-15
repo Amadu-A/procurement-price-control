@@ -28,6 +28,11 @@ EQUIPMENT_PROFILES = frozenset(
         "rosma_xls",
         "temper_brass_xlsx",
         "uralprompribor_pdf",
+        "volgopromstroi_fs_ix_pdf",
+        "xotpipe_xls",
+        "newinex_xlsx",
+        "veda_xls",
+        "elcom_xlsx",
     ]
 )
 

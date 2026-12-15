@@ -257,6 +257,24 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
             "Не подтверждена единица цены или количество, за которое указана цена"
         )
     terms = offer.get("source_terms") or {}
+    if (
+        requested == "шт."
+        and quoted == "м"
+        and terms.get("pack_informational")
+        and not terms.get("piece_length_m")
+    ):
+        # Для уже принятых цилиндров длина изделия известна и без кратности коробки.
+        if all(
+            len(items := params.get(key, [])) == 1 and items[0]["value"] == value
+            for key, value in (("товарная линейка", "K-ROCK"), ("тип изделия", "Цилиндры"))
+        ):
+            lengths = params.get("длина", [])
+            if (
+                len(lengths) == 1
+                and lengths[0].get("unit") == "м"
+                and number(lengths[0]["value"]) == ONE
+            ):
+                terms = {**terms, "piece_length_m": ONE}
     if requested != quoted and (terms.get("package_conversion") or terms.get("piece_length_m")):
         converted = documented_package(wanted, requested, quoted, basis, offer, terms)
         if converted is not None:

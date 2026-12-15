@@ -26,10 +26,18 @@ def raw_parameters(raw: dict):
             if isinstance(entry, dict) and entry.get("name") and entry.get("value") is not None:
                 yield str(entry["name"]), str(entry["value"]), str(entry.get("unit") or "")
 
-    yield from unpack(raw.get("param"))
+    params = list(unpack(raw.get("param")))
+    yield from params
     yield from unpack(raw.get("technicalSpecifications"))
     for key, label in dictionary().data["normalization"]["source_fields"].items():
         if raw.get(key):
+            # Название исполнения в нормализованном поле и в исходной колонке
+            # может различаться только регистром (например, IN CLAD Grey).
+            if key == "execution" and any(
+                n == label and not u and v.casefold() == str(raw[key]).casefold()
+                for n, v, u in params
+            ):
+                continue
             yield label, str(raw[key]), ""
     if raw.get("unit"):
         yield "unit", str(raw["unit"]), ""

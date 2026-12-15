@@ -100,6 +100,8 @@ def tax(offer: dict, field: str, amount: Decimal, desired: str) -> Tariff:
 
 def source_tariffs(offer: dict, context: dict):
     if (offer.get("source_terms") or {}).get("unconfirmed_price"):
+        if offer["source_terms"].get("source_currency") == "у.е.":
+            raise PriceUnavailable("Не подтверждены валюта условной единицы и курс пересчёта")
         if offer["source_terms"].get("discount_basis") == "supplier_base":
             raise PriceUnavailable("Дилерская цена не подтверждена поставщиком")
         if offer["source_terms"].get("base_without_vat"):

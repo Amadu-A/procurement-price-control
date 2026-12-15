@@ -51,6 +51,7 @@ from app.infrastructure.sources.efi import VERSION as EFI_VERSION
 from app.infrastructure.sources.efi import EfiParser
 from app.infrastructure.sources.ekomera import VERSION as EKOMERA_VERSION
 from app.infrastructure.sources.ekomera import EkomeraParser
+from app.infrastructure.sources.elcom import ElcomParser
 from app.infrastructure.sources.electropompa import ElectropompaParser
 from app.infrastructure.sources.energy import EnergyParser
 from app.infrastructure.sources.gazovik import VERSION as GAZOVIK_VERSION
@@ -73,6 +74,7 @@ from app.infrastructure.sources.krats import VERSION as KRATS_VERSION
 from app.infrastructure.sources.krats import KratsParser
 from app.infrastructure.sources.ld_pride import VERSION as LD_PRIDE_VERSION
 from app.infrastructure.sources.ld_pride import LdPrideParser
+from app.infrastructure.sources.newinex import NewinexParser
 from app.infrastructure.sources.price_formats import tabular_price
 from app.infrastructure.sources.pumpman import PumpmanParser
 from app.infrastructure.sources.rashwork import VERSION as RASHWORK_VERSION
@@ -86,12 +88,15 @@ from app.infrastructure.sources.teplosila import TeplosilaParser
 from app.infrastructure.sources.upp import UppParser
 from app.infrastructure.sources.vector_boilers import VERSION as VECTOR_VERSION
 from app.infrastructure.sources.vector_boilers import parse_vector
+from app.infrastructure.sources.veda import VedaParser
+from app.infrastructure.sources.volgopromstroi import VolgopromstroiParser
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import VERSION as VI_VERSION
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import parse_catalog
 from app.infrastructure.sources.vseinstrumenti.openapi import OpenAPI
 from app.infrastructure.sources.vzlet_armatura import VERSION as VZLET_ARMATURA_VERSION
 from app.infrastructure.sources.vzlet_armatura import VzletArmaturaParser
 from app.infrastructure.sources.vzlet_ter import VzletTerParser
+from app.infrastructure.sources.xotpipe import XotpipeParser
 from app.infrastructure.specification_io import SpecificationDocuments
 from app.infrastructure.specification_search import ProductVectors, SharedModels
 from app.infrastructure.storage import Storage, digest, safe_name
@@ -213,6 +218,11 @@ class Container:
             "rosma_xls": RosmaParser,
             "temper_brass_xlsx": TemperParser,
             "uralprompribor_pdf": UppParser,
+            "volgopromstroi_fs_ix_pdf": VolgopromstroiParser,
+            "xotpipe_xls": XotpipeParser,
+            "newinex_xlsx": NewinexParser,
+            "veda_xls": VedaParser,
+            "elcom_xlsx": ElcomParser,
         }
 
         def parse(path, source, checkpoint):
@@ -229,7 +239,7 @@ class Container:
                     **source["config"],
                     "original_filename": source.get("filename") or path.name,
                 }
-                if parser is UppParser:
+                if parser in (UppParser, VolgopromstroiParser, XotpipeParser, VedaParser):
                     return parser(settings).parse_configured(path, config, checkpoint)
                 with tabular_price(path, settings, config, checkpoint) as (table, extension):
                     parsed = parser(settings).parse_configured(table, config, checkpoint)

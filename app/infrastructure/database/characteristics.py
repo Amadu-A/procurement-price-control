@@ -13,7 +13,7 @@ from app.domain.catalog_characteristics import compose, raw_parameters
 from app.domain.catalog_enrichment import merge_text_sources
 from app.domain.characteristics import NUM, dictionary
 from app.domain.valve_requirements import SUPPLEMENT_VERSION
-from app.domain.xlsx_profile import EQUIPMENT_PROFILES, KPSR_PROFILE
+from app.domain.xlsx_profile import EQUIPMENT_PROFILES, KFLEX_PROFILE, KPSR_PROFILE
 from app.infrastructure.database.rashwork_offers import CATALOG
 
 
@@ -62,7 +62,10 @@ async def read_sources(conn, args):
     for row in (
         await conn.execute(
             text(_LOAD.format(file=projection("i.original_payload"))),
-            {**args, "supplement_profiles": [CATALOG, KPSR_PROFILE, *EQUIPMENT_PROFILES]},
+            {
+                **args,
+                "supplement_profiles": [CATALOG, KPSR_PROFILE, KFLEX_PROFILE, *EQUIPMENT_PROFILES],
+            },
         )
     ).mappings():
         if row["raw"]:
@@ -185,14 +188,14 @@ async def refresh_file_changes(conn, price_id, previous_id):
             "current": price_id,
             "previous": previous_id,
             "fields": file_fields(),
-            "supplement_profiles": [CATALOG, KPSR_PROFILE, *EQUIPMENT_PROFILES],
+            "supplement_profiles": [CATALOG, KPSR_PROFILE, KFLEX_PROFILE, *EQUIPMENT_PROFILES],
         },
     ) as cursor:
         async for batch in cursor.partitions(500):
             await refresh_products(conn, batch)
 
 
-async def refresh_missing_supplements(conn, price_id):
+async def refresh_missing_supplements(conn, price_id, profile=CATALOG):
     """Восстанавливает только устаревшие карточки принятого выпуска без перепубликации цен."""
     statement = text("""
         SELECT DISTINCT p.id
@@ -203,6 +206,9 @@ async def refresh_missing_supplements(conn, price_id):
         JOIN products p ON p.id=o.product_id AND p.archived_at IS NULL
         WHERE f.id=:price AND f.is_current AND src.config->>'parser'=:profile
           AND o.is_available_in_source AND o.current_version_id=i.offer_version_id
+          AND (:profile <> 'kflex_xlsx' OR NOT (
+                   coalesce(p.attributes->'characteristics','[]'::jsonb) @> (i.original_payload->'param')
+              ))
           AND NOT EXISTS (
               SELECT 1 FROM jsonb_array_elements(
                   p.attributes#>'{characteristic_provenance,sources}'
@@ -212,7 +218,9 @@ async def refresh_missing_supplements(conn, price_id):
         ORDER BY p.id
     """)
     updated = 0
-    params = {"price": price_id, "profile": CATALOG, "version": SUPPLEMENT_VERSION}
+    if profile not in {CATALOG, KFLEX_PROFILE}:
+        raise ValueError("Профиль не поддерживает восстановление характеристик")
+    params = {"price": price_id, "profile": profile, "version": SUPPLEMENT_VERSION}
     async with conn.stream_scalars(statement, params) as cursor:
         async for batch in cursor.partitions(500):
             updated += (await refresh_products(conn, batch))["updated"]

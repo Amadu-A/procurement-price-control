@@ -334,6 +334,19 @@ def make_plan(
             entries[key] = Item(None, None, source["supplier_id"], facts)
         row["_identity"] = facts
 
+    # Две схемы поставки одной комплектации используют существующую проверку пар.
+    # Сравнение по одной цене, категории или названию здесь недопустимо.
+    variants = defaultdict(list)
+    for key, entry in entries.items():
+        signature = entry.values.get("configuration_key")
+        if (
+            signature
+            and signature.startswith("xotpipe:")
+            and entry.values.get("brand") == "XOTPIPE"
+        ):
+            variants[key[0], signature].append(key)
+    order_pairs = [*order_pairs, *((a[0], a[1]) for a in variants.values() if len(a) == 2)]
+    del variants
     groups = group_products(
         {k: Evidence.from_values(v.values, k[0]) for k, v in entries.items()},
         order_pairs=order_pairs,

@@ -17,9 +17,9 @@ from app.infrastructure.sources.kflex import KflexParser
 
 
 def original(glob):
-    folder = Path(os.environ.get("PPC_TEST_EFI_GAZ_DIR", "examples"))
-    if file := next(folder.glob(glob), None):
-        return file
+    for folder in (Path(os.environ.get("PPC_TEST_EFI_GAZ_DIR", "examples")), Path("examples")):
+        if file := next(folder.glob(glob), None):
+            return file
     pytest.skip("Оригинал прайса не предоставлен")
 
 
@@ -39,6 +39,7 @@ def commercial(row, unit, quantity):
             for k in ("pack_quantity", "price_quantity", "listed_price")
         },
         "source_terms": row["raw"]["source_terms"],
+        "catalog_parameters": row["raw"]["param"],
     }
     result = order_units(dict(unit=unit, quantity=quantity), values)
     return (values["listed_price"] * result.price_factor * result.quantity).quantize(
@@ -51,6 +52,16 @@ def facts(row):
     for f in fields:
         assert dictionary().normalized(f["name"], f["value"], f["unit"] or "")[3] is None, f
     return {f["name"]: f["value"] for f in fields}
+
+
+def test_supplement_does_not_conflict_with_raw_case():
+    from app.domain.catalog_characteristics import raw_parameters
+
+    params = [{"name": "Исполнение", "value": "IN CLAD GREY"}]
+    assert list(raw_parameters({"param": params, "execution": "IN CLAD Grey"})) == [
+        ("Исполнение", "IN CLAD GREY", "")
+    ]
+    assert len(list(raw_parameters({"param": params, "execution": "IN CLAD Black"}))) == 2
 
 
 def test_named_cutwool_marking_needs_brand_dimensions_and_series():
@@ -71,10 +82,25 @@ def test_named_cutwool_marking_needs_brand_dimensions_and_series():
         assert len(group_products(records(name, brand)).members) == 2
 
 
-def test_kflex_real_commercial_units_and_geometry(settings):
-    parsed = parse(KflexParser, original("price_K_FLEX*"), settings)
+@pytest.mark.parametrize("filename", ["price_K_FLEX*", "K-FLEX*ROCK.xlsx"])
+def test_kflex_real_commercial_units_and_geometry(settings, filename):
+    parsed = parse(KflexParser, original(filename), settings)
     rows = {r["source_key"]: r for r in parsed.rows}
     assert len(rows) == len(parsed.rows) == 3955 and str(parsed.price_date) == "2026-01-01"
+    rock = [r for r in rows.values() if "K-ROCK" in r["values"]["name"]]
+    assert Counter(r["values"]["name"].split()[0] for r in rock) == {
+        "Цилиндр": 324,
+        "Угол": 195,
+        "Тройник": 195,
+    }
+    for r in rock:
+        if r["values"]["name"].startswith("Цилиндр"):
+            assert commercial(r, "шт.", 2)[0] == Decimal(r["values"]["listed_price"]) * 2
+    assert commercial(rows["R604261080BARPS"], "шт.", 1)[0] == Decimal("11677.64")
+    for art, amount in zip(
+        ("85PS0001012P1", "85PS0002512P1", "85PS0005012P1"), ("21.6", "8.64", "4.32"), strict=True
+    ):
+        assert Decimal(rows[art]["raw"]["source_terms"]["source_multiple"]) == Decimal(amount)
     assert sum(k.startswith("0") for k in rows) == 310
     assert sum(isinstance(r["raw"]["source_cells"]["B"], (int, float)) for r in rows.values()) == 25
     assert Counter(r["values"]["price_unit"] for r in rows.values()) == {
@@ -124,6 +150,10 @@ def test_kflex_real_commercial_units_and_geometry(settings):
     ):
         assert rows[code]["raw"]["diagnostics"]
     for code, unit, qty, total in (
+        ("20018LR1080BNUP", "м", 1, "146.40"),
+        ("20018LR1080BNUP", "шт.", 1, "146.40"),
+        ("20018LR1080BNUP", "шт.", 2, "292.80"),
+        ("20018LR1080BNUP", "упак.", 1, "6148.80"),
         ("R060152155PED", "м", 1, "19.32"),
         ("R060152155PED", "шт", 1, "38.64"),
         ("R060152155PED", "упак", 1, "8500.80"),

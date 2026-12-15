@@ -79,6 +79,7 @@ class Positions:
         mpn=None,
         article=None,
         unit="шт",
+        currency="RUB",
         vat="included",
         rate=None,
         terms=None,
@@ -114,13 +115,15 @@ class Positions:
             unit=unit,
             price_unit=unit,
             price_quantity="1",
-            currency="RUB",
+            currency=currency,
             vat_mode=vat,
             vat_rate=rate,
             **(conditions or {}),
         )
-        terms = {"price_date": self.day.isoformat(), **(terms or {})}
-        if price is not None:
+        terms = {**({"price_date": self.day.isoformat()} if self.day else {}), **(terms or {})}
+        if price == "по запросу":
+            body[tariff] = price
+        elif price is not None:
             value = decimal(price, cell)
             if value <= 0:
                 raise SourceFormatError(f"{sheet} {cell}: цена должна быть положительной")

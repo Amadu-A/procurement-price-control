@@ -1,5 +1,5 @@
 {
-  "version": 20,
+  "version": 21,
   "normalization": {
     "catalog_text": {
       "labels": [
@@ -39,6 +39,7 @@
       ","
     ],
     "unit_definitions": {
+      "мГн": ["inductance","1",["mH"]],
       "кгс/см²": ["pressure","0.0980665",["кгс/см2"]],
       "Нм³/ч": ["normal_flow","1",[]],
       "кВт/ч": ["power_change","1",[]],
@@ -1321,6 +1322,43 @@
     ]
   },
   "characteristics": [
+    {"name":"Количество аналоговых входов","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Количество аналоговых выходов","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Количество цифровых входов","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Количество цифровых выходов","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Количество релейных выходов","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Условия перегрузки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Тормозной ключ","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Дроссель","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Мощность двигателя по режимам","aliases":[],"value_type":"literal","units":["кВт"],"canonical_unit":null},
+    {"name":"Номинальный входной ток по режимам","aliases":[],"value_type":"literal","units":["А"],"canonical_unit":null},
+    {"name":"Номинальный выходной ток по режимам","aliases":[],"value_type":"literal","units":["А"],"canonical_unit":null},
+    {"name":"Номинальный ток по режимам","aliases":[],"value_type":"literal","units":["А"],"canonical_unit":null},
+    {"name":"Маркировка фланца","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Стандарт фланцев","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Исходное обозначение ячейки сетки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Тепловые потери","aliases":[],"value_type":"literal","units":["Вт"],"canonical_unit":null},
+    {"name":"Индуктивность","aliases":[],"value_type":"literal","units":["мГн"],"canonical_unit":null},
+    {"name":"Номинальный входной ток","aliases":[],"value_type":"literal","units":["А"],"canonical_unit":null},
+    {"name":"Встроенный байпас","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Монтажные размеры","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Мощность резистора","aliases":[],"value_type":"literal","units":["Вт","кВт"],"canonical_unit":null},
+    {"name":"Мощность совместимого ПЧ","aliases":[],"value_type":"literal","units":["кВт"],"canonical_unit":null},
+    {"name":"Ток перегрузки","aliases":[],"value_type":"literal","units":["А"],"canonical_unit":null},
+    {"name":"Длительность перегрузки","aliases":[],"value_type":"literal","units":["с"],"canonical_unit":null},
+    {"name":"Встроенный тормозной ключ","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Встроенный дроссель","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Встроенный шунтирующий контактор","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Максимальная длина моторного кабеля","aliases":[],"value_type":"literal","units":["м"],"canonical_unit":null},
+    {"name":"Панель оператора","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Векторное управление","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Поддерживаемые двигатели","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Протоколы связи","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Количество ПИД-регуляторов","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Совместимое оборудование","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Исполнение корпуса","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Встроенный ЭМС-фильтр","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Функция STO","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Код присоединения","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Время закрытия","aliases":[],"value_type":"number","units":["с"],"canonical_unit":"с"},
     {"name":"Варианты времени закрытия","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
