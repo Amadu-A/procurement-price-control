@@ -31,7 +31,7 @@ def token_pattern(text):
     parts = []
     for word in pieces:
         if word == "-":
-            parts.append("[-‐‑– ]*")
+            parts.append("[-‐‑–— ]*")
         elif word in {"м", "m"} and len(pieces) > 1:
             parts.append("[мm]")
         else:

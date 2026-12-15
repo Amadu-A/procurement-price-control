@@ -95,9 +95,49 @@ def parameters(offer: dict) -> dict[str, list]:
     return result
 
 
+_HARDWARE = re.compile(r"\b(?:шайб[аы]|болт[ы]?|гайк[аи]|винт[ы]?)\b", re.I)
+
+
+def mass_pack(offer: dict) -> str | None:
+    """У крепежа в XML единица «шт» может обозначать целый пакет, продаваемый по массе."""
+    name = str(offer.get("original_name") or "")
+    if not _HARDWARE.search(name):
+        return None
+    params = parameters(offer)
+    masses = {
+        display(n) + " " + unit(p.get("unit"))
+        for p in params.get("фасовка", []) + params.get("масса фасовки", [])
+        if unit(p.get("unit")) in {"кг", "г"} and (n := number(p["value"]))
+    }
+    if not masses:
+        return None
+    if not (
+        any(unit(p["value"]) in {"кг", "г"} for p in params.get("тип фасовки", []))
+        or re.search(r"\b\d+(?:[.,]\d+)?\s*кг\b", name, re.I)
+    ):
+        return None
+    return "упак. " + " / ".join(sorted(masses))
+
+
 def package(
     offer: dict, params: dict, price_unit: str, requested: str
 ) -> tuple[str, Decimal | None, str]:
+    if requested == "шт." and (price_unit == "шт." or price_unit in _PACKS.values()):
+        mass = mass_pack(offer)
+        name = str(offer.get("original_name") or "")
+        if _HARDWARE.search(name) and re.search(r"(?:примерно|около|≈|~)\s*\d+\s*шт", name, re.I):
+            raise PriceUnavailable(
+                "В упаковке указано примерное количество штук. Пересчёт не подтверждён."
+            )
+        if mass:
+            if not offer.get("pack_quantity") and not any(
+                unit(p.get("unit")) == "шт." and number(p.get("value"))
+                for p in params.get("количество в упаковке", [])
+            ):
+                raise PriceUnavailable(
+                    f"Фасовка {mass}. Не подтверждено точное количество штук для пересчёта."
+                )
+            price_unit = "упак."
     kinds = {
         unit(f["value"]) for f in params.get("упаковка", []) if unit(f["value"]) in _PACKS.values()
     }
@@ -155,11 +195,7 @@ def package(
                 counts.add((number(field["value"]), requested))
         if counts and not kinds:
             kinds.add("упак.")
-    if (
-        requested == "шт."
-        and price_unit == "шт."
-        and re.search(r"\b(?:шайб[аы]|болт[ы]?|гайк[аи]|винт[ы]?)\b", name, re.I)
-    ):
+    if requested == "шт." and price_unit == "шт." and _HARDWARE.search(name):
         # Фасовка в штуках и количество в наименовании подтверждают продажу набора.
         for field in params.get("фасовка", []) + params.get("количество в упаковке", []):
             size = number(field["value"])

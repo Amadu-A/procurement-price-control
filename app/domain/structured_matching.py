@@ -3,6 +3,7 @@
 
 import re
 from collections import defaultdict
+from decimal import Decimal
 
 from app.domain.catalog_characteristics import effective_values, objects, snapshot_values, triplet
 from app.domain.characteristics import dictionary, key
@@ -17,6 +18,7 @@ from app.domain.specification_characteristic_matching import (
     contains,
     essentials,
 )
+from app.domain.specification_decisions import details, eligibility, pressure_discrepancy
 from app.domain.specification_evidence import cable_designations, comparable, interpreted
 from app.domain.specification_requirements import (
     IDENTITY,
@@ -122,6 +124,7 @@ def assess(
     disputed=(),
     *,
     article_match=False,
+    source_problem=None,
 ):
     d = dictionary()
     desc = offer.get("name") or ""
@@ -132,9 +135,27 @@ def assess(
     valve = valve_core(kind)
     energy = kind == "энерготехномаш"
     named_facts = [] if configured or valve or energy else [f for f, _ in interpreted(desc, desc)]
-    extras, sources = offer_evidence(offer, [*own, *named_facts], req, desc)
+    extras, sources, documented = offer_evidence(offer, [*own, *named_facts], req, desc)
     title = facts_by_name(named_facts)
-    properties = facts_by_name([*own, *extras])
+    properties = facts_by_name([*own, *extras, *documented])
+    evidence = {}
+    requested = {f["name"] for f in wanted} | {f["name"] for f in documented}
+    for origin, group in (
+        ("supplier_title", named_facts),
+        ("supplier", own),
+        ("manufacturer", documented),
+        ("derived", extras),
+    ):
+        for fact in group:
+            n = fact["name"]
+            if n in requested:
+                value = " ".join(filter(None, (fact["value"], fact.get("unit"))))
+                source = (
+                    "supplier_text" if origin == "supplier" and fact.get("evidence") else origin
+                )
+                values = evidence.setdefault(n, {}).setdefault(source, [])
+                if value not in values:
+                    values.append(value)
     if "cable_mark" in req:
         for val, _ in properties.get("Тип", set()):
             if re.match(r"^[ак]?ввг", val, re.I):
@@ -146,6 +167,18 @@ def assess(
     unresolved = ["Нет обозначения " + f for f in sorted(residual) if not contains(text, f)]
     if row.get("brand") and not brand_agrees(row["brand"], offer):
         unresolved.append("Не подтверждена организация или торговая марка " + row["brand"])
+    # Рабочий предел не является PN. При меньшем пределе исключаем автоматическую
+    # замену до проверки рабочего режима даже при совпавшей маркировке поставщика.
+    if kind == "кран" and re.fullmatch(r"\d+(?:\.\d+)?", req.get("pn", "")):
+        for maximum, measure in properties["Максимальное рабочее давление"]:
+            if (
+                measure == "бар"
+                and re.fullmatch(r"\d+(?:\.\d+)?", maximum)
+                and Decimal(maximum) < Decimal(req["pn"])
+            ):
+                unresolved.append(
+                    f"Рабочее давление ограничено {maximum} бар. Для PN{req['pn']} требуется проверка рабочего режима"
+                )
     if valve:
         label = next((f["value"] for f in own if f["name"] == STAMP), "")
         if not label.startswith(kind.upper() + " " if kind != "ра" else "РА-"):
@@ -162,9 +195,11 @@ def assess(
             )
     if problem := construction_conflict(kind, req, properties, desc):
         conflicts.append(problem)
+    issues = {"construction"} if conflicts else set()
     for f in wanted:
         n = f["name"]
         if n in disputed:
+            issues.add("disputed")
             conflicts.append(f"Противоречие источников характеристики {n}")
             continue
         role = d.definitions[n].get("role")
@@ -219,6 +254,7 @@ def assess(
             if values:
                 actual = {(v, "") for v in values}
                 local = matches_value(role, f, actual, req)
+                evidence.setdefault(n, {})["standard"] = sorted(values)
         if role == "type" and material:
             named = (
                 any(v in {"эмаль", "краска", "грунтовка"} for v, _ in title[n])
@@ -228,6 +264,11 @@ def assess(
         if role == "type" and kind == "устройство отборное" and "пито" in key(row["name"]):
             named = any(v == "трубка пито" for v, _ in title[n]) if title[n] else None
         if False in (local, named):
+            issues.add(
+                "pn_sources"
+                if role == "pn" and pressure_discrepancy(comparable(f), actual)
+                else role or n
+            )
             values = ", ".join(" ".join(filter(None, v)) for v in sorted(actual))
             conflicts.append(
                 f"Противоречие: {n} (требуется {f['value']}, у кандидата {values or desc})"
@@ -292,17 +333,14 @@ def assess(
     sufficient = (
         article_match or energy or bool(core and core <= confirmed and not missing_roles & IDENTITY)
     )
-    if "см. чертеж" in key(row.get("note") or "") and kind in {
-        "бобышка",
-        "проставка",
-        "устройство отборное",
-    }:
-        unresolved.append("Для проверки конструкции требуется указанный чертёж")
+    eligible = eligibility(
+        kind, req, confirmed, conflicts, unresolved, issues, missing_roles, source_problem
+    )
     status = (
         "conflict"
-        if conflicts
+        if conflicts or (source_problem and source_problem.startswith("Противоречие"))
         else "insufficient"
-        if unresolved
+        if unresolved or source_problem
         else "exact"
         if not missing
         else "preliminary"
@@ -312,9 +350,11 @@ def assess(
     return dict(
         match_status=status,
         accepted=status in {"exact", "preliminary"},
+        **details(wanted, evidence, confirmed, conflicts, source_problem, eligible, status),
         confirmed_roles=sorted(confirmed),
         unconfirmed_characteristics=missing,
-        reasons=conflicts
+        reasons=([source_problem] if source_problem else [])
+        + conflicts
         + unresolved
         + ["Не подтверждено: " + m["name"] + " " + str(m["required_value"] or "") for m in missing],
         technical_comment=comment(row, kind, missing, material)
@@ -420,27 +460,20 @@ def evaluate(row, features, ranked, cards):
         report["name"] = card["name"]
         matches = []
         for offer, common, own, shared, disputed in offer_contexts(card):
-            if problem or not (typed and specific):
-                assessment = dict(
-                    accepted=False,
-                    match_status="conflict"
-                    if problem and problem.startswith("Противоречие")
-                    else "insufficient",
-                    reasons=[problem or "Недостаточно исходных признаков"],
-                )
-            else:
-                assessment = assess(
-                    row,
-                    wanted,
-                    offer,
-                    common,
-                    own,
-                    shared,
-                    residual,
-                    kind,
-                    material,
-                    disputed,
-                )
+            assessment = assess(
+                row,
+                wanted,
+                offer,
+                common,
+                own,
+                shared,
+                residual,
+                kind,
+                material,
+                disputed,
+                source_problem=problem
+                or (None if typed and specific else "Недостаточно исходных признаков"),
+            )
             report["offers"].append({"id": offer["id"], **assessment})
             if assessment["accepted"]:
                 matches.append(offer["id"])
@@ -479,6 +512,9 @@ def evaluate(row, features, ranked, cards):
                         accepted=False,
                         match_status="insufficient",
                         reasons=["Исходные признаки не различают несколько исполнений"],
+                        pricing_eligibility="excluded",
+                        order_allowed=False,
+                        requires_confirmation=True,
                     )
         return None, diagnostic
     accepted.sort(key=lambda a: a[1] if a[1] is not None else -1, reverse=True)

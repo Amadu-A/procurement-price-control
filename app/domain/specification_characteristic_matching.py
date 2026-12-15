@@ -37,11 +37,13 @@ def canonical(value: str) -> str:
     text = unicodedata.normalize("NFKC", value).casefold().replace("ё", "е")
     text = re.sub(r"(?<=\d),(?=\d)", ".", text)
     text = re.sub(r"(?<=\d)\s+(?=(?:мм|см|квт|мпа|бар|вт|ма|кв|гц|кг|в|а)\b)", "", text)
-    text = re.sub(r"(?<=\d)\s*[хx×]\s*(?=\d)", "x", text)
+    text = re.sub(r"(?<=\d)\s*[хx×*]\s*(?=\d)", "x", text)
     text = re.sub(r"(?<!\w)[мm]\s*(?=\d+x)", "m", text)
     for pattern, replacement in ((r"(?:ду|dn)", "dn"), (r"(?:ру|pn)", "pn"), (r"ст\.?", "ст")):
         text = re.sub(r"(?<!\w)" + pattern + r"\s*(?=\d)", replacement, text)
-    return _SPACES.sub(" ", text.translate(str.maketrans({"‑": "-", "‐": "-"}))).strip()
+    return _SPACES.sub(
+        " ", text.translate(str.maketrans({"‑": "-", "‐": "-", "–": "-", "—": "-"}))
+    ).strip()
 
 
 def contains(text: str, fragment: str) -> bool:

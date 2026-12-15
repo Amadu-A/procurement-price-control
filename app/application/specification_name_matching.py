@@ -13,6 +13,7 @@ from app.domain.kpsr_request import request as valve_request
 from app.domain.specification_candidates import search_terms
 from app.domain.specification_characteristic_matching import canonical
 from app.domain.specification_evidence import validate_row
+from app.domain.specification_strategies import expansion
 from app.domain.structured_matching import evaluate
 
 
@@ -202,20 +203,37 @@ class SpecificationNames:
                 for r in selected
             }
             additional = await self.catalog.additional_candidates(plans)
-            for row, candidates in zip(selected, ranked, strict=True):
-                seen = {pid for pid, _ in candidates}
-                candidates.extend(
-                    (pid, None) for pid in additional[str(row["row_id"])] if pid not in seen
-                )
-            cards = await self.catalog.cards(
-                {k for result in ranked for k, _ in result}, structured=True
-            )
-            for row, candidates in zip(selected, ranked, strict=True):
-                k = str(row["row_id"])
-                choice, report = evaluate(row, features[k], candidates, cards)
-                features[k]["candidates"] = report
-                if choice:
-                    results[k] = choice
+            cards = {}
+            for attempt in range(2):
+                if not additional:
+                    break
+                active = []
+                for row, candidates in zip(selected, ranked, strict=True):
+                    k = str(row["row_id"])
+                    if k not in additional:
+                        continue
+                    seen = {pid for pid, _ in candidates}
+                    more = [(pid, None) for pid in additional[k] if pid not in seen]
+                    candidates.extend(more)
+                    if not attempt or more:
+                        active.append((row, k, candidates, more if attempt else candidates))
+                ids = {pid for *_, group in active for pid, _ in group} - cards.keys()
+                if ids:
+                    cards.update(await self.catalog.cards(ids, structured=True))
+                retry = {}
+                for row, k, candidates, fresh in active:
+                    previous = features[k].get("candidates", []) if attempt else []
+                    # Не разрешаем расширению скрыть неоднозначность первой выдачи.
+                    choice, report = evaluate(
+                        row, features[k], candidates if previous else fresh, cards
+                    )
+                    features[k]["candidates"] = report
+                    if choice:
+                        results[k] = choice
+                    elif not attempt and (strategy := expansion(row, features[k]["verified"])):
+                        retry[k] = ([], strategy)
+                        features[k]["expanded_groups"] = strategy["groups"]
+                additional = await self.catalog.additional_candidates(retry) if retry else {}
         return results
 
 

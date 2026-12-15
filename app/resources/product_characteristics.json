@@ -1,5 +1,5 @@
 {
-  "version": 21,
+  "version": 22,
   "normalization": {
     "catalog_text": {
       "labels": [
@@ -1318,6 +1318,12 @@
           ]
         ],
         "source": "https://aquasfera.ru/catalog/catalog_aquasfera_022023.pdf#page=53"
+      },
+      {
+        "brand": ["valtec", "валтек"],
+        "models": ["VT.807.N.0402", "VT.807.N.0403", "VT.807.N.0404"],
+        "facts": [["Максимальное рабочее давление", "16", "бар"]],
+        "source": "https://valtec.ru/catalog/kontrolno_izmeritelnye_pribory/specialnaya_armatura_dlya_kip/kran_sharovoj_dlya_podklyucheniya_manometra_vt807n.html"
       }
     ]
   },

@@ -2894,6 +2894,39 @@ async def test_price_only_preserves_structured_observation(flow, xlsx):
     assert str(product_id) in found["row"]
 
 
+async def test_indexed_search_finds_size_outside_initial_top_and_normalizes_variants(flow):
+    from app.domain.specification_evidence import validate_row
+    from app.domain.specification_strategies import expansion
+    from app.infrastructure.database.specification import strategy_query
+    from tests.test_specification_pricing import query
+
+    _, container = flow
+    q = query("Болт М24х120 ГОСТ 7798-70")
+    plan = expansion(q, validate_row(q, [])[0])
+    target, structured = uuid4(), uuid4()
+    facts = [
+        dict(name="Диаметр резьбы", value="М24", unit=None),
+        dict(name="Длина", value="0.12", unit="м"),
+    ]
+    data = [(uuid4(), f"Болт М12х120 ГОСТ 7798-70 {i}", []) for i in range(75)]
+    data.extend(
+        [
+            (target, "Комплект, болт поля допуска M24 * 120 ГОСТ7798—70", []),
+            (structured, "Болт DIN 931", facts),
+        ]
+    )
+    async with container.engine.connect() as conn:
+        await conn.execute(
+            insert(products),
+            [
+                dict(id=pid, identity_key=str(pid), name=n, attributes=dict(characteristics=f))
+                for pid, n, f in data
+            ],
+        )
+        found = set(await conn.scalars(strategy_query(plan)))
+        assert {target, structured} <= found
+
+
 async def test_postgres_word_boundaries_and_structured_ranking(flow):
     from app.domain.specification_candidates import search_terms
     from app.infrastructure.database.specification import candidate_query

@@ -45,8 +45,14 @@ def source_requirements(row, facts):
     kind = roles.get("type", "")
     material = False
     problem = None
-    if "изготовление по месту" in key(row.get("note") or ""):
+    specification = key(row["name"] + " " + (row.get("note") or ""))
+    if "изготовление по месту" in specification or "изготовить по месту" in specification:
         problem = "Требуется изготовление по месту по проекту"
+    elif "по чертежу" in specification or (
+        kind in {"бобышка", "проставка", "устройство отборное"}
+        and re.search(r"\bсм\.?\s+чертеж\b", specification)
+    ):
+        problem = "Для проверки конструкции требуется указанный чертёж"
     elif MATERIAL_WORK.search(row["name"]):
         mark = PAINT_MARK.search(row["name"])
         if not mark or key(row.get("unit") or "") not in {"кг", "г", "л"}:
@@ -113,6 +119,7 @@ def offer_evidence(offer, facts, requirements, desc):
     hi = values.get("Расход максимальный") or values.get(d.roles["max_flow"])
     if lo and hi and lo[1] == hi[1] == "м³/ч":
         extra.append(d.fact(d.roles["flow_range"], lo[0] + "–" + hi[0], lo[1])[0])
+    documented = []
     source = []
     identity = canonical(
         " ".join(str(offer.get(k) or "") for k in ("name", "mpn", "brand", "manufacturer"))
@@ -121,7 +128,7 @@ def offer_evidence(offer, facts, requirements, desc):
         if any(contains(identity, b) for b in ref["brand"]) and any(
             contains(identity, canonical(m)) for m in ref["models"]
         ):
-            extra.extend(d.fact(n, v, u)[0] for n, v, u in ref["facts"])
+            documented.extend(d.fact(n, v, u)[0] for n, v, u in ref["facts"])
             source.append(ref["source"])
     if requirements.get("type") == "шайба":
         for f in [*facts, *extra]:
@@ -129,7 +136,7 @@ def offer_evidence(offer, facts, requirements, desc):
                 m := re.fullmatch(r"[МM](\d+)", f["value"], re.I)
             ):
                 extra.append(d.fact(d.roles["diameter"], m[1], "мм")[0])
-    return extra, source
+    return extra, source, documented
 
 
 def construction_conflict(kind, req, available, desc):

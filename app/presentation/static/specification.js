@@ -81,6 +81,14 @@ if (form) {
                     const estimates = result.querySelector("[data-estimates]");
                     estimates.hidden = p.preliminary_priced == null;
                     estimates.textContent = estimates.hidden ? "" : "По предварительному соответствию — " + p.preliminary_priced + " · С неподтверждённым НДС — " + p.unknown_vat_priced;
+                    const totals = result.querySelector("[data-totals]");
+                    totals.hidden = p.main_total == null;
+                    if (!totals.hidden) {
+                        const money = amount => Number(amount).toLocaleString("ru-RU", {minimumFractionDigits: 2}) + " " + p.currency;
+                        const extra = p.reference_count ? " · Ориентиры (" + p.reference_count + ") " + money(p.reference_total) : "";
+                        totals.textContent = "Основная оценка " + money(p.main_total) + extra +
+                            (p.budget ? " · Бюджет " + money(p.budget_total) : extra ? " · В сумму не включены" : "");
+                    }
                     filename.textContent = data.filename;
                     count.textContent = "Номенклатурных позиций: " + p.total;
                     result.querySelector("[data-warning]").textContent = [p.warning,p.quote_errors ? "Ошибок уточнения цен: " + p.quote_errors : ""].filter(Boolean).join(". ");
@@ -107,7 +115,7 @@ if (form) {
         if (busy || !ready) return;
         const body = new FormData(); body.set("file",file.files[0]);
         const params = new URLSearchParams();
-        for (const name of ["articles","names","refresh"]) params.set(name, form.elements[name].checked);
+        for (const name of ["articles","names","refresh","budget"]) params.set(name, form.elements[name].checked);
         facts.clear(); sessionStorage.removeItem("spec-pricing-job");
         lock(true); message(form,""); result.hidden = true;
         try {

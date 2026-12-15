@@ -22,6 +22,7 @@ class Options(BaseModel):
     articles: bool = True
     names: bool = True
     refresh: bool = True
+    budget: bool = Field(default=False, exclude_if=lambda v: not v)
     organization_guid: UUID | None = None
     # Пустое новое поле сохраняет отпечаток запросов прежних клиентов.
     contract_guid: UUID | None = Field(default=None, exclude_if=lambda v: v is None)

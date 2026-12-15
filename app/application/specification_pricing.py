@@ -3,6 +3,7 @@
 
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from uuid import UUID
 
 from app.application.specification_name_matching import SearchUnavailable, search_key
@@ -13,6 +14,7 @@ from app.domain.kpsr_request import requested_mark
 from app.domain.specification_article_matching import article, exact_match, possible_codes
 from app.domain.specification_prices import specification_costs
 from app.domain.specification_requirements import source_requirements
+from app.domain.specification_variants import compare, shortlist
 from app.domain.structured_matching import article_options
 from app.domain.valve_requirements import requested
 
@@ -164,7 +166,7 @@ class SpecificationPricing:
         state = await self.documents.checkpoint(job)
         signature = [CHECKPOINT_VERSION, PROMPT_VERSION, dictionary().version]
         if state.get("extraction_version") != signature:
-            for field in ("features", "semantic", "collection"):
+            for field in ("features", "semantic", "collection", "exact"):
                 state.pop(field, None)
             state["extraction_version"] = signature
         options = job["parameters"]
@@ -244,6 +246,8 @@ class SpecificationPricing:
             except SearchUnavailable as exc:
                 warning = str(exc)
         ids = {pid for choice in matched.values() for pid, _, _ in matched_products(choice)}
+        variants = {key: shortlist(v) for key, v in state.get("features", {}).items()}
+        ids.update(pid for pairs in variants.values() for pid, _ in pairs)
         await stage("Уточнение цен", 0)
         offers, rules = await self.catalog.commercial(ids)
         features_by_row = {
@@ -315,6 +319,8 @@ class SpecificationPricing:
         )
         costs = specification_costs(rows, {k: [k] for k in matched}, allowed_offers, rules, context)
         export_rows = []
+        main_total = reference_total = Decimal(0)
+        references = 0
         for r, item in zip(rows, doc["items"], strict=True):
             k = str(r["row_id"])
             price = {
@@ -403,6 +409,7 @@ class SpecificationPricing:
                     {field: f[field] for field in ("name", "value", "unit")} for f in verified
                 ],
                 "evidence": verified,
+                "expanded_groups": extraction.get("expanded_groups", []),
                 "reference_row_id": int(representative),
                 **(
                     {
@@ -420,6 +427,25 @@ class SpecificationPricing:
                     price["reason"] = "В исходной строке нет подтверждённых характеристик"
                 elif extraction.get("candidates") is not None:
                     price["match_status"], price["reason"] = unmatched_reason(r, extraction)
+            main_total += Decimal(price["total"] or 0)
+            reference = compare(
+                r,
+                item,
+                price,
+                variants.get(representative, []),
+                offers,
+                allowed_offers.get(k, ()),
+                rules,
+                context,
+                self.s.catalog_origin,
+            )
+            if reference is not None:
+                references += 1
+                reference_total += reference
+                if options.get("budget"):
+                    summary["priced"] += 1
+                    summary["unknown_vat_priced"] += "unknown_vat" in price["estimation_reasons"]
+                    export_rows.append(price)
             item["pricing"] = price
         if export_rows:
             selected = await self.catalog.export_products(
@@ -430,6 +456,15 @@ class SpecificationPricing:
                 pid = price["product_id"]
                 if fields := selected.get((pid, price["offer_id"])):
                     price.update(fields, product_card_url=f"{origin}/?product={pid}")
+        doc["pricing_summary"] = dict(
+            budget=bool(options.get("budget")),
+            reference_count=references,
+            currency=options["comparison_currency"],
+            main_total=str(main_total),
+            reference_total=str(reference_total),
+            budget_total=str(main_total + (reference_total if options.get("budget") else 0)),
+        )
+        summary.update(doc["pricing_summary"])
         summary.update(unpriced=total - summary["priced"], processed=total, stage="Завершено")
         await self.documents.results(job, doc, indices)
         await self.jobs.finish(job, summary | {"result_path": str(job["lease_token"])})

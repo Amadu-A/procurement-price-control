@@ -4,6 +4,35 @@ import {api, element} from "./api.js";
 const statuses = {empty: "В исходной строке нет подтверждённых характеристик", not_required: "Извлечение не требовалось", error: "Ошибка извлечения характеристик"};
 const pageSize = 32;
 
+function offerView(v) {
+    const section = element("section");
+    section.className = "spec-variant";
+    const labels = {exact:"Точное", preliminary:"Предварительное", conflict:"Несовместимое", insufficient:"Не подтверждено"};
+    const status = v.pricing_eligibility === "reference_only" ? "Ориентир · не для заказа" : labels[v.match_status];
+    const link = element("a", v.product_name || "Карточка товара");
+    link.href = "/?product=" + encodeURIComponent(v.product_id);
+    link.target = "_blank";
+    link.rel = "noopener";
+    const amount = value => Number(value).toLocaleString("ru-RU", {maximumFractionDigits: 8}) + " " + (v.currency || "");
+    const cost = v.purchase_price ? amount(v.purchase_price) + " / " + (v.supplier_unit || "единица не подтверждена") : "Нет доступной цены";
+    const order = v.supplier_quantity ? " × " + v.supplier_quantity + " = " + amount(v.total) : " · Партия не рассчитана";
+    section.append(link, element("small",[v.supplier_name,v.product_article,v.source].filter(Boolean).join(" · ")),
+        element("strong",status + " · " + cost + order));
+    const pressure = v.evidence?.["Номинальное давление"];
+    if (pressure) {
+        const sources = {supplier_title:"Название", supplier:"Поле поставщика", supplier_text:"Поле из текста", manufacturer:"Изготовитель", derived:"Расчёт"};
+        section.append(element("small", Object.entries(pressure).map(([k,values]) =>
+            (sources[k] || k) + " — PN " + values.join(", ")).join(" · ")));
+    }
+    const notes = [...new Set([...v.reasons, ...v.warnings, v.quantity_note].filter(Boolean))];
+    if (notes.length) {
+        const list = element("ul");
+        list.append(...notes.map(note => element("li",note)));
+        section.append(list);
+    }
+    return section;
+}
+
 export function characteristicsPanel(panel) {
     const tabs = Array.from(panel.querySelectorAll("[role=tab]"));
     const facts = panel.querySelector("#spec-facts");
@@ -18,7 +47,16 @@ export function characteristicsPanel(panel) {
         const title = element("summary");
         title.append(element("small", "Позиция " + (item.row_id + 1)), element("strong", item.name),
             element("small", statuses[item.status] || "Характеристик: " + item.characteristics.length));
+        const offers = item.pricing?.variants || [];
+        if (offers.length) title.append(element("small","Предложений — " + offers.length));
         details.append(title);
+        const notes = [item.pricing?.reason, ...(item.pricing?.mapper_conflicts || [])];
+        for (const note of notes.filter(Boolean)) {
+            const message = element("p", note);
+            message.className = "spec-issue";
+            details.append(message);
+        }
+        details.append(...offers.map(offerView));
         if (item.characteristics.length) {
             const table = element("dl");
             for (const fact of item.characteristics) {

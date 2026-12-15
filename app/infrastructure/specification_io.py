@@ -14,12 +14,36 @@ from zipfile import BadZipFile, ZipFile
 from openpyxl import load_workbook
 from openpyxl.comments import Comment
 from openpyxl.formatting.rule import FormulaRule
-from openpyxl.styles import PatternFill
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
 from app.application.supplier_enrichment import product_url
 
+VARIANTS = "Варианты подбора"
+REFERENCE_MARK = 'N("procurement-price-control:reference")=0'
+VARIANT_HEADERS = (
+    "Строка Excel",
+    "Индекс Mapper",
+    "Исходная позиция",
+    "Найденный товар",
+    "Поставщик",
+    "Артикул",
+    "Источник",
+    "Карточка",
+    "Цена",
+    "Валюта",
+    "Единица цены",
+    "Партия",
+    "Сумма",
+    "Соответствие",
+    "Подтверждено",
+    "Требует проверки",
+    "Расхождения",
+    "Причина / комментарий",
+    "Сопоставление 1С",
+    "Основание проверки давления",
+)
 OUTPUT_COLUMNS = {
     "Z": ("Наименование товара", 64),
     "AA": ("Артикул/MPN", 32),
@@ -193,7 +217,8 @@ def inspect_file(
         probe = load_workbook(path, read_only=True, keep_links=False)
         try:
             if len(probe.worksheets) > 32 or any(
-                (s.max_row or 0) > maximum + 128 or (s.max_column or 0) > 256
+                (s.max_row or 0) > maximum * (5 if s.title == VARIANTS else 1) + 128
+                or (s.max_column or 0) > 256
                 for s in probe.worksheets
             ):
                 raise ValueError("Превышены допустимые размеры листа")
@@ -293,6 +318,16 @@ class SpecificationDocuments:
                 "items": [
                     {
                         "row_id": i,
+                        "excel_row": indices[i],
+                        "pricing": {
+                            k: item["pricing"].get(k)
+                            for k in (
+                                "variants",
+                                "reason",
+                                "mapper_conflicts",
+                                "pricing_eligibility",
+                            )
+                        },
                         "name": source(item)["Caption"],
                         "status": item["characteristic_extraction"]["status"],
                         "characteristics": item["characteristic_extraction"]["characteristics"],
@@ -362,12 +397,122 @@ def template(doc):
     return book
 
 
-def price_highlights(sheet, packs, preliminary):
+def variants_sheet(book, doc, indexes):
+    """Пересоздаём только собственный лист, пользовательские листы остаются без изменений."""
+    if VARIANTS in book.sheetnames:
+        old = book[VARIANTS]
+        if tuple(cell.value for cell in old[1]) != VARIANT_HEADERS:
+            raise ValueError("Имя листа «Варианты подбора» уже занято")
+        book.remove(old)
+    if not any(i["pricing"].get("variants") for i in doc["items"]):
+        return
+    sheet = book.create_sheet(VARIANTS)
+    sheet.append(VARIANT_HEADERS)
+    sheet.freeze_panes = "C2"
+    widths = (13, 16, 43, 52, 28, 22, 20, 18, 16, 10, 18, 12, 16, 24, 44, 44, 52, 52, 44, 43)
+    for cell, width in zip(sheet[1], widths, strict=True):
+        sheet.column_dimensions[cell.column_letter].width = width
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="314962")
+        cell.alignment = Alignment(wrap_text=True, vertical="center")
+    sheet.row_dimensions[1].height = 34
+    for idx, item in zip(indexes, doc["items"], strict=True):
+        price = item["pricing"]
+        for v in price.get("variants", ()):
+            status = (
+                "Ориентир · не для заказа"
+                if v["pricing_eligibility"] == "reference_only"
+                else {
+                    "exact": "Точное",
+                    "preliminary": "Предварительное",
+                    "conflict": "Несовместимое",
+                    "insufficient": "Не подтверждено",
+                }[v["match_status"]]
+            )
+            confirmed = [
+                " ".join(filter(None, (f["name"], f["value"], f["unit"])))
+                for f in v["confirmed_characteristics"]
+            ]
+            missing = [
+                f["name"] + " " + str(f["required_value"] or "")
+                for f in v["unconfirmed_characteristics"]
+            ]
+            problems = v["source_conflicts"] + v["conflicting_characteristics"]
+            origins = {
+                "supplier_title": "Наименование",
+                "supplier": "Поле предложения",
+                "supplier_text": "Поле из текста предложения",
+                "manufacturer": "Изготовитель",
+                "derived": "Расчёт",
+            }
+            pressure = [
+                origins.get(k, k) + " — " + ", ".join(x)
+                for k, x in v["evidence"].get("Номинальное давление", {}).items()
+            ]
+            values = (
+                idx,
+                item.get("index"),
+                source(item)["Caption"],
+                v["product_name"],
+                v["supplier_name"],
+                v["product_article"],
+                v["source"],
+                "Открыть",
+                v["purchase_price"],
+                v["currency"],
+                v["supplier_unit"],
+                v["supplier_quantity"],
+                v["total"],
+                status,
+                "\n".join(confirmed),
+                "\n".join(missing),
+                "\n".join(problems),
+                "\n".join(dict.fromkeys(v["reasons"] + v["warnings"])),
+                "\n".join(price.get("mapper_conflicts", [])),
+                "\n".join(pressure),
+            )
+            line = sheet.max_row + 1
+            for col, val in enumerate(values, 1):
+                cell = sheet.cell(line, col)
+                if val is not None and col in (9, 12, 13):
+                    cell.value = Decimal(val)
+                    cell.number_format = MONEY_FORMAT
+                else:
+                    literal(cell, val)
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+            if url := product_url(v["product_card_url"]):
+                sheet.cell(line, 8).hyperlink = url
+                sheet.cell(line, 8).style = "Hyperlink"
+            if v["pricing_eligibility"] == "reference_only":
+                sheet.cell(line, 14).fill = PatternFill("solid", fgColor="FFD7B5")
+            sheet.row_dimensions[line].height = min(
+                310, max(74, 16 * max(len(confirmed), len(missing), len(v["reasons"]) + 2))
+            )
+    sheet.auto_filter.ref = f"A1:T{sheet.max_row}"
+    if totals := doc.get("pricing_summary"):
+        sheet.append([])
+        for name, k in (
+            ("Основная оценка", "main_total"),
+            ("Доступные ориентиры", "reference_total"),
+            (
+                "Итого с учётом режима" if totals["budget"] else "Итого без ориентиров",
+                "budget_total",
+            ),
+        ):
+            sheet.append([None, None, name, Decimal(totals[k]), totals["currency"]])
+            sheet.cell(sheet.max_row, 4).number_format = MONEY_FORMAT
+
+
+def price_highlights(sheet, packs, preliminary, references=()):
     # Отдельное правило сохраняет исходные заливки и удаляется при повторной обработке.
     formatting = sheet.conditional_formatting
     for existing in list(formatting):
         rules = formatting[existing]
-        other = [rule for rule in rules if rule.formula not in ([PACK_MARK], [ESTIMATE_MARK])]
+        other = [
+            rule
+            for rule in rules
+            if rule.formula not in ([PACK_MARK], [ESTIMATE_MARK], [REFERENCE_MARK])
+        ]
         if len(other) != len(rules):
             del formatting[str(existing.sqref)]
             for rule in other:
@@ -375,6 +520,7 @@ def price_highlights(sheet, packs, preliminary):
     for rows, first, end, mark, color in (
         (packs, "A", "AE", PACK_MARK, "FFFFF2CC"),
         (preliminary, "I", "I", ESTIMATE_MARK, "FFFFF4C6"),
+        (references, "F", "L", REFERENCE_MARK, "FFFFD7B5"),
     ):
         if not rows:
             continue
@@ -432,7 +578,7 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 title.value = header
                 title._style = copy(sheet["S1"]._style)
                 sheet.column_dimensions[letter].width = width
-        highlighted, preliminary = [], []
+        highlighted, preliminary, references = [], [], []
         for i, item in zip(indexes, doc["items"], strict=True):
             price = item["pricing"]
             for col, key in enumerate(PRICES, 6):
@@ -487,8 +633,16 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
             annotate(
                 count, note or (price.get("reason") if price.get("status") == "no_price" else None)
             )
+            pointer = "См. лист «Варианты подбора»." if price.get("variants") else ""
             if price.get("purchase_price") is None:
-                annotate(sheet.cell(i, 9), price.get("reason"))
+                annotate(
+                    sheet.cell(i, 9),
+                    " ".join(
+                        filter(
+                            None, [price.get("reason"), *price.get("mapper_conflicts", []), pointer]
+                        )
+                    ),
+                )
                 annotate(sheet.cell(i, 11), None)
                 continue
             tax_labels = {
@@ -506,6 +660,10 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
             if price["is_estimated"]:
                 details.append("Ориентировочная цена.")
             details.extend(price.get("warnings", []))
+            if pointer:
+                details.append(pointer)
+            if price.get("status") == "reference":
+                references.append(i)
             if price.get("match_status") == "preliminary":
                 preliminary.append(i)
             if note:
@@ -517,7 +675,8 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 sheet.cell(i, 11),
                 "Розничная цена, " + tax_labels[retail_tax] + "." if retail_tax else None,
             )
-        price_highlights(sheet, highlighted, preliminary)
+        price_highlights(sheet, highlighted, preliminary, references)
+        variants_sheet(book, doc, indexes)
         temp = target.with_suffix(".part")
         book.save(temp)
         temp.replace(target)

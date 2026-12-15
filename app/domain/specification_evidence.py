@@ -116,12 +116,19 @@ def interpreted(text: str, context: str):
     cable_marks = list(cable_designations(text)) if d.contexts["cable"].search(context) else []
     for value, fragment in cable_marks:
         result.append((d.fact(d.roles["cable_mark"], value)[0], fragment))
+    if d.contexts["valve"].search(context):
+        if purpose := re.search(
+            r"\b(?:для\s+(?:установки\s+|подключения\s+)?манометра|под\s+манометр)\b", text, re.I
+        ):
+            result.append((d.fact(d.roles["purpose"], "для манометра")[0], purpose[0]))
     for name, rule, unit, scope in d.rules:
         if cable_marks and name == d.roles["cable_mark"]:
             continue
         if scope and not d.contexts[scope].search(context):
             continue
-        for match in rule.finditer(text):
+        # Сохраняем исходную цитату и её смещения при нормализации тире.
+        line = text.replace("—", "-").replace("‐", "-") if name == d.roles["standard"] else text
+        for match in rule.finditer(line):
             if name == d.roles["pn"] and any(
                 start <= match.start() < end for start, end in flange_ranges
             ):
@@ -135,12 +142,33 @@ def interpreted(text: str, context: str):
                 continue
             fact, error = d.fact(name, match["value"], match.groupdict().get("unit") or unit)
             if not error:
-                fragment = match["value"] if name == d.roles["cable_mark"] else match[0]
+                fragment = (
+                    match["value"]
+                    if name == d.roles["cable_mark"]
+                    else text[match.start() : match.end()]
+                )
                 result.append((fact, fragment))
     kinds = [key(f["value"]) for f, _ in result if f["name"] == d.roles["type"]]
     for fact, fragment in list(result):
         if fact["name"] == d.roles["designation"] and kinds:
             for role, val, unit in designation_parts(fact["value"], kinds[0]):
+                # Пропуск кода 00 означает отсутствие покрытия только в полном
+                # обозначении по применимому стандарту, не в одиночном фрагменте.
+                if role == "coating":
+                    standards = {
+                        "шайба": {"ГОСТ 11371-78"},
+                        "гайка": {"ГОСТ 5927-70", "ГОСТ 5915-70"},
+                    }
+                    if not any(
+                        f["name"] == d.roles["standard"]
+                        and f["value"] in standards.get(kinds[0], ())
+                        and re.search(
+                            re.escape(fragment) + r"\s+(?:стандартный\s+шаг\s+)?" + re.escape(std),
+                            text,
+                        )
+                        for f, std in result
+                    ):
+                        continue
                 result.append((d.fact(d.roles[role], val, unit)[0], fragment))
     return result
 
@@ -247,6 +275,17 @@ def validate_row(row, proposals):
     # Прямо размеченные размеры и типы сохраняются даже при пропуске моделью.
     for fact, evidence in parsed:
         verified.setdefault(triplet(fact), dict(**fact, evidence=evidence, origin="rule"))
+    designations = {s for f, s in parsed if f["name"] == d.roles["designation"]}
+    for fact, fragment in parsed:
+        current = verified[triplet(fact)]
+        if fragment in designations and fact["name"] != d.roles["designation"]:
+            current.update(origin="designation", evidence=fragment)
+            if fact["name"] == d.roles["coating"]:
+                current["basis"] = (
+                    "Полное обозначение шайбы по ГОСТ 18123"
+                    if fragment[0] in "АAаa"
+                    else "Код 00 в полном обозначении по ГОСТ 1759.0 опускается"
+                )
     return list(verified.values()), errors
 
 
@@ -255,5 +294,8 @@ def comparable(fact):
     d = dictionary()
     if fact["name"] == d.roles["fit"]:
         return fact["value"].strip().replace("Н", "H"), ""
-    _, value, unit, issue = d.normalized(fact["name"], fact["value"], fact.get("unit") or "")
+    raw = fact["value"]
+    if fact["name"] == d.roles["standard"]:
+        raw = raw.replace("—", "-").replace("‐", "-")
+    _, value, unit, issue = d.normalized(fact["name"], raw, fact.get("unit") or "")
     return (key(fact["value"]), fact.get("unit") or "") if issue else (key(value), unit or "")

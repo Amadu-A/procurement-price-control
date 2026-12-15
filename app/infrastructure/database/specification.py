@@ -5,7 +5,7 @@ from collections import defaultdict
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import case, delete, func, or_, select, text, true, tuple_
+from sqlalchemy import case, delete, func, literal, or_, select, text, true, tuple_, union_all
 
 from app.application.supplier_enrichment import product_url
 from app.application.vi_openapi import MOSCOW
@@ -37,7 +37,7 @@ def candidate_query(plan):
     candidates = (
         select(products.c.id, products.c.name, products.c.attributes)
         .where(products.c.archived_at.is_(None), indexed)
-        .cte("seeds")
+        .cte()
         .prefix_with("MATERIALIZED")
     )
     name = candidates.c.name
@@ -57,6 +57,72 @@ def candidate_query(plan):
     if named or structured:
         stmt = stmt.order_by(rank.desc())
     return stmt.order_by(candidates.c.id).limit(24)
+
+
+def strategy_query(plan: dict):
+    """Один индексный отбор на семейство и раздельный верх выдачи каждой комбинации."""
+    terms = sorted({s for a in plan["anchors"] for s in index_spellings(a) if len(s) >= 3})
+    if not terms:
+        raise ValueError("Нет индексируемой основы запроса")
+    cols = [
+        offers.c[k]
+        for k in (
+            "source_item_key",
+            "supplier_article",
+            "mpn_raw",
+            "original_name",
+            "original_brand",
+            "ens_number",
+            "jde_number",
+            "sku",
+        )
+    ]
+    indexed = func.catalog_offer_text(*cols)
+
+    def contains_term(column):
+        return or_(*(column.ilike(like(t), escape="\\") for t in terms))
+
+    # Включаем имена действующих предложений, даже если заголовок карточки сокращён.
+    suppliers_found = (
+        select(offers.c.product_id.label("id"), offers.c.original_name.label("name"))
+        .where(offers.c.is_available_in_source.is_(True), contains_term(indexed))
+        .cte()
+        .prefix_with("MATERIALIZED")
+    )
+    seeds = (
+        union_all(
+            select(products.c.id, products.c.name, products.c.attributes).where(
+                products.c.archived_at.is_(None), contains_term(products.c.name)
+            ),
+            select(products.c.id, suppliers_found.c.name, products.c.attributes)
+            .join(suppliers_found, suppliers_found.c.id == products.c.id)
+            .where(products.c.archived_at.is_(None)),
+        )
+        .cte()
+        .prefix_with("MATERIALIZED")
+    )
+    features = []
+    for role, signal in plan["signals"].items():
+        hit = or_(
+            seeds.c.name.op("~*")(signal["pattern"]),
+            *(
+                seeds.c.attributes["characteristics"].contains([attr])
+                for attr in signal["properties"]
+            ),
+        )
+        features.append(func.bool_or(hit).label(role))
+    scores = select(seeds.c.id, *features).group_by(seeds.c.id).cte().prefix_with("MATERIALIZED")
+    rank = sum(case((scores.c[k], v["weight"]), else_=0) for k, v in plan["signals"].items())
+    # Не более шести срезов по восемь позиций, без перебора комбинаций.
+    return union_all(
+        *(
+            select(scores.c.id)
+            .where(*(scores.c[role] for role in group))
+            .order_by(rank.desc(), scores.c.id)
+            .limit(8)
+            for group in plan["groups"]
+        )
+    )
 
 
 class SpecificationCatalog:
@@ -106,19 +172,23 @@ class SpecificationCatalog:
             {article(code) for codes, _ in plans.values() for code in codes}
         )
         output = {}
+        statements = []
+        for row_id, (codes, plan) in plans.items():
+            output[row_id] = {pid for code in codes for pid in exact.get(article(code), ())}
+            if not isinstance(plan, dict):
+                plan = dict(
+                    anchors=[a for a, _ in plan],
+                    hints=[h for _, group in plan for h in group],
+                    facts=[],
+                )
+            if plan["anchors"]:
+                query = strategy_query(plan) if "groups" in plan else candidate_query(plan)
+                statements.append(select(literal(row_id), query.subquery().c.id))
         async with self.engine.connect() as conn:
-            for row_id, (codes, plan) in plans.items():
-                found = {pid for code in codes for pid in exact.get(article(code), ())}
-                if not isinstance(plan, dict):
-                    plan = dict(
-                        anchors=[a for a, _ in plan],
-                        hints=[h for _, group in plan for h in group],
-                        facts=[],
-                    )
-                if plan["anchors"]:
-                    found.update(str(pid) for pid in await conn.scalars(candidate_query(plan)))
-                output[row_id] = sorted(found)
-        return output
+            for start in range(0, len(statements), 12):
+                for key, pid in await conn.execute(union_all(*statements[start : start + 12])):
+                    output[key].add(str(pid))
+        return {k: sorted(v) for k, v in output.items()}
 
     async def cards(self, ids, *, structured=False) -> dict:
         result = {}
@@ -237,6 +307,7 @@ class SpecificationCatalog:
                         offers.c.original_name,
                         offers.c.product_url,
                         offers.c.supplier_article,
+                        offers.c.mpn_raw,
                         offers.c.source_group_path,
                         products.c.manufacturer_id,
                         products.c.unit.label("product_unit"),
