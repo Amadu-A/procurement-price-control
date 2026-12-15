@@ -28,6 +28,7 @@ FIELDS = (
     "variant",
     "execution",
     "configuration",
+    "configuration_key",
     "kit",
 )
 CONSTRAINTS = FIELDS[2:]
@@ -152,6 +153,9 @@ class Evidence:
         if unit := facts.get("unit"):
             facts["unit"] = normalized(normalize_unit(unit))
         codes = {facts[k] for k in ("mpn", "article") if k in facts}
+        if facts.get("configuration_key"):
+            # Артикул базовой номенклатуры не является кодом комплектации.
+            return cls(facts, frozenset(), source)
         model = facts.get("model", "")
         if (
             model != facts.get("series")
@@ -356,6 +360,8 @@ def decision(a: Evidence, b: Evidence, code: str, strong: bool) -> str:
     if reason := conflict(a, b):
         return reason
     left, right = a.values, b.values
+    if left.get("configuration_key") or right.get("configuration_key"):
+        return "insufficient_evidence"
     if grandfar_conflict(left, right, code) or grandfar_conflict(right, left, code):
         return "execution"
     if shimge_conflict(left, right, code) or shimge_conflict(right, left, code):
@@ -505,6 +511,9 @@ def group_products(
     candidates = set()
     marks = defaultdict(list)
     for ident, record in records.items():
+        if signature := record.values.get("configuration_key"):
+            marks["configuration", signature].append(ident)
+            continue
         if (
             mark := cutwool_marking(record.values)
             or boiler_marking(record.values)

@@ -6,6 +6,7 @@ import re
 from app.domain.characteristics import dictionary, key
 from app.domain.specification_characteristic_matching import organization
 from app.domain.specification_evidence import comparable
+from app.domain.vzlet_ter import TYPE as METER
 
 MODEL = re.compile(
     r"(?<!\w)(?:[а-яa-z]{2,}[-/][\w./-]*\d[\w./-]*|[а-яa-z]{2,}\d+[\w./-]*)(?!\w)", re.I
@@ -99,7 +100,8 @@ def search_terms(row, facts):
     scalar = [
         dict(name=f["name"], value=f["value"], unit=f["unit"])
         for f in facts
-        if d.definitions[f["name"]].get("role")
+        if kind == key(METER)
+        or d.definitions[f["name"]].get("role")
         in {
             "type",
             "thread",
@@ -123,6 +125,8 @@ def search_terms(row, facts):
     specific = any(by_role.get(k) for k in ("model", "mark", "cable_mark", "hose")) or brand
     if (not specific or by_role.get("hose")) and family:
         anchors = family
+    if kind == key(METER) and key(by_role.get("series", "")) == "тэр":
+        anchors = ["ТЭР"]
     if not anchors:
         anchors.extend(re.findall(r"[\w-]{3,64}", row["name"])[:1])
     # Уточнение типа в скобках должно попадать в выдачу даже при избытке родовых названий.

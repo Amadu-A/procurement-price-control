@@ -21,11 +21,19 @@ from app.domain.specification_requirements import (
     offer_evidence,
     source_requirements,
 )
+from app.domain.vzlet_ter import COMPACT
+from app.domain.vzlet_ter import TYPE as METER
 
 
 def required_designations(row, wanted):
     """Отмечает исходные обозначения, которые уже будут проверены как структурированные факты."""
-    residual = essentials(row["name"]) | essentials(row.get("note", ""))
+    name = row["name"]
+    # Составные коды с разделителями проверяются по всем разобранным полям.
+    # Не склеиваем последнее «Ду100» с первой буквой исполнения в ложный артикул.
+    if any(f["value"] == METER for f in wanted) and (line := COMPACT.search(name)):
+        if any(f.get("evidence") == name[line.start() :] for f in wanted):
+            name = name[: line.start()]
+    residual = essentials(name) | essentials(row.get("note", ""))
     checked = {(fact["name"], comparable(fact)) for fact in wanted}
     for field in ("name", "note"):
         for fact, fragment in interpreted(row.get(field, ""), row["name"]):
@@ -98,7 +106,9 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material, d
     desc = offer.get("name") or ""
     text = canonical(desc + " " + str(offer.get("mpn") or ""))
     req = {d.definitions[f["name"]].get("role"): comparable(f)[0] for f in wanted}
-    named_facts = [f for f, _ in interpreted(desc, desc)]
+    # У конфигурируемых изделий название сокращено. Проверяем исходное предложение.
+    configured = offer.get("configuration_key")
+    named_facts = [] if configured else [f for f, _ in interpreted(desc, desc)]
     extras, sources = offer_evidence(offer, [*own, *named_facts], req, desc)
     title = facts_by_name(named_facts)
     properties = facts_by_name([*own, *extras])
@@ -201,6 +211,18 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material, d
             )
         )
     core = core_roles(kind)
+    if configured:
+        if kind != key(METER) or not core or not core <= confirmed:
+            unresolved.append("Не подтверждены серия, Ду, давление и материал электродов")
+        if missing:
+            unresolved.append("Заданная опция комплектации не подтверждена")
+        if "Конструктивное примечание" in properties:
+            conflicts.append("Не разрешено расхождение параметров поставщика")
+        specified = {f["name"] for f in wanted}
+        if set(properties) - specified - {"Единица измерения", "Бренд", "Назначение кабеля"}:
+            missing.append(
+                dict(name="Полная комплектация", required_value=None, candidate_value=None)
+            )
     missing_roles = {d.definitions.get(m["name"], {}).get("role") for m in missing}
     sufficient = bool(core and core <= confirmed and not missing_roles & IDENTITY)
     if "см. чертеж" in key(row.get("note") or "") and kind in {
@@ -273,6 +295,8 @@ def evaluate(row, features, ranked, cards):
         shared.difference_update(meta.get("current_conflicts", meta.get("conflicts", [])))
         matches = []
         for offer in card["offer_facts"]:
+            if card.get("configuration_key"):
+                offer = dict(offer, configuration_key=card["configuration_key"])
             primary_group = meta.get("reference_group")
             same_variant = not (
                 primary_group
@@ -343,7 +367,7 @@ def evaluate(row, features, ranked, cards):
                     if d.definitions[f["name"]].get("role") in identifying
                 )
             )
-            roles = {d.definitions[f["name"]].get("role") for f in wanted}
+            roles = {d.definitions[f["name"]].get("role") or f["name"] for f in wanted}
             if core and core <= roles:
                 signature = tuple(sorted((f["name"], comparable(f)) for f in wanted))
             accepted.append((pid, score, matches, signature))

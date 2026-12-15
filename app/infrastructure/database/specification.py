@@ -170,6 +170,9 @@ class SpecificationCatalog:
                         articles=[],
                         names=[],
                     )
+                    # Отсутствующее поле не меняет отпечаток прежнего поискового индекса.
+                    if attrs.get("configuration_key"):
+                        result[key]["configuration_key"] = attrs["configuration_key"]
                     if structured:
                         result[key].update(
                             offer_facts=[],

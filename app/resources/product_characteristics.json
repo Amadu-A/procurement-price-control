@@ -1,5 +1,5 @@
 {
-  "version": 16,
+  "version": 17,
   "normalization": {
     "catalog_text": {
       "labels": [
@@ -1180,6 +1180,7 @@
       "36": "4"
     },
     "match_core": {
+      "расходомер-счетчик электромагнитный": ["type", "series", "dn", "Рабочее давление", "Материал электрода"],
       "фланец": [
         "type",
         "execution",
@@ -1320,6 +1321,25 @@
     ]
   },
   "characteristics": [
+    {"name":"Материал футеровки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Возможность имитационной поверки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Погрешность при проливной поверке","aliases":[],"value_type":"number","units":["%"],"canonical_unit":"%"},
+    {"name":"Погрешность при имитационной поверке","aliases":[],"value_type":"number","units":["%"],"canonical_unit":"%"},
+    {"name":"Тип колец","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Марка материала кольца","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Стандарт фланца","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Марка материала фланца","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Поворот вычислительного блока","aliases":[],"value_type":"number","units":["град"],"canonical_unit":"град"},
+    {"name":"Поворот индикатора","aliases":[],"value_type":"number","units":["град"],"canonical_unit":"град"},
+    {"name":"Материал кабельного ввода","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Тип кабельного ввода","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Диаметр металлорукава","aliases":[],"value_type":"number","units":["мм"],"canonical_unit":"мм"},
+    {"name":"Диапазон наружного диаметра кабеля","aliases":[],"value_type":"range","units":["мм"],"canonical_unit":"мм"},
+    {"name":"Модель кабельного ввода","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Взрывозащита кабельного ввода","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Назначение кабеля","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Реверсивное измерение потока","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Наличие разъема","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Тип ротора","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Гарантия","aliases":["Срок гарантии"],"value_type":"literal","units":["лет"],"canonical_unit":null},
     {"name":"Тип рабочего колеса","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},

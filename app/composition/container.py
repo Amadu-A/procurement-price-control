@@ -26,6 +26,7 @@ from app.domain.xlsx_profile import (
     RASHWORK_PROFILES,
     VECTOR_PROFILE,
     VZLET_ARMATURA_PROFILE,
+    VZLET_TER_PROFILE,
 )
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
@@ -83,6 +84,7 @@ from app.infrastructure.sources.vseinstrumenti.catalog_parser import parse_catal
 from app.infrastructure.sources.vseinstrumenti.openapi import OpenAPI
 from app.infrastructure.sources.vzlet_armatura import VERSION as VZLET_ARMATURA_VERSION
 from app.infrastructure.sources.vzlet_armatura import VzletArmaturaParser
+from app.infrastructure.sources.vzlet_ter import VzletTerParser
 from app.infrastructure.specification_io import SpecificationDocuments
 from app.infrastructure.specification_search import ProductVectors, SharedModels
 from app.infrastructure.storage import Storage, digest, safe_name
@@ -218,6 +220,7 @@ class Container:
                 EKOMERA_PROFILE: EkomeraParser,
                 GRANDFAR_PROFILE: GrandfarParser,
                 VZLET_ARMATURA_PROFILE: VzletArmaturaParser,
+                VZLET_TER_PROFILE: VzletTerParser,
             }.get(source["config"].get("parser"))
             if excel_profile:
                 parsed = excel_profile(settings).parse_configured(
@@ -260,6 +263,8 @@ class Container:
                 return LD_PRIDE_VERSION
             if source["config"].get("parser") == VZLET_ARMATURA_PROFILE:
                 return VZLET_ARMATURA_VERSION
+            if source["config"].get("parser") == VZLET_TER_PROFILE:
+                return VzletTerParser.version
             if source["config"].get("parser") == KRATS_PROFILE:
                 return KRATS_VERSION
             if source["config"].get("parser") == IMPULS_PROFILE:

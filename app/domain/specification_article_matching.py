@@ -46,7 +46,7 @@ def exact_match(row: dict, hits: dict, cards: dict) -> str | None:
     for key in codes:
         for ident in hits.get(key, []):
             card = cards.get(ident)
-            if not card or not brand_agrees(row["brand"], card):
+            if not card or card.get("configuration_key") or not brand_agrees(row["brand"], card):
                 continue
             needed = essentials(name) - {canonical(key)}
             kind = product_type(name)

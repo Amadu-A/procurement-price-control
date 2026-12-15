@@ -36,6 +36,7 @@ from app.domain.xlsx_profile import (
     RASHWORK_PROFILES,
     VECTOR_PROFILE,
     VZLET_ARMATURA_PROFILE,
+    VZLET_TER_PROFILE,
 )
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
@@ -63,6 +64,20 @@ async def candidate_products(conn, source, incoming):
     )
     brands = {normalized(v["brand"]) for _, v, _ in incoming if v.get("brand")}
     profile = source["config"].get("parser")
+    if profile == VZLET_TER_PROFILE:
+        # Один код номенклатуры относится к сотням исполнений. Включаем и другие
+        # публикации серии, даже если у них другая система кодов.
+        return list(
+            await conn.scalars(
+                text("""
+            SELECT DISTINCT product_id FROM supplier_offers
+            WHERE supplier_id=:supplier OR lower(supplier_article)=ANY(CAST(:codes AS text[]))
+               OR (original_name ILIKE '%ТЭР%' AND
+                   (original_brand ~* 'взл[её]т' OR original_name ~* 'взл[её]т'))
+        """),
+                {"supplier": source["supplier_id"], "codes": codes},
+            )
+        )
     if profile in (LD_PRIDE_PROFILE, VZLET_ARMATURA_PROFILE):
         condition = (
             "original_name ~* 'LD[.][0-9]+[.]' OR mpn_raw ~* '^LD[.][0-9]+[.]' OR supplier_article ~* '^LD[.][0-9]+[.]'"
@@ -374,6 +389,7 @@ def make_plan(
         *EFI_PROFILES,
         LD_PRIDE_PROFILE,
         VZLET_ARMATURA_PROFILE,
+        VZLET_TER_PROFILE,
         VECTOR_PROFILE,
         EKOMERA_PROFILE,
         GRANDFAR_PROFILE,

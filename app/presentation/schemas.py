@@ -238,6 +238,7 @@ class SourceConfig(Input):
             "vector_boilers_doc",
             "ld_pride_xls",
             "vzlet_armatura_xlsx",
+            "vzlet_ter",
             "grandfar_xlsx",
         ]
         | None

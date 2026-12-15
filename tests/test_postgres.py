@@ -3187,6 +3187,101 @@ async def test_manual_publication_repeat_and_history(flow):
     assert changed["new_versions"] == 1 and changed["new_offers"] == changed["new_products"] == 0
 
 
+@pytest.mark.asyncio
+async def test_vzlet_ter_independent_updates_and_primary_observations(flow):
+    from tests.test_vzlet_ter import LINE, meter_book
+
+    client, container = flow
+    supplier, prior = await create_supplier(client, "Проверка ВЗЛЕТ")
+
+    async def publish(sid, body):
+        job = await consume(container, ok(await upload(client, sid, body), 202)["id"])
+        assert job["status"] == "succeeded", job.get("error")
+        return job["progress"]
+
+    async def snapshot(sid):
+        async with container.engine.connect() as conn:
+            return {
+                r.source_item_key: r
+                for r in await conn.execute(
+                    select(
+                        offers.c.source_item_key,
+                        offers.c.id,
+                        offers.c.product_id,
+                        offers.c.current_version_id,
+                        offers.c.is_available_in_source,
+                        versions.c.price_without_vat,
+                        versions.c.vat_mode,
+                        versions.c.vat_rate,
+                        products.c.attributes["characteristics"].label("facts"),
+                    )
+                    .join(products, products.c.id == offers.c.product_id)
+                    .join(versions, versions.c.id == offers.c.current_version_id)
+                    .where(offers.c.source_id == UUID(sid))
+                )
+            }
+
+    async def source(code):
+        return ok(
+            await client.post(
+                f"/api/v1/suppliers/{supplier['id']}/sources",
+                json=dict(name=code, code=code, config={"parser": "vzlet_ter"}, full_catalog=False),
+            ),
+            201,
+        )["id"]
+
+    prior_id = prior["id"]
+    ok(await client.patch("/api/v1/sources/" + prior_id, json={"config": {"parser": "vzlet_ter"}}))
+    # Изолируем маркировку этого запуска и заранее публикуем одно точное совпадение.
+    line = LINE + "ОПЦИЯ-" + uuid4().hex + "/"
+    await publish(prior_id, meter_book([(32, line, 9000), (40, line, 3500)]))
+    prior_offers = await snapshot(prior_id)
+    small, large = await source("small"), await source("large")
+    a, b = (40, line, 3000), (40, line + "МП5", 3000)
+    body = meter_book([a, b, a], True)
+    p = await publish(small, body)
+    assert p["new_products"] == 1 and p["new_offers"] == 2 and p["repeat_rows"] == 1
+    original = await snapshot(small)
+    (common,) = original.keys() & prior_offers.keys()
+    assert original[common].product_id == prior_offers[common].product_id
+    assert len({r.product_id for r in original.values()}) == 2
+    for r in original.values():
+        assert r.vat_mode == "excluded" and r.price_without_vat == 3000 and r.vat_rate is None
+        assert {"name": "Рабочее давление", "value": "1.6", "unit": "МПа"} in r.facts
+        assert {"name": "Поворот индикатора", "value": "90", "unit": "град"} in r.facts
+    other = meter_book([(500, line, 7000)])
+    assert (await publish(large, other))["new_products"] == 1
+    saved = await snapshot(large)
+    for sid, book in ((small, body), (large, other)):
+        assert (await publish(sid, book))["unchanged_file"]
+    assert original == await snapshot(small)
+    changed = await publish(small, meter_book([b, (40, line, 3999)], True))
+    assert changed["new_versions"] == 1 and changed["new_products"] == changed["new_offers"] == 0
+    values = await snapshot(small)
+    assert {r.price_without_vat for r in values.values()} == {3000, 3999}
+    for k, r in values.items():
+        prev = original[k]
+        assert (r.id, r.product_id, r.facts) == (prev.id, prev.product_id, prev.facts)
+    assert saved == await snapshot(large) and prior_offers == await snapshot(prior_id)
+    async with container.engine.connect() as conn:
+        assert (
+            await conn.scalar(
+                select(func.count())
+                .select_from(observations)
+                .where(observations.c.source_id == UUID(small))
+            )
+            == 5
+        )
+        assert (
+            await conn.scalar(
+                select(func.count())
+                .select_from(price_lists)
+                .where(price_lists.c.source_id == UUID(small))
+            )
+            == 2
+        )
+
+
 async def test_imp_pumps_publication_discount_history_and_distinct_articles(flow):
     from tests.test_imp_pumps import PROFILE, book
 

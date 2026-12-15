@@ -6,6 +6,7 @@ from functools import lru_cache
 
 from app.domain.catalog_characteristics import triplet
 from app.domain.characteristics import dictionary, key
+from app.domain.vzlet_ter import requirements as meter_requirements
 
 FIELDS = ("name", "article", "brand", "note")
 _CABLE_LS = re.compile(
@@ -91,6 +92,10 @@ def interpreted(text: str, context: str):
     """Известные грамматики дают и значение, и конкретное место его происхождения."""
     d = dictionary()
     result = []
+    for parts, fragment in meter_requirements(text, context):
+        fact, issue = d.fact(*parts)
+        if not issue:
+            result.append((fact, fragment))
     for name, forms in d.values.items():
         if d.definitions[name].get("text_via_rule"):
             continue
