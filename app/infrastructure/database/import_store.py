@@ -11,9 +11,11 @@ from sqlalchemy import func, insert, select, update
 
 from app.application.import_price import ImportFile
 from app.application.source_ports import SourceDownload, SourceFormatError, SourcePriceList
+from app.infrastructure.database.characteristics import refresh_missing_supplements
 from app.infrastructure.database.imports import Publisher, item_key, latest, verify_snapshot
 from app.infrastructure.database.jobs import Conflict, JobRepository
 from app.infrastructure.database.product_identity import catalog_lock
+from app.infrastructure.database.rashwork_offers import CATALOG
 from app.infrastructure.database.schema import observations, price_lists, sources
 from app.infrastructure.storage import Storage, digest
 
@@ -54,10 +56,12 @@ class ImportStore:
         reason: str,
     ) -> None:
         async with self.jobs.engine.begin() as conn:
+            if source["config"].get("parser") == CATALOG:
+                await catalog_lock(conn)
             await self.lock_revision(conn, job, source)
-            await self.mark_unchanged(conn, job, previous, download, reason)
+            await self.mark_unchanged(conn, job, source, previous, download, reason)
 
-    async def mark_unchanged(self, conn, job, previous, download, reason) -> None:
+    async def mark_unchanged(self, conn, job, source, previous, download, reason) -> None:
         snapshot = dict(previous["summary"])
         if download:
             if download.published_on:
@@ -73,6 +77,10 @@ class ImportStore:
                 )
             )
         summary = {**snapshot, reason: True}
+        if source["config"].get("parser") == CATALOG:
+            summary["refreshed_characteristics"] = await refresh_missing_supplements(
+                conn, previous["id"]
+            )
         summary.update(
             new_products=0,
             new_versions=0,
@@ -175,7 +183,9 @@ class ImportStore:
                 same_file
                 and previous["summary"].get("import_profile_hash") == report["import_profile_hash"]
             ):
-                await self.mark_unchanged(conn, job, previous, file.download, "unchanged_file")
+                await self.mark_unchanged(
+                    conn, job, source, previous, file.download, "unchanged_file"
+                )
                 return
             retained = await self.retained_identity(conn, previous, parsed)
             if same_file:

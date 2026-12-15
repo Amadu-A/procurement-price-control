@@ -449,7 +449,20 @@ async def test_rashwork_new_layout_update_retains_two_variants_and_other_series(
         )
         assert meta["sources"][0]["supplement"]
     assert all(saved[k] == r for k, r in before.items() if k != code)
-    assert (await publish(main, data))["unchanged_file"]
+    # Карточка, принятая до поддержки дополнений. Имитация только в изолированной БД теста.
+    async with c.engine.begin() as conn:
+        target = products.c.id == saved[other].product_id
+        attrs = await conn.scalar(select(products.c.attributes).where(target))
+        attrs["characteristics"] = []
+        for item in attrs["characteristic_provenance"]["sources"]:
+            item.pop("supplement", None)
+        await conn.execute(update(products).where(target).values(attributes=attrs))
+    repaired = await publish(main, data)
+    assert repaired["unchanged_file"] and repaired["refreshed_characteristics"] == 1
+    assert repaired["price_list_id"] == p["price_list_id"] and repaired["new_versions"] == 0
+    assert saved == await snapshot()
+    repeat = await publish(main, data)
+    assert repeat["unchanged_file"] and repeat["refreshed_characteristics"] == 0
     assert saved == await snapshot()
     moved = await publish(main, compact([("Затворы", 0), first, second]))
     assert moved["new_versions"] == moved["new_products"] == 0 and await snapshot() == saved

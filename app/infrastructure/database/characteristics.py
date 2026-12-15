@@ -190,6 +190,32 @@ async def refresh_file_changes(conn, price_id, previous_id):
             await refresh_products(conn, batch)
 
 
+async def refresh_missing_supplements(conn, price_id):
+    """Восстанавливает только устаревшие карточки принятого выпуска без перепубликации цен."""
+    statement = text("""
+        SELECT DISTINCT p.id
+        FROM price_lists f
+        JOIN supplier_sources src ON src.id=f.source_id
+        JOIN price_list_items i ON i.price_list_id=f.id AND i.is_primary
+        JOIN supplier_offers o ON o.id=i.offer_id AND o.source_id=f.source_id
+        JOIN products p ON p.id=o.product_id AND p.archived_at IS NULL
+        WHERE f.id=:price AND f.is_current AND src.config->>'parser'=:profile
+          AND o.is_available_in_source AND o.current_version_id=i.offer_version_id
+          AND NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(
+                  p.attributes#>'{characteristic_provenance,sources}'
+              ) AS source
+              WHERE source->'signature'->>0=o.id::text AND source->>'supplement'='true'
+          )
+        ORDER BY p.id
+    """)
+    updated = 0
+    async with conn.stream_scalars(statement, {"price": price_id, "profile": CATALOG}) as cursor:
+        async for batch in cursor.partitions(500):
+            updated += (await refresh_products(conn, batch))["updated"]
+    return updated
+
+
 async def backfill(engine, directory, batch_size):
     from app.infrastructure.database.product_identity import catalog_lock
 
