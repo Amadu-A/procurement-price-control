@@ -116,7 +116,10 @@ async def candidate_products(conn, source, incoming):
                 {"supplier": source["supplier_id"]},
             )
         )
+    if profile in RASHWORK_PROFILES:
+        brands.update(("рашворк", "rushwork", "плеск", "plesk", "valtec"))
     if profile in {
+        *RASHWORK_PROFILES,
         KFLEX_PROFILE,
         EKOMERA_PROFILE,
         GRANDFAR_PROFILE,
@@ -148,8 +151,6 @@ async def candidate_products(conn, source, incoming):
         async for part in stream.partitions(2048):
             found.update(pid for pid, name in part if index.mentions(normalized(name)))
         return list(found)
-    if source["config"].get("parser") in RASHWORK_PROFILES:
-        brands.update(("рашворк", "rushwork", "плеск", "plesk", "valtec"))
     found = set()
     # Крупные регулярные выражения ограничиваем пакетами. Литеральные знаки артикула сохраняются.
     for start in range(0, len(codes), 128):
@@ -385,7 +386,9 @@ def make_plan(
             rejected.update(related)
             pending.extend(related)
 
-    preserve_existing = (source.get("config") or {}).get("parser") in {
+    profile = (source.get("config") or {}).get("parser")
+    preserve_existing = profile in {
+        *RASHWORK_PROFILES,
         *EFI_PROFILES,
         LD_PRIDE_PROFILE,
         VZLET_ARMATURA_PROFILE,
@@ -410,6 +413,12 @@ def make_plan(
         changes_existing = preserve_existing and (
             len(ids) > 1 or any(len(memberships[pid]) > 1 for pid in ids)
         )
+        # Подтверждённое пересечение двух серий РАШВОРК уже обработано в reconcile.
+        # Совпадение артикула не должно отменять отказ сверки технических параметров.
+        if profile in RASHWORK_PROFILES and any(
+            k[0] != source["id"] and entries[k].supplier == source["supplier_id"] for k in group
+        ):
+            changes_existing = True
         if (
             n not in rejected
             and len(ids) > 1

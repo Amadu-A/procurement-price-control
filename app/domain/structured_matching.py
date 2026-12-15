@@ -21,6 +21,7 @@ from app.domain.specification_requirements import (
     offer_evidence,
     source_requirements,
 )
+from app.domain.valve_requirements import LIMIT
 from app.domain.vzlet_ter import COMPACT
 from app.domain.vzlet_ter import TYPE as METER
 
@@ -55,6 +56,8 @@ def matches_value(role, fact, options, requirements):
     if not options:
         return None
     if options == {v}:
+        return True
+    if role == "type" and v[0] == "кран" and options == {("кран шаровой", "")}:
         return True
     if (
         role == "material"
@@ -211,6 +214,18 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material, d
             )
         )
     core = core_roles(kind)
+    if any(
+        item["name"]
+        in {
+            LIMIT,
+            "Номинальное давление фланцев",
+            "Исполнение под привод",
+            "Тип управления",
+            "Напряжение питания",
+        }
+        for item in missing
+    ):
+        unresolved.append("Не подтверждено заданное исполнение арматуры")
     if configured:
         if kind != key(METER) or not core or not core <= confirmed:
             unresolved.append("Не подтверждены серия, Ду, давление и материал электродов")

@@ -12,6 +12,8 @@ from app.domain.specification_characteristic_matching import (
     essentials,
     product_type,
 )
+from app.domain.specification_evidence import comparable, interpreted
+from app.domain.valve_requirements import requested
 
 _TOKEN = re.compile(r"[\w]+(?:[-‐‑./+][\w]+)*")
 
@@ -43,12 +45,24 @@ def exact_match(row: dict, hits: dict, cards: dict) -> str | None:
         }
     )
     selected = set()
+    options = requested(row)
     for key in codes:
         for ident in hits.get(key, []):
             card = cards.get(ident)
             if not card or card.get("configuration_key") or not brand_agrees(row["brand"], card):
                 continue
             needed = essentials(name) - {canonical(key)}
+            if options:
+                # Для совпадающих артикулов проверяем заданное исполнение по самой карточке.
+                values = {(f["name"], comparable(f)) for f in card.get("common", ())}
+                if any((f["name"], comparable(f)) not in values for f, _ in options):
+                    continue
+                for _, fragment in options:
+                    needed.difference_update(essentials(fragment))
+                for f, fragment in interpreted(row["name"], row["name"]):
+                    if f["name"] in {"Условный проход", "Номинальное давление"}:
+                        if (f["name"], comparable(f)) in values:
+                            needed.difference_update(essentials(fragment))
             kind = product_type(name)
             if any(
                 needed <= essentials(description)

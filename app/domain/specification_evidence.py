@@ -6,6 +6,8 @@ from functools import lru_cache
 
 from app.domain.catalog_characteristics import triplet
 from app.domain.characteristics import dictionary, key
+from app.domain.valve_requirements import FLANGE
+from app.domain.valve_requirements import requirements as valve_requirements
 from app.domain.vzlet_ter import requirements as meter_requirements
 
 FIELDS = ("name", "article", "brand", "note")
@@ -91,7 +93,8 @@ def designation_parts(value, kind):
 def interpreted(text: str, context: str):
     """Известные грамматики дают и значение, и конкретное место его происхождения."""
     d = dictionary()
-    result = []
+    result = list(valve_requirements(text, context))
+    flange_ranges = [m.span() for m in FLANGE.finditer(text)] if result else []
     for parts, fragment in meter_requirements(text, context):
         fact, issue = d.fact(*parts)
         if not issue:
@@ -119,6 +122,10 @@ def interpreted(text: str, context: str):
         if scope and not d.contexts[scope].search(context):
             continue
         for match in rule.finditer(text):
+            if name == d.roles["pn"] and any(
+                start <= match.start() < end for start, end in flange_ranges
+            ):
+                continue
             if name == d.roles["thread"] and (
                 text[match.end() :].lstrip().startswith("/")
                 or d.unit(key(match[0]))[1] == "volume"

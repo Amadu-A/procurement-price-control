@@ -12,6 +12,7 @@ from app.domain.characteristics import dictionary
 from app.domain.specification_article_matching import article, exact_match, possible_codes
 from app.domain.specification_prices import specification_costs
 from app.domain.specification_requirements import source_requirements
+from app.domain.valve_requirements import requested
 
 EMPTY = dict.fromkeys(
     (
@@ -132,7 +133,12 @@ class SpecificationPricing:
             else:
                 codes.update(possible_codes(r["name"]))
         hits = await self.catalog.articles(codes)
-        cards = await self.catalog.cards({v for ids in hits.values() for v in ids})
+        ids = {v for group in hits.values() for v in group}
+        cards = (
+            await self.catalog.cards(ids, structured=True)
+            if any(requested(r) for r in rows)
+            else await self.catalog.cards(ids)
+        )
         return {
             str(r["row_id"]): [ident, "article" if r["article"] else "article_in_name", None]
             for r in rows

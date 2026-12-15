@@ -25,7 +25,7 @@ from app.infrastructure.sources.xlsx_structure import HEADER_ROWS, structure
 
 COMPARISON = "rashwork_comparison"
 CATALOG = "rashwork_catalog"
-VERSION = "rashwork-v1"
+VERSION = "rashwork-v2"
 CENT = Decimal("0.01")
 
 
@@ -36,23 +36,32 @@ def divisor(cell, prefix):
     return Decimal(match[1])
 
 
-def catalog_prices(c, cached, n, rate, day, title):
+def catalog_prices(c, cached, n, rate, day, title, *, compact=False):
+    """В сокращённом прайсе база каждой суммы берётся из своей колонки CNY."""
     d, e, pct, g, h = (decimal(c[i].value, c[i].coordinate) for i in range(3, 8))
-    if rate <= 0 or decimal(c[11].value, "курс L") != rate or pct > 100:
+    if rate <= 0 or pct > 100 or (not compact and decimal(c[11].value, "курс L") != rate):
         raise ValueError("Расхождение курса или некорректная скидка")
     m_prefix = rf"=(?:\(E{n}\*L{n}\)|E{n}\*L{n})"
     n_prefix = rf"=J{n}"
-    tax = divisor(c[12], m_prefix)
-    if divisor(c[13], n_prefix) != tax:
+    tax = Decimal("1.22") if compact else divisor(c[12], m_prefix)
+    if not compact and divisor(c[13], n_prefix) != tax:
         raise ValueError("Разные налоговые ставки в M и N")
     factor = 1 - pct / 100
     if abs(g - d * factor) > CENT or abs(h - e * factor) > CENT:
         raise ValueError("Исходные цены CNY расходятся со скидкой")
     if any(abs(a * tax - b) > CENT * (1 + tax) / 2 for a, b in ((d, e), (g, h))):
         raise ValueError("Цены CNY расходятся со ставкой НДС")
-    gross = formula(c[9], h * rate, rf"=H{n}\*\$K\$4", cached[9])
-    retail_net = formula(c[12], e * rate / tax, m_prefix + r"/1(?:[.]\d+)?", cached[12])
-    net = formula(c[13], h * rate / tax, n_prefix + r"/1(?:[.]\d+)?", cached[13])
+    if compact:
+        if min(d, e, g, h) <= 0 or any(cell.value is not None for cell in c[11:14]):
+            raise ValueError("Не подтверждены цены или формат сокращённого прайса")
+        gross = str(money(h * rate))
+        if c[9].value is not None:
+            formula(c[9], h * rate, rf"=H{n}\*\$K\$4", cached[9])
+        retail_net, net = str(money(d * rate)), str(money(g * rate))
+    else:
+        gross = formula(c[9], h * rate, rf"=H{n}\*\$K\$4", cached[9])
+        retail_net = formula(c[12], e * rate / tax, m_prefix + r"/1(?:[.]\d+)?", cached[12])
+        net = formula(c[13], h * rate / tax, n_prefix + r"/1(?:[.]\d+)?", cached[13])
     raw = {
         "price_with_vat": gross,
         "price_without_vat": net,
@@ -72,6 +81,8 @@ def catalog_prices(c, cached, n, rate, day, title):
         "price_date": day.isoformat(),
         "document": title,
     }
+    if compact:
+        terms["vat_rate_source"] = "Подтверждена по розничным и закупочным ценам CNY (D/E, G/H)"
     return raw, terms
 
 
@@ -98,12 +109,13 @@ class RashworkParser(GenericParser):
         sheet = book[sheet_name]
         shape = structure(archive, sheet, self.settings, checkpoint, outlines=main)
         cols = 14 if main else 10
-        if shape.width < cols:
+        if shape.width < (11 if main else cols):
             raise SourceFormatError("В книге отсутствуют колонки профиля РАШВОРК")
         rows, groups, stack, issues = [], [], [], []
         merged = {m.top for m in shape.merges if m.left == 2 and m.right == 3 and m.top == m.bottom}
         day, rate, title, previous = None, None, "", None
         header = 0
+        compact = False
         keys = set()
         cached_book = load_workbook(
             archive.filename, read_only=True, data_only=True, keep_links=False
@@ -135,6 +147,9 @@ class RashworkParser(GenericParser):
                             if not title or day is None or n != 4:
                                 raise ValueError("Отсутствуют заголовок, дата или курс в K4")
                             rate = decimal(vals[10], "курс K4")
+                            compact = labels[9] == header_key("Цена Руб/CNY")
+                            if not compact and shape.width < 14:
+                                raise ValueError("Неизвестный формат рублёвых колонок")
                             header = n
                         elif vals[1] and re.search(r"цены\s+на", str(vals[1]), re.I):
                             found = dates(vals[1])
@@ -150,7 +165,13 @@ class RashworkParser(GenericParser):
                     if n > HEADER_ROWS:
                         raise ValueError("Не найдена шапка прайса")
                     continue
-                if main and n in merged and vals[1] and not vals[0] and not vals[2]:
+                if (
+                    main
+                    and vals[1]
+                    and vals[0] is None
+                    and not vals[2]
+                    and (n in merged or (not any(vals[3:8]) and vals[9] is None))
+                ):
                     level = shape.outlines.get(n, 0)
                     while stack and stack[-1][0] >= level:
                         stack.pop()
@@ -173,8 +194,8 @@ class RashworkParser(GenericParser):
                     continue
                 if any(c.data_type in {"f", "e"} for c in cells[: 8 if main else 9]):
                     raise ValueError("Формула или ошибка в исходных значениях товара")
-                if main and not all(v is not None and str(v).strip() for v in vals[:3]):
-                    raise ValueError("Отсутствует код, артикул или название")
+                if main and (vals[0] is None or not str(vals[0]).strip()):
+                    raise ValueError("Отсутствует код товара")
                 name = vals[2 if main else 3]
                 if not isinstance(name, str) or not name.strip():
                     raise ValueError("Отсутствует наименование")
@@ -182,9 +203,14 @@ class RashworkParser(GenericParser):
                 path = [v for _, v in stack]
                 if main:
                     key = identifier(cells[0])
-                    own = article(identifier(cells[1]))
-                    displayed = own
-                    prices, terms = catalog_prices(cells, cached, n, rate, day, title)
+                    displayed = article(value) if (value := identifier(cells[1])) else None
+                    own = displayed or None
+                    # Артикулы исполнений редуктора могут уточняться при неизменной модели.
+                    if name.casefold().startswith("редуктор четвертьоборотный"):
+                        own = designation(name) or own
+                    prices, terms = catalog_prices(
+                        cells, cached, n, rate, day, title, compact=compact
+                    )
                 else:
                     own = designation(name)
                     if not own or not maker:
@@ -222,12 +248,35 @@ class RashworkParser(GenericParser):
                 }
                 if main:
                     raw.update(sku=key, variant=variant or None)
+                    if not displayed and facts.get("Модель"):
+                        raw["model"] = facts["Модель"]
+                    if any(w.get("field") == DN and "article" in w for w in warnings):
+                        message = "DN не совпадает с артикулом. Цена требует подтверждения"
+                        terms.update(
+                            unconfirmed_price=True,
+                            price_status_label=message,
+                            price_labels={"price_with_vat": message, "price_without_vat": message},
+                        )
                 chosen = "price_with_vat" if main else "listed_price"
                 row = product_row(raw, config, sheet_name, n, chosen)
                 row["source_key"] = key
+                if main:
+                    # Отдельные признаки исполнения могут быть только в заголовке группы.
+                    attributes = (
+                        "Тип управления",
+                        "Исполнение под привод",
+                        "Номинальное давление фланцев",
+                        "Сигнализаторы конечных положений",
+                    )
+                    execution = ", ".join(
+                        f"{label} {facts[label]}" for label in attributes if label in facts
+                    )
+                    if execution:
+                        row["values"]["execution"] = execution
                 row["values"].update(category_path=path, discount_included=True)
                 row["raw"].update(
                     param=params,
+                    hidden=n in shape.hidden_rows,
                     source_terms=terms,
                     diagnostics=warnings,
                     source_cells={
@@ -262,6 +311,17 @@ class RashworkParser(GenericParser):
             "priced_rows": len(rows),
             "purchase_prices": len(rows),
             "retail_prices": len(rows),
+            "hidden_rows": sum(r["raw"]["hidden"] for r in rows),
+            "extracted_parameters": sum(len(r["raw"]["param"]) for r in rows),
+            "unconfirmed_prices": sum(
+                bool(r["raw"]["source_terms"].get("unconfirmed_price")) for r in rows
+            ),
+            "rub_formulas": sum(
+                "J" in r["raw"]["source_cells"] and r["raw"]["source_cells"]["J"].startswith("=")
+                for r in rows
+            )
+            if main
+            else 0,
             "categories": len(groups),
             "category_levels": dict(Counter(str(g["level"]) for g in groups)),
             "categorized_rows": sum(bool(r["values"]["category_path"]) for r in rows),

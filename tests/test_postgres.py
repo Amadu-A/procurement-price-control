@@ -361,6 +361,102 @@ async def test_rashwork_partial_series_preserve_identity_and_prices(flow, main_f
 
 
 @pytest.mark.asyncio
+async def test_rashwork_new_layout_update_retains_two_variants_and_other_series(flow):
+    from tests.test_rashwork import compact, sample
+
+    client, c = flow
+    supplier, main = await create_supplier(client, "Арматура с разными исполнениями")
+    separate = ok(
+        await client.post(
+            f"/api/v1/suppliers/{supplier['id']}/sources",
+            json={
+                "code": "other",
+                "name": "Сравнение",
+                "config": {"parser": "rashwork_comparison"},
+                "full_catalog": False,
+            },
+        ),
+        201,
+    )
+    ok(
+        await client.patch(
+            "/api/v1/sources/" + main["id"],
+            json={"config": {"parser": "rashwork_catalog"}, "full_catalog": False},
+        )
+    )
+
+    async def publish(source, book):
+        queued = ok(await upload(client, source["id"], book), 202)
+        job = await consume(c, queued["id"])
+        assert job["status"] == "succeeded", job.get("error")
+        return job["progress"]
+
+    async def snapshot():
+        async with c.engine.connect() as conn:
+            return {
+                r.source_item_key: r
+                for r in await conn.execute(
+                    select(
+                        offers.c.source_item_key,
+                        offers.c.id,
+                        offers.c.product_id,
+                        offers.c.current_version_id,
+                        offers.c.is_available_in_source,
+                        versions.c.price_with_vat,
+                        versions.c.source_terms,
+                        products.c.attributes["characteristics"].label("facts"),
+                    )
+                    .join(versions, versions.c.id == offers.c.current_version_id)
+                    .join(products, products.c.id == offers.c.product_id)
+                    .where(offers.c.supplier_id == UUID(supplier["id"]))
+                )
+            }
+
+    suffix = uuid4().hex[:8]
+    tag = "200-050-16-" + suffix
+    await publish(separate, sample(False, tag="300-050-16-" + suffix))
+    await publish(main, sample(True, tag=tag))
+    before = await snapshot()
+    common = "Затвор дисковый поворотный РАШВОРК " + tag + ", DN050, PN16, М/Ф, "
+    code = "00000241"
+    other = "00000662"
+    first = (code, tag, common + "рукоятка", None)
+    second = (other, tag, common + "под привод", None)
+    data = compact([("Затворы", 0), second, first])
+    p = await publish(main, data)
+    assert (p["new_products"], p["updated_offers"], p["new_offers"], p["new_versions"]) == (
+        1,
+        1,
+        1,
+        2,
+    )
+    saved = await snapshot()
+    assert saved[code].id == before[code].id and saved[code].product_id == before[code].product_id
+    assert saved[code].product_id != saved[other].product_id
+    assert saved[code].source_terms["rub_per_cny"] == "12.3456"
+    assert saved[code].price_with_vat == Decimal("981.10")
+    assert {f["name"]: f["value"] for f in saved[other].facts}["Исполнение под привод"] == "Да"
+    assert all(saved[k] == r for k, r in before.items() if k != code)
+    assert (await publish(main, data))["unchanged_file"]
+    assert saved == await snapshot()
+    moved = await publish(main, compact([("Затворы", 0), first, second]))
+    assert moved["new_versions"] == moved["new_products"] == 0 and await snapshot() == saved
+    async with c.engine.connect() as conn:
+        history = (
+            await conn.execute(
+                select(versions.c.source_terms, versions.c.price_with_vat).where(
+                    versions.c.offer_id == saved[code].id
+                )
+            )
+        ).all()
+        assert len(history) == 2
+        assert {(r.source_terms["rub_per_cny"], r.price_with_vat) for r in history} == {
+            ("13", Decimal("1030.90")),
+            ("12.3456", Decimal("981.10")),
+        }
+
+
+@pytest.mark.asyncio
 async def test_catalog_enrichment_import_batches_and_checkpoints(flow, xlsx, monkeypatch):
     from app.application.specification_name_matching import SearchUnavailable
     from app.infrastructure.database.characteristics import refresh_products

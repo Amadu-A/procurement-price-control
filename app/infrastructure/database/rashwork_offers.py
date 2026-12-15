@@ -5,10 +5,39 @@ from collections import Counter, defaultdict
 
 from sqlalchemy import text
 
+from app.application.source_ports import SourceFormatError
 from app.domain.catalog import normalized
 
 COMPARISON = "rashwork_comparison"
 CATALOG = "rashwork_catalog"
+
+
+def verify_item(previous, row):
+    """Не переиспользует код номенклатуры для другого исполнения."""
+    constraints = {
+        "Условный проход",
+        "Номинальное давление",
+        "Номинальное давление фланцев",
+        "Тип управления",
+        "Исполнение под привод",
+        "Производитель привода",
+        "Модель привода",
+        "Напряжение питания",
+        "Тип присоединения",
+        "Материал корпуса",
+        "Материал диска",
+        "Материал уплотнения",
+        "Материал клина",
+        "Материал шара",
+        "Материал пластин",
+        "Тип действия",
+        "Сигнализаторы конечных положений",
+    }
+    known = {f["name"]: normalized(f["value"]) for f in previous if f["name"] in constraints}
+    for f in row["raw"]["param"]:
+        label = f["name"]
+        if label in known and known[label] != normalized(f["value"]):
+            raise SourceFormatError(f"Код {row['source_key']}: изменилось исполнение ({label})")
 
 
 def key(brand, mpn):
@@ -52,15 +81,21 @@ async def reconcile(conn, source, rows):
     current = (
         await conn.execute(
             text(
-                "SELECT source_item_key,original_brand,mpn_raw FROM supplier_offers WHERE source_id=:source"
+                """SELECT o.source_item_key,o.original_brand,o.mpn_raw,
+                  (SELECT i.original_payload->'param' FROM price_list_items i
+                   WHERE i.offer_id=o.id AND i.source_id=o.source_id AND i.is_primary
+                   ORDER BY i.id DESC LIMIT 1) AS params
+                FROM supplier_offers o WHERE o.source_id=:source"""
             ),
             {"source": source["id"]},
         )
     ).all()
-    existing = {r.source_item_key for r in current}
+    existing = {r.source_item_key: r.params or [] for r in current}
     existing_models = {key(r.original_brand, r.mpn_raw) for r in current}
     history, promotions = {}, []
     for row in rows:
+        if profile == CATALOG and row["source_key"] in existing:
+            verify_item(existing[row["source_key"]], row)
         k = key(row["values"].get("brand"), row["values"].get("mpn"))
         if (
             row["source_key"] in existing

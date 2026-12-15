@@ -1,5 +1,5 @@
 {
-  "version": 17,
+  "version": 18,
   "normalization": {
     "catalog_text": {
       "labels": [
@@ -1321,6 +1321,18 @@
     ]
   },
   "characteristics": [
+    {"name":"Материал шара","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Материал клина","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Материал пластин","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Материал резьбового соединения","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Покрытие шара","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Магнитная вставка","aliases":["Наличие магнитной вставки"],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Количество эксцентриситетов","aliases":[],"value_type":"integer","units":[],"canonical_unit":null},
+    {"name":"Исполнение под привод","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Сигнализаторы конечных положений","aliases":[],"value_type":"designation","units":[],"canonical_unit":null},
+    {"name":"Стандарт строительной длины","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Стандарт присоединения привода","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Варианты PN","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Материал футеровки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Возможность имитационной поверки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Погрешность при проливной поверке","aliases":[],"value_type":"number","units":["%"],"canonical_unit":"%"},
@@ -7088,7 +7100,7 @@
     {"name":"Материал картриджа","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Материал катушки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Материал клавиш","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
-    {"name":"Материал клапанов","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Материал клапанов","aliases":["Материал клапана"],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Материал клинка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Материал ковша","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Материал колбы","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
