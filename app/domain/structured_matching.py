@@ -308,6 +308,7 @@ def evaluate(row, features, ranked, cards):
             and f["name"] not in {"Единица измерения", "Длина бухты", "Комплектация", "Длина"}
         }
         shared.difference_update(meta.get("current_conflicts", meta.get("conflicts", [])))
+        shared.difference_update(meta.get("supplement_names", ()))
         matches = []
         for offer in card["offer_facts"]:
             if card.get("configuration_key"):

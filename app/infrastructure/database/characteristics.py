@@ -12,6 +12,7 @@ from sqlalchemy import text
 from app.domain.catalog_characteristics import compose, raw_parameters
 from app.domain.catalog_enrichment import merge_text_sources
 from app.domain.characteristics import NUM, dictionary
+from app.infrastructure.database.rashwork_offers import CATALOG
 
 
 def file_fields():
@@ -19,27 +20,32 @@ def file_fields():
 
 
 def projection(column):
-    return f"(SELECT jsonb_object_agg(e.key,e.value) FROM jsonb_each({column}) e WHERE e.key=ANY(CAST(:fields AS text[])) AND e.value NOT IN ('null'::jsonb,'[]'::jsonb,'{{}}'::jsonb,'\"\"'::jsonb))"
+    return f"""(SELECT jsonb_object_agg(e.key,e.value) FROM jsonb_each({column}) e
+        WHERE (e.key=ANY(CAST(:fields AS text[]))
+               OR (e.key='unit' AND src.config->>'parser'=:supplement_profile))
+          AND e.value NOT IN ('null'::jsonb,'[]'::jsonb,'{{}}'::jsonb,'\"\"'::jsonb))"""
 
 
 _LOAD = """
     SELECT o.product_id, o.id AS offer_id, o.source_id, o.supplier_id, o.sku,
            EXISTS (SELECT 1 FROM supplier_sources vi WHERE vi.supplier_id=o.supplier_id
                    AND vi.adapter='vi_openapi') AS reference,
-           snap.origin, snap.observation_id, snap.observed_at, snap.raw
+           snap.origin, snap.observation_id, snap.observed_at, snap.raw, snap.supplement
     FROM supplier_offers o JOIN suppliers s ON s.id=o.supplier_id AND s.archived_at IS NULL
     CROSS JOIN LATERAL (
-        SELECT DISTINCT ON (h.origin,h.raw) h.* FROM (
-        SELECT 'file' AS origin, i.id AS observation_id, i.observed_at, {file} AS raw
-         FROM price_list_items i WHERE i.offer_id=o.id AND i.is_primary AND i.price_list_id IS NOT NULL
+        SELECT DISTINCT ON (h.origin,h.raw,h.supplement) h.* FROM (
+        SELECT 'file' AS origin, i.id AS observation_id, i.observed_at, {file} AS raw,
+               (src.config->>'parser'=:supplement_profile) IS TRUE AS supplement
+         FROM price_list_items i LEFT JOIN supplier_sources src ON src.id=i.source_id
+         WHERE i.offer_id=o.id AND i.is_primary AND i.price_list_id IS NOT NULL
         UNION ALL
         SELECT 'api', i.id, i.observed_at, jsonb_strip_nulls(jsonb_build_object(
             'technicalSpecifications',i.original_payload->'products'->'technicalSpecifications',
             'weightAndDimensions',i.original_payload->'products'->'weightAndDimensions',
-            'unit',i.original_payload->'products'->'unit'))
+            'unit',i.original_payload->'products'->'unit')), false
         FROM price_list_items i WHERE i.offer_id=o.id AND i.is_primary AND i.original_payload ? 'products'
         ) h WHERE h.raw IS NOT NULL AND h.raw <> '{{}}'::jsonb
-        ORDER BY h.origin,h.raw,h.observed_at DESC,h.observation_id DESC
+        ORDER BY h.origin,h.raw,h.supplement,h.observed_at DESC,h.observation_id DESC
     ) snap
     WHERE o.product_id=ANY(CAST(:ids AS uuid[])) AND o.is_available_in_source
 """
@@ -52,7 +58,10 @@ _WRITE = text("""
 async def read_sources(conn, args):
     groups = defaultdict(list)
     for row in (
-        await conn.execute(text(_LOAD.format(file=projection("i.original_payload"))), args)
+        await conn.execute(
+            text(_LOAD.format(file=projection("i.original_payload"))),
+            {**args, "supplement_profile": CATALOG},
+        )
     ).mappings():
         if row["raw"]:
             groups[row["product_id"]].append(dict(row))
@@ -154,9 +163,11 @@ async def refresh_file_changes(conn, price_id, previous_id):
     stmt = text(f"""
         WITH fresh AS (
             SELECT i.offer_id,{field} AS value,i.original_payload->'_available' AS availability FROM price_list_items i
+            LEFT JOIN supplier_sources src ON src.id=i.source_id
             WHERE i.price_list_id=:current AND i.is_primary
         ), old AS (
             SELECT i.offer_id,{field} AS value,i.original_payload->'_available' AS availability FROM price_list_items i
+            LEFT JOIN supplier_sources src ON src.id=i.source_id
             WHERE i.price_list_id=:previous AND i.is_primary
         )
         SELECT DISTINCT o.product_id FROM fresh FULL JOIN old USING(offer_id)
@@ -167,7 +178,13 @@ async def refresh_file_changes(conn, price_id, previous_id):
            OR (fresh.offer_id IS NOT NULL AND old.offer_id IS NULL)
     """)
     async with conn.stream_scalars(
-        stmt, {"current": price_id, "previous": previous_id, "fields": file_fields()}
+        stmt,
+        {
+            "current": price_id,
+            "previous": previous_id,
+            "fields": file_fields(),
+            "supplement_profile": CATALOG,
+        },
     ) as cursor:
         async for batch in cursor.partitions(500):
             await refresh_products(conn, batch)

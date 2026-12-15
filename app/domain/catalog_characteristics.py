@@ -74,7 +74,7 @@ def effective_values(snapshots):
 
 
 def compose(observations: list, previous: dict):
-    """Хранит эталон одного SKU и восстанавливаемые исходные наборы всех наблюдений."""
+    """Дополняет эталон только проверенными полями и сохраняет собственные данные каждого SKU."""
     d = dictionary()
     ordered = sorted(
         observations,
@@ -102,9 +102,17 @@ def compose(observations: list, previous: dict):
             records.append((signature, row, params, group, bool(row.get("reference"))))
             seen.add(signature)
     if previous.get("version") == d.version and [
-        (tuple(s["signature"]), tuple(s.get("group", ())), s.get("reference"))
+        (
+            tuple(s["signature"]),
+            tuple(s.get("group", ())),
+            s.get("reference"),
+            s.get("supplement", False),
+        )
         for s in previous["sources"]
-    ] == [(signature, group, reference) for signature, _, _, group, reference in records]:
+    ] == [
+        (signature, group, reference, bool(row.get("supplement")))
+        for signature, row, _, group, reference in records
+    ]:
         return None
     sources, snapshots, groups = [], [], defaultdict(list)
     versions = defaultdict(set)
@@ -137,19 +145,31 @@ def compose(observations: list, previous: dict):
                 group=list(group),
                 reference=reference,
                 issues=issues,
+                **({"supplement": True} if row.get("supplement") else {}),
             )
         )
         snapshots.append(values)
-    primary = effective_values(groups[preferred]) if preferred is not None else set()
+    effective = {k: effective_values(observations) for k, observations in groups.items()}
+    primary = effective.get(preferred, set())
     counts = Counter(t[0] for t in primary)
     primary = {t for t in primary if counts[t[0]] == 1}
+    current = defaultdict(set)
+    for fields in effective.values():
+        for n, v, u in fields:
+            current[n].add((v, u))
+    # Отсутствие поля у эталона не отменяет проверенные параметры того же изделия.
+    # Дополнение принадлежит только своему SKU, даже когда оно показано в общей карточке.
+    added = {
+        fact
+        for src, values in zip(sources, snapshots, strict=True)
+        if src.get("supplement")
+        for fact in values & effective[tuple(src["group"])]
+        if fact[0] not in counts and len(current[fact[0]]) == 1
+    }
+    primary.update(added)
     for src, values in zip(sources, snapshots, strict=True):
         src["additional"] = objects(values - primary)
         src["excluded"] = sorted({t[0] for t in primary - values})
-    current = defaultdict(set)
-    for group in groups.values():
-        for n, v, u in effective_values(group):
-            current[n].add((v, u))
     return {
         "characteristics": objects(primary),
         "characteristic_provenance": {
@@ -157,6 +177,7 @@ def compose(observations: list, previous: dict):
             "sources": sources,
             "reference_group": list(preferred) if preferred is not None else None,
             "authoritative": bool(best and best[0]),
+            **({"supplement_names": sorted(n for n, _, _ in added)} if added else {}),
             "conflicts": sorted(n for n, values in versions.items() if len(values) > 1),
             "current_conflicts": sorted(n for n, values in current.items() if len(values) > 1),
         },

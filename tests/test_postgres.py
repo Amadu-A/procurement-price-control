@@ -435,7 +435,19 @@ async def test_rashwork_new_layout_update_retains_two_variants_and_other_series(
     assert saved[code].product_id != saved[other].product_id
     assert saved[code].source_terms["rub_per_cny"] == "12.3456"
     assert saved[code].price_with_vat == Decimal("981.10")
-    assert {f["name"]: f["value"] for f in saved[other].facts}["Исполнение под привод"] == "Да"
+    fields = {f["name"]: f["value"] for f in saved[other].facts}
+    assert fields["Исполнение под привод"] == "Да"
+    assert fields["Единица измерения"] == "шт"
+    async with c.engine.connect() as conn:
+        from app.infrastructure.database.characteristics import refresh_products
+
+        assert (await refresh_products(conn, [saved[other].product_id]))["updated"] == 0
+        meta = await conn.scalar(
+            select(products.c.attributes["characteristic_provenance"]).where(
+                products.c.id == saved[other].product_id
+            )
+        )
+        assert meta["sources"][0]["supplement"]
     assert all(saved[k] == r for k, r in before.items() if k != code)
     assert (await publish(main, data))["unchanged_file"]
     assert saved == await snapshot()

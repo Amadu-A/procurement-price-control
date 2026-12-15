@@ -205,6 +205,49 @@ def test_reference_sku_observation_order_and_partial_api():
     assert compose([base, other, api, partial], patch["characteristic_provenance"]) is None
 
 
+def test_verified_supplement_adds_only_missing_unambiguous_current_properties():
+    from app.domain.catalog_characteristics import snapshot_values
+
+    ref = snapshot("ref", [("Тип управления", "рукоятка", ""), ("Вес нетто", "4", "кг")])
+    ref.update(reference=True, supplier_id="v", sku="5")
+    other = snapshot("valve", [("Материал диска", "CF8", ""), ("Тип управления", "редуктор", "")])
+    other.update(supplement=True, observed_at="2026-02-01")
+    old = snapshot("valve", [("Материал диска", "CF3", "")])
+    old.update(supplement=True, observed_at="2026-01-01")
+    earlier = compose([ref, old, other | {"supplement": False}], {})
+    patch = compose([ref, old, other], earlier["characteristic_provenance"])
+    meta = patch["characteristic_provenance"]
+    fields = patch["characteristics"]
+    assert {f["name"]: f["value"] for f in fields} == {
+        "Тип управления": "рукоятка",
+        "Вес нетто": "4",
+        "Материал диска": "CF8",
+    }
+    assert meta["supplement_names"] == ["Материал диска"]
+    assert meta["current_conflicts"] == ["Тип управления"]
+    own = {
+        src["signature"][0]: {f["name"]: f["value"] for f in snapshot_values(fields, src)}
+        for src in meta["sources"]
+        if src["observed_at"] != "2026-01-01"
+    }
+    assert "Материал диска" not in own["ref"]
+    assert own["valve"] == {"Материал диска": "CF8", "Тип управления": "редуктор"}
+    assert compose([other, old, ref], meta) is None
+    clash = snapshot("third", [("Материал диска", "CF3", "")])
+    updated = compose([ref, other, clash], meta)
+    assert "Материал диска" not in {f["name"] for f in updated["characteristics"]}
+
+
+def test_verified_fields_cannot_confirm_another_offer():
+    reference = snapshot("ref", [("Давление", "16", "бар")]) | {"reference": True}
+    supplier = snapshot("own", [("Материал", "сталь", "")]) | {"supplement": True}
+    merged = card("Фланец", ["own", "ref"], [supplier, reference])
+    query = row("Фланец стальной")
+    features = {"verified": validate_row(query, [])[0]}
+    choice, _ = evaluate(query, features, [("p", 0.9)], {"p": merged})
+    assert choice[-1] == ["own"]
+
+
 def test_mixed_measurements_and_distinct_designations():
     d = dictionary()
     assert d.fact("Давление", "1.600", "бар") == d.fact("Давление", "1.6", "бар")
