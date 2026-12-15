@@ -45,6 +45,8 @@ EXPLICIT_FIELDS = (
 class SantechParser:
     """Использует содержимое книги и позицию строки, не выполняя формул."""
 
+    allow_xlsm = False
+
     def __init__(self, settings: Settings) -> None:
         """Использует действующие пределы файлов, листов, строк и ячеек."""
         self.settings = settings
@@ -63,7 +65,11 @@ class SantechParser:
                 or len(entries) != len(files)
                 or not {"[Content_Types].xml", "xl/workbook.xml"} <= files
                 or any(
-                    entry.flag_bits & 1 or entry.filename.lower().endswith("vbaproject.bin")
+                    entry.flag_bits & 1
+                    or (
+                        entry.filename.lower().endswith("vbaproject.bin")
+                        and not (self.allow_xlsm and entry.filename == "xl/vbaProject.bin")
+                    )
                     for entry in entries
                 )
                 or expanded > self.settings.upload_zip_max_bytes

@@ -44,7 +44,13 @@ async def next_products(conn, after, size, supplier, sample=False):
     return list(await conn.scalars(stmt, dict(after=after, size=size, supplier=supplier)))
 
 
-async def inputs(conn, ids, supplier=None, *, offer_ids=None):
+# Приоритет у новых сведений из конкретного предложения. Наличие эталона
+# на карточке не означает, что он исчерпывает техническое описание.
+PENDING = """(obs.requested AND (o.characteristic_extraction IS NULL
+             OR o.characteristic_extraction ? 'stale'))"""
+
+
+async def inputs(conn, ids, supplier=None, *, offer_ids=None, selective_only=False):
     if not ids:
         return {}
     # В ответ не попадает original_payload целиком. Варианты разных SKU читаются раздельно.
@@ -57,16 +63,22 @@ async def inputs(conn, ids, supplier=None, *, offer_ids=None):
         JOIN suppliers s ON s.id=o.supplier_id
         LEFT JOIN LATERAL (SELECT coalesce(i.original_payload->'_identity'->>'technical_characteristics',
             i.original_payload->>'technical_characteristics',i.original_payload->>'description') description,
-            i.original_payload->'param' params
+            i.original_payload->'param' params, (i.original_payload->>'needs_enrichment'='true') IS TRUE requested
             FROM price_list_items i WHERE i.offer_id=o.id AND i.is_primary AND i.price_list_id IS NOT NULL
             ORDER BY i.id DESC LIMIT 1) obs ON true
-        WHERE p.id=ANY(CAST(:ids AS uuid[])) AND {ELIGIBLE} AND {OTHER} AND o.is_available_in_source
+        WHERE p.id=ANY(CAST(:ids AS uuid[])) AND p.archived_at IS NULL
+        AND ({PENDING} OR (obs.requested AND CAST(:offer_ids AS uuid[]) IS NOT NULL)
+             OR (NOT :selective_only AND {ELIGIBLE}))
+        AND {OTHER} AND o.is_available_in_source
         AND (CAST(:offer_ids AS uuid[]) IS NULL OR o.id=ANY(CAST(:offer_ids AS uuid[])))
         AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid))
-        ORDER BY o.product_id,o_key,(o.characteristic_extraction IS NOT NULL) DESC,length(o.original_name) DESC,o.id""")
+        ORDER BY o.product_id,o_key,{PENDING} DESC NULLS LAST,(o.characteristic_extraction IS NOT NULL) DESC,length(o.original_name) DESC,o.id""")
     result = {}
     for row in (
-        await conn.execute(stmt, dict(ids=ids, supplier=supplier, offer_ids=offer_ids))
+        await conn.execute(
+            stmt,
+            dict(ids=ids, supplier=supplier, offer_ids=offer_ids, selective_only=selective_only),
+        )
     ).mappings():
         fields = {
             k: row[k]

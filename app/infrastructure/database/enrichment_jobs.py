@@ -64,6 +64,21 @@ async def add_items(conn, jid, ids):
     return len(result.all())
 
 
+async def enqueue_selective(conn, price_id):
+    """Включает также новые предложения на старых карточках, не ставит в очередь смену цены."""
+    ids = await conn.scalars(
+        text("""
+        SELECT DISTINCT o.product_id FROM price_list_items i
+        JOIN supplier_offers o ON o.id=i.offer_id
+        WHERE i.price_list_id=:price AND i.is_primary AND o.is_available_in_source
+          AND i.original_payload->>'needs_enrichment'='true'
+          AND (o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale')
+    """),
+        dict(price=price_id),
+    )
+    await schedule(conn, list(ids), True)
+
+
 async def enqueue_cards(conn, ids, *, technical_change=False):
     if not ids:
         return
@@ -74,6 +89,10 @@ async def enqueue_cards(conn, ids, *, technical_change=False):
             dict(ids=list(ids), supplier=None),
         )
     )
+    await schedule(conn, eligible, technical_change)
+
+
+async def schedule(conn, eligible, technical_change):
     if eligible:
         jid = await register(conn, "auto")
         n = await add_items(conn, jid, eligible)
@@ -450,6 +469,16 @@ class EnrichmentJobs:
                     p[state] = p.get(state, 0) + 1
             if updated:
                 await refresh_products(conn, updated)
+                # У одной карточки могут появиться два новых предложения за один пакет.
+                more = await inputs(conn, updated, selective_only=True)
+                if more and job["parameters"]["mode"] == "auto":
+                    await conn.execute(
+                        text("""UPDATE catalog_enrichment_items
+                        SET status='pending', attempts=0, partial=NULL, reason=NULL
+                        WHERE job_id=:job AND product_id=ANY(CAST(:ids AS uuid[]))"""),
+                        dict(ids=list(more), job=job["id"]),
+                    )
+                    p["selected"] += len(more)
             for key in ("requests", "prompt_tokens", "completion_tokens", "seconds", "incomplete"):
                 p[key] = round(p.get(key, 0) + metrics[key], 3)
             p["retries"] = p.get("retries", 0) + int(job["retry"] and metrics["requests"] > 0)

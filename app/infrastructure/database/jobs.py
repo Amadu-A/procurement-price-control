@@ -8,6 +8,7 @@ from sqlalchemy import func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.domain.catalog import fingerprint
+from app.domain.xlsx_profile import KPSR_PROFILE
 from app.infrastructure.database.schema import (
     jobs,
     offers,
@@ -107,6 +108,12 @@ class JobRepository:
                 raise Conflict("Обновление для источника не подключено")
             if filename and source["kind"] != "xlsx":
                 raise Conflict("Загрузить файл можно только для XLSX-источника")
+            if (
+                filename
+                and filename.lower().endswith(".xlsm")
+                and source["config"].get("parser") != KPSR_PROFILE
+            ):
+                raise Conflict("Для XLSM выберите источник с профилем КПСР")
             if bootstrap and await conn.scalar(
                 select(price_lists.c.id)
                 .where(

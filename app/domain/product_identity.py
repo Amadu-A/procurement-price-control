@@ -11,6 +11,7 @@ from itertools import combinations, product
 
 from app.domain.catalog import normalized
 from app.domain.ld_fittings import fitting_conflict, ld_marking, normalize_ld
+from app.domain.vzlet_ter import supplied_signature
 from app.domain.xlsx_profile import normalize_unit
 
 FIELDS = (
@@ -123,6 +124,13 @@ def known(values: Mapping) -> dict[str, str]:
         for key in FIELDS
         if values.get(key) is not None and normalized(values[key]) not in _EMPTY
     }
+    if (
+        values.get("param")
+        and "configuration_key" not in result
+        and "ТЭР" in result.get("name", "").upper()
+    ):
+        if signature := supplied_signature(values["param"]):
+            result["configuration_key"] = signature
     if "brand" not in result:
         for section in reversed(values.get("category_path") or []):
             match = _BRAND_SECTION.fullmatch(section) if isinstance(section, str) else None
@@ -153,7 +161,7 @@ class Evidence:
         if unit := facts.get("unit"):
             facts["unit"] = normalized(normalize_unit(unit))
         codes = {facts[k] for k in ("mpn", "article") if k in facts}
-        if facts.get("configuration_key"):
+        if facts.get("configuration_key") and not complete_configuration(facts):
             # Артикул базовой номенклатуры не является кодом комплектации.
             return cls(facts, frozenset(), source)
         model = facts.get("model", "")
@@ -165,6 +173,14 @@ class Evidence:
             if len(model) >= 3 and " " not in model:
                 codes.add(model)
         return cls(facts, frozenset(codes), source)
+
+
+def complete_configuration(values: Mapping) -> tuple | None:
+    """Сверяет явно заданное исполнение, не пытаясь восстановить его из базового кода."""
+    fields = ("brand", "model", "execution", "size", "configuration")
+    if all(values.get(k) for k in fields):
+        return tuple(values[k] for k in fields)
+    return None
 
 
 def conflict(left: Evidence, right: Evidence) -> str | None:
@@ -361,7 +377,9 @@ def decision(a: Evidence, b: Evidence, code: str, strong: bool) -> str:
         return reason
     left, right = a.values, b.values
     if left.get("configuration_key") or right.get("configuration_key"):
-        return "insufficient_evidence"
+        full = complete_configuration(left)
+        if not full or full != complete_configuration(right) or a.source == b.source:
+            return "insufficient_evidence"
     if grandfar_conflict(left, right, code) or grandfar_conflict(right, left, code):
         return "execution"
     if shimge_conflict(left, right, code) or shimge_conflict(right, left, code):

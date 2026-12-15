@@ -1,5 +1,5 @@
 {
-  "version": 18,
+  "version": 19,
   "normalization": {
     "catalog_text": {
       "labels": [
@@ -1321,6 +1321,22 @@
     ]
   },
   "characteristics": [
+    {"name":"Код присоединения","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Время закрытия","aliases":[],"value_type":"number","units":["с"],"canonical_unit":"с"},
+    {"name":"Варианты времени закрытия","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Код разгрузки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Код запорности","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Исходная маркировка","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Температурное исполнение","aliases":[],"value_type":"number","units":["°C"],"canonical_unit":"°C"},
+    {"name":"Температурное ограничение привода","aliases":[],"value_type":"number","units":["°C"],"canonical_unit":"°C"},
+    {"name":"Код привода","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Примечание по применению","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Ручной дублёр","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Перекрываемый перепад давления","aliases":[],"value_type":"number","units":["бар"],"canonical_unit":"бар"},
+    {"name":"Возможные типы регулятора","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Возможные диапазоны настройки","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Модельное исполнение","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
+    {"name":"Пропускная способность Kv","aliases":[],"value_type":"number","units":["м³/ч"],"canonical_unit":"м³/ч"},
     {"name":"Материал шара","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Материал клина","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},
     {"name":"Материал пластин","aliases":[],"value_type":"literal","units":[],"canonical_unit":null},

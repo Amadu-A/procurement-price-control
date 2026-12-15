@@ -18,7 +18,11 @@ from app.domain.completeness import issues
 from app.domain.product_identity import known
 from app.domain.xlsx_profile import RASHWORK_PROFILES
 from app.infrastructure.database.characteristics import refresh_file_changes
-from app.infrastructure.database.enrichment_jobs import enqueue_cards, invalidate_changed
+from app.infrastructure.database.enrichment_jobs import (
+    enqueue_cards,
+    enqueue_selective,
+    invalidate_changed,
+)
 from app.infrastructure.database.product_identity import ProductIdentityRepository
 from app.infrastructure.database.rashwork_offers import reconcile
 from app.infrastructure.database.schema import (
@@ -229,7 +233,9 @@ class Publisher:
         incoming = [
             (
                 (source["id"], item_key(row)),
-                known(row["values"]),
+                known(dict(row["values"], param=row["raw"].get("param")))
+                if "ТЭР" in row["values"]["name"].upper()
+                else known(row["values"]),
                 {"missing_order_brand": True} if not row["values"].get("brand") else {},
             )
             for row in parsed.rows
@@ -245,12 +251,9 @@ class Publisher:
         facts = {key[1]: context["_identity"] for key, _, context in incoming}
         targets = plan.targets
         # Парсеры с полным набором полей направляют в очередь только сложные описания.
-        if parsed.counts.get("selective_enrichment"):
-            new_cards = {
-                targets[source["id"], item_key(row)]
-                for row in parsed.rows
-                if row["primary"] and row["raw"].get("needs_enrichment")
-            } & new_cards
+        selective = parsed.counts.get("selective_enrichment")
+        if selective:
+            new_cards = set()
         del incoming, plan, old
         saved = (
             await self.saved_versions(conn, source["id"]) if source["kind"] == "openapi" else None
@@ -350,6 +353,8 @@ class Publisher:
             )
         ):
             await invalidate_changed(conn, source["id"])
+            if selective:
+                await enqueue_selective(conn, price_id)
             for batch in batched(new_cards, 500):
                 await enqueue_cards(conn, batch)
         totals["supplier_products"] = await conn.scalar(

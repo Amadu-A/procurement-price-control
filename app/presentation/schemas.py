@@ -9,7 +9,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 
 from app.application.supplier_enrichment import supplier_url
-from app.domain.xlsx_profile import IMP_PUMPS_PROFILE, IMPULS_PROFILE, header_key
+from app.domain.xlsx_profile import IMP_PUMPS_PROFILE, IMPULS_PROFILE, KPSR_PROFILE, header_key
 
 Code = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_-]{0,99}$")]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
@@ -214,6 +214,14 @@ class AuthFormConfig(Input):
         return self
 
 
+class KpsrDiscounts(Input):
+    """Индивидуальные условия для полной цены изделия без НДС."""
+
+    standard: Decimal = Field(ge=0, lt=100, decimal_places=4)
+    regada: Decimal = Field(ge=0, lt=100, decimal_places=4)
+    basis: Label
+
+
 class SourceConfig(Input):
     parser: (
         Literal[
@@ -239,10 +247,12 @@ class SourceConfig(Input):
             "ld_pride_xls",
             "vzlet_armatura_xlsx",
             "vzlet_ter",
+            "kpsr_price",
             "grandfar_xlsx",
         ]
         | None
     ) = None
+    kpsr_discounts: KpsrDiscounts | None = None
     kit_price_role: Literal["unconfirmed", "purchase", "internal_sale"] | None = None
     structured_only: bool = False
     region_id: UUID | None = None
@@ -281,6 +291,8 @@ class SourceConfig(Input):
 
     @model_validator(mode="after")
     def workbook_layout(self):
+        if (self.parser == KPSR_PROFILE) != bool(self.kpsr_discounts):
+            raise ValueError("Для прайса КПСР задайте обе скидки и основание условий")
         if self.kit_price_role and self.parser != "vzlet_armatura_xlsx":
             raise ValueError("Назначение цены калькуляции относится только к комплектам ВЗЛЕТ")
         if self.kit_price_role == "purchase" and not self.commercial.currency:

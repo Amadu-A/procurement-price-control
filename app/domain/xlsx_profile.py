@@ -20,6 +20,7 @@ VECTOR_PROFILE = "vector_boilers_doc"
 LD_PRIDE_PROFILE = "ld_pride_xls"
 VZLET_ARMATURA_PROFILE = "vzlet_armatura_xlsx"
 VZLET_TER_PROFILE = "vzlet_ter"
+KPSR_PROFILE = "kpsr_price"
 
 PRICE_FIELDS = frozenset(
     {

@@ -17,6 +17,7 @@ _LAYOUT = (
     "price_region",
     "parser",
     "kit_price_role",
+    "kpsr_discounts",
 )
 
 

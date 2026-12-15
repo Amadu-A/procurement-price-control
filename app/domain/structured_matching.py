@@ -6,6 +6,10 @@ from collections import defaultdict
 
 from app.domain.catalog_characteristics import effective_values, objects, snapshot_values, triplet
 from app.domain.characteristics import dictionary, key
+from app.domain.kpsr import KV, STAMP, TEMP
+from app.domain.kpsr import LIMIT as DRIVE_LIMIT
+from app.domain.kpsr_request import core as valve_core
+from app.domain.kpsr_request import request as valve_request
 from app.domain.specification_characteristic_matching import (
     brand_agrees,
     canonical,
@@ -110,8 +114,9 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material, d
     text = canonical(desc + " " + str(offer.get("mpn") or ""))
     req = {d.definitions[f["name"]].get("role"): comparable(f)[0] for f in wanted}
     # У конфигурируемых изделий название сокращено. Проверяем исходное предложение.
-    configured = offer.get("configuration_key")
-    named_facts = [] if configured else [f for f, _ in interpreted(desc, desc)]
+    configured = str(offer.get("configuration_key") or "").startswith("ter-")
+    valve = valve_core(kind)
+    named_facts = [] if configured or valve else [f for f, _ in interpreted(desc, desc)]
     extras, sources = offer_evidence(offer, [*own, *named_facts], req, desc)
     title = facts_by_name(named_facts)
     properties = facts_by_name([*own, *extras])
@@ -126,6 +131,20 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material, d
     unresolved = ["Нет обозначения " + f for f in sorted(residual) if not contains(text, f)]
     if row.get("brand") and not brand_agrees(row["brand"], offer):
         unresolved.append("Не подтверждена организация или торговая марка " + row["brand"])
+    if valve:
+        label = next((f["value"] for f in own if f["name"] == STAMP), "")
+        if not label.startswith(kind.upper() + " " if kind != "ра" else "РА-"):
+            unresolved.append("Не подтверждена маркировка семейства")
+        if properties[DRIVE_LIMIT] and any(
+            int(v) > int(limit) for v, _ in properties[TEMP] for limit, _ in properties[DRIVE_LIMIT]
+        ):
+            conflicts.append("Температурное исполнение превышает ограничение привода")
+        if not properties[KV] and not any(f["name"] == KV for f in wanted):
+            missing.append(dict(name=KV, required_value=None, candidate_value=None))
+        if kind == "ра":
+            missing.append(
+                dict(name="Тип и диапазон регулятора", required_value=None, candidate_value=None)
+            )
     if problem := construction_conflict(kind, req, properties, desc):
         conflicts.append(problem)
     for f in wanted:
@@ -140,6 +159,20 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material, d
         if n in shared and not actual and matches_value(role, f, reference[n], req) is False:
             local = False
             actual = reference[n]
+        if (
+            valve
+            and n == "Климатическое исполнение"
+            and f["value"].startswith("У")
+            and actual == {("у", "")}
+            and f["value"] != "У"
+        ):
+            local = None
+        if (
+            valve
+            and n == "Тип управления"
+            and any(comparable(f)[0] in v.split(" / ") for v, _ in actual)
+        ):
+            local = True
         if role == "standard":
             required = comparable(f)
             direct = properties[n].copy()
@@ -213,19 +246,19 @@ def assess(row, wanted, offer, primary, own, shared, residual, kind, material, d
                 candidate_value=", ".join(v for v, _ in sorted(colors)) or None,
             )
         )
-    core = core_roles(kind)
+    core = valve_core(kind) or core_roles(kind)
     if any(
         item["name"]
         in {
             LIMIT,
             "Номинальное давление фланцев",
             "Исполнение под привод",
-            "Тип управления",
-            "Напряжение питания",
         }
         for item in missing
     ):
         unresolved.append("Не подтверждено заданное исполнение арматуры")
+    if valve and not valve <= confirmed:
+        unresolved.append("Недостаточно данных для выбора исполнения арматуры")
     if configured:
         if kind != key(METER) or not core or not core <= confirmed:
             unresolved.append("Не подтверждены серия, Ду, давление и материал электродов")
@@ -279,6 +312,11 @@ def evaluate(row, features, ranked, cards):
     typed = any(f["name"] == d.roles["type"] for f in wanted)
     residual = required_designations(row, wanted)
     wanted, kind, material, problem = source_requirements(row, wanted)
+    if explicit := valve_request(row):
+        family, wanted = explicit
+        kind = key(family)
+        typed = specific = True
+        residual = set()
     diagnostic = []
     accepted = []
     for pid, score in ranked:
@@ -363,7 +401,7 @@ def evaluate(row, features, ranked, cards):
             if assessment["accepted"]:
                 matches.append(offer["id"])
         if matches:
-            core = core_roles(kind)
+            core = valve_core(kind) or core_roles(kind)
             identifying = core or {
                 "type",
                 "execution",

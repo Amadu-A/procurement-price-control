@@ -1,11 +1,12 @@
 # app/infrastructure/database/catalog.py
 """Чтение каталога и управление поставщиками и источниками."""
 
+import re
 from datetime import date, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from sqlalchemy import Numeric, and_, case, func, insert, or_, select, true, union_all, update
+from sqlalchemy import Numeric, Text, and_, case, func, insert, or_, select, true, union_all, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -20,9 +21,12 @@ from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
 from app.domain.catalog import normalized
+from app.domain.kpsr import KV, MATERIAL, characteristic
+from app.domain.kpsr_request import FAMILY, requested_mark
+from app.domain.kpsr_request import filters as valve_filters
 from app.domain.ld_fittings import ld_source_key
 from app.domain.specification_quantities import number
-from app.domain.xlsx_profile import LD_PRIDE_PROFILE, normalize_unit
+from app.domain.xlsx_profile import KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
 from app.infrastructure.database.catalog_cache import CatalogCache
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.product_identity import canonical_id
@@ -160,6 +164,62 @@ def price_observations(owner, at=None, *, specification=False):
 
 def current_source():
     return ~and_(sources.c.code == "vi-xlsx", suppliers.c.inn == INN, suppliers.c.kpp == KPP)
+
+
+def valve_products(q):
+    """Ищет характеристики только внутри источников регулирующей арматуры."""
+    family = FAMILY.search(q)
+    fields = valve_filters(q)
+    # Свободная фраза о другом изделии не должна превращаться в выборку
+    # всей арматуры только из-за упоминания стали или диаметра.
+    if not fields or (
+        not family
+        and not re.fullmatch(
+            r"(?:серия\s*\d+|(?:DN|Ду|PN|Ру)\s*\d+|[\d.,]+\s*(?:МПа|°[CС]|[ВV])?|(?:класс(?: герметичности)?\s*)?(?:IV|[АA]/VI)|"
+            r"СЧ|СТ|НЖ|ВЧ|1F|(?:REGADA\s*)?ST\s*(?:mini|0(?:\.1)?|[12])|REGADA|DAV(?:-\d+)?|TW-\d+|Катрабел|HW|ПЭК|МИМ\s*\d+|"
+            r"(?:тр[её]хпозиционное|аналоговое)(?: управление)?|под привод)",
+            q,
+            re.I,
+        )
+        and q.casefold() not in {v.casefold() for v in MATERIAL.values()}
+    ):
+        return None
+    attrs = products.c.attributes["characteristics"]
+    stmt = (
+        select(offers.c.product_id)
+        .join(sources, sources.c.id == offers.c.source_id)
+        .join(products, products.c.id == offers.c.product_id)
+        .where(sources.c.config["parser"].astext == KPSR_PROFILE, offers.c.is_available_in_source)
+    )
+    if family:
+        stmt = stmt.where(offers.c.original_name.ilike(like(family[1])))
+    complete = requested_mark(q)
+    if not complete and family and re.search(r"\d-\w", q):
+        return stmt.where(attrs.cast(Text).ilike(like(q.strip())))
+    for name, value in fields:
+        if complete and name == KV:
+            stmt = stmt.where(
+                or_(attrs.contains([characteristic(name, value)]), ~attrs.contains([{"name": KV}]))
+            )
+            continue
+        if complete and name == "Климатическое исполнение" and value.startswith("У"):
+            stmt = stmt.where(
+                or_(
+                    attrs.contains([characteristic(name, value)]),
+                    attrs.contains([characteristic(name, "У")]),
+                )
+            )
+            continue
+        if name == "Тип управления":
+            stmt = stmt.where(
+                or_(
+                    attrs.contains([characteristic(name, value)]),
+                    attrs.contains([characteristic(name, "Трёхпозиционное / Аналоговое")]),
+                )
+            )
+        else:
+            stmt = stmt.where(attrs.contains([characteristic(name, value)]))
+    return stmt
 
 
 def price_options(row, prefix="") -> list[dict]:
@@ -820,9 +880,17 @@ class Catalog:
             select(offers.c.product_id).where(
                 offers.c.is_available_in_source.is_(True),
                 func.catalog_offer_text(*cols).ilike(term),
-                or_(*(col.ilike(term) for col in cols)),
+                # Технический отпечаток позиции КПСР может содержать, например,
+                # последовательность 1F. Это не код запорности и не артикул.
+                or_(
+                    and_(~cols[0].like("kpsr-%"), cols[0].ilike(term)),
+                    *(col.ilike(term) for col in cols[1:]),
+                ),
             ),
         ]
+        extra = valve_products(q)
+        if extra is not None:
+            branches.append(extra)
         if key := ld_source_key(q):
             branches.append(ld_fitting_products([key]).with_only_columns(offers.c.product_id))
         try:

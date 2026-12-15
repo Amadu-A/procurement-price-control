@@ -482,6 +482,156 @@ async def test_rashwork_new_layout_update_retains_two_variants_and_other_series(
 
 
 @pytest.mark.asyncio
+async def test_kpsr_manual_upload_prices_repeat_and_search(flow):
+    from datetime import date
+
+    from app.application.specification_pricing import matched_products, offers_for_rows
+    from app.domain.kpsr_request import request
+    from app.domain.specification_candidates import search_terms
+    from app.domain.specification_prices import choose_price
+    from app.domain.structured_matching import evaluate
+    from tests.test_kpsr import CONFIG, QUERY, STAMP, sample
+
+    client, c = flow
+    supplier, source = await create_supplier(client, "Арматура")
+    ok(await client.patch("/api/v1/sources/" + source["id"], json={"config": CONFIG}))
+
+    async def publish(data):
+        response = await client.post(
+            "/api/v1/price-lists/upload",
+            data={"source_id": source["id"]},
+            files={"file": ("прайс.xlsm", data, "application/vnd.ms-excel.sheet.macroEnabled.12")},
+        )
+        job = await consume(c, ok(response, 202)["id"])
+        assert job["status"] == "succeeded", job["error"]
+        return job["progress"]
+
+    data = sample()
+    assert (await publish(data))["new_products"] == 1
+    assert (await publish(data))["unchanged_file"]
+    for query in (
+        STAMP,
+        "КПСР 2.11-15",
+        "PN16",
+        "КПСР DN15 СЧ",
+        "REGADA ST mini",
+        "класс IV",
+        QUERY,
+    ):
+        result = ok(
+            await client.get("/api/v1/products", params=dict(q=query, supplier=supplier["id"]))
+        )
+        assert result["total"] == 1, query
+    q = dict(name=QUERY, article="", note="", brand="", unit="шт", quantity="1")
+    fields = request(q)[1]
+    ids = (await c.spec_catalog.additional_candidates({"1": search_terms(q, fields)}))["1"]
+    cards = await c.spec_catalog.cards(ids, structured=True)
+    ranked = [(i, None) for i in ids]
+    choice, report = evaluate(q, {"verified": fields}, ranked, cards)
+    assert choice
+    accepted = {o["id"]: o for r in report for o in r["offers"] if o["accepted"]}
+    selected, rules = await c.spec_catalog.commercial(
+        [pid for pid, _, _ in matched_products(choice)]
+    )
+    eligible = offers_for_rows({"1": choice}, selected, {"1": accepted})["1"]
+    priced = choose_price(
+        q,
+        [o for o in eligible if str(o["supplier_id"]) == supplier["id"]],
+        rules,
+        dict(
+            date=date(2026, 12, 15),
+            tax_comparison_mode="estimate",
+            comparison_currency="RUB",
+            quote_errors={},
+        ),
+    )
+    assert priced["match_status"] == "preliminary"
+    assert Decimal(priced["purchase_price"]) == 46242 and priced["discount_percent"] == "58"
+    assert {v["name"] for v in priced["unconfirmed_characteristics"]} == {
+        "Климатическое исполнение",
+        "Пропускная способность Kv",
+    }
+    assert not evaluate(
+        dict(q, name=QUERY.replace("СЧ", "СТ")), {"verified": fields}, ranked, cards
+    )[0]
+    assert (await publish(sample(120000, 37, "15.11.2025")))["new_versions"] == 1
+    async with c.engine.connect() as conn:
+        versions_query = (
+            select(versions.c.price_without_vat)
+            .join(offers, offers.c.id == versions.c.offer_id)
+            .where(offers.c.source_id == UUID(source["id"]))
+        )
+        assert sorted(await conn.scalars(versions_query)) == [46242, 50400]
+
+
+@pytest.mark.asyncio
+async def test_selective_enrichment_for_existing_product(flow, xlsx, monkeypatch):
+    from sqlalchemy import text
+
+    from app.infrastructure.database.imports import Publisher
+
+    client, c = flow
+    _, a = await create_supplier(client, "Завод")
+    _, b = await create_supplier(client, "Дистрибьютор")
+    code = "FK-" + uuid4().hex[:8]
+    original = Publisher.publish
+
+    async def selective(self, conn, source, parsed, *args, **kwargs):
+        parsed.counts["selective_enrichment"] = True
+        parsed.rows[0]["raw"]["needs_enrichment"] = str(source["id"]) == b["id"]
+        return await original(self, conn, source, parsed, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, "publish", selective)
+
+    async def publish(source, name, price):
+        header = ["Код", "Наименование", "Артикул производителя", "Производитель", "Цена"]
+        book = xlsx([header, ["001", name, code, "Завод ФК", price]])
+        job = await consume(c, ok(await upload(client, source["id"], book), 202)["id"])
+        assert job["status"] == "succeeded", job["error"]
+        return job["progress"]["new_products"]
+
+    assert await publish(a, "Фланец плоский стальной приварной", 11) == 1
+    name = "Фланец плоский Ду 20"
+    assert await publish(b, name, 12) == 0
+    async with c.engine.connect() as conn:
+        assert (
+            await conn.scalar(
+                text("""SELECT count(*) FROM catalog_enrichment_items e
+            JOIN supplier_offers o ON o.product_id=e.product_id
+            WHERE o.source_id=:sid AND e.status='pending'"""),
+                dict(sid=b["id"]),
+            )
+            == 1
+        )
+    calls = []
+
+    async def model(items):
+        calls.extend(r["name"] for r in items if r["mpn"] == code)
+        return dict(
+            content=json.dumps(
+                {"items": [dict(row_id=r["row_id"], characteristics=[]) for r in items]}
+            ),
+            usage={},
+            finish="stop",
+        )
+
+    monkeypatch.setattr(c.models, "extract_catalog", model)
+    while await c.catalog_enrichment.step():
+        assert len(calls) <= 1
+    assert calls == [name]
+    async with c.engine.connect() as conn:
+        facts = await conn.scalar(
+            text("""SELECT p.attributes->'characteristics'
+            FROM products p JOIN supplier_offers o ON o.product_id=p.id
+            WHERE o.source_id=:sid AND o.characteristic_extraction IS NOT NULL"""),
+            dict(sid=b["id"]),
+        )
+    assert any(v["name"] == "Условный проход" for v in facts)
+    assert await publish(b, name, 15) == 0
+    assert not await c.catalog_enrichment.step() and calls == [name]
+
+
+@pytest.mark.asyncio
 async def test_catalog_enrichment_import_batches_and_checkpoints(flow, xlsx, monkeypatch):
     from app.application.specification_name_matching import SearchUnavailable
     from app.infrastructure.database.characteristics import refresh_products

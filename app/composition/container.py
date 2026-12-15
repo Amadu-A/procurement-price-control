@@ -21,6 +21,7 @@ from app.domain.xlsx_profile import (
     IMPULS_PROFILE,
     KATVUL_PROFILE,
     KFLEX_PROFILE,
+    KPSR_PROFILE,
     KRATS_PROFILE,
     LD_PRIDE_PROFILE,
     RASHWORK_PROFILES,
@@ -66,6 +67,7 @@ from app.infrastructure.sources.katvul import KatvulParser
 from app.infrastructure.sources.kflex import VERSION as KFLEX_VERSION
 from app.infrastructure.sources.kflex import KflexParser
 from app.infrastructure.sources.kipa import KipaParser
+from app.infrastructure.sources.kpsr import KpsrParser
 from app.infrastructure.sources.krats import VERSION as KRATS_VERSION
 from app.infrastructure.sources.krats import KratsParser
 from app.infrastructure.sources.ld_pride import VERSION as LD_PRIDE_VERSION
@@ -221,6 +223,7 @@ class Container:
                 GRANDFAR_PROFILE: GrandfarParser,
                 VZLET_ARMATURA_PROFILE: VzletArmaturaParser,
                 VZLET_TER_PROFILE: VzletTerParser,
+                KPSR_PROFILE: KpsrParser,
             }.get(source["config"].get("parser"))
             if excel_profile:
                 parsed = excel_profile(settings).parse_configured(
@@ -228,7 +231,7 @@ class Container:
                     {**source["config"], "original_filename": source.get("filename") or path.name},
                     checkpoint,
                 )
-                parsed.counts["file_format"] = "xlsx"
+                parsed.counts["file_format"] = "xlsm" if excel_profile is KpsrParser else "xlsx"
                 return parsed
             with tabular_price(path, settings, source["config"], checkpoint) as (table, extension):
                 if source["adapter"] == "santech":
@@ -265,6 +268,8 @@ class Container:
                 return VZLET_ARMATURA_VERSION
             if source["config"].get("parser") == VZLET_TER_PROFILE:
                 return VzletTerParser.version
+            if source["config"].get("parser") == KPSR_PROFILE:
+                return KpsrParser.version
             if source["config"].get("parser") == KRATS_PROFILE:
                 return KRATS_VERSION
             if source["config"].get("parser") == IMPULS_PROFILE:

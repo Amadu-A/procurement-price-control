@@ -9,6 +9,7 @@ from app.application.specification_name_matching import SearchUnavailable, searc
 from app.application.specification_prompts import CHECKPOINT_VERSION, PROMPT_VERSION
 from app.application.timing import timed
 from app.domain.characteristics import dictionary
+from app.domain.kpsr_request import requested_mark
 from app.domain.specification_article_matching import article, exact_match, possible_codes
 from app.domain.specification_prices import specification_costs
 from app.domain.specification_requirements import source_requirements
@@ -173,7 +174,7 @@ class SpecificationPricing:
         for r in rows:
             if str(r["row_id"]) in matched:
                 continue
-            if r["article"]:
+            if r["article"] and not requested_mark(r["article"]):
                 reasons[r["row_id"]] = "Явный артикул не подтверждён"
             else:
                 by_query[search_key(r)].append(r)

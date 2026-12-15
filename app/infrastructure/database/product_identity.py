@@ -31,6 +31,7 @@ from app.domain.xlsx_profile import (
     IMPULS_PROFILE,
     KATVUL_PROFILE,
     KFLEX_PROFILE,
+    KPSR_PROFILE,
     LD_PRIDE_PROFILE,
     PUMP_PROFILES,
     RASHWORK_PROFILES,
@@ -64,6 +65,19 @@ async def candidate_products(conn, source, incoming):
     )
     brands = {normalized(v["brand"]) for _, v, _ in incoming if v.get("brand")}
     profile = source["config"].get("parser")
+    if profile == KPSR_PROFILE:
+        # Шаблон без Kv не является артикулом. Подбираем все публикации семейств,
+        # включая прежние редакции этого источника без артикулов.
+        return list(
+            await conn.scalars(
+                text("""
+            SELECT DISTINCT product_id FROM supplier_offers
+            WHERE supplier_id=:supplier OR original_brand ILIKE 'КПСР'
+                OR original_name ILIKE '%КПСР%' OR original_name ILIKE '%КССР%'
+        """),
+                dict(supplier=source["supplier_id"]),
+            )
+        )
     if profile == VZLET_TER_PROFILE:
         # Один код номенклатуры относится к сотням исполнений. Включаем и другие
         # публикации серии, даже если у них другая система кодов.
@@ -241,6 +255,7 @@ FROM supplier_offers o
 LEFT JOIN LATERAL (
     SELECT jsonb_strip_nulls(jsonb_build_object('unit',original_payload->'unit',
               'model',original_payload->'model','series',original_payload->'series',
+              'param',CASE WHEN o.original_name ILIKE '%ТЭР%' THEN original_payload->'param' END,
               'mark',original_payload->'mark','technical_characteristics',original_payload->'technical_characteristics',
               'category_path',CASE WHEN o.original_brand IS NULL THEN original_payload->'_groups' END))
               || coalesce(original_payload->'_identity','{}'::jsonb) AS facts
@@ -393,6 +408,7 @@ def make_plan(
         LD_PRIDE_PROFILE,
         VZLET_ARMATURA_PROFILE,
         VZLET_TER_PROFILE,
+        KPSR_PROFILE,
         VECTOR_PROFILE,
         EKOMERA_PROFILE,
         GRANDFAR_PROFILE,
@@ -415,20 +431,32 @@ def make_plan(
         )
         # Подтверждённое пересечение двух серий РАШВОРК уже обработано в reconcile.
         # Совпадение артикула не должно отменять отказ сверки технических параметров.
-        if profile in RASHWORK_PROFILES and any(
+        separate_series = profile in RASHWORK_PROFILES and any(
             k[0] != source["id"] and entries[k].supplier == source["supplier_id"] for k in group
-        ):
+        )
+        if separate_series:
             changes_existing = True
         if (
             n not in rejected
             and len(ids) > 1
-            and (source.get("config") or {}).get("parser") == LD_PRIDE_PROFILE
+            and preserve_existing
+            and not separate_series
             and all(len(memberships[pid]) == 1 for pid in ids)
         ):
             # Несколько старых карточек с одним подтвержденным полным кодом.
             # Новое предложение дополняет старейшую, прежние связи и UUID сохраняются.
-            marks = {ld_marking(Evidence.from_values(entries[k].values).values) for k in group}
-            if len(marks) == 1 and None not in marks:
+            facts = [Evidence.from_values(entries[k].values).values for k in group]
+            marks = {ld_marking(v) for v in facts}
+            verified = (
+                all(v == facts[0] for v in facts)
+                and (facts[0].get("mpn") or facts[0].get("article"))
+                and (facts[0].get("brand") or facts[0].get("manufacturer"))
+                and any(
+                    facts[0].get(k)
+                    for k in ("execution", "variant", "configuration", "configuration_key", "size")
+                )
+            )
+            if verified or (profile == LD_PRIDE_PROFILE and len(marks) == 1 and None not in marks):
                 target = min(ids, key=lambda pid: (catalog[pid]["created_at"], pid))
                 attach = tuple(k for k in group if entries[k].product in (None, target))
                 assign(attach, [target], entries, catalog, plan)

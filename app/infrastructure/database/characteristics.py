@@ -13,6 +13,7 @@ from app.domain.catalog_characteristics import compose, raw_parameters
 from app.domain.catalog_enrichment import merge_text_sources
 from app.domain.characteristics import NUM, dictionary
 from app.domain.valve_requirements import SUPPLEMENT_VERSION
+from app.domain.xlsx_profile import KPSR_PROFILE
 from app.infrastructure.database.rashwork_offers import CATALOG
 
 
@@ -23,7 +24,7 @@ def file_fields():
 def projection(column):
     return f"""(SELECT jsonb_object_agg(e.key,e.value) FROM jsonb_each({column}) e
         WHERE (e.key=ANY(CAST(:fields AS text[]))
-               OR (e.key='unit' AND src.config->>'parser'=:supplement_profile))
+               OR (e.key='unit' AND src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))))
           AND e.value NOT IN ('null'::jsonb,'[]'::jsonb,'{{}}'::jsonb,'\"\"'::jsonb))"""
 
 
@@ -36,7 +37,7 @@ _LOAD = """
     CROSS JOIN LATERAL (
         SELECT DISTINCT ON (h.origin,h.raw,h.supplement) h.* FROM (
         SELECT 'file' AS origin, i.id AS observation_id, i.observed_at, {file} AS raw,
-               (src.config->>'parser'=:supplement_profile) IS TRUE AS supplement
+               (src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))) IS TRUE AS supplement
          FROM price_list_items i LEFT JOIN supplier_sources src ON src.id=i.source_id
          WHERE i.offer_id=o.id AND i.is_primary AND i.price_list_id IS NOT NULL
         UNION ALL
@@ -61,7 +62,7 @@ async def read_sources(conn, args):
     for row in (
         await conn.execute(
             text(_LOAD.format(file=projection("i.original_payload"))),
-            {**args, "supplement_profile": CATALOG},
+            {**args, "supplement_profiles": [CATALOG, KPSR_PROFILE]},
         )
     ).mappings():
         if row["raw"]:
@@ -184,7 +185,7 @@ async def refresh_file_changes(conn, price_id, previous_id):
             "current": price_id,
             "previous": previous_id,
             "fields": file_fields(),
-            "supplement_profile": CATALOG,
+            "supplement_profiles": [CATALOG, KPSR_PROFILE],
         },
     ) as cursor:
         async for batch in cursor.partitions(500):

@@ -120,12 +120,12 @@ class Grid:
         }
 
 
-def grids(book, archive, settings, checkpoint):
+def grids(book, archive, settings, checkpoint, *, include_hidden=False):
     if len(book.worksheets) > settings.upload_max_sheets:
         raise SourceFormatError("Превышен лимит листов Excel")
     total = 0
     for sheet in book.worksheets:
-        if sheet.sheet_state != "visible":
+        if not include_hidden and sheet.sheet_state != "visible":
             continue
         shape = structure(archive, sheet, settings, checkpoint)
         total += shape.rows * shape.width

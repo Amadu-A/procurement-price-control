@@ -4,6 +4,7 @@
 import re
 
 from app.domain.characteristics import dictionary, key
+from app.domain.kpsr_request import request as valve_request
 from app.domain.specification_characteristic_matching import organization
 from app.domain.specification_evidence import comparable
 from app.domain.vzlet_ter import TYPE as METER
@@ -52,6 +53,13 @@ def index_spellings(anchor):
 
 
 def search_terms(row, facts):
+    if explicit := valve_request(row):
+        family, fields = explicit
+        return [], dict(
+            anchors=[family],
+            hints=[],
+            facts=[{k: f[k] for k in ("name", "value", "unit")} for f in fields],
+        )
     d = dictionary()
     by_role = {d.definitions[f["name"]].get("role"): f["value"] for f in facts}
     codes = list(

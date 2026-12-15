@@ -293,6 +293,31 @@ class Configuration:
         )
 
 
+def supplied_signature(parameters):
+    """Сверяет другой источник без ключа только по полному набору явных полей."""
+    if not isinstance(parameters, list):
+        return None
+    spec = Configuration()
+    for fact in parameters:
+        if not isinstance(fact, dict) or not fact.get("name") or fact.get("value") is None:
+            return None
+        try:
+            spec.put(str(fact["name"]), str(fact["value"]), str(fact.get("unit") or "") or None)
+        except ValueError:
+            return None
+    if (
+        spec.conflicts
+        or spec.get("Тип изделия") != TYPE
+        or spec.get("Серия") != "ТЭР"
+        or spec.get("Бренд") != "ВЗЛЕТ"
+        or not all(
+            spec.get(k) for k in ("Условный проход", "Рабочее давление", "Материал электрода")
+        )
+    ):
+        return None
+    return spec.signature()
+
+
 def configuration(nomenclature, printed, line):
     match = DN.search(nomenclature)
     if not match or not SERIES.search(nomenclature):
