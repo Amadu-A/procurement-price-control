@@ -19,7 +19,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
 from app.application.supplier_enrichment import product_url
-from app.domain.specification_facts import caption_facts
+from app.domain.specification_facts import FACTS_VERSION, caption_facts
 from app.domain.specification_online import schedule
 from app.domain.specification_review import (
     MANUAL_REFERENCE,
@@ -386,10 +386,13 @@ class SpecificationDocuments:
 
         def load():
             data = read_json(path)
+            if data.pop("facts_version", None) == FACTS_VERSION:
+                return data
             for item in data["items"]:
-                if "pricing" in item:
-                    item.pop("pricing")
-                    item["characteristics"] = caption_facts(item["name"], [])
+                previous = [] if "pricing" in item else item.get("characteristics", [])
+                item.pop("pricing", None)
+                if item["status"] != "not_required":
+                    item["characteristics"] = caption_facts(item["name"], previous)
                     if item["status"] != "error":
                         item["status"] = "extracted" if item["characteristics"] else "empty"
             return data
@@ -408,6 +411,12 @@ class SpecificationDocuments:
             folder = self.auto_folder(job)
             result = merge_document(read_json(folder / "result.json"), entries, state)
             for entry, item in zip(entries, result["items"], strict=True):
+                caption = item.get("characteristic_extraction", {}).get("caption")
+                if caption and caption.get("facts_version") != FACTS_VERSION:
+                    facts = caption_facts(entry["name"], caption.get("characteristics", []))
+                    caption.update(characteristics=facts, facts_version=FACTS_VERSION)
+                    if caption["status"] != "error":
+                        caption["status"] = "extracted" if facts else "empty"
                 if online := state.get("online", {}).get(entry["row_id"]):
                     item["web_observations"] = [
                         read_json(folder / name) for name in online["files"]
@@ -446,6 +455,7 @@ class SpecificationDocuments:
             await asyncio.to_thread(merge_document, doc, entries, state)
         if all("characteristic_extraction" in item for item in doc["items"]):
             summary = {
+                "facts_version": FACTS_VERSION,
                 "items": [
                     {
                         "row_id": i,
@@ -459,7 +469,7 @@ class SpecificationDocuments:
                         ).get("characteristics", []),
                     }
                     for i, item in enumerate(doc["items"])
-                ]
+                ],
             }
             await asyncio.to_thread(write_json, target / "characteristics.json", summary)
         await asyncio.to_thread(write_json, target / "result.json", doc)

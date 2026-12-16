@@ -57,6 +57,19 @@ def test_caption_only_grounded():
     assert any(v["name"] == "Длина" and v["evidence"] == "М6х20" for v in bolt)
 
 
+def test_physical_dimensions_and_prepositions_are_not_cable_or_voltage():
+    box = "Коробка ответвительная с кабельными вводами, 100х100х50мм, IP55 DKC"
+    assert {v["name"] for v in caption_facts(box, [])} == {
+        "Размеры",
+        "Степень защиты",
+        "Тип изделия",
+    }
+    elbow = "Угол CD 90 вертикальный внешний 90° 400/50 в комплекте DKC"
+    assert {v["name"] for v in caption_facts(elbow, [])} == {"Угол", "Тип изделия"}
+    assert any(v["value"] == "220" for v in caption_facts("Питание 220 В", []))
+    assert "Размеры" not in {v["name"] for v in caption_facts("Провод ПуГПнг(A)-HF 1х4 мм", [])}
+
+
 async def test_cached_batch_does_not_depend_on_search_profile_or_article():
     model = AsyncMock()
     service = SpecificationNames(model, None, None, SimpleNamespace(spec_vlm_batch=2))

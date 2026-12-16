@@ -15,7 +15,7 @@ from app.domain.kpsr_request import request as valve_request
 from app.domain.specification_candidates import search_terms
 from app.domain.specification_characteristic_matching import canonical
 from app.domain.specification_evidence import validate_row
-from app.domain.specification_facts import caption_facts
+from app.domain.specification_facts import FACTS_VERSION, caption_facts
 from app.domain.specification_profiles import plan, profile
 from app.domain.specification_strategies import expansion
 from app.domain.structured_matching import evaluate
@@ -92,7 +92,9 @@ class SpecificationNames:
         """Группирует полные строки C независимо от артикула и поискового профиля."""
         cache = state.setdefault("caption_cache", {})
         keys = {
-            str(r["row_id"]): fingerprint([CAPTION_VERSION, dictionary().version, r["name"]])
+            str(r["row_id"]): fingerprint(
+                [CAPTION_VERSION, FACTS_VERSION, dictionary().version, r["name"]]
+            )
             for r in rows
         }
         pending = {}
@@ -134,6 +136,7 @@ class SpecificationNames:
                     characteristics=facts,
                     status="error" if error else "extracted" if facts else "empty",
                     prompt_version=CAPTION_VERSION,
+                    facts_version=FACTS_VERSION,
                     dictionary_version=dictionary().version,
                     batch=[x["row_id"] for x in batch],
                     seconds=round(monotonic() - started, 3),

@@ -5,12 +5,16 @@ import re
 
 from app.domain.specification_evidence import validate_row
 
+# Менять при изменении правил проверки цитат и автоматического разбора наименования.
+FACTS_VERSION = 2
+
 # Текстовые обозначения, которых нет в закрытом словаре технического подбора.
 _DIMENSION = re.compile(
-    r"(?<![\w.,])(\d+(?:[.,]\d+)?(?:\s*[xх×]\s*\d+(?:[.,]\d+)?){1,2})\s*(мм|см|м)\b", re.I
+    r"(?<![\w.,-])(\d+(?:[.,]\d+)?(?:\s*[xх×]\s*\d+(?:[.,]\d+)?){1,2})(?:\s*(мм|см|м)\b|(?=\s|[,;)]|$))",
+    re.I,
 )
 _PREFIX = re.compile(
-    r"^(вводно[-‑ ]распределительное устройство|распределительный шкаф управления|щит АВР|частотный преобразователь|ящик с однофазным разделительным трансформатором|плавкая вставка|переключатель одноклавишный настенный|лоток оцинкованный (?:не)?перфорированный|крышка для лотка|кабель|провод|болт|гайка|шайба)\b",
+    r"^(вводно[-‑ ]распределительное устройство|распределительный шкаф управления|щит АВР|частотный преобразователь|ящик с однофазным разделительным трансформатором|плавкая вставка|переключатель одноклавишный настенный|лоток оцинкованный (?:не)?перфорированный|крышка для лотка|кабель|провод|болт|гайка|шайба|ящик силовой|коробка ответвительная|клеммная колодка|переключатель кулачковый|светильник|лампа накаливания|пиктограмма|хомут гибкий|крышка|угол|ответвитель)\b",
     re.I,
 )
 _UNITS = {
@@ -56,9 +60,20 @@ def caption_facts(name: str, proposals: list) -> list[dict]:
 
     if m := _PREFIX.search(name):
         add("Тип изделия", m[0], None, m[0])
-    dimensions = list(_DIMENSION.finditer(name))
+    cable = re.match(r"^(?:кабель|провод|шнур)\b", name, re.I)
+    dimensions = [] if cable else list(_DIMENSION.finditer(name))
     for m in dimensions:
-        add("Размеры", " × ".join(re.split(r"\s*[xх×]\s*", m[1], flags=re.I)), m[2].lower(), m[0])
+        add(
+            "Размеры",
+            " × ".join(re.split(r"\s*[xх×]\s*", m[1], flags=re.I)),
+            m[2].lower() if m[2] else None,
+            m[0],
+        )
+    for m in re.finditer(r"\b(\d{1,3})\s*(?:°(?![СC])|градус(?:ов|а)?\b)", name, re.I):
+        if re.search(r"\bугол\b", name, re.I):
+            add("Угол", m[1], "°", m[0])
+    for m in re.finditer(r"\b([A-Z]|DN|Ду)\s*=\s*(\d+(?:[.,]\d+)?)\s*(мм|см|м)\b", name, re.I):
+        add(m[1], m[2], m[3].lower(), m[0])
     for m in re.finditer(r"\bIP\s*([0-6X][0-9X][A-Z]?)\b", name, re.I):
         add("Степень защиты", "IP" + m[1].upper(), None, m[0])
     for m in re.finditer(r"\b(?:ВРУ|РШУ\d*|ЩАВР)[-‑][А-ЯЁA-Z\d-]+\b", name):
@@ -68,6 +83,9 @@ def caption_facts(name: str, proposals: list) -> list[dict]:
     for m in _EXPLICIT.finditer(name):
         add(m[1].capitalize(), m[2].strip(), None, m[0])
     for m in re.finditer(r"(?<![\w.,])(\d+(?:[.,]\d+)?)\s*(кВт|Вт|Гц|А|В)\b", name, re.I):
+        # Строчную «в» или «а» после пробела можно спутать с предлогом или союзом.
+        if m[2] in {"в", "а"} and m.start(2) != m.end(1):
+            continue
         k = m[2].lower()
         add(_LABELS[k], m[1], _UNITS[k], m[0])
 
@@ -88,6 +106,14 @@ def caption_facts(name: str, proposals: list) -> list[dict]:
             "Страна производства",
             "Назначение",
         ):
+            continue
+        if f["name"] == "Размеры" and not f.get("unit") and not cable:
+            if (
+                re.fullmatch(r"\d{2,4}/\d{2,4}", f["value"])
+                and re.search(r"(?<![\w/])" + re.escape(f["value"]) + r"(?![\w/])", ev)
+                and re.search(r"\b(?:угол|лоток|крышка|ответвитель)\b", name, re.I)
+            ):
+                add("Размеры", f["value"], None, ev)
             continue
         if f["name"] == "Тип изделия":
             if (
@@ -111,6 +137,13 @@ def caption_facts(name: str, proposals: list) -> list[dict]:
             "Страна",
             "Назначение",
         ):
+            continue
+        if label in ("Сечение жилы кабеля", "Количество жил", "Марка кабеля") and (
+            any(ev in m[0] for m in dimensions)
+            or not re.search(r"(?<!\d)" + re.escape(ev) + r"(?!\d)", name)
+        ):
+            continue
+        if label in ("Напряжение", "Ток") and re.search(r"\d\s+[ва]\b", ev):
             continue
         if label == "Тип изделия":
             if name.startswith(ev):
