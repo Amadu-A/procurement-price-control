@@ -517,6 +517,11 @@ def choose_price(row, offers, rules, context, *, reasons=None, extras=None):
                 "Цена точного предложения неприменима: "
                 + "; ".join(dict.fromkeys(o["reason"] for o in exact_unpriced))
             )
+    return best_price(choices)
+
+
+def best_price(choices: list[dict]) -> dict:
+    """Ранжирует один уровень технической достоверности по общей базе НДС и стоимости партии."""
     comparable = [c for c in choices if c["vat_comparable"]]
     if comparable:
         return min(

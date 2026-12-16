@@ -1,8 +1,9 @@
 /* app/presentation/static/specification.css */
+@import url("./specification_review.css");
 .spec-work { max-width: 760px; display: grid; gap: 16px; }
 .spec-form, .spec-results { padding: 18px; display: grid; gap: 14px; }
 .spec-work [hidden] { display: none; }
-.spec-file { position: relative; display: grid; gap: 10px; grid-template-columns: auto 1fr auto; align-items: center; padding: 8px 0; }
+.spec-file { position: relative; display: grid; gap: 10px; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; padding: 8px 0; }
 .spec-file input { position: absolute; width: 1px; height: 1px; min-height: 0; padding: 0; opacity: 0; }
 .spec-file:focus-within { outline: 2px solid #587fa6; outline-offset: 3px; border-radius: 5px; }
 .spec-file-icon { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 7px; color: #47627a; background: var(--primary); font-size: 22px; }
@@ -19,8 +20,6 @@
 .spec-counts dd { margin: 5px 0 0; font-size: 1.3rem; }
 .spec-results progress { width: 100%; accent-color: #54846a; }
 .spec-actions a { text-align: center; }
-.spec-actions a:first-child { background: #deeee5; color: #225638; }
-
 
 .spec-section-head, #spec-characteristics [data-pages] { display: flex; align-items: center; justify-content: space-between; gap: .7rem; }
 .spec-counts { grid-template-columns: repeat(3,minmax(0,1fr)); }
@@ -30,11 +29,11 @@
 .spec-tabs { display: flex; gap: 4px; }
 .spec-tabs button, [data-copy] { background: transparent; border: 0; border-radius: 1rem; padding: .3rem .7rem; cursor: pointer; color: var(--muted); }
 .spec-tabs [aria-selected=true] { background: #edf0f2; color: var(--text); }
-#spec-facts { display: grid; gap: .4rem; max-height: 32rem; overflow-y: auto; }
+#spec-facts { display: grid; gap: .4rem; max-height: 32rem; min-height:0; overflow-y: auto; }
 #spec-facts details { padding: .65rem .85rem; border: 1px solid var(--border,#d6dee5); border-radius: 7px; }
 #spec-facts summary { display: grid; gap: .22rem; position: relative; padding-right: 1.5rem; }
 #spec-facts summary::after { content: "⌄"; position: absolute; right: 0; top: .5rem; color: #5b7189; }
-#spec-facts details[open] summary::after { transform: rotate(180deg); }
+#spec-facts details[open] > summary::after { transform: rotate(180deg); }
 #spec-facts summary small { color: var(--muted); }
 #spec-facts dl { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); border-top: 1px solid var(--border,#d6dee5); margin: .7rem 0 0; padding-top: .6rem; gap: .32rem 1rem; }
 #spec-facts dt { color: var(--muted); }
@@ -46,7 +45,7 @@
 .spec-variant small, .spec-issue { font-size: .86rem; line-height: 1.45; color: var(--muted); }
 .spec-variant ul { margin: .2rem 0; padding-left: 1.1rem; font-size: .86rem; }
 .spec-work .spec-issue { color: #82421a; margin-top: .5rem; overflow-wrap: anywhere; }
-.spec-work [data-totals] { font-size: .92rem; line-height: 1.6; }
+
 #spec-facts summary strong { overflow-wrap: anywhere; }
 .clipboard-field { position: fixed; left: -10000px; }
 .catalog-characteristics { margin-block: .8rem; padding-block: .65rem; border-block: 1px solid var(--border,#d6dee5); }

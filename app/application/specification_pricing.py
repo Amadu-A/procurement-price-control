@@ -14,50 +14,10 @@ from app.domain.kpsr_request import requested_mark
 from app.domain.specification_article_matching import article, exact_match, possible_codes
 from app.domain.specification_prices import specification_costs
 from app.domain.specification_requirements import source_requirements
+from app.domain.specification_review import EMPTY
 from app.domain.specification_variants import compare, shortlist
 from app.domain.structured_matching import article_options
 from app.domain.valve_requirements import requested
-
-EMPTY = dict.fromkeys(
-    (
-        "product_id",
-        "product_name",
-        "product_article",
-        "product_mpn",
-        "product_card_url",
-        "supplier_id",
-        "supplier_name",
-        "offer_id",
-        "offer_version_id",
-        "contract_price",
-        "retail_price",
-        "discount_percent",
-        "discount_base_total",
-        "purchase_price",
-        "total",
-        "currency",
-        "price_date",
-        "price_type",
-        "source_url",
-        "source_description",
-        "similarity_score",
-        "match_method",
-        "supplier_unit",
-        "supplier_quantity",
-        "pack_size",
-        "actual_quantity",
-        "excess_quantity",
-        "quantity_note",
-        "source_field",
-        "source_type",
-        "vat_basis",
-        "vat_rate",
-        "source_vat_mode",
-        "retail_vat_basis",
-        "retail_vat_rate",
-        "vat_comparable",
-    )
-)
 
 
 def matched_products(match):

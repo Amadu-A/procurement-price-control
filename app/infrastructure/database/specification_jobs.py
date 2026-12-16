@@ -1,8 +1,10 @@
 # app/infrastructure/database/specification_jobs.py
 """Идемпотентность, аренда и доступ владельца к фоновым заданиям без поставщика."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import func, insert, select, update
 
@@ -93,6 +95,20 @@ class SpecificationJobs:
         if not row:
             raise NotFound("Задание не найдено")
         return dict(row)
+
+    @asynccontextmanager
+    async def locked(self, ident: UUID, owner: str) -> AsyncIterator[tuple]:
+        """Сериализует решения для одного документа, включая работу разных процессов API."""
+        async with self.engine.begin() as conn:
+            stmt = (
+                select(jobs)
+                .where(jobs.c.id == ident, jobs.c.kind == "spec_pricing", jobs.c.actor == owner)
+                .with_for_update()
+            )
+            job = (await conn.execute(stmt)).mappings().first()
+            if not job:
+                raise NotFound("Задание не найдено")
+            yield dict(job), conn
 
     async def cancel(self, ident, owner):
         async with self.engine.begin() as conn:

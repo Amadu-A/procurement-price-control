@@ -7,10 +7,12 @@ from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.application.specification_review import ReviewError, validate_job
 from app.domain.catalog import fingerprint
+from app.domain.specification_review import InvalidSelection
 from app.infrastructure.storage import safe_name
 from app.presentation.catalog_api import c
 from app.presentation.security import actor, check
@@ -175,22 +177,105 @@ async def cancel(request: Request, job_id: UUID, who: Owner):
     return view(await c(request).spec_jobs.cancel(job_id, who))
 
 
-async def result(request, job_id, who, ext, stem="result"):
+class Approval(BaseModel):
+    """Клиент указывает ревизию и при необходимости подтверждает известный набор изменений."""
+
+    model_config = ConfigDict(extra="forbid")
+    revision: int = Field(ge=0, strict=True)
+    confirmation: str | None = Field(None, pattern="^[0-9a-f]{64}$")
+
+
+class Selection(Approval):
+    """Запрос не принимает коммерческие значения или признаки допуска к заказу."""
+
+    row_id: str = Field(pattern="^(0|[1-9][0-9]{0,5})$")
+    action: Literal["select", "clear", "reset"]
+    offer_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def consistent(self):
+        """Запрещает неоднозначные сочетания действия и предложения."""
+        if (self.action == "select") != (self.offer_id is not None):
+            raise ValueError("Укажите предложение только для действия select")
+        return self
+
+
+def problem(error: ReviewError) -> JSONResponse:
+    """Отдаёт машинную причину и снимок для разрешения конфликта вкладок."""
+    return JSONResponse(
+        {"detail": str(error), "code": error.code, **error.data},
+        status_code=410 if error.code == "expired" else 409,
+    )
+
+
+async def handle(operation):
+    """Преобразует ожидаемые ошибки проверки документа в ответы API."""
+    try:
+        return await operation
+    except ReviewError as error:
+        return problem(error)
+    except InvalidSelection as error:
+        raise HTTPException(422, str(error)) from None
+
+
+@router.get("/{job_id}/review")
+async def review(request: Request, job_id: UUID, who: Owner):
+    """Текущее состояние и не более трёх проверенных вариантов на строку."""
+    return await handle(c(request).spec_review.review(job_id, who))
+
+
+@router.patch("/{job_id}/selection")
+async def selection(request: Request, job_id: UUID, who: Owner, payload: Selection):
+    """Изменяет выбор одной позиции с пересчётом связанных скидок."""
+    return await handle(c(request).spec_review.change(job_id, who, payload.model_dump(mode="json")))
+
+
+@router.post("/{job_id}/approve")
+async def approve(request: Request, job_id: UUID, who: Owner, payload: Approval):
+    """Фиксирует согласованные файлы после проверки тарифов без оформления заказа."""
+    return await handle(
+        c(request).spec_review.change(job_id, who, dict(payload.model_dump(), action="approve"))
+    )
+
+
+async def result(request, job_id, who, ext, stem="result", *, revision=None, version="current"):
+    """Автоматический снимок сохраняется. Изменённый Excel публикуется только после утверждения."""
     container = c(request)
     job = await container.spec_jobs.get(job_id, who)
-    if job["status"] != "succeeded":
-        raise HTTPException(409, "Результат ещё не готов")
-    path = (
-        container.spec_documents.folder(job_id)
-        / job["progress"]["result_path"]
-        / (stem + "." + ext)
-    )
+    docs = container.spec_documents
+    try:
+        validate_job(job, container.settings.spec_retention_hours)
+    except ReviewError as error:
+        return problem(error)
+    state = await docs.review_state(job)
+    folder = docs.auto_folder(job)
+    if version == "current":
+        if revision is not None and state["revision"] != revision:
+            raise HTTPException(409, "Документ изменён. Откройте последнюю версию")
+        if state["status"] == "approved":
+            folder = docs.folder(job_id) / state["publication"]
+        elif state["status"] == "draft" and stem == "result":
+            if ext == "xlsx":
+                raise HTTPException(409, "Сначала утвердите текущую версию документа")
+            try:
+                doc = await docs.snapshot(job, await docs.registry(job), state)
+            except FileNotFoundError:
+                raise HTTPException(410, "Срок хранения результата истёк") from None
+            return JSONResponse(
+                doc,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Disposition": 'attachment; filename="draft.json"',
+                },
+            )
+    path = folder / (stem + "." + ext)
     if not path.is_file() and stem == "characteristics" and path.with_name("result.json").is_file():
         raise HTTPException(404, "Для этого задания извлечённые характеристики не сохранялись")
     if not path.is_file():
         raise HTTPException(410, "Срок хранения результата истёк")
     return FileResponse(
         path,
+        headers={"Cache-Control": "no-store"},
         filename=Path(job["filename"]).stem + "_priced." + ext,
         media_type="application/json"
         if ext == "json"
@@ -204,10 +289,22 @@ async def characteristics(request: Request, job_id: UUID, who: Owner):
 
 
 @router.get("/{job_id}/result.xlsx", response_class=FileResponse)
-async def excel(request: Request, job_id: UUID, who: Owner):
-    return await result(request, job_id, who, "xlsx")
+async def excel(
+    request: Request,
+    job_id: UUID,
+    who: Owner,
+    revision: int | None = None,
+    version: Literal["current", "automatic"] = "current",
+):
+    return await result(request, job_id, who, "xlsx", revision=revision, version=version)
 
 
 @router.get("/{job_id}/result.json", response_class=FileResponse)
-async def json_result(request: Request, job_id: UUID, who: Owner):
-    return await result(request, job_id, who, "json")
+async def json_result(
+    request: Request,
+    job_id: UUID,
+    who: Owner,
+    revision: int | None = None,
+    version: Literal["current", "automatic"] = "current",
+):
+    return await result(request, job_id, who, "json", revision=revision, version=version)

@@ -28,6 +28,8 @@ function offerView(v) {
             (sources[k] || k) + " — PN " + values.join(", ")).join(" · ")));
     }
     const notes = [...new Set([...v.reasons, ...v.warnings, v.quantity_note].filter(Boolean))];
+    const hits = (v.confirmed_characteristics || []).map(f => [f.name,f.value,f.unit].filter(Boolean).join(" "));
+    if (hits.length) section.append(element("small","Подтверждено — "+hits.join(", ")));
     if (notes.length) {
         const list = element("ul");
         list.append(...notes.map(note => element("li",note)));
@@ -36,36 +38,78 @@ function offerView(v) {
     return section;
 }
 
-export function characteristicsPanel(panel) {
+export function characteristicsPanel(panel,navigate) {
     const tabs = Array.from(panel.querySelectorAll("[role=tab]"));
     const facts = panel.querySelector("#spec-facts");
     const json = panel.querySelector("pre");
     const pager = panel.querySelector("[data-pages]");
     const feedback = panel.querySelector("output");
-    let data = null, page = 0, revision = 0;
+    let data = null, page = 0, revision = 0, decisions = null, opened = null;
+    function applyChoices() {
+        if (!data) return;
+        for (const item of data.items) {
+            const row = decisions.get(String(item.row_id));
+            if (!row) continue;
+            const variants = (item.pricing?.variants || []).map(v => {
+                const current = row.choices.find(choice => choice.offer_id===v.offer_id);
+                return current ? {...v,...current} : v;
+            });
+            item.pricing = {...item.pricing,variants,selection_source:row.selection_source,
+                pricing_eligibility:row.pricing_eligibility,match_status:row.match_status,
+                selected_offer_id:row.selected_offer_id,reason:row.reason,warnings:row.warnings};
+        }
+        json.textContent = json.hidden ? "" : serialize();
+    }
     const serialize = () => JSON.stringify(data, null, 2);
 
     function card(item) {
         const details = element("details");
+        const key = String(item.row_id);
+        details.dataset.fact = key;
+        details.open = opened === key;
+        const row = decisions.get(key);
         const title = element("summary");
         title.append(element("small", "Позиция " + (item.row_id + 1) + (item.excel_row ? " · Строка " + item.excel_row : "")), element("strong", item.name),
             element("small", statuses[item.status] || "Характеристик: " + item.characteristics.length));
         const offers = item.pricing?.variants || [];
         if (offers.length) title.append(element("small","Предложений — " + offers.length));
         details.append(title);
-        const notes = [item.pricing?.reason, ...(item.pricing?.mapper_conflicts || [])];
-        for (const note of notes.filter(Boolean)) {
+        title.addEventListener("click",() => {
+            opened = details.open ? null : key;
+            if (opened) {
+                for (const other of facts.querySelectorAll(":scope > details[open]")) {
+                    if (other !== details) other.open=false;
+                }
+                navigate(key);
+            }
+        });
+        const notes = new Set([item.pricing?.reason, ...(item.pricing?.mapper_conflicts || [])]);
+        for (const note of [...notes].filter(Boolean)) {
             const message = element("p", note);
             message.className = "spec-issue";
             details.append(message);
         }
-        details.append(...offers.map(offerView));
+
         if (item.characteristics.length) {
             const table = element("dl");
             for (const fact of item.characteristics) {
                 table.append(element("dt", fact.name),element("dd", [fact.value,fact.unit].filter(Boolean).join(" ")));
             }
             details.append(table);
+        }
+        const rejected = [];
+        for (const v of offers) {
+            const view = offerView(v);
+            if (row?.selected_offer_id === v.offer_id) {
+                view.prepend(element("strong","Выбранное предложение"));
+                details.append(view);
+            } else if (!v.selectable) rejected.push(view);
+        }
+        if (rejected.length) {
+            const group=element("details");
+            group.className="spec-rejected";
+            group.append(element("summary","Отклонённые предложения ("+rejected.length+")"),...rejected);
+            details.append(group);
         }
         return details;
     }
@@ -118,16 +162,33 @@ export function characteristicsPanel(panel) {
         feedback.textContent = "JSON скопирован";
     });
     function clear() {
-        revision++; data = null; page = 0; panel.hidden = true;
+        revision++; opened = null; data = null; page = 0; panel.hidden = true;
         feedback.textContent = ""; json.textContent = ""; facts.replaceChildren(); select(0);
     }
-    return {clear, async load(path) {
+    function focus(key) {
+        opened = key;
+        if (!data) return;
+        page = Math.floor(Number(key)/pageSize);
+        select(0);
+        const picked = facts.querySelector('[data-fact="' + key + '"]');
+        if (picked) {
+            facts.scrollTop += picked.getBoundingClientRect().top - facts.getBoundingClientRect().top;
+            if (matchMedia("(max-width: 72rem)").matches) picked.scrollIntoView({block:"start"});
+        }
+    }
+    return {clear,focus,update() {
+        if (!data) return;
+        const top = facts.scrollTop;
+        applyChoices(); render(); facts.scrollTop = top;
+    }, async load(path, rows) {
         clear();
+        decisions=rows;
         const current = revision;
         try {
             const saved = await api(path);
             if (current !== revision) return;
-            data = saved; select(0); panel.hidden = false;
+            data = saved; applyChoices(); panel.hidden = false;
+            if (opened) focus(opened); else select(0);
         } catch (error) {
             if (current !== revision) return;
             feedback.textContent = error.message; panel.hidden = false; copy.disabled = true;

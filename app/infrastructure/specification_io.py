@@ -14,11 +14,12 @@ from zipfile import BadZipFile, ZipFile
 from openpyxl import load_workbook
 from openpyxl.comments import Comment
 from openpyxl.formatting.rule import FormulaRule
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
 from app.application.supplier_enrichment import product_url
+from app.domain.specification_review import initial, make_registry, merge_document
 
 VARIANTS = "Варианты подбора"
 REFERENCE_MARK = 'N("procurement-price-control:reference")=0'
@@ -310,11 +311,44 @@ class SpecificationDocuments:
     async def save_checkpoint(self, job, state):
         await asyncio.to_thread(write_json, self.folder(job["id"]) / "checkpoint.json", state)
 
-    async def results(self, job, doc, indices):
+    def auto_folder(self, job: dict) -> Path:
+        """Отделяет исходный снимок рабочего процесса от утверждённых файлов."""
+        return self.folder(job["id"]) / job["progress"]["result_path"]
+
+    async def review_state(self, job: dict) -> dict:
+        """Читает единый атомарный указатель ревизии и её ручные решения."""
+        path = self.auto_folder(job) / "review.json"
+        return await asyncio.to_thread(read_json, path) if path.exists() else initial()
+
+    async def registry(self, job: dict) -> list[dict]:
+        """Открывает только компактный список допущенных вариантов, без исходной книги и VLM."""
+        return await asyncio.to_thread(read_json, self.auto_folder(job) / "choices.json")
+
+    async def save_review(self, job: dict, state: dict) -> None:
+        """Публикует изменения одной заменой файла под блокировкой задания."""
+        await asyncio.to_thread(write_json, self.auto_folder(job) / "review.json", state)
+
+    async def snapshot(self, job: dict, entries: list[dict], state: dict) -> dict:
+        """Собирает диагностику при выгрузке, вне пути обычного изменения."""
+
+        def combine() -> dict:
+            """Не блокируем цикл API на больших документах."""
+            return merge_document(read_json(self.auto_folder(job) / "result.json"), entries, state)
+
+        return await asyncio.to_thread(combine)
+
+    async def results(
+        self, job: dict, doc: dict, indices: list[int], *, approved: bool = False
+    ) -> None:
+        """Готовит связанные файлы в отдельной папке до публикации ссылки на неё."""
         folder = self.folder(job["id"])
         target = folder / str(job["lease_token"])
         target.mkdir(exist_ok=True)
         path = folder / ("input" + Path(job["filename"]).suffix.lower())
+        if not approved:
+            entries = await asyncio.to_thread(make_registry, doc, indices)
+            await asyncio.to_thread(write_json, target / "choices.json", entries)
+            await asyncio.to_thread(merge_document, doc, entries, initial())
         if all("characteristic_extraction" in item for item in doc["items"]):
             summary = {
                 "items": [
@@ -399,135 +433,21 @@ def template(doc):
     return book
 
 
-def variants_sheet(book, doc, indexes):
-    """Пересоздаём только собственный лист, пользовательские листы остаются без изменений."""
-    if VARIANTS in book.sheetnames:
-        old = book[VARIANTS]
-        if tuple(cell.value for cell in old[1]) not in (VARIANT_HEADERS, VARIANT_HEADERS[:20]):
-            raise ValueError("Имя листа «Варианты подбора» уже занято")
-        book.remove(old)
-    if not any(i["pricing"].get("variants") for i in doc["items"]):
+def remove_service_sheet(book, sheet) -> None:
+    """Старый экспорт узнаём по структуре, навигации и авторским комментариям на основном листе."""
+    if VARIANTS not in book.sheetnames:
         return
-    sheet = book.create_sheet(VARIANTS)
-    sheet.append(VARIANT_HEADERS)
-    sheet.freeze_panes = "C2"
-    widths = (
-        13,
-        16,
-        43,
-        52,
-        28,
-        22,
-        20,
-        18,
-        16,
-        10,
-        18,
-        12,
-        16,
-        24,
-        44,
-        44,
-        52,
-        52,
-        44,
-        43,
-        30,
-        22,
-    )
-    for cell, width in zip(sheet[1], widths, strict=True):
-        sheet.column_dimensions[cell.column_letter].width = width
-        cell.font = Font(bold=True, color="FFFFFF")
-        cell.fill = PatternFill("solid", fgColor="314962")
-        cell.alignment = Alignment(wrap_text=True, vertical="center")
-    sheet.row_dimensions[1].height = 34
-    for idx, item in zip(indexes, doc["items"], strict=True):
-        price = item["pricing"]
-        for v in price.get("variants", ()):
-            status = (
-                "Ориентир · не для заказа"
-                if v["pricing_eligibility"] == "reference_only"
-                else {
-                    "exact": "Точное",
-                    "preliminary": "Предварительное",
-                    "conflict": "Несовместимое",
-                    "insufficient": "Не подтверждено",
-                }[v["match_status"]]
-            )
-            confirmed = [
-                " ".join(filter(None, (f["name"], f["value"], f["unit"])))
-                for f in v["confirmed_characteristics"]
-            ]
-            missing = [
-                f["name"] + " " + str(f["required_value"] or "")
-                for f in v["unconfirmed_characteristics"]
-            ]
-            problems = v["source_conflicts"] + v["conflicting_characteristics"]
-            origins = {
-                "supplier_title": "Наименование",
-                "supplier": "Поле предложения",
-                "supplier_text": "Поле из текста предложения",
-                "manufacturer": "Изготовитель",
-                "derived": "Расчёт",
-            }
-            pressure = [
-                origins.get(k, k) + " — " + ", ".join(x)
-                for k, x in v["evidence"].get("Номинальное давление", {}).items()
-            ]
-            values = (
-                idx,
-                item.get("index"),
-                source(item)["Caption"],
-                v["product_name"],
-                v["supplier_name"],
-                v["product_article"],
-                v["source"],
-                "Открыть",
-                v["purchase_price"],
-                v["currency"],
-                v["supplier_unit"],
-                v["supplier_quantity"],
-                v["total"],
-                status,
-                "\n".join(confirmed),
-                "\n".join(missing),
-                "\n".join(problems),
-                "\n".join(dict.fromkeys(v["reasons"] + v["warnings"])),
-                "\n".join(price.get("mapper_conflicts", [])),
-                "\n".join(pressure),
-                v.get("product_model"),
-                v.get("supplier_sku"),
-            )
-            line = sheet.max_row + 1
-            for col, val in enumerate(values, 1):
-                cell = sheet.cell(line, col)
-                if val is not None and col in (9, 12, 13):
-                    cell.value = Decimal(val)
-                    cell.number_format = MONEY_FORMAT
-                else:
-                    literal(cell, val)
-                cell.alignment = Alignment(wrap_text=True, vertical="top")
-            if url := product_url(v["product_card_url"]):
-                sheet.cell(line, 8).hyperlink = url
-                sheet.cell(line, 8).style = "Hyperlink"
-            if v["pricing_eligibility"] == "reference_only":
-                sheet.cell(line, 14).fill = PatternFill("solid", fgColor="FFD7B5")
-            sheet.row_dimensions[line].height = min(
-                310, max(74, 16 * max(len(confirmed), len(missing), len(v["reasons"]) + 2))
-            )
-    sheet.auto_filter.ref = f"A1:V{sheet.max_row}"
-    if totals := doc.get("pricing_summary"):
-        sheet.append([])
-        for name, k in (
-            ("Основная оценка", "main_total"),
-            ("Доступные ориентиры", "reference_total"),
-            (
-                "Итого с учётом режима" if totals["budget"] else "Итого без ориентиров",
-                "budget_total",
-            ),
-        ):
-            sheet.append([None, None, name, Decimal(totals[k]), totals["currency"]])
-            sheet.cell(sheet.max_row, 4).number_format = MONEY_FORMAT
+    old = book[VARIANTS]
+    if tuple(cell.value for cell in old[1]) not in (VARIANT_HEADERS, VARIANT_HEADERS[:20]):
+        return
+    if old.freeze_panes != "C2" or not old.auto_filter.ref:
+        return
+    if not any(
+        cell.comment and cell.comment.author == AUTHOR and f"«{VARIANTS}»" in cell.comment.text
+        for (cell,) in sheet.iter_rows(min_row=2, min_col=9, max_col=9)
+    ):
+        return
+    book.remove(old)
 
 
 def price_highlights(sheet, packs, preliminary, references=()):
@@ -581,6 +501,7 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
     book = load_workbook(path) if path.suffix == ".xlsx" else template(doc)
     try:
         sheet = spec_sheet(book)
+        remove_service_sheet(book, sheet)
         if legacy_columns(sheet):
             for old, new in reversed(LEGACY_COLUMNS.items()):
                 shift = sheet[new + "1"].column - sheet[old + "1"].column
@@ -610,6 +531,8 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
             price = item["pricing"]
             for col, key in enumerate(PRICES, 6):
                 cell = sheet.cell(i, col)
+                cell.hyperlink = None
+                annotate(cell, None)
                 value = price.get(key)
                 if value is None:
                     cell.value = None
@@ -660,14 +583,11 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
             annotate(
                 count, note or (price.get("reason") if price.get("status") == "no_price" else None)
             )
-            pointer = "См. лист «Варианты подбора»." if price.get("variants") else ""
             if price.get("purchase_price") is None:
                 annotate(
                     sheet.cell(i, 9),
                     " ".join(
-                        filter(
-                            None, [price.get("reason"), *price.get("mapper_conflicts", []), pointer]
-                        )
+                        filter(None, [price.get("reason"), *price.get("mapper_conflicts", [])])
                     ),
                 )
                 annotate(sheet.cell(i, 11), None)
@@ -687,8 +607,6 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
             if price["is_estimated"]:
                 details.append("Ориентировочная цена.")
             details.extend(price.get("warnings", []))
-            if pointer:
-                details.append(pointer)
             if price.get("status") == "reference":
                 references.append(i)
             if price.get("match_status") == "preliminary":
@@ -703,7 +621,6 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 "Розничная цена, " + tax_labels[retail_tax] + "." if retail_tax else None,
             )
         price_highlights(sheet, highlighted, preliminary, references)
-        variants_sheet(book, doc, indexes)
         temp = target.with_suffix(".part")
         book.save(temp)
         temp.replace(target)

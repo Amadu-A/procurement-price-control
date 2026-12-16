@@ -2,6 +2,7 @@
 """Пакетные выборки товаров, коммерческих условий и состояния поискового индекса."""
 
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import datetime
 from uuid import UUID
 
@@ -290,12 +291,19 @@ class SpecificationCatalog:
                 card["fingerprint"] = fingerprint(card)
         return result
 
-    async def commercial(self, ids) -> tuple[dict, dict]:
+    async def supplier_rules(self, conn, suppliers: set[str]) -> dict:
+        """Определяет зависимые группы до загрузки коммерческих данных большого документа."""
+        return await self.agreements.effective_rules(conn, {UUID(s) for s in suppliers})
+
+    async def commercial(self, ids, *, connection=None, rules=None) -> tuple[dict, dict]:
+        """Возвращает тарифы и правила пакетом, в том числе внутри транзакции подтверждения."""
         grouped = defaultdict(list)
         supplier_ids = set()
         listed, api = price_observations(offers, specification=True)
         keys = [UUID(str(i)) for i in set(ids)]
-        async with self.engine.connect() as conn:
+        async with (
+            nullcontext(connection) if connection is not None else self.engine.connect()
+        ) as conn:
             for offset in range(0, len(keys), 512):
                 stmt = (
                     select(
@@ -305,6 +313,8 @@ class SpecificationCatalog:
                         offers.c.source_id,
                         offers.c.sku,
                         offers.c.original_name,
+                        products.c.name.label("card_name"),
+                        products.c.mpn.label("card_mpn"),
                         offers.c.product_url,
                         offers.c.supplier_article,
                         offers.c.mpn_raw,
@@ -354,7 +364,8 @@ class SpecificationCatalog:
                     row["product_url"] = product_url(row["product_url"])
                     grouped[str(row["product_id"])].append(row)
                     supplier_ids.add(row["supplier_id"])
-            rules = await self.agreements.effective_rules(conn, supplier_ids)
+            if rules is None:
+                rules = await self.agreements.effective_rules(conn, supplier_ids)
         return grouped, rules
 
     async def export_products(self, selections: set[tuple[str, str | None]]) -> dict:

@@ -168,10 +168,9 @@ def test_source_conflict_does_not_short_circuit_technical_check_or_override_mapp
         source, ids = inspect_file(target, target.name, 10, 2**20)
         assert ids == [2] and source["items"][0]["Quantity"] == 48
         book = load_workbook(target)
-        assert book.sheetnames.count("Варианты подбора") == 1 and book.active.max_column == 31
+        assert len(book.sheetnames) == 1 and book.active.max_column == 31
         assert book.active["I2"].comment.text.count("Только для бюджета") == 1
-        assert book["Варианты подбора"]["B2"].value == 0
-        assert book["Варианты подбора"]["F2"].value is None
-        assert book["Варианты подбора"]["U2"].value == "0012"
-        assert book["Варианты подбора"]["V2"].value == "200"
+        assert "Варианты подбора" not in book.active["I2"].comment.text
+        assert price["variants"][0]["product_model"] == "0012"
+        assert price["variants"][0]["supplier_sku"] == "200"
         book.close()

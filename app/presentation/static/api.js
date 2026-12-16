@@ -14,7 +14,10 @@ export async function api(path, method = "GET", body, extraHeaders = {}) {
         const detail = Array.isArray(data.detail)
             ? data.detail.map(entry => entry.loc.join(".") + ": " + entry.msg).join("; ")
             : data.detail;
-        throw new Error(detail || "Не удалось выполнить операцию.");
+        const failure = new Error(detail || "Не удалось выполнить операцию.");
+        failure.data = data;
+        failure.status = response.status;
+        throw failure;
     }
     return data;
 }

@@ -1,0 +1,296 @@
+# app/domain/specification_recalculation.py
+"""Повторная проверка заданных партий по текущим версиям цен без повторного подбора товаров."""
+
+from collections import defaultdict
+from decimal import Decimal
+
+from app.domain.specification_prices import choose_price, group, specification_costs
+from app.domain.specification_review import (
+    EMPTY,
+    MANUAL,
+    InvalidSelection,
+    choice,
+    cleared,
+    current,
+)
+from app.domain.specification_variants import _REFERENCE, technical_key, threshold_key
+
+TERMS = (
+    "offer_version_id",
+    "purchase_price",
+    "currency",
+    "total",
+    "discount_percent",
+    "price_date",
+    "vat_basis",
+    "vat_rate",
+    "retail_price",
+    "contract_price",
+    "supplier_unit",
+    "supplier_quantity",
+    "excess_quantity",
+    "source_type",
+    "price_type",
+    "source_field",
+    "discount_rule_ids",
+    "source_vat_mode",
+    "pack_size",
+    "actual_quantity",
+    "is_estimated",
+)
+
+
+def propose(rows: list[dict], state: dict, request: dict) -> tuple[dict, set[str]]:
+    """Создаёт кандидат на новую ревизию. Никакие поля цены из HTTP сюда не попадают."""
+    draft = dict(state, updates=state["updates"].copy(), quotes=state.get("quotes", {}).copy())
+    if request["action"] == "approve":
+        return draft, set()
+    key = request["row_id"]
+    row = next((r for r in rows if r["row_id"] == key), None)
+    if row is None:
+        raise InvalidSelection("Исходная позиция не найдена")
+    old = current(row, state)["price"]
+    match request["action"]:
+        case "reset":
+            draft["updates"].pop(key, None)
+        case "clear":
+            draft["updates"][key] = {"source": "cleared", "price": cleared(row)}
+        case "select":
+            selected = choice(row, request["offer_id"])
+            draft["updates"][key] = {"source": "manual", "price": selected}
+        case _:
+            raise InvalidSelection("Неизвестная операция")
+    new = current(row, draft)["price"]
+    return draft, {p["supplier_id"] for p in (old, new) if p.get("supplier_id")}
+
+
+def threshold_suppliers(rules: dict) -> set[str]:
+    return {
+        str(s)
+        for s, rs in rules.items()
+        if any(r.get("amount_basis") == "supplier_total" and r.get("min_amount") for r in rs)
+    }
+
+
+def targets(
+    rows: list[dict], state: dict, suppliers: set[str], request: dict, rules: dict | None
+) -> set[str]:
+    """Читаем изменённую строку и зависимые группы, при утверждении все выбранные товары."""
+    threshold = threshold_suppliers(rules or {})
+    ids = set()
+    for row in rows:
+        p = current(row, state)["price"]
+        if p["offer_id"] and (
+            request["action"] == "approve"
+            or row["row_id"] == request["row_id"]
+            or (p["supplier_id"] in suppliers and p["discount_rule_ids"])
+        ):
+            ids.add(p["product_id"])
+        ids.update(v["product_id"] for v in row["choices"] if v["supplier_id"] in threshold)
+    return ids
+
+
+def validate(row: dict, checked: dict, offer: dict | None) -> None:
+    """Новый тариф можно согласовать для того же товара, изменение изделия требует нового поиска."""
+    if not offer or str(offer["product_id"]) != checked["product_id"]:
+        error = "товар больше не доступен. Выберите другой вариант или оставьте без цены"
+    elif technical_key(offer) != checked["technical_key"]:
+        error = "изменились сведения о товаре. Повторите подбор или снимите цену"
+    else:
+        return
+    raise InvalidSelection(f"Строка {row['excel_row']} — {error}")
+
+
+def materialize(row: dict, checked: dict, offer: dict, result: dict, source: str) -> dict:
+    """Полностью заменяет тариф и реквизиты выбранного товара, не снимая ограничений заказа."""
+    automatic = row["automatic"]
+    reference = checked["pricing_eligibility"] == "reference_only"
+    issues = automatic["mapper_conflicts"]
+    warnings = list(result["warnings"])
+    if reference:
+        result = dict(
+            result,
+            is_estimated=True,
+            estimation_reasons=[*result["estimation_reasons"], "reference_only"],
+        )
+        warnings = [_REFERENCE, *checked["reasons"], *warnings]
+    warnings.extend(issues)
+    if source == "manual":
+        warnings.insert(0, MANUAL)
+    if result["unconfirmed_characteristics"] and not reference:
+        warnings.extend(checked["reasons"])
+    allowed = (
+        checked["match_status"] == "exact"
+        and not reference
+        and not issues
+        and not result["is_estimated"]
+    )
+    return {
+        **EMPTY,
+        **result,
+        "product_id": checked["product_id"],
+        "product_name": offer.get("card_name") or offer.get("original_name"),
+        "product_article": offer.get("supplier_article"),
+        "product_mpn": offer.get("mpn_raw") or offer.get("card_mpn"),
+        "product_card_url": checked["product_card_url"],
+        "supplier_sku": offer.get("sku"),
+        "status": "reference" if reference else "matched",
+        "match_method": automatic.get("match_method") or "name",
+        "similarity_score": automatic.get("similarity_score")
+        if automatic["product_id"] == checked["product_id"]
+        else None,
+        "mapper_conflicts": issues,
+        "pricing_eligibility": checked["pricing_eligibility"],
+        "requires_confirmation": not allowed,
+        "order_allowed": allowed,
+        "warnings": list(dict.fromkeys(warnings)),
+        "reason": checked["reasons"][0] if reference and checked["reasons"] else None,
+    }
+
+
+def differences(old: dict, new: dict) -> dict:
+    """Сравнивает существенные условия с последним показанным тарифом."""
+    return {k: [old.get(k), new.get(k)] for k in TERMS if k in old and old.get(k) != new.get(k)}
+
+
+def recalculate(
+    rows: list[dict],
+    state: dict,
+    draft: dict,
+    request: dict,
+    offers: dict,
+    rules: dict,
+    context: dict,
+) -> tuple[set[str], list[dict]]:
+    """Пересчитывает выбранные товары и зависимые скидки, оставляя ориентиры вне порогов."""
+    key = request.get("row_id")
+    approval = request["action"] == "approve"
+    changed = {key} if key is not None else set()
+    current_offers = {str(o["offer_id"]): o for group_rows in offers.values() for o in group_rows}
+    thresholds = threshold_suppliers(rules)
+    regular, references, selected = {}, {}, {}
+    for row in rows:
+        k = row["row_id"]
+        p = current(row, draft)["price"]
+        if not p["offer_id"]:
+            continue
+        if (
+            not approval
+            and key != k
+            and p["supplier_id"] not in thresholds
+            and not (
+                p["discount_rule_ids"]
+                and p["offer_id"] in current_offers
+                and p["supplier_id"] in context.get("edited_suppliers", {p["supplier_id"]})
+            )
+        ):
+            continue
+        checked = choice(row, p["offer_id"])
+        original = current_offers.get(p["offer_id"])
+        validate(row, checked, original)
+        offer = original | {"technical_match": checked}
+        selected[k] = (row, checked, offer)
+        bucket = references if checked["pricing_eligibility"] == "reference_only" else regular
+        bucket[k] = [offer]
+
+    costs = specification_costs(
+        [selected[k][0] for k in regular], {k: [k] for k in regular}, regular, rules, context
+    )
+    for k, options in references.items():
+        reasons = []
+        value = choose_price(selected[k][0], options, rules, context, reasons=reasons)
+        costs[k] = value, " ".join(reasons)
+    deltas = []
+    for k, (row, checked, offer) in selected.items():
+        result, reason = costs[k]
+        if not result:
+            raise InvalidSelection(f"Строка {row['excel_row']} — {reason}")
+        entry = current(row, draft)
+        source = entry["source"]
+        new = materialize(row, checked, offer, result, source)
+        previous = current(row, state)["price"]
+        # При переключении сравниваем с показанным тарифом нового варианта.
+        old = (
+            previous
+            if previous["offer_id"] == checked["offer_id"]
+            else (checked | state.get("quotes", {}).get(k, {}).get(checked["offer_id"], {}))
+        )
+        delta = differences(old, new)
+        if (
+            not approval
+            and checked["supplier_id"] in thresholds
+            and checked.get("threshold_key") == threshold_key(offer, rules)
+            and "offer_version_id" not in delta
+        ):
+            # Пересечение порога из-за самого выбора ожидаемо и сразу видно в обновлённых строках.
+            delta = {
+                f: v
+                for f, v in delta.items()
+                if f
+                not in {
+                    "price_type",
+                    "source_type",
+                    "source_field",
+                    "discount_rule_ids",
+                    "discount_percent",
+                    "purchase_price",
+                    "total",
+                    "contract_price",
+                    "is_estimated",
+                    "price_date",
+                }
+            }
+        if delta:
+            deltas.append({"row_id": k, "excel_row": row["excel_row"], "fields": delta})
+        active = entry["price"]
+        if active is not checked and not differences(active, new):
+            continue
+        draft["updates"][k] = dict(price=new, source=source)
+        changed.add(k)
+    if thresholds and not approval:
+        changed.update(reprice_options(rows, draft, thresholds, current_offers, rules, context))
+    return changed, deltas
+
+
+def reprice_options(
+    rows: list[dict], state: dict, suppliers: set[str], offers: dict, rules: dict, context: dict
+) -> set[str]:
+    """Считает альтернативу с учётом других выбранных строк, исключая её собственный вклад."""
+    bases = defaultdict(Decimal)
+    contributions = {}
+    changed = set()
+    for row in rows:
+        p = current(row, state)["price"]
+        offer = offers.get(p["offer_id"])
+        if offer and p["status"] == "matched" and p["vat_comparable"]:
+            amount = Decimal(p["discount_base_total"])
+            bases[group(offer)] += amount
+            contributions[row["row_id"], group(offer)] = amount
+    for row in rows:
+        key = row["row_id"]
+        updates = state["quotes"].get(key, {}).copy()
+        for v in row["choices"]:
+            offer = offers.get(v["offer_id"])
+            if (
+                not offer
+                or v["supplier_id"] not in suppliers
+                or v["pricing_eligibility"] == "reference_only"
+                or v["offer_version_id"] != str(offer["offer_version_id"])
+            ):
+                continue
+            g = group(offer)
+            value = choose_price(
+                row,
+                [offer | {"technical_match": v}],
+                rules,
+                context,
+                extras={g: bases[g] - contributions.get((key, g), Decimal(0))},
+            )
+            if value:
+                quote = {k: value[k] for k in TERMS if k in value}
+                if differences(v | updates.get(v["offer_id"], {}), quote):
+                    updates[v["offer_id"]] = quote
+                    changed.add(key)
+        if updates:
+            state["quotes"][key] = updates
+    return changed

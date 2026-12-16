@@ -1,0 +1,271 @@
+# app/domain/specification_review.py
+"""Версии расчёта одной спецификации. Строку определяет порядок в исходнике, а не индекс Mapper."""
+
+from decimal import Decimal
+
+from app.domain.specification_variants import menu_order
+
+EMPTY = dict.fromkeys(
+    (
+        "product_id",
+        "product_name",
+        "product_article",
+        "product_mpn",
+        "product_card_url",
+        "supplier_id",
+        "supplier_name",
+        "offer_id",
+        "offer_version_id",
+        "contract_price",
+        "retail_price",
+        "discount_percent",
+        "discount_base_total",
+        "purchase_price",
+        "total",
+        "currency",
+        "price_date",
+        "price_type",
+        "source_url",
+        "source_description",
+        "similarity_score",
+        "match_method",
+        "supplier_unit",
+        "supplier_quantity",
+        "pack_size",
+        "actual_quantity",
+        "excess_quantity",
+        "quantity_note",
+        "source_field",
+        "source_type",
+        "vat_basis",
+        "vat_rate",
+        "source_vat_mode",
+        "retail_vat_basis",
+        "retail_vat_rate",
+        "vat_comparable",
+    )
+)
+
+MANUAL = "Предложение выбрано вручную для расчёта спецификации."
+CLEARED = "Пользователь оставил позицию без цены."
+MENU_FIELDS = (
+    "offer_id",
+    "offer_version_id",
+    "product_id",
+    "product_name",
+    "product_article",
+    "supplier_name",
+    "supplier_sku",
+    "purchase_price",
+    "currency",
+    "total",
+    "supplier_unit",
+    "supplier_quantity",
+    "quantity_note",
+    "pack_size",
+    "excess_quantity",
+    "price_date",
+    "match_status",
+    "pricing_eligibility",
+    "requires_confirmation",
+    "order_allowed",
+    "is_estimated",
+    "warnings",
+    "reasons",
+    "source_description",
+)
+
+
+class InvalidSelection(ValueError):
+    """Запрошенное решение не разрешено данными этого задания."""
+
+
+def make_registry(doc: dict, indices: list[int]) -> list[dict]:
+    """Фиксирует разрешённые пары товара и тарифа отдельно от тяжёлой диагностики поиска."""
+    entries = []
+    for i, (item, index) in enumerate(zip(doc["items"], indices, strict=True)):
+        src = item.get("source", item)
+        price = item["pricing"]
+        menu = menu_order(price["variants"], price["offer_id"])
+        if price["total"] and (not menu or menu[0]["offer_id"] != price["offer_id"]):
+            raise InvalidSelection("Автоматическое предложение отсутствует в проверенной выдаче")
+        entries.append(
+            dict(
+                row_id=str(i),
+                excel_row=index,
+                name=src["Caption"],
+                quantity=str(src.get("Quantity") or ""),
+                unit=str(src.get("Units") or ""),
+                automatic={k: v for k, v in price.items() if k != "variants"},
+                choices=[
+                    {
+                        k: v
+                        for k, v in candidate.items()
+                        if k not in ("confirmed_characteristics", "evidence", "evidence_sources")
+                    }
+                    for candidate in menu
+                ],
+            )
+        )
+    return entries
+
+
+def initial() -> dict:
+    """Неизменённый автоматический результат не требует утверждения интеграцией."""
+    return {"revision": 0, "status": "automatic", "updates": {}}
+
+
+def current(row: dict, state: dict) -> dict:
+    """Читает последнее подтверждённое сервером решение или исходный снимок."""
+    return state["updates"].get(row["row_id"], {"source": "automatic", "price": row["automatic"]})
+
+
+def choice(row: dict, offer_id: str) -> dict:
+    """Внешний идентификатор допускается только в пределах меню конкретной строки."""
+    for candidate in row["choices"]:
+        if candidate["offer_id"] == offer_id and candidate["selectable"]:
+            return candidate
+    raise InvalidSelection("Предложение отсутствует в допустимых вариантах этой строки")
+
+
+def cleared(row: dict) -> dict:
+    """При отказе обнуляет весь набор реквизитов предыдущего тарифа и ссылки."""
+    original = row["automatic"]
+    return {
+        **EMPTY,
+        "status": "cleared",
+        "reason": CLEARED,
+        "match_status": original["match_status"],
+        "pricing_eligibility": "excluded",
+        "order_allowed": False,
+        "requires_confirmation": True,
+        "mapper_conflicts": original["mapper_conflicts"],
+        "warnings": [],
+        "discount_rule_ids": [],
+        "unconfirmed_characteristics": [],
+        "is_estimated": False,
+        "estimation_reasons": [],
+        "unit_changed": False,
+    }
+
+
+def totals(rows: list[dict], state: dict, baseline: dict) -> dict:
+    """Суммирует выбранные партии. Разделяет доступные и включённые ориентиры."""
+    main = extra = available = Decimal("0.00")
+    priced = included = references = modified = clarify = preliminary = unknown = 0
+    for row in rows:
+        item = current(row, state)
+        p = item["price"]
+        modified += item["source"] != "automatic"
+        reference = p["status"] == "reference"
+        option = next(
+            (v for v in row["choices"] if v["pricing_eligibility"] == "reference_only"), None
+        )
+        if reference or option:
+            references += 1
+            available += Decimal((p if reference else option)["total"])
+        clarify += reference or bool(not p["total"] and option)
+        if p["total"] is None:
+            continue
+        if p["currency"] != baseline["currency"]:
+            raise InvalidSelection("Валюта цены отличается от валюты документа")
+        priced += 1
+        preliminary += p["match_status"] == "preliminary"
+        unknown += "unknown_vat" in p["estimation_reasons"]
+        if reference:
+            included += 1
+            extra += Decimal(p["total"])
+        else:
+            main += Decimal(p["total"])
+    return dict(
+        budget=baseline["budget"],
+        currency=baseline["currency"],
+        total=len(rows),
+        priced=priced,
+        unpriced=len(rows) - priced,
+        modified=modified,
+        clarify=clarify,
+        preliminary_priced=preliminary,
+        unknown_vat_priced=unknown,
+        reference_count=references,
+        reference_total=str(available),
+        included_reference_count=included,
+        included_reference_total=str(extra),
+        main_total=str(main),
+        budget_total=str(main + extra),
+    )
+
+
+def present(row: dict, state: dict) -> dict:
+    """Готовит одну строку без служебных отпечатков и списка всех технических кандидатов."""
+    item = current(row, state)
+    p = item["price"]
+    options = []
+    for v in row["choices"]:
+        selected = p["offer_id"] == v["offer_id"]
+        values = v | state.get("quotes", {}).get(row["row_id"], {}).get(v["offer_id"], {})
+        if selected:
+            values = (
+                values
+                | p
+                | {"product_name": v["product_name"], "product_article": v["product_article"]}
+            )
+        options.append({k: values.get(k) for k in MENU_FIELDS})
+    options.sort(key=lambda v: v["offer_id"] != p["offer_id"])
+    clarify = p["status"] == "reference" or (
+        not p["total"] and any(v["pricing_eligibility"] == "reference_only" for v in options)
+    )
+    return {k: row[k] for k in ("row_id", "excel_row", "name", "quantity", "unit")} | dict(
+        automatic_offer_id=row["automatic"]["offer_id"],
+        selected_offer_id=p["offer_id"],
+        selected_offer_version_id=p["offer_version_id"],
+        selected_product_id=p["product_id"],
+        selection_source=item["source"],
+        reason=p["reason"],
+        warnings=p["warnings"],
+        choices=options,
+        match_status=p["match_status"],
+        pricing_eligibility=p["pricing_eligibility"],
+        requires_confirmation=p["requires_confirmation"],
+        order_allowed=p["order_allowed"],
+        priced=p["total"] is not None,
+        clarify=clarify,
+    )
+
+
+def merge_document(doc: dict, rows: list[dict], state: dict) -> dict:
+    """Накладывает решения на полную диагностику, сохраняя исходное предложение и Mapper."""
+    summary = totals(rows, state, doc["pricing_summary"])
+    doc["pricing_summary"] = summary
+    doc["review"] = {
+        "revision": state["revision"],
+        "status": state["status"],
+        "approved_at": state.get("approved_at"),
+    }
+    for row, item in zip(rows, doc["items"], strict=True):
+        resolved = current(row, state)
+        p = resolved["price"]
+        variants = item["pricing"]["variants"]
+        for variant in variants:
+            variant.update(
+                state.get("quotes", {}).get(row["row_id"], {}).get(variant["offer_id"], {})
+            )
+            if variant["offer_id"] == p["offer_id"]:
+                variant.update(
+                    {
+                        k: p[k]
+                        for k in MENU_FIELDS
+                        if k in p and k not in {"product_name", "product_article"}
+                    }
+                )
+        item["pricing"] = dict(
+            p,
+            variants=variants,
+            automatic_pricing=row["automatic"],
+            row_id=row["row_id"],
+            excel_row=row["excel_row"],
+            selection_source=resolved["source"],
+            revision=state["revision"],
+            approval_status=state["status"],
+        )
+    return doc

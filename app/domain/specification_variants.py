@@ -3,9 +3,10 @@
 
 from decimal import Decimal
 
+from app.domain.catalog import fingerprint
 from app.domain.pricing import applies
 from app.domain.specification_decisions import mapper_issues
-from app.domain.specification_prices import choose_price, source_tariffs, unit_amount
+from app.domain.specification_prices import best_price, choose_price, source_tariffs, unit_amount
 from app.domain.specification_quantities import PriceUnavailable, mass_pack, parameters, unit
 
 _REFERENCE = "Только для бюджета. Требуется подтверждение до заказа."
@@ -80,6 +81,76 @@ def _tariff(offer: dict, context: dict) -> dict:
     )
 
 
+def technical_key(offer: dict) -> str:
+    """Цена может меняться отдельно от товара и параметров, на которых основан допуск."""
+    return fingerprint(
+        [
+            offer.get(k)
+            for k in (
+                "product_id",
+                "supplier_id",
+                "source_id",
+                "sku",
+                "original_name",
+                "supplier_article",
+                "mpn_raw",
+                "card_model",
+                "manufacturer_id",
+                "catalog_parameters",
+            )
+        ]
+    )
+
+
+def threshold_key(offer: dict, rules: dict) -> str | None:
+    """Отличает пересечение порога своей корзиной от изменения внешнего тарифа или соглашения."""
+    entries = rules.get(offer["supplier_id"], [])
+    if not any(r.get("amount_basis") == "supplier_total" and r.get("min_amount") for r in entries):
+        return None
+    base = {
+        k: offer.get(k)
+        for k in (
+            "listed_price",
+            "contract_price",
+            "retail_price",
+            "wholesale_price",
+            "price_with_vat",
+            "price_without_vat",
+            "source_terms",
+            "quote_seen",
+            "price_date",
+            "payment_terms",
+            "delivery_terms",
+            "contract_guid",
+            "organization_guid",
+        )
+    }
+    return fingerprint([base, sorted(entries, key=lambda r: str(r["id"]))])
+
+
+def menu_order(variants: list[dict], selected: str | None) -> list[dict]:
+    """После проверки оставляет текущий выбор и лучшие тарифы по тем же правилам, что автомат."""
+    eligible = [v for v in variants if v.get("selectable")]
+    options = [v for v in eligible if v["offer_id"] == selected]
+    rest = [v for v in eligible if v["offer_id"] != selected]
+
+    def level(v: dict) -> tuple:
+        """Ценовые ориентиры всегда идут после применимых предложений."""
+        return (
+            v["pricing_eligibility"] == "reference_only",
+            v["match_status"] != "exact",
+            len(v["unconfirmed_characteristics"]),
+        )
+
+    while rest and len(options) < 3:
+        rank = min(map(level, rest))
+        group = [v for v in rest if level(v) == rank]
+        choice = best_price([dict(v, warnings=list(v["warnings"])) for v in group])
+        options.append(choice)
+        rest = [v for v in rest if v["offer_id"] != choice["offer_id"]]
+    return options
+
+
 def _variant(row, pid, check, offer, rules, context, origin, chosen):
     reasons = []
     if chosen.get("total") and chosen["offer_id"] == str(offer["offer_id"]):
@@ -97,6 +168,11 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
     data = dict(
         product_id=pid,
         offer_id=str(offer["offer_id"]),
+        offer_version_id=str(offer["offer_version_id"]),
+        supplier_id=str(offer["supplier_id"]),
+        technical_key=technical_key(offer),
+        threshold_key=threshold_key(offer, rules),
+        technical_comment=check.get("technical_comment", ""),
         product_name=offer.get("original_name"),
         product_article=offer.get("supplier_article") or offer.get("mpn_raw"),
         product_model=offer.get("card_model"),
@@ -118,12 +194,29 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
     )
     for k in (
         "purchase_price",
+        "contract_price",
+        "retail_price",
+        "vat_basis",
         "currency",
         "supplier_unit",
         "supplier_quantity",
         "total",
         "quantity_note",
         "price_date",
+        "price_type",
+        "vat_comparable",
+        "source_type",
+        "source_field",
+        "source_vat_mode",
+        "vat_rate",
+        "unit_changed",
+        "excess_quantity",
+        "actual_quantity",
+        "pack_size",
+        "is_estimated",
+        "discount_rule_ids",
+        "discount_percent",
+        "quote_warning",
     ):
         data[k] = tariff.get(k)
     for k in (
@@ -162,9 +255,10 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
     choices = [
         (pid, check, lookup[check["id"]]) for pid, check in candidates if check["id"] in lookup
     ]
+    accepted_ids = {str(o["offer_id"]) for o in allowed}
     # Сохраняем выбранный вариант даже при множестве эквивалентных предложений.
     for o in allowed:
-        if str(o["offer_id"]) == price["offer_id"] or not candidates:
+        if str(o["offer_id"]) == price["offer_id"] or str(o["offer_id"]) not in lookup:
             choices.insert(
                 0,
                 (
@@ -174,10 +268,29 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
                 ),
             )
     ranked = []
+    seen = set()
     for pid, check, o in choices:
+        key = (str(o["offer_id"]), str(o["offer_version_id"]))
+        if key in seen:
+            continue
+        seen.add(key)
         v, value = _variant(row, pid, check, o, rules, context, origin, price)
+        if v["pricing_eligibility"] == "reference_only":
+            v.update(is_estimated=True, order_allowed=False, requires_confirmation=True)
         if issues:
             v.update(order_allowed=False, requires_confirmation=True)
+        v["selectable"] = bool(
+            value
+            and (
+                (
+                    v["offer_id"] in accepted_ids
+                    and check.get("accepted")
+                    and v["match_status"] in {"exact", "preliminary"}
+                    and v["pricing_eligibility"] == "automatic"
+                )
+                or v["pricing_eligibility"] == "reference_only"
+            )
+        )
         rank = (
             v["offer_id"] == price["offer_id"],
             *relevance(check),
@@ -186,13 +299,8 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
         )
         ranked.append((rank, v, value))
     variants = []
-    seen = set()
     reference = None
     for _, v, value in sorted(ranked, key=lambda t: t[0], reverse=True):
-        signature = (v["product_id"], v["supplier_name"], v["product_article"])
-        if signature in seen:
-            continue
-        seen.add(signature)
         if (
             value
             and v["pricing_eligibility"] == "reference_only"
@@ -201,8 +309,6 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
         ):
             reference = (v, value)
         variants.append(v)
-        if len(variants) == 5:
-            break
     price["variants"] = variants
     if reference:
         v, value = reference

@@ -10,6 +10,7 @@ from app.application.offer_quote import RefreshOfferQuote
 from app.application.product_indexing import ProductIndexing
 from app.application.specification_name_matching import SpecificationNames
 from app.application.specification_pricing import SpecificationPricing
+from app.application.specification_review import SpecificationReview
 from app.application.supplier_connections import SupplierConnections
 from app.domain.xlsx_profile import (
     ECON_PROFILE,
@@ -190,6 +191,9 @@ class Container:
             self.spec_catalog, self.spec_jobs, self.models, self.vectors, settings
         )
         self.spec_names = SpecificationNames(self.models, self.vectors, self.spec_catalog, settings)
+        self.spec_review = SpecificationReview(
+            self.spec_jobs, self.spec_documents, self.spec_catalog, settings
+        )
         self.spec_pricing = SpecificationPricing(
             self.spec_documents,
             self.spec_catalog,
