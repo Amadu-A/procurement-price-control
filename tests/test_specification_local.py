@@ -59,6 +59,25 @@ def test_caption_only_grounded():
     assert any(v["name"] == "Длина" and v["evidence"] == "М6х20" for v in bolt)
 
 
+def test_confirm_literal_designation_and_preserve_type_word_order():
+    props = [
+        dict(
+            name="Вид изделия",
+            value="Калоши диэлектрические",
+            unit=None,
+            evidence="Диэлектрические калоши",
+        ),
+        dict(name="Обозначение", value="У136", unit=None, evidence="У136"),
+        dict(name="Обозначение", value="У13", unit=None, evidence="У136"),
+    ]
+    assert [v["value"] for v in caption_facts("Диэлектрические калоши У136", props)] == [
+        "Диэлектрические калоши",
+        "У136",
+    ]
+    assert caption_facts("Ввод D=6-12мм", [])[0]["value"] == "6-12"
+    assert caption_facts("Коврик 750*750-6мм", [])[0]["value"] == "750 × 750-6"
+
+
 def test_physical_dimensions_and_prepositions_are_not_cable_or_voltage():
     box = "Коробка ответвительная с кабельными вводами, 100х100х50мм, IP55 DKC"
     assert {v["name"] for v in caption_facts(box, [])} == {

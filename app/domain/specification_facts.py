@@ -6,7 +6,7 @@ import re
 from app.domain.specification_evidence import validate_row
 
 # Менять при изменении правил проверки цитат и автоматического разбора наименования.
-FACTS_VERSION = 2
+FACTS_VERSION = 3
 
 # Текстовые обозначения, которых нет в закрытом словаре технического подбора.
 _DIMENSION = re.compile(
@@ -72,8 +72,17 @@ def caption_facts(name: str, proposals: list) -> list[dict]:
     for m in re.finditer(r"\b(\d{1,3})\s*(?:°(?![СC])|градус(?:ов|а)?\b)", name, re.I):
         if re.search(r"\bугол\b", name, re.I):
             add("Угол", m[1], "°", m[0])
-    for m in re.finditer(r"\b([A-Z]|DN|Ду)\s*=\s*(\d+(?:[.,]\d+)?)\s*(мм|см|м)\b", name, re.I):
+    for m in re.finditer(
+        r"\b([A-Z]|DN|Ду)\s*=\s*(\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?)\s*(мм|см|м)\b",
+        name,
+        re.I,
+    ):
         add(m[1], m[2], m[3].lower(), m[0])
+    for m in re.finditer(r"(?<!\w)(\d+\s*\*\s*\d+(?:\s*[-*]\s*\d+)?)\s*(мм|см|м)\b", name, re.I):
+        if not cable:
+            add("Размеры", re.sub(r"\s*\*\s*", " × ", m[1]), m[2].lower(), m[0])
+    for m in re.finditer(r"\bразмер(?:ом)?\s+(\d+(?:[–-]\d+)?(?:\s*\(\d+[-–]\d+\))?)", name, re.I):
+        add("Размер", m[1], None, m[0])
     for m in re.finditer(r"\bIP\s*([0-6X][0-9X][A-Z]?)\b", name, re.I):
         add("Степень защиты", "IP" + m[1].upper(), None, m[0])
     for m in re.finditer(r"\b(?:ВРУ|РШУ\d*|ЩАВР)[-‑][А-ЯЁA-Z\d-]+\b", name):
@@ -115,10 +124,26 @@ def caption_facts(name: str, proposals: list) -> list[dict]:
             ):
                 add("Размеры", f["value"], None, ev)
             continue
-        if f["name"] == "Тип изделия":
+        if f["name"] == "Надпись" and not f.get("unit"):
+            if ev == "«" + f["value"] + "»" and re.search(
+                r"\b(?:плакат\w*|знак\w*|надпись)\b", name, re.I
+            ):
+                add("Надпись", f["value"], None, ev)
+            continue
+        if f["name"] == "Обозначение" and not f.get("unit"):
+            code = f["value"].strip()
+            if (
+                re.fullmatch(r"[A-ZА-ЯЁ]{1,8}[- ]?\d[\w.,/\-]*", code)
+                and not re.match(r"(?:IP|DIN|ГОСТ|DN|PN|Д[Уу]|Р[Уу]|М\d|M\d)", code)
+                and re.search(r"(?<!\w)" + re.escape(code) + r"(?!\w)", ev)
+                and not any(normalized(code) == value for _, value, _ in facts)
+            ):
+                add("Обозначение", code, None, ev)
+            continue
+        if f["name"] in ("Тип изделия", "Вид изделия"):
             if (
                 not f.get("unit")
-                and normalized(f["value"]) == normalized(ev)
+                and sorted(f["value"].casefold().split()) == sorted(ev.casefold().split())
                 and name.startswith(ev)
                 and re.fullmatch(r"[а-яёА-ЯЁ-]+(?: [а-яёА-ЯЁ-]+){0,5}", ev)
                 and not re.search(r"россия|неизвестн|без названия|нет данных", ev, re.I)
