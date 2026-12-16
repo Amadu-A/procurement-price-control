@@ -5,6 +5,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
+from app.application.specification_refresh import update_selected
 from app.application.timing import timed
 from app.domain.catalog import fingerprint
 from app.domain.specification_online import cancel, display_job, schedule
@@ -51,7 +52,8 @@ def response(job: dict, rows: list[dict], state: dict, changed: set | None = Non
 class SpecificationReview:
     """Решения защищены теми же правами и сроками, что и исходное задание."""
 
-    def __init__(self, jobs, documents, catalog, settings, online=None):
+    def __init__(self, jobs, documents, catalog, settings, online=None, refresh=None):
+        self.refresh = refresh
         self.online = online
         self.jobs, self.documents, self.catalog, self.settings = jobs, documents, catalog, settings
 
@@ -166,7 +168,7 @@ class SpecificationReview:
                     "stale",
                     review=response(job, rows, state),
                 )
-            if state.get("web") and state["status"] == "approved":
+            if state["status"] == "approved":
                 raise InvalidSelection("Утверждённая версия зафиксирована")
             if approval and state.get("web"):
                 if state["web"]["todo"] and not request.get("finish_web"):
@@ -208,6 +210,9 @@ class SpecificationReview:
                 for v in row["choices"]
                 if v.get("quote_warning")
             }
+            offers, rules = await update_selected(
+                self, job, rows, state, draft, request, offers, rules, ids, connection, context
+            )
             changed, deltas = recalculate(rows, state, draft, request, offers, rules, context)
             deltas.extend(page_changes)
             changed.update(v["row_id"] for v in page_changes)

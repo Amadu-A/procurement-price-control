@@ -1,6 +1,7 @@
 # app/composition/container.py
 """Сборка подключений, адаптеров и сценариев проекта."""
 
+import asyncio
 from pathlib import Path
 
 from app.application.catalog_enrichment import CatalogEnrichment
@@ -11,6 +12,7 @@ from app.application.product_indexing import ProductIndexing
 from app.application.specification_name_matching import SpecificationNames
 from app.application.specification_online import OnlinePricing
 from app.application.specification_pricing import SpecificationPricing
+from app.application.specification_refresh import WITHDRAWN
 from app.application.specification_review import SpecificationReview
 from app.application.supplier_connections import SupplierConnections
 from app.domain.xlsx_profile import (
@@ -130,31 +132,53 @@ class Container:
     async def refresh_for_specification(self, parent, offer):
         """Выполняет адресное дочернее задание с общей блокировкой и клиентом OpenAPI."""
         from app.application.source_ports import SourceAccessError, SourceFormatError
-        from app.infrastructure.database.jobs import Conflict
+        from app.infrastructure.database.jobs import Conflict, NotFound
+
+        quote = offer["source_kind"] == "openapi"
 
         try:
             ident = await self.jobs.enqueue(
                 offer["source_id"],
                 parent["actor"],
-                offer_id=offer["offer_id"],
-                idempotency_key=f"spec-{parent['id']}-{offer['offer_id']}",
+                offer_id=offer["offer_id"] if quote else None,
+                idempotency_key=f"spec-{parent['id']}-{offer['request_key']}",
             )
             claimed = await self.jobs.claim(ident)
             if not claimed:
                 old = await self.jobs.get(ident)
+                for _ in range(self.settings.job_timeout_seconds):
+                    if old["status"] not in {"queued", "running"}:
+                        break
+                    await asyncio.sleep(1)
+                    old = await self.jobs.get(ident)
                 return (
                     None
                     if old["status"] == "succeeded"
                     else (old["error"] or "Обновление уже выполняется")
                 )
-        except Conflict as exc:
+        except (Conflict, NotFound) as exc:
             return str(exc)
         job, source = claimed
         try:
-            await self.refresh_offer_quote.execute(job, source, self.jobs.progress)
-        except (Conflict, SourceAccessError, SourceFormatError) as exc:
-            await self.import_store.finish(job, error=str(exc))
-            return str(exc)
+            operation = self.refresh_offer_quote if quote else self.import_price
+            await operation.execute(job, source, self.jobs.progress)
+        except Exception as exc:
+            detail = (
+                str(exc)
+                if isinstance(exc, (Conflict, SourceAccessError, SourceFormatError))
+                else "Ошибка проверки поставщика"
+            )
+            if (
+                quote
+                and isinstance(exc, SourceFormatError)
+                and detail == "В ответе products отсутствуют цены"
+            ):
+                detail = WITHDRAWN
+            try:
+                await self.import_store.finish(job, error=detail)
+            except Conflict:
+                return "Изменилось состояние обновления поставщика"
+            return detail
         return None
 
     def __init__(self, settings: Settings) -> None:
@@ -201,7 +225,12 @@ class Container:
             settings,
         )
         self.spec_review = SpecificationReview(
-            self.spec_jobs, self.spec_documents, self.spec_catalog, settings, self.online
+            self.spec_jobs,
+            self.spec_documents,
+            self.spec_catalog,
+            settings,
+            self.online,
+            self.refresh_for_specification,
         )
         self.spec_pricing = SpecificationPricing(
             self.spec_documents,

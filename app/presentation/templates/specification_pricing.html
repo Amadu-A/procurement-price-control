@@ -14,7 +14,7 @@
     </div>
     <label><input type="checkbox" name="articles" checked> Поиск по артикулу</label>
     <label><input type="checkbox" name="names" checked> Поиск по наименованию и характеристикам</label>
-    <label><input type="checkbox" name="refresh" checked> Уточнение цен поставщиков</label>
+    <label title="Запросить цены у подключённых поставщиков для вариантов в меню. Если выключить, используются сохранённые цены."><input type="checkbox" name="refresh" checked> Уточнение цен поставщиков</label>
     <label title="Разрешает выделенные ориентиры в основной таблице Excel. Для заказа требуется подтверждение."><input type="checkbox" name="budget"> Включить ценовые ориентиры в бюджет</label>
     {% if web_enabled %}
     <label><input type="checkbox" name="web" aria-controls="spec-online-options"> Поиск предложений в интернете</label>
@@ -47,7 +47,6 @@
   </section>
   <section id="spec-characteristics" class="panel spec-results" hidden>
     <header class="spec-section-head"><h2>Извлечённые характеристики</h2><button type="button" data-copy title="Скопировать характеристики всех позиций в формате JSON">⧉ JSON</button></header>
-    <p class="muted">Раскройте позицию, чтобы сравнить предложения и проверить расхождения.</p>
     <div class="spec-tabs" role="tablist" aria-label="Представление характеристик">
       <button type="button" role="tab" id="facts-tab" aria-controls="spec-facts" aria-selected="true">Характеристики</button>
       <button type="button" role="tab" id="json-tab" aria-controls="spec-facts-json" aria-selected="false" tabindex="-1">JSON</button>

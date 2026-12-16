@@ -9,6 +9,8 @@ export function money(value, currency) {
 }
 
 function flag(value) {
+    if (value?.manual_reference) return "reference";
+    if (value?.manual_only) return "empty";
     if (value?.pricing_eligibility === "reference_only") return "reference";
     return value?.match_status || "empty";
 }
@@ -20,7 +22,7 @@ function hint(value) {
 function label(value) {
     const title = {reference:"Ценовой ориентир. Требуется подтверждение до заказа",
         preliminary:"Предварительное соответствие", exact:"Точное соответствие",
-        empty:"Без цены"}[flag(value)];
+        empty:value?.manual_only ? "Только ручной выбор для бюджета" : "Без цены"}[flag(value)];
     return [title, hint(value)].filter(Boolean).join(". ");
 }
 
@@ -37,6 +39,8 @@ function link(v) {
 }
 
 function tariff(v) {
+    if (v.total==null) return (v.raw_price ?? v.purchase_price) == null ? "Нет цены" :
+        money(v.raw_price ?? v.purchase_price, v.currency) + " / " + (v.raw_unit || v.supplier_unit || "единица не подтверждена");
     const unit = (v.supplier_unit || "ед.").replace(/\s*\([^)]+\)$/, "");
     return money(v.purchase_price,v.currency) + "/" + unit;
 }
@@ -44,6 +48,42 @@ function tariff(v) {
 function lot(v, withTotal = true) {
     const detail = (v.supplier_unit || "ед.").replace(/\s*\(([^)]+)\)$/," × $1");
     return v.supplier_quantity + " " + detail + (withTotal ? " · " + money(v.total,v.currency) : "");
+}
+
+function ourTariff(v, row) {
+    if (v.total==null || !Number(v.actual_quantity || row.quantity)) return tariff(v);
+    return money(Number(v.total)/Number(v.actual_quantity || row.quantity),v.currency) + " / " + (row.unit || "ед.");
+}
+
+function freshness(v) {
+    const source = {saved:"Сохранённая цена", file:"Прайс",updated:"Проверено",failed:"Обновить не удалось",withdrawn:"Тариф отозван"};
+    const date=v.price_date ? v.price_date.split("-").reverse().join(".") : "";
+    const checked=v.checked_at && v.refresh_status==="updated" ? new Date(v.checked_at).toLocaleString("ru-RU",{dateStyle:"short",timeStyle:"short"}) : "";
+    return [v.quote_warning ? "Обновить не удалось" : source[v.refresh_status], checked, date && "Цена от "+date].filter(Boolean).join(" · ");
+}
+
+function differences(v) {
+    const tags=new Set();
+    const lines=[];
+    function append(text, prefix="") {
+        if (!text || tags.has(text)) return;
+        tags.add(text);
+        lines.push(element("li",prefix+text));
+    }
+    for (const text of v.conflicts||[]) append(text,"Несовпадение · ");
+    for (const text of v.missing_details||[]) append(text,"Нет подтверждения · ");
+    for (const f of v.unconfirmed_characteristics||[]) {
+        if (typeof f==="string") append(f);
+        else if (f.name) append([f.name, f.required_value, f.candidate_value||"нет данных"].filter(Boolean).join(" · "));
+    }
+    for (const text of [...(v.source_conflicts||[]), ...(v.conflicting_characteristics||[]), ...(v.differences||[]),
+        ...(v.reasons||[]), ...(v.warnings||[]),v.technical_comment,v.calculation_error,v.quantity_note]) append(text);
+    if (!lines.length) return null;
+    const details=element("details"), list=element("ul");
+    details.className="spec-menu__notes";
+    list.append(...lines);
+    details.append(element("summary","Расхождения и условия ("+lines.length+")"),list);
+    return details;
 }
 
 function action(text, cls) {
@@ -60,7 +100,7 @@ export function reviewRow(row, navigate, open, controls) {
     const source = element("th");
     source.scope = "row";
     const name = action(row.name,"spec-table__name");
-    name.title = "Проверить характеристики и расхождения. " + row.name;
+    name.title = "Показать характеристики из исходного наименования. " + row.name;
     name.addEventListener("click", () => navigate(row.row_id));
     source.append(name,element("small","Количество " + [row.quantity, row.unit].filter(Boolean).join(" ")));
     tr.append(source);
@@ -84,8 +124,9 @@ export function reviewRow(row, navigate, open, controls) {
         const web=side==="web";
         const selected=row.selected_source===side;
         const values=web ? row.web_choices : row.choices;
-        const v=dual || row.selected_offer_id ? values[0] : null;
-        const near=web ? row.web_nearest : row.nearest;
+        const v=dual || row.selected_offer_id || (!web && row.selection_source==="automatic") ? values[0] : null;
+        const suggested=!web && !selected && v && (!dual || v.manual_only);
+        const near=web ? row.web_nearest : null;
         const manual=row.selection_source!=="automatic";
         const wrapper = element("div");
         wrapper.className = "spec-choice";
@@ -93,8 +134,9 @@ export function reviewRow(row, navigate, open, controls) {
         const trigger = available ? action("", "spec-choice__trigger") : element("span");
         const desc = element("span");
         const text = v?.product_name || (!manual && (near?.product_name || near?.name)) ||
-            (web && row.web_status==="running" ? "Ищем предложения…" : web && !row.web_status ? "Не проверялось" : available ? "Без цены" : "Цена не найдена");
-        const detail = v?.supplier_name || (web ? near?.reason || row.web_reason : row.reason) || "";
+            (web && row.web_status==="running" ? "Ищем предложения…" : web && !row.web_status ? "Не проверялось" : !web && !values.length ? "Нет предложений" : available ? "Без цены" : "Цена не найдена");
+        const detail = v ? [v.supplier_name, v.product_article || v.supplier_sku].filter(Boolean).join(" · ") :
+            (web ? near?.reason || row.web_reason : row.legacy_hint || row.reason) || "";
         desc.append(element(v ? "strong" : "span", text),element("small",detail));
         trigger.dataset.quality=flag(v);
         trigger.title=[text, v ? label(v) : detail, manual && selected ? "Изменено вручную" : ""].filter(Boolean).join(". ");
@@ -125,20 +167,34 @@ export function reviewRow(row, navigate, open, controls) {
             pick.checked=selected && !row.needs_source;
             pick.disabled=controls.frozen;
             pick.setAttribute("aria-label",(web ? "Интернет" : "База")+" · "+row.name);
-            pick.addEventListener("change",()=>controls.choose({row_id:row.row_id,action:"select",offer_id:v.offer_id}));
+            pick.addEventListener("change",()=>{
+                for (const input of tr.querySelectorAll("input[type=radio]")) input.checked=input.value===row.selected_source && !row.needs_source;
+                controls.choose({row_id:row.row_id,action:"select",offer_id:v.offer_id});
+            });
             mark.append(pick,element("span", (selected ? (row.needs_source ? "Предложено · " : "Выбрано · ") : "")+
-                (v.relation==="analogue" ? "Аналог" : "То же изделие")));
+                (v.manual_only ? "Только для бюджета" : v.relation==="analogue" ? "Аналог" : "То же изделие")));
             product.append(mark);
             product.classList.toggle("is-chosen",selected);
         }
         product.append(wrapper);
         if (web && v) product.append(element("small",[v.region || "Регион не подтверждён",new Date(v.checked_at).toLocaleString("ru-RU",{dateStyle:"short",timeStyle:"short"})].join(" · ")));
-        if (v && (v.pricing_eligibility==="reference_only" || v.relation==="analogue" || v.match_status==="preliminary")) {
+        if (selected && row.manual_reference) {
+            const badge=element("small","Выбрано вручную · ориентир");
+            badge.className="spec-choice__budget";
+            product.append(badge);
+        } else if (suggested) {
+            product.append(element("small","Не включено в итог"));
+        } else if (v && (v.pricing_eligibility==="reference_only" || v.relation==="analogue" || v.match_status==="preliminary")) {
             const caption=v.pricing_eligibility==="reference_only" ? "Ориентир" : "Предварительно";
             product.append(element("small",[caption,!dual && v.relation==="analogue" ? "Аналог" : "",...(v.differences||[])].filter(Boolean).join(" · ")));
         }
         if (v) {
-            price.append(element("strong",tariff(v)),element("small",lot(v,false)),element("b",money(v.total,v.currency)));
+            if (!web && v.total==null) {
+                price.append(element("strong",tariff(v)),element("small",v.calculation_error || row.reason || "Нет цены партии"));
+            } else {
+                price.append(element("strong",web ? tariff(v) : ourTariff(v,row)),element("small",lot(v,false)),element("b",money(v.total,v.currency)));
+            }
+            if (!web && freshness(v)) price.append(element("small",freshness(v)));
             if (Number(v.excess_quantity)>0) price.append(element("small","Излишек "+v.excess_quantity+" "+row.unit));
             if (v.split_delivery) price.append(element("small","Составная поставка. Уточнить раскрой"));
             if (dual && row.comparison.winner===side) {
@@ -201,11 +257,19 @@ export function offerMenu(box, commit) {
             const prefix = !selected && flag(v)==="reference" ? "В бюджет +" : "";
             const cost = element("strong",prefix + money(v.total,v.currency));
             const title = element("strong",(selected ? "✓ " : "") + v.product_name);
-            const context = element("small",v.supplier_name + " · " + (v.product_article || v.supplier_sku || v.supplier_unit));
-            const status = element("small",label(v));
+            const context = element("small",[v.supplier_name,v.product_article && "Арт. "+v.product_article,v.supplier_sku && "SKU "+v.supplier_sku].filter(Boolean).join(" · "));
+            const status = element("small",v.calculation_error || v.conflicts?.[0] || v.missing_details?.[0] || label(v));
             status.className = "spec-menu__status";
-            pick.append(title,cost,context,element("small",tariff(v)+" · "+lot(v,false)),status);
+            const info=v.total==null ? "Исходный тариф · "+tariff(v) :
+                (v.source_type==="web" ? tariff(v) : ourTariff(v,row))+" · "+lot(v,false);
+            pick.append(title,cost,context,element("small",info),status);
+            if (v.product_id && freshness(v)) pick.append(element("small",freshness(v)));
             group.append(pick,link(v));
+            const explanation=v.product_id && differences(v);
+            if (explanation) {
+                explanation.addEventListener("toggle",()=>{if(anchor)position();});
+                group.append(explanation);
+            }
             box.append(group);
         }
         if (row.selection_source !== "cleared") box.append(option("Оставить без цены","clear"));

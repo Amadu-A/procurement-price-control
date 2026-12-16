@@ -74,10 +74,15 @@ def shortlist(extraction: dict) -> list[tuple]:
 
 def _tariff(offer: dict, context: dict) -> dict:
     """Показываем доступный тариф без суммы при неподтверждённом пересчёте."""
-    if not applies(offer, context, context["date"]) or offer.get("price_status") in (
-        "missing",
-        "invalid",
-        "on_request",
+    if (
+        offer.get("refresh_status") == "withdrawn"
+        or not applies(offer, context, context["date"])
+        or offer.get("price_status")
+        in (
+            "missing",
+            "invalid",
+            "on_request",
+        )
     ):
         return {}
     try:
@@ -90,7 +95,13 @@ def _tariff(offer: dict, context: dict) -> dict:
         label = next(iter(labels)) if len(labels) == 1 else None
     elif label and offer.get("price_quantity") and offer["price_quantity"] != 1:
         label = f"{offer['price_quantity']} {label}"
+    seen = (
+        offer.get("quote_seen")
+        if quote
+        else offer.get("price_date") or offer.get("catalog_seen") or offer.get("created_at")
+    )
     return dict(
+        price_date=seen.isoformat()[:10] if seen else None,
         purchase_price=unit_amount(base.amount),
         currency=offer.get("currency"),
         supplier_unit=mass_pack(offer) or label,
@@ -192,6 +203,13 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
         source += " и соглашение"
     data = dict(
         product_id=pid,
+        source_id=str(offer.get("source_id") or ""),
+        source_kind=offer.get("source_kind"),
+        source_revision=offer.get("source_revision"),
+        refresh_key=offer.get("refresh_key"),
+        refresh_status=offer.get("refresh_status"),
+        checked_at=offer.get("checked_at"),
+        calculation_error=" · ".join(reasons) or None,
         offer_id=str(offer["offer_id"]),
         offer_version_id=str(offer["offer_version_id"]),
         supplier_id=str(offer["supplier_id"]),
@@ -258,6 +276,12 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
     ):
         data[k] = check.get(k, [])
     data["evidence"] = check.get("evidence", {})
+    if not value and offer.get("refresh_status") == "withdrawn":
+        data["calculation_error"] = "Поставщик отозвал тариф. Актуальной цены нет"
+    if not value:
+        data["raw_price"] = data["purchase_price"]
+        data["raw_unit"] = data["supplier_unit"]
+        data["quote_warning"] = context.get("quote_errors", {}).get(data["offer_id"])
     return data, value
 
 

@@ -409,6 +409,12 @@ class SpecificationCatalog:
                         api.c.quote_region,
                         api.c.quote_seen,
                         sources.c.kind.label("source_kind"),
+                        sources.c.revision.label("source_revision"),
+                        (
+                            sources.c.enabled & sources.c.url.is_not(None) & (sources.c.url != "")
+                        ).label("can_refresh"),
+                        offers.c.source_item_key,
+                        sources.c.last_checked_at.label("source_checked_at"),
                         sources.c.config["region_id"].astext.label("region_id"),
                     )
                     .select_from(

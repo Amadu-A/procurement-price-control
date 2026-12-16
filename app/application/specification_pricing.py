@@ -2,12 +2,13 @@
 """Единый сценарий оценки спецификации для оператора и интеграций."""
 
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
 from app.application.specification_name_matching import SearchUnavailable, search_key
 from app.application.specification_prompts import CHECKPOINT_VERSION, PROMPT_VERSION
+from app.application.specification_refresh import annotate, channel, request_price
 from app.application.timing import timed
 from app.domain.characteristics import dictionary
 from app.domain.kpsr_request import requested_mark
@@ -15,7 +16,7 @@ from app.domain.specification_article_matching import article, exact_match, poss
 from app.domain.specification_prices import specification_costs
 from app.domain.specification_profiles import characteristics, clean_row, profile
 from app.domain.specification_requirements import source_requirements
-from app.domain.specification_review import EMPTY
+from app.domain.specification_review import EMPTY, local_menu
 from app.domain.specification_variants import compare, shortlist
 from app.domain.structured_matching import article_options, evaluate
 from app.domain.valve_requirements import requested
@@ -150,6 +151,15 @@ class SpecificationPricing:
         if "exact" not in state:
             state["exact"] = await self.exact(rows) if options["articles"] else {}
             await persist()
+        captions = {}
+        if options["names"]:
+            await stage("Факты исходных наименований")
+
+            async def save_facts():
+                await persist()
+                await stage("Факты исходных наименований", len(state["caption_cache"]))
+
+            captions = await self.names.describe(rows, state, save_facts)
         matched = dict(state["exact"])
         # Без поиска по артикулу колонка N не ограничивает технический подбор.
         if not options["articles"]:
@@ -281,58 +291,121 @@ class SpecificationPricing:
             }
             for k, rep in features_by_row.items()
         }
-        allowed_offers = offers_for_rows(matched, offers, assessments)
-        quote_errors = state.setdefault("quote_errors", {})
-        if options["refresh"]:
-            cutoff = datetime.now(UTC) - timedelta(hours=self.s.spec_quote_ttl_hours)
-            checked = set(state.get("checked", []))
-            targets = {
-                str(o["offer_id"]): o
-                for group in allowed_offers.values()
-                for o in group
-                if o["source_kind"] == "openapi"
-                and (
-                    not o.get("wholesale_price")
-                    or not o.get("quote_seen")
-                    or o["quote_seen"] < cutoff
-                    or o.get("quote_region") != o.get("region_id")
-                )
+        checks = state.setdefault("supplier_checks", {})
+        while True:
+            quote_errors = {}
+            context = {
+                **options,
+                "date": datetime.now(UTC).date(),
+                "quote_errors": quote_errors,
+                "contract_guid": UUID(options["contract_guid"])
+                if options.get("contract_guid")
+                else None,
+                "organization_guid": UUID(options["organization_guid"])
+                if options.get("organization_guid")
+                else None,
             }
+            annotate(offers, rules, context, checks)
+            allowed_offers = offers_for_rows(matched, offers, assessments)
+            summary, export_rows, main_total, reference_total, references = self.calculate(
+                rows,
+                doc,
+                features_by_row,
+                matched,
+                allowed_offers,
+                assessments,
+                variants,
+                offers,
+                rules,
+                context,
+                reasons,
+                warning,
+                signature,
+                state,
+                captions,
+            )
+            targets = {}
+            if options["refresh"]:
+                available = {str(o["offer_id"]): o for group in offers.values() for o in group}
+                for item in doc["items"]:
+                    price = item["pricing"]
+                    for candidate in local_menu(price["variants"], price["offer_id"]):
+                        offer = available[candidate["offer_id"]]
+                        if (key := channel(offer, context)) and key not in checks:
+                            targets[key] = offer
+            if not targets:
+                break
+            # Пересчёт может изменить порядок или вернуть ранее отсутствовавший тариф.
+            # Каждый проход добавляет ещё не проверенные ключи из конечного набора.
+            expected = len(checks) + len(targets)
             for key, offer in targets.items():
-                if key in checked:
-                    continue
-                await stage("Уточнение цен", len(checked))
-                error = await self.refresh(job, offer)
-                if error:
-                    quote_errors[key] = error
-                checked.add(key)
-                state["checked"] = sorted(checked)
-                await persist()
-            if targets:
-                offers, rules = await self.catalog.commercial(ids)
-                allowed_offers = offers_for_rows(matched, offers, assessments)
+                await self.jobs.pulse(
+                    job, stage="Уточнение цен поставщиков", processed=len(checks), total=expected
+                )
+                checks[key] = await request_price(self.refresh, job, offer, key, "initial")
+                if len(checks) % 10 == 0:
+                    await persist()
+            await persist()
+            offers, rules = await self.catalog.commercial(ids)
         await stage("Формирование результата")
-        context = {
-            **options,
-            "date": datetime.now(UTC).date(),
-            "quote_errors": quote_errors,
-            "contract_guid": UUID(options["contract_guid"])
-            if options.get("contract_guid")
-            else None,
-            "organization_guid": UUID(options["organization_guid"])
-            if options.get("organization_guid")
-            else None,
-        }
+        if export_rows:
+            selected = await self.catalog.export_products(
+                {(p["product_id"], p["offer_id"]) for p in export_rows}
+            )
+            origin = self.s.catalog_origin
+            for price in export_rows:
+                pid = price["product_id"]
+                if fields := selected.get((pid, price["offer_id"])):
+                    price.update(fields, product_card_url=f"{origin}/?product={pid}")
+        doc["pricing_summary"] = dict(
+            budget=bool(options.get("budget")),
+            reference_count=references,
+            currency=options["comparison_currency"],
+            main_total=str(main_total),
+            reference_total=str(reference_total),
+            budget_total=str(main_total + (reference_total if options.get("budget") else 0)),
+        )
+        summary.update(doc["pricing_summary"])
+        summary.update(unpriced=total - summary["priced"], processed=total, stage="Завершено")
+        await self.documents.results(job, doc, indices)
+        if options.get("web") and self.s.spec_web_enabled:
+            summary["web_pending"] = True
+        await self.jobs.finish(job, summary | {"result_path": str(job["lease_token"])})
+
+    def calculate(
+        self,
+        rows,
+        doc,
+        features_by_row,
+        matched,
+        allowed_offers,
+        assessments,
+        variants,
+        offers,
+        rules,
+        context,
+        reasons,
+        warning,
+        signature,
+        state,
+        captions,
+    ):
+        """Общий расчёт первоначального меню и его ревизий после уточнения цен."""
+        options = context
+        checks = state["supplier_checks"]
         summary = dict(
-            total=total,
+            total=len(rows),
             by_article=0,
             by_name=0,
             priced=0,
             preliminary_priced=0,
             unknown_vat_priced=0,
             warning=warning,
-            quotes_checked=len(state.get("checked", [])),
-            quote_errors=len(quote_errors),
+            caption_calls=state.get("caption_calls", 0),
+            caption_unique=len(state.get("caption_cache", {})) if captions else 0,
+            caption_errors=sum(v["status"] == "error" for v in captions.values()),
+            quotes_checked=len(checks),
+            quote_errors=sum(bool(v.get("error")) for v in checks.values()),
         )
         costs = specification_costs(rows, {k: [k] for k in matched}, allowed_offers, rules, context)
         export_rows = []
@@ -432,7 +505,9 @@ class SpecificationPricing:
                 "prompt_version": signature[1],
                 "status": extraction.get("status")
                 or ("error" if k in features_by_row and options["names"] else "not_required"),
-                "characteristics": characteristics(extraction.get("profile", {}))
+                "caption": captions.get(k),
+                "characteristics": captions.get(k, {}).get("characteristics", []),
+                "search_characteristics": characteristics(extraction.get("profile", {}))
                 or [{field: f[field] for field in ("name", "value", "unit")} for f in verified],
                 "evidence": verified,
                 "expanded_groups": extraction.get("expanded_groups", []),
@@ -479,26 +554,4 @@ class SpecificationPricing:
                     summary["unknown_vat_priced"] += "unknown_vat" in price["estimation_reasons"]
                     export_rows.append(price)
             item["pricing"] = price
-        if export_rows:
-            selected = await self.catalog.export_products(
-                {(p["product_id"], p["offer_id"]) for p in export_rows}
-            )
-            origin = self.s.catalog_origin
-            for price in export_rows:
-                pid = price["product_id"]
-                if fields := selected.get((pid, price["offer_id"])):
-                    price.update(fields, product_card_url=f"{origin}/?product={pid}")
-        doc["pricing_summary"] = dict(
-            budget=bool(options.get("budget")),
-            reference_count=references,
-            currency=options["comparison_currency"],
-            main_total=str(main_total),
-            reference_total=str(reference_total),
-            budget_total=str(main_total + (reference_total if options.get("budget") else 0)),
-        )
-        summary.update(doc["pricing_summary"])
-        summary.update(unpriced=total - summary["priced"], processed=total, stage="Завершено")
-        await self.documents.results(job, doc, indices)
-        if options.get("web") and self.s.spec_web_enabled:
-            summary["web_pending"] = True
-        await self.jobs.finish(job, summary | {"result_path": str(job["lease_token"])})
+        return summary, export_rows, main_total, reference_total, references

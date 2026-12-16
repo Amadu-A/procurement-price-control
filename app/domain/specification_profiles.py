@@ -545,7 +545,7 @@ def assess_profile(row, wanted, offer, own):
     ):
         conflicts.append("Принадлежность вместо изделия")
     if kind == "сборка":
-        conflicts.append("Требуется щит в сборе по схеме, состав не подтверждён")
+        conflicts.append("Состав по схеме не подтверждён")
     if kind == "аптечка":
         conflicts.append("Не задан состав и назначение аптечки")
     if kind == "преобразователь" and "model" not in matched:

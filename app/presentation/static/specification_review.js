@@ -5,6 +5,7 @@ import {characteristicsPanel} from "./specification_characteristics.js";
 import {money, offerMenu, reviewRow} from "./specification_menu.js";
 
 const labels = {
+    budget_conflict:"Расхождение", saved_price:"Сохранённый тариф",
     purchase_price:"Цена", total:"Сумма", price_date:"Дата", discount_percent:"Скидка",
     supplier_quantity:"Партия", supplier_unit:"Единица", currency:"Валюта", vat_basis:"База НДС",
     vat_rate:"Ставка НДС", contract_price:"Договорная цена",retail_price:"Розничная цена",
@@ -192,7 +193,7 @@ export function reviewPanel(form,result) {
         if (full || !was) {
             for (const row of data.rows) rows.set(row.row_id,row);
         }
-        const controls={dual, frozen:status==="approved" && dual, choose:change,
+        const controls={dual, frozen:status==="approved", choose:change,
             search:enable && status!=="approved" ? key=>internet("start",key) : null};
         const fragment=document.createDocumentFragment();
         for (const row of full ? rows.values() : data.rows) {
@@ -210,7 +211,7 @@ export function reviewPanel(form,result) {
         body.append(fragment);
         stats(data.summary,progress);
         setFilter(filter,true);
-        facts.update();
+
         json.href=path+"/result.json?revision="+revision;
         json.title={approved:"Утверждённый результат",draft:"Текущий расчёт до утверждения",automatic:"Автоматический результат"}[status];
         approve.textContent=status==="approved" ? "Скачать утверждённый Excel" : "Утвердить и скачать Excel";
@@ -233,6 +234,8 @@ export function reviewPanel(form,result) {
     function showChanges(payload, data) {
         pending={...payload,confirmation:data.confirmation};
         differences.hidden=false;
+        const budget = data.changes.some(item => item.fields.budget_conflict || item.fields.saved_price);
+        differences.querySelector("[data-confirm]").textContent=budget ? "Использовать только для бюджета" : "Подтвердить новые условия";
         const diff=differences.querySelector("[data-differences]");
         diff.replaceChildren();
         for (const item of data.changes) {
@@ -241,6 +244,7 @@ export function reviewPanel(form,result) {
             diff.append(element("p","Строка "+item.excel_row+" · "+fields.join(", ")));
         }
         diff.append(element("strong","Новый итог "+money(data.summary.budget_total,data.summary.currency)));
+        differences.scrollIntoView({block:"nearest"});
     }
     function download() {
         const a=element("a");
@@ -329,7 +333,7 @@ export function reviewPanel(form,result) {
         panel.closest(".spec-work").classList.add("is-reviewed");
         panel.hidden=false; result.hidden=false; approve.disabled=false;
         if (status==="approved") notice.textContent="Расчёт утверждён. Версия "+revision+".";
-        facts.load(path+"/characteristics.json",rows);
+        facts.load(path+"/characteristics.json");
     }
     return {clear,load};
 }

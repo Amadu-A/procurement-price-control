@@ -329,6 +329,8 @@ def standalone_contract(row, offer, rules, context, supplier_extra, failure):
 def price_offer(
     row: dict, offer: dict, rules: list, context: dict, supplier_extra: Decimal = ZERO
 ) -> dict:
+    if offer.get("refresh_status") == "withdrawn":
+        raise PriceUnavailable("Поставщик отозвал тариф. Актуальной цены нет")
     if not applies(offer, context, context["date"]):
         raise PriceUnavailable(
             "Предложение не действует для даты, организации, проекта или договора"
@@ -397,9 +399,7 @@ def price_offer(
     day = seen.date() if isinstance(seen, datetime) else seen
     if err := context.get("quote_errors", {}).get(str(offer["offer_id"])):
         estimated = True
-        warnings.append(
-            f"Уточнить цену не удалось. Использована сохранённая цена от {day.isoformat()}."
-        )
+        warnings.append(f"Обновить не удалось. Использована сохранённая цена от {day.isoformat()}.")
     result = dict(
         supplier_id=str(offer["supplier_id"]),
         supplier_name=offer["supplier_name"],

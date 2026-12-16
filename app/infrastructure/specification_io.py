@@ -19,8 +19,15 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
 from app.application.supplier_enrichment import product_url
+from app.domain.specification_facts import caption_facts
 from app.domain.specification_online import schedule
-from app.domain.specification_review import initial, make_registry, merge_document
+from app.domain.specification_review import (
+    MANUAL_REFERENCE,
+    initial,
+    local_menu,
+    make_registry,
+    merge_document,
+)
 
 VARIANTS = "Варианты подбора"
 REFERENCE_MARK = 'N("procurement-price-control:reference")=0'
@@ -323,7 +330,71 @@ class SpecificationDocuments:
 
     async def registry(self, job: dict) -> list[dict]:
         """Открывает только компактный список допущенных вариантов, без исходной книги и VLM."""
-        return await asyncio.to_thread(read_json, self.auto_folder(job) / "choices.json")
+        folder = self.auto_folder(job)
+
+        def entries():
+            path = folder / "choices.json"
+            if not path.exists():
+                if (folder / "review.json").exists() and read_json(folder / "review.json")[
+                    "status"
+                ] == "approved":
+                    raise FileNotFoundError("Утверждённое задание без сохранённого меню")
+                doc = read_json(folder / "result.json")
+                saved = read_json(folder.parent / "input-rows.json")
+                try:
+                    items = doc["items"]
+                    if [source(r)["Caption"] for r in items] != [
+                        source(r)["Caption"] for r in saved["document"]["items"]
+                    ] or any(
+                        not all(v.get("technical_key") for v in r["pricing"]["variants"])
+                        for r in items
+                    ):
+                        raise FileNotFoundError("Невозможно проверить исходный подбор")
+                    return make_registry(doc, saved["indices"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise FileNotFoundError("Неполная диагностика старого задания") from exc
+            rows = read_json(path)
+            if all(r.get("menu_version") == 2 for r in rows):
+                return rows
+            if (folder / "review.json").exists() and read_json(folder / "review.json")[
+                "status"
+            ] == "approved":
+                return rows
+            raw = read_json(folder / "result.json")["items"]
+            for i, row in enumerate(rows):
+                if (
+                    i >= len(raw)
+                    or row["row_id"] != str(i)
+                    or source(raw[i])["Caption"] != row["name"]
+                ):
+                    raise FileNotFoundError("Не совпадают строки сохранённого расчёта")
+                variants = raw[i]["pricing"].get("variants", [])
+                trusted = [
+                    v for v in variants if not v.get("selectable") and v.get("technical_key")
+                ]
+                row["choices"] = local_menu(
+                    [*row["choices"], *trusted], row["automatic"]["offer_id"]
+                )
+                if row.get("nearest") and not trusted and len(row["choices"]) < 3:
+                    row["legacy_hint"] = "Недостаточно данных для выбора. Повторите расчёт."
+            return rows
+
+        return await asyncio.to_thread(entries)
+
+    async def facts_view(self, path: Path) -> dict:
+        """В старом результате безопасно восстановить только проверяемые цитаты исходника."""
+
+        def load():
+            data = read_json(path)
+            for item in data["items"]:
+                if "pricing" in item:
+                    item.pop("pricing")
+                    item["characteristics"] = caption_facts(item["name"], [])
+                    if item["status"] != "error":
+                        item["status"] = "extracted" if item["characteristics"] else "empty"
+            return data
+
+        return await asyncio.to_thread(load)
 
     async def save_review(self, job: dict, state: dict) -> None:
         """Публикует изменения одной заменой файла под блокировкой задания."""
@@ -379,18 +450,13 @@ class SpecificationDocuments:
                     {
                         "row_id": i,
                         "excel_row": indices[i],
-                        "pricing": {
-                            k: item["pricing"].get(k)
-                            for k in (
-                                "variants",
-                                "reason",
-                                "mapper_conflicts",
-                                "pricing_eligibility",
-                            )
-                        },
                         "name": source(item)["Caption"],
-                        "status": item["characteristic_extraction"]["status"],
-                        "characteristics": item["characteristic_extraction"]["characteristics"],
+                        "status": (item["characteristic_extraction"].get("caption") or {}).get(
+                            "status", "not_required"
+                        ),
+                        "characteristics": (
+                            item["characteristic_extraction"].get("caption") or {}
+                        ).get("characteristics", []),
                     }
                     for i, item in enumerate(doc["items"])
                 ]
@@ -607,11 +673,23 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
             annotate(
                 count, note or (price.get("reason") if price.get("status") == "no_price" else None)
             )
+            if price.get("manual_reference"):
+                literal(
+                    ref, " · ".join(filter(None, [price.get("supplier_name"), MANUAL_REFERENCE]))
+                )
             if price.get("purchase_price") is None:
                 annotate(
                     sheet.cell(i, 9),
                     " ".join(
-                        filter(None, [price.get("reason"), *price.get("mapper_conflicts", [])])
+                        filter(
+                            None,
+                            [
+                                MANUAL_REFERENCE if price.get("manual_reference") else None,
+                                price.get("supplier_name"),
+                                price.get("reason"),
+                                *price.get("mapper_conflicts", []),
+                            ],
+                        )
                     ),
                 )
                 annotate(sheet.cell(i, 11), None)

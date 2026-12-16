@@ -304,6 +304,8 @@ async def result(request, job_id, who, ext, stem="result", *, revision=None, ver
         raise HTTPException(404, "Для этого задания извлечённые характеристики не сохранялись")
     if not path.is_file():
         raise HTTPException(410, "Срок хранения результата истёк")
+    if stem == "characteristics":
+        return JSONResponse(await docs.facts_view(path), headers={"Cache-Control": "no-store"})
     return FileResponse(
         path,
         headers={"Cache-Control": "no-store"},

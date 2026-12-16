@@ -9,12 +9,13 @@ from app.domain.specification_prices import choose_price, group, specification_c
 from app.domain.specification_review import (
     EMPTY,
     MANUAL,
+    MANUAL_REFERENCE,
     InvalidSelection,
     choice,
     cleared,
     current,
 )
-from app.domain.specification_variants import _REFERENCE, technical_key, threshold_key
+from app.domain.specification_variants import _REFERENCE, _tariff, technical_key, threshold_key
 
 TERMS = (
     "offer_version_id",
@@ -121,7 +122,10 @@ def validate(row: dict, checked: dict, offer: dict | None) -> None:
 def materialize(row: dict, checked: dict, offer: dict, result: dict, source: str) -> dict:
     """Полностью заменяет тариф и реквизиты выбранного товара, не снимая ограничений заказа."""
     automatic = row["automatic"]
-    reference = checked["pricing_eligibility"] == "reference_only"
+    manual = bool(
+        checked.get("manual_only") or result.get("quote_warning") or not result.get("total")
+    )
+    reference = manual or checked["pricing_eligibility"] == "reference_only"
     issues = automatic["mapper_conflicts"]
     warnings = list(result["warnings"])
     if reference:
@@ -133,7 +137,7 @@ def materialize(row: dict, checked: dict, offer: dict, result: dict, source: str
         warnings = [_REFERENCE, *checked["reasons"], *warnings]
     warnings.extend(issues)
     if source == "manual":
-        warnings.insert(0, MANUAL)
+        warnings.insert(0, MANUAL_REFERENCE if manual else MANUAL)
     if result["unconfirmed_characteristics"] and not reference:
         warnings.extend(checked["reasons"])
     allowed = (
@@ -146,7 +150,9 @@ def materialize(row: dict, checked: dict, offer: dict, result: dict, source: str
         **EMPTY,
         **result,
         "product_id": checked["product_id"],
-        "product_name": offer.get("card_name") or offer.get("original_name"),
+        "product_name": (offer.get("original_name") if manual else None)
+        or offer.get("card_name")
+        or offer.get("original_name"),
         "product_article": offer.get("supplier_article"),
         "product_mpn": offer.get("mpn_raw") or offer.get("card_mpn"),
         "product_card_url": checked["product_card_url"],
@@ -157,11 +163,31 @@ def materialize(row: dict, checked: dict, offer: dict, result: dict, source: str
         if automatic["product_id"] == checked["product_id"]
         else None,
         "mapper_conflicts": issues,
-        "pricing_eligibility": checked["pricing_eligibility"],
+        "pricing_eligibility": "reference_only" if reference else checked["pricing_eligibility"],
+        "source_id": str(offer.get("source_id") or checked.get("source_id") or ""),
+        "refresh_key": offer.get("refresh_key", checked.get("refresh_key")),
+        "refresh_status": offer.get("refresh_status", checked.get("refresh_status")),
+        "checked_at": offer.get("checked_at", checked.get("checked_at")),
+        **(
+            dict(
+                manual_reference=source == "manual",
+                original_status=checked.get("original_status", checked["match_status"]),
+                original_eligibility=checked.get(
+                    "original_eligibility", checked["pricing_eligibility"]
+                ),
+                original_offer_version_id=checked["offer_version_id"],
+                reasons=checked["reasons"],
+                conflicts=checked.get("conflicts", []),
+                match_status="conflict" if checked.get("conflicts") else "insufficient",
+            )
+            if manual
+            else {}
+        ),
         "requires_confirmation": not allowed,
         "order_allowed": allowed,
         "warnings": list(dict.fromkeys(warnings)),
-        "reason": checked["reasons"][0] if reference and checked["reasons"] else None,
+        "reason": result.get("calculation_error")
+        or (checked["reasons"][0] if reference and checked["reasons"] else None),
     }
 
 
@@ -207,7 +233,15 @@ def recalculate(
         validate(row, checked, original)
         offer = original | {"technical_match": checked}
         selected[k] = (row, checked, offer)
-        bucket = references if checked["pricing_eligibility"] == "reference_only" else regular
+        bucket = (
+            references
+            if (
+                checked.get("manual_only")
+                or checked["pricing_eligibility"] == "reference_only"
+                or p["offer_id"] in context.get("quote_errors", {})
+            )
+            else regular
+        )
         bucket[k] = [offer]
 
     costs = specification_costs(
@@ -221,7 +255,28 @@ def recalculate(
     for k, (row, checked, offer) in selected.items():
         result, reason = costs[k]
         if not result:
-            raise InvalidSelection(f"Строка {row['excel_row']} — {reason}")
+            tariff = _tariff(offer, context)
+            result = dict(
+                offer_id=checked["offer_id"],
+                supplier_id=checked["supplier_id"],
+                offer_version_id=str(offer["offer_version_id"]),
+                supplier_name=offer["supplier_name"],
+                supplier_unit=tariff.get("supplier_unit"),
+                raw_price=tariff.get("purchase_price"),
+                raw_unit=tariff.get("supplier_unit"),
+                currency=tariff.get("currency"),
+                price_date=tariff.get("price_date"),
+                source_type=tariff.get("source_type", "price_list"),
+                source_description=offer["supplier_name"],
+                source_url=offer.get("product_url"),
+                calculation_error=reason or "Нет подтверждённой цены партии",
+                warnings=[reason] if reason else [],
+                estimation_reasons=[],
+                unconfirmed_characteristics=checked.get("unconfirmed_characteristics", []),
+                discount_rule_ids=[],
+                unit_changed=False,
+                quote_warning=context.get("quote_errors", {}).get(checked["offer_id"]),
+            )
         entry = current(row, draft)
         source = entry["source"]
         new = materialize(row, checked, offer, result, source)
@@ -257,10 +312,27 @@ def recalculate(
                     "price_date",
                 }
             }
+        if request["action"] == "select" and k == key and checked.get("conflicts"):
+            delta["budget_conflict"] = [row["name"], " · ".join(checked["conflicts"])]
+        if new.get("quote_warning") and (approval or k == key):
+            delta["saved_price"] = ["Обновить не удалось", new["price_date"] or "Цена отсутствует"]
         if delta:
             deltas.append({"row_id": k, "excel_row": row["excel_row"], "fields": delta})
         active = entry["price"]
-        if active is not checked and not differences(active, new):
+        if (
+            active is not checked
+            and not differences(active, new)
+            and all(
+                active.get(f) == new.get(f)
+                for f in (
+                    "quote_warning",
+                    "refresh_key",
+                    "checked_at",
+                    "calculation_error",
+                    "status",
+                )
+            )
+        ):
             continue
         draft["updates"][k] = dict(price=new, source=source)
         changed.add(k)
@@ -291,6 +363,7 @@ def reprice_options(
             if (
                 not offer
                 or v["supplier_id"] not in suppliers
+                or v.get("manual_only")
                 or v["pricing_eligibility"] == "reference_only"
                 or v["offer_version_id"] != str(offer["offer_version_id"])
             ):

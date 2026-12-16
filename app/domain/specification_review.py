@@ -49,7 +49,25 @@ EMPTY = dict.fromkeys(
 
 MANUAL = "Предложение выбрано вручную для расчёта спецификации."
 CLEARED = "Пользователь оставил позицию без цены."
+MANUAL_REFERENCE = "Выбрано вручную · ориентир"
 MENU_FIELDS = (
+    "manual_only",
+    "original_status",
+    "original_eligibility",
+    "conflicts",
+    "missing_details",
+    "manual_reference",
+    "calculation_error",
+    "raw_price",
+    "raw_unit",
+    "quote_warning",
+    "refresh_status",
+    "checked_at",
+    "source",
+    "source_kind",
+    "source_id",
+    "unconfirmed_characteristics",
+    "technical_comment",
     "relation",
     "differences",
     "source_url",
@@ -92,13 +110,88 @@ class InvalidSelection(ValueError):
     """Запрошенное решение не разрешено данными этого задания."""
 
 
+def local_menu(variants: list[dict], selected: str | None) -> list[dict]:
+    """Дополняет коммерческий отбор только уже проверенными кандидатами в порядке релевантности."""
+    ranked = menu_order(variants, selected)
+    result = []
+    seen = set()
+    for candidate in [*ranked, *variants]:
+        oid = candidate.get("offer_id")
+        if (
+            not oid
+            or oid in seen
+            or not all(
+                candidate.get(k)
+                for k in ("technical_key", "product_id", "supplier_id", "offer_version_id")
+            )
+        ):
+            continue
+        seen.add(oid)
+        v = {
+            k: val
+            for k, val in candidate.items()
+            if k not in ("confirmed_characteristics", "evidence", "evidence_sources")
+        }
+        if not v.get("selectable"):
+            conflicts, missing = [], []
+            for reason in dict.fromkeys(
+                [
+                    *v.get("conflicting_characteristics", []),
+                    *v.get("source_conflicts", []),
+                    *v.get("differences", []),
+                ]
+            ):
+                if any(
+                    term in reason.casefold()
+                    for term in (
+                        "не подтверж",
+                        "нет данных",
+                        "не указан",
+                        "неизвест",
+                        "отсутств",
+                        "недостаточно",
+                    )
+                ):
+                    missing.append(reason)
+                else:
+                    conflicts.append(reason)
+            if v.get("match_status") == "conflict" and not conflicts and not missing:
+                conflicts = v.get("reasons", [])[:1] or ["Характеристики не совпадают"]
+            v.update(
+                manual_only=True,
+                original_status=v["match_status"],
+                original_eligibility=v["pricing_eligibility"],
+                conflicts=conflicts,
+                missing_details=missing,
+                is_estimated=True,
+                order_allowed=False,
+                requires_confirmation=True,
+            )
+            if not v.get("total"):
+                v.update(
+                    raw_price=v.get("raw_price") or v.get("purchase_price"),
+                    raw_unit=v.get("supplier_unit"),
+                    purchase_price=None,
+                    discount_rule_ids=[],
+                )
+                v["calculation_error"] = (
+                    v.get("calculation_error")
+                    or " · ".join(v.get("reasons", []))
+                    or "Нет подтверждённой цены партии"
+                )
+        result.append(v)
+        if len(result) == 3:
+            break
+    return result
+
+
 def make_registry(doc: dict, indices: list[int]) -> list[dict]:
     """Фиксирует разрешённые пары товара и тарифа отдельно от тяжёлой диагностики поиска."""
     entries = []
     for i, (item, index) in enumerate(zip(doc["items"], indices, strict=True)):
         src = item.get("source", item)
         price = item["pricing"]
-        menu = menu_order(price["variants"], price["offer_id"])
+        menu = local_menu(price["variants"], price["offer_id"])
         if price["total"] and (not menu or menu[0]["offer_id"] != price["offer_id"]):
             raise InvalidSelection("Автоматическое предложение отсутствует в проверенной выдаче")
         entries.append(
@@ -121,14 +214,8 @@ def make_registry(doc: dict, indices: list[int]) -> list[dict]:
                     None,
                 ),
                 automatic={k: v for k, v in price.items() if k != "variants"},
-                choices=[
-                    {
-                        k: v
-                        for k, v in candidate.items()
-                        if k not in ("confirmed_characteristics", "evidence", "evidence_sources")
-                    }
-                    for candidate in menu
-                ],
+                choices=menu,
+                menu_version=2,
             )
         )
     return entries
@@ -149,7 +236,9 @@ def current(row: dict, state: dict) -> dict:
 def choice(row: dict, offer_id: str) -> dict:
     """Внешний идентификатор допускается только в пределах меню конкретной строки."""
     for candidate in row["choices"]:
-        if candidate["offer_id"] == offer_id and candidate["selectable"]:
+        if candidate["offer_id"] == offer_id and (
+            candidate["selectable"] or candidate.get("manual_only")
+        ):
             return candidate
     raise InvalidSelection("Предложение отсутствует в допустимых вариантах этой строки")
 
@@ -189,12 +278,14 @@ def totals(rows: list[dict], state: dict, baseline: dict) -> dict:
                 v
                 for v in row["choices"] + websites(row, state)
                 if v["pricing_eligibility"] == "reference_only"
+                and v.get("total")
+                and not v.get("manual_only")
             ),
             None,
         )
-        if reference or option:
+        if (reference and p.get("total")) or option:
             references += 1
-            available += Decimal((p if reference else option)["total"])
+            available += Decimal((p if reference and p["total"] else option)["total"])
         clarify += reference or bool(not p["total"] and option)
         if p["total"] is None:
             continue
@@ -244,6 +335,14 @@ def present(row: dict, state: dict) -> dict:
         options.append({k: values.get(k) for k in MENU_FIELDS})
     options.sort(key=lambda v: v["offer_id"] != p["offer_id"])
     online = sides(row, state, item, options)
+    if p.get("manual_reference") and p.get("offer_id"):
+        online["selected_source"] = "local"
+    if (
+        not p.get("total")
+        and any(v.get("manual_only") for v in options)
+        and not online["web_choices"]
+    ):
+        online["needs_source"] = False
     online["web_choices"] = [
         {
             k: v.get(k)
@@ -261,7 +360,10 @@ def present(row: dict, state: dict) -> dict:
     clarify = p["status"] == "reference" or (
         not p["total"]
         and any(
-            v["pricing_eligibility"] == "reference_only" for v in options + online["web_choices"]
+            v["pricing_eligibility"] == "reference_only"
+            and v.get("total")
+            and not v.get("manual_only")
+            for v in options + online["web_choices"]
         )
     )
     return {k: row[k] for k in ("row_id", "excel_row", "name", "quantity", "unit")} | dict(
@@ -273,6 +375,8 @@ def present(row: dict, state: dict) -> dict:
         reason=p["reason"],
         warnings=p["warnings"],
         nearest=row.get("nearest"),
+        manual_reference=bool(p.get("manual_reference")),
+        legacy_hint=row.get("legacy_hint"),
         **online,
         match_status=p["match_status"],
         pricing_eligibility=p["pricing_eligibility"],

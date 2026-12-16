@@ -6,13 +6,16 @@ import re
 from collections import defaultdict
 from time import monotonic
 
+from app.application.specification_prompts import CAPTION_VERSION
 from app.application.timing import timed
+from app.domain.catalog import fingerprint
 from app.domain.characteristics import dictionary
 from app.domain.energy_request import request as energy_request
 from app.domain.kpsr_request import request as valve_request
 from app.domain.specification_candidates import search_terms
 from app.domain.specification_characteristic_matching import canonical
 from app.domain.specification_evidence import validate_row
+from app.domain.specification_facts import caption_facts
 from app.domain.specification_profiles import plan, profile
 from app.domain.specification_strategies import expansion
 from app.domain.structured_matching import evaluate
@@ -83,6 +86,62 @@ def fully_described(row, facts):
 class SpecificationNames:
     def __init__(self, models, index, catalog, settings):
         self.models, self.index, self.catalog, self.settings = models, index, catalog, settings
+
+    @timed
+    async def describe(self, rows: list[dict], state: dict, save) -> dict:
+        """Группирует полные строки C независимо от артикула и поискового профиля."""
+        cache = state.setdefault("caption_cache", {})
+        keys = {
+            str(r["row_id"]): fingerprint([CAPTION_VERSION, dictionary().version, r["name"]])
+            for r in rows
+        }
+        pending = {}
+        for row in rows:
+            key = keys[str(row["row_id"])]
+            if key not in cache:
+                pending.setdefault(key, {"row_id": row["row_id"], "name": row["name"]})
+        batch_size = self.settings.spec_vlm_batch
+        todo = list(pending.values())
+        for start in range(0, len(todo), batch_size):
+            batch = todo[start : start + batch_size]
+            started = monotonic()
+            response = {}
+            entries = defaultdict(list)
+            try:
+                response = await self.models.caption_facts(batch)
+                data = json.loads(response["content"]) if response.get("finish") == "stop" else None
+                if isinstance(data, dict) and isinstance(data.get("items"), list):
+                    for entry in data["items"]:
+                        if isinstance(entry, dict) and type(entry.get("row_id")) is int:
+                            entries[entry["row_id"]].append(entry)
+            except (SearchUnavailable, KeyError, ValueError, TypeError, TimeoutError):
+                entries.clear()
+            state["caption_calls"] = state.get("caption_calls", 0) + 1
+            for r in batch:
+                matches = entries[r["row_id"]]
+                props = matches[0].get("characteristics") if len(matches) == 1 else None
+                error = (
+                    not isinstance(props, list)
+                    or len(props) > 80
+                    or any(
+                        not isinstance(v, dict)
+                        or not all(isinstance(v.get(k), str) for k in ("name", "value", "evidence"))
+                        for v in props
+                    )
+                )
+                facts = caption_facts(r["name"], [] if error else props)
+                cache[keys[str(r["row_id"])]] = dict(
+                    characteristics=facts,
+                    status="error" if error else "extracted" if facts else "empty",
+                    prompt_version=CAPTION_VERSION,
+                    dictionary_version=dictionary().version,
+                    batch=[x["row_id"] for x in batch],
+                    seconds=round(monotonic() - started, 3),
+                    finish=response.get("finish"),
+                    raw=matches,
+                )
+            await save()
+        return {k: cache[ident] for k, ident in keys.items()}
 
     @timed
     async def extract(self, rows, cache, save):
