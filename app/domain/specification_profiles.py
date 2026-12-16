@@ -234,6 +234,9 @@ def extract(text, values=()):
         if "комплект" in t or "с крепеж" in t:
             p["kit"] = "комплект"
         for k, field in [("width", "ширина"), ("height", "высота"), ("length", "длина")]:
+            # У фасонной детали габарит шире присоединяемого лотка.
+            if k == "width" and support != "лоток":
+                continue
             for v in values:
                 if (
                     k not in p
@@ -277,6 +280,16 @@ def extract(text, values=()):
             p["mount"] = "открытая"
     if kind in {"коробка", "сборка", "хомут", "коврик", "перчатки", "пиктограмма"}:
         take("size", r"(?<![\d.])(\d+(?:\.\d+)?x\d+(?:x\d+(?:\.\d+)?(?:-\d+)?|-\d+)?)")
+    if (
+        kind == "коврик"
+        and "size" in p
+        and "-" not in p["size"]
+        and "толщина" in f
+        and any(norm(x["name"]) == "толщина" and x.get("unit") == "мм" for x in values)
+    ):
+        p["size"] += "-" + f["толщина"]
+    if kind == "индикатор" and "voltage" in p:
+        p["voltage"] = p["voltage"].replace(" ", "")
     if kind == "коробка":
         if "ввод" in t:
             p["seal"] = "с вводами"
@@ -436,6 +449,12 @@ def assess_profile(row, wanted, offer, own):
                 and digits(value) != wanted[role]
             ):
                 conflicts.append("Противоречие поля поставщика — " + field)
+    if (
+        kind == "крышка ответвитель"
+        and not direct
+        and not re.search(r"[тt][- ](?:обр|ответ)", text)
+    ):
+        reasons.append("Не подтверждена крышка Т-образного ответвителя")
     if kind == "знак" and "text" not in wanted:
         conflicts.append("Не задана надпись")
     if kind == "хомут" and re.search("труб|сантех|червячный|силовой", text):
@@ -446,6 +465,8 @@ def assess_profile(row, wanted, offer, own):
             ("height", "высота"),
             ("thickness", "толщина металла"),
         ):
+            if key == "width" and family(kind) != "лоток":
+                continue
             v = f.get(field, "")
             if (
                 key in wanted
@@ -458,7 +479,7 @@ def assess_profile(row, wanted, offer, own):
                     matched.add(key)
                     missing = [m for m in missing if m["name"] != LABELS[key]]
     if kind in FASTENERS and re.search(
-        r"анкер|закладн|крюк|барашек|рым-|фланц|гровер|стопорн|соединительн\w* гайк|самоконтр|низкая|высокая",
+        r"внутренн\w* шестигран|din\s*912\b|имбус|с углублен|анкер|закладн|крюк|барашек|рым-|фланц|гровер|стопорн|соединительн\w* гайк|самоконтр|низкая|высокая",
         text,
     ):
         conflicts.append("Другое конструктивное исполнение крепежа")
@@ -490,6 +511,8 @@ def assess_profile(row, wanted, offer, own):
         differences.append(f"Не подтверждён артикул {code}")
     if not brand:
         differences.append("Не подтверждён бренд " + row["brand"])
+    if family(kind) in SUPPORTS and (not brand or (code and not direct)) and "series" not in wanted:
+        differences.append("Проверить совместимость с системой лотков")
     if "series" in wanted and "series" not in matched:
         differences.append("Серия требует согласования")
     if code == ids[2] and code and not direct:
@@ -546,18 +569,20 @@ def assess_profile(row, wanted, offer, own):
     }
     if kind in PROTECTION:
         essential.update(wanted)
+    if kind == "коробка":
+        essential.update(wanted.keys() & {"type", "kit", "seal", "size"})
     if family(kind) in SUPPORTS and "kit" in wanted and not direct:
         essential.add("kit")
     if "kind" not in matched or not essential <= matched or (len(matched) < 2 and not direct):
         reasons.append("Не подтверждены назначение и обязательные параметры")
-    if kind in {"индикатор", "очки", "галоши"} and not direct:
+    if kind in {"очки", "галоши"} and not direct:
         reasons.append("Не подтверждены исполнение и класс защиты")
     if (
         kind
         not in PROTECTION
         | FASTENERS
         | SUPPORTS
-        | {"кабель", "провод", "бирка", "хомут", "ввод", "металлорукав"}
+        | {"кабель", "коробка", "провод", "бирка", "хомут", "ввод", "металлорукав"}
         and not kind.startswith("крышка")
         and not direct
         and "model" not in matched
@@ -576,9 +601,6 @@ def assess_profile(row, wanted, offer, own):
         and not direct
     )
     allowed = possible and not approval
-    if not direct and not code and kind in PROTECTION:
-        approval = True
-        allowed = False
     if direct and suffix:
         differences.append("Суффикс не отброшен, требуется проверка варианта поставки")
     hints = differences + [

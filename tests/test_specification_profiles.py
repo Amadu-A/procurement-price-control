@@ -87,3 +87,20 @@ async def test_missed_article(articles, names):
         assert names_service.match.await_args.args[0][0]["article"] == (
             "unlisted" if articles else ""
         )
+
+
+def test_branch_connection_and_body_are_distinct():
+    row = query("Ответвитель DL 100х50 в комплекте", "130K")
+    body = [dict(name="Ширина", value="360", unit="мм")]
+    assert check(row, "Т-образный ответвитель DL 100х50 в комплекте 130K", body)["accepted"]
+    assert not check(row, "Т-образный ответвитель DL 150х50 в комплекте 130K", body)["accepted"]
+    assert not check(
+        query("Болт с шестигранной головкой М6х20"), "Болт с внутренним шестигранником DIN912 М6х20"
+    )["accepted"]
+    mat = query("Коврик диэлектрический 750*750-6мм")
+    assert (
+        check(mat, "Диэлектрический коврик 750x750", [dict(name="Толщина", value="6", unit="мм")])[
+            "pricing_eligibility"
+        ]
+        == "reference_only"
+    )

@@ -20,6 +20,7 @@ def relevance(check: dict) -> tuple:
         check.get("accepted", False),
         check.get("pricing_eligibility") == "reference_only",
         "type" in roles,
+        bool(check.get("article_evidence") in ("field", "title")),
         "purpose" in roles,
         len(roles & _DIMENSIONS),
         "standard" in roles,
@@ -42,6 +43,12 @@ def shortlist(extraction: dict) -> list[tuple]:
                 if any(
                     s.startswith(("Работа по", "Требуется изготовление", "Недостаточно исходных"))
                     for s in check.get("source_conflicts", ())
+                ):
+                    continue
+                if (
+                    extraction.get("profile")
+                    and "type" not in roles
+                    and not check.get("article_evidence")
                 ):
                     continue
                 if not extraction.get("profile") and not (
@@ -150,6 +157,7 @@ def menu_order(variants: list[dict], selected: str | None) -> list[dict]:
             v["pricing_eligibility"] == "reference_only",
             v["match_status"] != "exact",
             len(v["unconfirmed_characteristics"]),
+            len(v.get("differences", [])),
         )
 
     while rest and len(options) < 3:
@@ -342,6 +350,7 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
                 value,
                 product_id=v["product_id"],
                 status="reference",
+                reason=" · ".join(v["reasons"]) or _REFERENCE,
                 match_method="name",
                 is_estimated=True,
                 order_allowed=False,
