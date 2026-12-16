@@ -1,5 +1,6 @@
 /* app/presentation/static/specification.css */
 @import url("./specification_review.css");
+@import url("./specification_web.css");
 .spec-work { max-width: 760px; display: grid; gap: 16px; }
 .spec-form, .spec-results { padding: 18px; display: grid; gap: 14px; }
 .spec-work [hidden] { display: none; }

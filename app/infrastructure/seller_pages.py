@@ -22,7 +22,7 @@ CODES = {
     "PK": "упак.",
     "EA": "шт.",
 }
-DROP = r"recommend|related|carousel|similar|accessories|recently|cross.sell|other.goods|upsell|marketing|adv-banner|also.buy|viewed|old.price|price.old|basket.items|product.list|catalog.list|reviews|comment"
+DROP = r"analogs?|products-slider|goods.slider|products-slide|strikethrough|recommend|related|carousel|similar|accessories|recently|cross.sell|other.goods|upsell|marketing|adv-banner|also.buy|viewed|old.price|price.old|basket.items|product.list|catalog.list|reviews|comment"
 
 
 def clean(x):
@@ -95,8 +95,12 @@ def terms(text, raw):
             u = m[2]
         if not qty:
             basis = decimal_text(m[1] or "1")
+    if not u and (m := re.search(RUB + r"\s+(шт\.?|м|кг|упак\.?)(?![а-я])", text, re.I)):
+        u = m[1]
     if not u and (
-        m := re.search(r"(?:единица измерения|ед\.?\s*изм\.?)\s*[:—-]?\s*([а-я.]+)", text, re.I)
+        m := re.search(
+            r"(?:единица измерения|ед\.?\s*изм(?:ерения)?\.?)\s*[:—-]?\s*([а-я.]+)", text, re.I
+        )
     ):
         u = m[1]
     u = {"упак": "упак.", "упаковку": "упак.", "бухту": "бухта", "штуку": "шт."}.get(
@@ -104,7 +108,7 @@ def terms(text, raw):
     )
     price = decimal_text(raw.get("price") or spec.get("price"))
     money = clean(raw.get("priceCurrency") or spec.get("priceCurrency")).upper()
-    if not money and re.search(RUB, text, re.I):
+    if not money and re.search(r"\d\s*" + RUB, text, re.I):
         money = "RUB"
     stock = clean(raw.get("availability")).split("/")[-1].lower()
     availability = None
@@ -115,6 +119,8 @@ def terms(text, raw):
     ):
         availability = "unavailable"
     restriction = None
+    if re.search(r"для (?:физлиц|юрлиц|юридических лиц)|после (?:входа|регистрации)", text, re.I):
+        restriction = "Требуется подтверждение условий тарифа"
     if re.search(
         r"(?:^|\s)от\s*"
         + AMOUNT
@@ -233,10 +239,14 @@ def parse(body, url, checked):
                 sku = sku or cells[1]
             properties.append(prop(*cells))
     lines = []
+    for node in main.xpath('.//tr[.//*[@itemprop="price"] or .//*[contains(@class,"price")]]')[:10]:
+        line = clean(" ".join(node.itertext()))
+        if len(line) < 250:
+            lines.append(line)
     for node in main.xpath(
         './/*[not(self::option) and (contains(@class,"price") or contains(@class,"stock") or @itemprop="offers" or contains(@class,"availability") or contains(@class,"buy"))]'
     )[:80]:
-        line = clean(node.text_content())
+        line = clean(" ".join(node.itertext()))
         if line and len(line) < 320 and line not in lines:
             lines.append(line)
     region = get_field(main, "areaServed") or get_field(tree, "price:region")
@@ -258,7 +268,7 @@ def parse(body, url, checked):
             *[
                 p["quote"]
                 for p in properties
-                if re.search("единица измерения|упаковк|кратность", p["name"], re.I)
+                if re.search(r"единица измерения|ед\.?измерения|упаковк|кратность", p["name"], re.I)
             ],
         ]
     )[:1400]

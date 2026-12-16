@@ -11,7 +11,7 @@ const labels = {
     offer_version_id:"Версия предложения", price_type:"Тариф", source_type:"Источник",
     discount_rule_ids:"Правила скидки",pack_size:"Фасовка",actual_quantity:"К закупке",
     excess_quantity:"Излишек", source_field:"Поле цены", source_vat_mode:"НДС поставщика",
-    is_estimated:"Ориентировочная цена"
+    is_estimated:"Ориентировочная цена", region:"Регион", availability:"Наличие", pricing_eligibility:"Применимость",match_status:"Соответствие",differences:"Отличия"
 };
 
 function visible(row, filter) {
@@ -34,8 +34,98 @@ export function reviewPanel(form,result) {
     let path, revision, status, filter, active, busy, pending, epoch=0;
     const rows=new Map();
     const nodes=new Map();
+    const stage=panel.querySelector(".spec-online-status");
+    const running=stage.querySelector("progress");
+    const stop=stage.querySelector("[data-online-cancel]");
+    const confirmSources=panel.querySelector("[data-source-confirm]");
+    const sidebar=panel.closest(".spec-work");
+    const collapse=panel.querySelector("[data-collapse]");
+    const enable=form.elements.web;
+    const start=form.querySelector("[data-online-start]");
+    const settings=form.querySelector("#spec-online-options");
+    let timer, online=null, polling=false, dual=false;
+    function fold(hidden) {
+        sidebar.classList.toggle("is-folded",hidden);
+        collapse.textContent=hidden ? "Показать панель" : "Свернуть панель";
+        collapse.setAttribute("aria-expanded",String(!hidden));
+    }
+    collapse.addEventListener("click",()=>fold(!sidebar.classList.contains("is-folded")));
+    function options() {
+        if (!enable) return;
+        settings.hidden=!enable.checked;
+        start.hidden=!status || online?.status==="running" || status==="approved";
+    }
+    enable?.addEventListener("change",options);
+    start?.addEventListener("click",()=>internet("start"));
+    stop.addEventListener("click",()=>internet("cancel"));
+    async function internet(action,row_id) {
+        if (busy || !enable || status==="approved") return;
+        const generation=epoch;
+        lock(true,row_id);
+        try {
+            const data=await api(path+"/internet","POST",{action,row_id,revision,mode:form.elements.web_mode.value,
+                region:form.elements.web_region.value.trim() || form.elements.web_region.defaultValue});
+            if (generation!==epoch) return;
+            enable.checked=true;
+            notice.classList.remove("message--error");
+            notice.textContent=action==="start" ? "Проверка запущена" : "Поиск остановлен. Полученные предложения сохранены.";
+            update(data);
+        } catch(e) {
+            if (generation!==epoch) return;
+            notice.textContent=e.message;
+            notice.classList.add("message--error");
+            if (e.data?.review) update(e.data.review);
+        } finally { if (generation===epoch) lock(false,row_id); }
+    }
+    function poll() {
+        clearTimeout(timer);
+        if (online?.status!=="running" || status==="approved") return;
+        const generation=epoch;
+        timer=setTimeout(async()=>{
+            if (generation!==epoch) return;
+            if (busy || pending || polling || !confirmSources.hidden || !document.querySelector("#spec-menu").hidden) { poll(); return; }
+            polling=true;
+            const before=revision;
+            try {
+                const data=await api(path+"/review");
+                if (generation===epoch && !busy && before===revision && !pending && confirmSources.hidden && document.querySelector("#spec-menu").hidden) {
+                    update(data);
+                }
+            } catch(e) { if (generation===epoch) notice.textContent=e.message; }
+            finally { polling=false; if (generation===epoch) poll(); }
+        },3500);
+    }
+    function onlineStatus(data) {
+        online=data.web;
+        dual=Boolean(online && enable);
+        if (online && enable && !status) {
+            enable.checked=true;
+            form.elements.web_mode.value=online.mode;
+            form.elements.web_region.value=online.region;
+        }
+        options();
+        sidebar.classList.toggle("is-comparing",dual);
+        panel.querySelector("[data-local-heading]").textContent=dual ? "Из нашей базы" : "Найденный товар";
+        panel.querySelector("[data-cost-heading]").textContent=dual ? "Цена из базы" : "Цена";
+        for (const cell of panel.querySelectorAll("[data-side]")) cell.hidden=!dual;
+        stage.hidden=!dual;
+        if (!dual) return;
+        const working=online.status==="running";
+        stop.hidden=!working;
+        running.hidden=!working;
+        running.max=online.total || 1;
+        running.value=online.processed;
+        stage.querySelector("[data-web-progress]").textContent=(working ? "Интернет" : online.status==="cancelled" ? "Остановлено" : "Проверено в интернете")+
+            " · "+online.processed+" из "+online.total+(online.errors ? " · с ограничениями "+online.errors : "");
+        poll();
+    }
 
     function clear() {
+        clearTimeout(timer);
+        confirmSources.hidden=true;
+        online=null; dual=false; fold(false);
+        sidebar.classList.remove("is-comparing");
+        if (start) start.hidden=true;
         epoch++; busy=false; pending=null; active=null; status=null; filter="total";
         menu.close(); facts.clear(); rows.clear(); nodes.clear(); body.replaceChildren();
         differences.hidden=true; result.hidden=true; panel.hidden=true;
@@ -57,7 +147,7 @@ export function reviewPanel(form,result) {
     }
     function inspect(key) {
         highlight(key);
-        facts.focus(key);
+        fold(false); facts.focus(key);
     }
     function setFilter(key, keepScroll=false) {
         menu.close();
@@ -95,14 +185,23 @@ export function reviewPanel(form,result) {
         note.textContent=notes.join(" "); note.hidden=!notes.length;
     }
     function update(data,progress) {
+        const was=status, full=dual!==Boolean(data.web && enable) || data.status==="approved" && status!=="approved";
+        onlineStatus(data);
         revision=data.revision; status=data.status;
+        options();
+        if (full || !was) {
+            for (const row of data.rows) rows.set(row.row_id,row);
+        }
+        const controls={dual, frozen:status==="approved" && dual, choose:change,
+            search:enable && status!=="approved" ? key=>internet("start",key) : null};
         const fragment=document.createDocumentFragment();
-        for (const row of data.rows) {
+        for (const row of full ? rows.values() : data.rows) {
             const key=row.row_id;
+            if (!full && nodes.has(key) && JSON.stringify(rows.get(key))===JSON.stringify(row)) continue;
             rows.set(key,row);
             const node=reviewRow(row,inspect,(button,r) => {
                 if (!busy) { highlight(key); menu.open(button,r); }
-            });
+            },controls);
             node.classList.toggle("is-active",active===key);
             if (nodes.has(key)) nodes.get(key).replaceWith(node);
             else fragment.append(node);
@@ -119,6 +218,7 @@ export function reviewPanel(form,result) {
     }
     function lock(value,key) {
         busy=value;
+        stop.disabled=value;
         panel.setAttribute("aria-busy",String(value));
         approve.disabled=value || Boolean(pending);
         differences.querySelector("[data-confirm]").disabled=value;
@@ -151,7 +251,7 @@ export function reviewPanel(form,result) {
     async function change(payload) {
         if (busy) return;
         const generation=epoch, approval=!payload.action;
-        menu.close(); pending=null; differences.hidden=true;
+        menu.close(); pending=null; differences.hidden=true; confirmSources.hidden=true;
         if (approval && status==="approved") { download(); return; }
         lock(true,payload.row_id);
         notice.classList.remove("message--error");
@@ -176,7 +276,24 @@ export function reviewPanel(form,result) {
             }
         }
     }
-    approve.addEventListener("click",()=>change({}));
+    approve.addEventListener("click",()=>{
+        const unresolved=[...rows.values()].filter(row=>row.needs_source);
+        const waiting=online?.status==="running";
+        if (status==="approved" || (!unresolved.length && !waiting)) { change({}); return; }
+        confirmSources.hidden=false;
+        confirmSources.querySelector("[data-source-hint]").textContent=[
+            waiting ? "Идёт поиск. Можно дождаться завершения или утвердить текущий результат." : "",
+            unresolved.length ? "Два источника у "+unresolved.length+" позиций. Предложен вариант из базы." : ""
+        ].join(" ");
+        const keep=confirmSources.querySelector("[data-keep]");
+        keep.textContent=unresolved.length ? "Оставить предложенные варианты ("+unresolved.length+")" : "Завершить с текущими результатами";
+        if (unresolved.length && waiting) keep.textContent+=" и остановить поиск";
+        keep.onclick=()=>change({keep_suggested:true,finish_web:waiting});
+        const decide=confirmSources.querySelector("[data-decide]");
+        decide.textContent=unresolved.length ? "Перейти к выбору" : "Дождаться";
+        decide.onclick=()=>{confirmSources.hidden=true; if (unresolved.length) focusRow(unresolved[0].row_id);};
+        decide.focus();
+    });
     panel.querySelector("[data-confirm]").addEventListener("click",()=>{ if (pending) change(pending); });
     panel.querySelector("[data-dismiss]").addEventListener("click",()=>{
         pending=null; differences.hidden=true; notice.textContent="Сохранён прежний расчёт."; approve.disabled=false;

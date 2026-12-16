@@ -102,6 +102,11 @@ if (form) {
         const body = new FormData(); body.set("file",file.files[0]);
         const params = new URLSearchParams();
         for (const name of ["articles","names","refresh","budget"]) params.set(name, form.elements[name].checked);
+        if (form.elements.web?.checked) {
+            params.set("web","true");
+            params.set("web_mode",form.elements.web_mode.value);
+            params.set("web_region",form.elements.web_region.value.trim() || form.elements.web_region.defaultValue);
+        }
         review.clear(); sessionStorage.removeItem("spec-pricing-job");
         lock(true); message(form,""); result.hidden = true;
         try {

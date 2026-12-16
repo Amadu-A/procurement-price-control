@@ -27,10 +27,11 @@ function label(value) {
 function link(v) {
     const a = element("a","↗");
     a.className = "spec-choice__link";
-    a.href = "/?product=" + encodeURIComponent(v.product_id);
+    a.href = v.product_id ? "/?product=" + encodeURIComponent(v.product_id) : v.source_url;
+    if (!v.product_id && !/^https?:\/\//i.test(v.source_url || "")) a.removeAttribute("href");
     a.target = "_blank";
-    a.rel = "noopener";
-    a.title = "Открыть карточку товара в новой вкладке";
+    a.rel = "noopener noreferrer";
+    a.title = v.product_id ? "Открыть карточку товара в новой вкладке" : "Открыть страницу продавца";
     a.setAttribute("aria-label", a.title + " — " + v.product_name);
     return a;
 }
@@ -53,7 +54,7 @@ function action(text, cls) {
 }
 
 // Строка сохраняет исходное количество даже при продаже только целыми упаковками.
-export function reviewRow(row, navigate, open) {
+export function reviewRow(row, navigate, open, controls) {
     const tr = element("tr");
     tr.dataset.rowId = row.row_id;
     const source = element("th");
@@ -62,42 +63,94 @@ export function reviewRow(row, navigate, open) {
     name.title = "Проверить характеристики и расхождения. " + row.name;
     name.addEventListener("click", () => navigate(row.row_id));
     source.append(name,element("small","Количество " + [row.quantity, row.unit].filter(Boolean).join(" ")));
-    const product = element("td");
-    const price = element("td");
-    const v = row.selected_offer_id ? row.choices[0] : null;
-    const manual = row.selection_source !== "automatic";
-    const wrapper = element("div");
-    wrapper.className = "spec-choice";
-    const available = row.choices.length || manual;
-    const trigger = available ? action("", "spec-choice__trigger") : element("span");
-    const desc = element("span");
-    const text = v?.product_name || (available ? "Без цены" : "Предложения не найдены");
-    const detail = v?.supplier_name || row.reason || "Выберите предложение для оценки";
-    desc.append(element(v ? "strong" : "span",text), element("small",detail));
-    trigger.dataset.quality = flag(v);
-    trigger.title = [text, v ? label(v) : detail, manual ? "Изменено вручную" : ""].filter(Boolean).join(". ");
-    if (available) {
-        trigger.setAttribute("aria-controls","spec-menu");
-        trigger.setAttribute("aria-expanded","false");
-        trigger.setAttribute("aria-label",trigger.title);
-        trigger.dataset.select = row.row_id;
-        trigger.addEventListener("click", () => open(trigger,row));
-    } else {
-        trigger.className = "spec-choice__empty";
+    tr.append(source);
+    if (controls?.search) {
+        const run=action(row.web_status==="running" ? "Идёт проверка…" : row.web_status ? "Повторить поиск" : "Сравнить в интернете","spec-web-link");
+        run.title="Проверить эту позицию у продавцов в интернете";
+        run.disabled=row.web_status==="running";
+        run.addEventListener("click",()=>controls.search(row.row_id));
+        source.append(run);
     }
-    trigger.append(desc);
-    if (manual) {
-        const icon = element("span","✎");
-        icon.title = "Изменено вручную";
-        icon.className = "spec-choice__manual";
-        trigger.append(icon);
+    const dual=controls?.dual;
+    if (dual && row.needs_source) source.append(element("small","Выберите источник"));
+    if (dual && row.selection_source==="cleared") source.append(element("small","Оставлено без цены"));
+    if (dual && row.comparison.status!=="single") {
+        const info=element("small", (row.comparison.status==="equal" ? "Одинаковая сумма · " : "") + row.comparison.reason);
+        info.className="spec-comparison";
+        source.append(info);
     }
-    wrapper.append(trigger);
-    if (v) wrapper.append(link(v));
-    product.append(wrapper);
-    if (v) price.append(element("strong",tariff(v)),element("small",lot(v)));
-    else price.append("—");
-    tr.append(source,product,price);
+    for (const side of dual ? ["local","web"] : ["local"]) {
+        const product = element("td"), price = element("td");
+        const web=side==="web";
+        const selected=row.selected_source===side;
+        const values=web ? row.web_choices : row.choices;
+        const v=dual || row.selected_offer_id ? values[0] : null;
+        const near=web ? row.web_nearest : row.nearest;
+        const manual=row.selection_source!=="automatic";
+        const wrapper = element("div");
+        wrapper.className = "spec-choice";
+        const available = !controls?.frozen && (values.length || manual && !web);
+        const trigger = available ? action("", "spec-choice__trigger") : element("span");
+        const desc = element("span");
+        const text = v?.product_name || (!manual && (near?.product_name || near?.name)) ||
+            (web && row.web_status==="running" ? "Ищем предложения…" : web && !row.web_status ? "Не проверялось" : available ? "Без цены" : "Цена не найдена");
+        const detail = v?.supplier_name || (web ? near?.reason || row.web_reason : row.reason) || "";
+        desc.append(element(v ? "strong" : "span", text),element("small",detail));
+        trigger.dataset.quality=flag(v);
+        trigger.title=[text, v ? label(v) : detail, manual && selected ? "Изменено вручную" : ""].filter(Boolean).join(". ");
+        if (available) {
+            trigger.setAttribute("aria-controls","spec-menu");
+            trigger.setAttribute("aria-expanded","false");
+            trigger.setAttribute("aria-label",trigger.title);
+            trigger.dataset.select = row.row_id;
+            trigger.addEventListener("click", () => open(trigger,{...row,choices:values}));
+        } else trigger.className="spec-choice__empty";
+        trigger.append(desc);
+        if (manual && selected) {
+            const icon = element("span","✎");
+            icon.title = "Изменено вручную";
+            icon.className = "spec-choice__manual";
+            trigger.append(icon);
+        }
+        wrapper.append(trigger);
+        if (v || (near && !manual && (near.product_id || near.url))) wrapper.append(link(v || {...near,source_url:near.url,product_name:near.product_name||near.name}));
+        product.dataset.sideName=side;
+        if (v && dual) {
+            const mark=element("label");
+            mark.className="spec-web-mark";
+            const pick=element("input");
+            pick.type="radio";
+            pick.name="source-"+row.row_id;
+            pick.value=side;
+            pick.checked=selected && !row.needs_source;
+            pick.disabled=controls.frozen;
+            pick.setAttribute("aria-label",(web ? "Интернет" : "База")+" · "+row.name);
+            pick.addEventListener("change",()=>controls.choose({row_id:row.row_id,action:"select",offer_id:v.offer_id}));
+            mark.append(pick,element("span", (selected ? (row.needs_source ? "Предложено · " : "Выбрано · ") : "")+
+                (v.relation==="analogue" ? "Аналог" : "То же изделие")));
+            product.append(mark);
+            product.classList.toggle("is-chosen",selected);
+        }
+        product.append(wrapper);
+        if (web && v) product.append(element("small",[v.region || "Регион не подтверждён",new Date(v.checked_at).toLocaleString("ru-RU",{dateStyle:"short",timeStyle:"short"})].join(" · ")));
+        if (v && (v.pricing_eligibility==="reference_only" || v.relation==="analogue" || v.match_status==="preliminary")) {
+            const caption=v.pricing_eligibility==="reference_only" ? "Ориентир" : "Предварительно";
+            product.append(element("small",[caption,!dual && v.relation==="analogue" ? "Аналог" : "",...(v.differences||[])].filter(Boolean).join(" · ")));
+        }
+        if (v) {
+            price.append(element("strong",tariff(v)),element("small",lot(v,false)),element("b",money(v.total,v.currency)));
+            if (Number(v.excess_quantity)>0) price.append(element("small","Излишек "+v.excess_quantity+" "+row.unit));
+            if (v.split_delivery) price.append(element("small","Составная поставка. Уточнить раскрой"));
+            if (dual && row.comparison.winner===side) {
+                price.className="spec-cheaper";
+                price.append(element("small","Дешевле на "+money(row.comparison.difference,row.comparison.currency)+(row.comparison.estimated ? " · оценка" : "")));
+            }
+        } else if (!manual && (near?.purchase_price || near?.tariff?.amount) && !(near.reasons||[]).length && !near?.tariff?.restriction) {
+            price.append(element("small","Справочный тариф"),element("strong",money(near.purchase_price||near.tariff.amount,near.currency||near.tariff?.currency||"")),
+                element("small",near.supplier_unit || near.tariff?.unit || "Единица не подтверждена"));
+        } else price.append("—");
+        tr.append(product,price);
+    }
     return tr;
 }
 

@@ -16,6 +16,17 @@
     <label><input type="checkbox" name="names" checked> Поиск по наименованию и характеристикам</label>
     <label><input type="checkbox" name="refresh" checked> Уточнение цен поставщиков</label>
     <label title="Разрешает выделенные ориентиры в основной таблице Excel. Для заказа требуется подтверждение."><input type="checkbox" name="budget"> Включить ценовые ориентиры в бюджет</label>
+    {% if web_enabled %}
+    <label><input type="checkbox" name="web" aria-controls="spec-online-options"> Поиск предложений в интернете</label>
+    <div id="spec-online-options" hidden>
+      <label>Искать <select name="web_mode">
+        <option value="missing">Без цены</option><option value="unconfirmed">Без подтверждённой цены</option><option value="all">Все позиции</option>
+      </select></label>
+      <label>Регион <input name="web_region" maxlength="100" value="{{ web_region }}"></label>
+      <small class="muted">В поиск передаётся наименование из C. Для уточнения может использоваться артикул.</small>
+      <button type="button" class="button" data-online-start hidden>Сравнить в интернете</button>
+    </div>
+    {% endif %}
     <div id="spec-index-hint" class="muted"></div>
     <button type="submit" class="button button--primary" disabled>Заполнить цены</button>
     <output data-message aria-live="polite"></output>
@@ -49,7 +60,15 @@
   </div>
   <section id="spec-review" class="panel spec-review" aria-labelledby="review-title" hidden>
     <header class="spec-review__header">
-      <h2 id="review-title">Подтверждение цен</h2>
+      <div class="spec-section-head">
+        <h2 id="review-title">Подтверждение цен</h2>
+        <button type="button" class="button button--plain" aria-expanded="true" data-collapse title="Освободить место для сравнения предложений">Свернуть панель</button>
+      </div>
+      <div class="spec-online-status" hidden>
+        <span data-web-progress role="status"></span>
+        <progress aria-label="Проверено в интернете"></progress>
+        <button type="button" class="button" data-online-cancel title="Сохранить уже найденные варианты и остановить поиск">Остановить поиск</button>
+      </div>
       <div class="spec-review__filters" role="group" aria-label="Отбор позиций">
         {% for key, label in [('total','Все'),('priced','С ценой'),('clarify','Уточнить'),('unpriced','Без цены'),('modified','Изменены')] %}
         <button type="button" class="button" data-filter="{{ key }}" aria-pressed="false">{{ label }} <span></span></button>
@@ -58,14 +77,19 @@
     </header>
     <div class="spec-review__list" tabindex="0" aria-label="Позиции спецификации">
       <table class="spec-table">
-        <colgroup><col class="spec-table__source"><col class="spec-table__match"><col></colgroup>
-        <thead><tr><th scope="col">Исходная позиция</th><th scope="col">Найденный товар</th><th scope="col">Цена</th></tr></thead>
+        <colgroup><col class="spec-table__source"><col class="spec-table__match"><col><col data-side hidden><col data-side hidden></colgroup>
+        <thead><tr><th scope="col">Исходная позиция</th><th scope="col" data-local-heading>Найденный товар</th><th scope="col" data-cost-heading>Цена</th><th scope="col" data-side hidden>Из интернета</th><th scope="col" data-side hidden>Цена в интернете</th></tr></thead>
         <tbody></tbody>
       </table>
       <p class="muted" data-empty hidden>Нет позиций по этому фильтру.</p>
     </div>
     <footer class="spec-review__footer">
       <output data-notice aria-live="polite"></output>
+      <div data-source-confirm hidden>
+        <p data-source-hint></p>
+        <button type="button" class="button" data-keep title="Утвердить текущий расчёт и скачать Excel"></button>
+        <button type="button" class="button" data-decide></button>
+      </div>
       <div data-changes hidden>
         <div data-differences></div>
         <button type="button" class="button" data-confirm>Подтвердить новые условия</button>

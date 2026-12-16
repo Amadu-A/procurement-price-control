@@ -173,7 +173,7 @@ def profile_query(plan):
             .limit(limit)
         )
 
-    by_name = branch(plan["anchors"], 48)
+    by_name = branch(plan["anchors"], 144 if plan.get("extended") else 48)
     if 3 <= len(plan["code"]) <= 100:
         return union_all(branch([plan["code"]], 32), by_name)
     return by_name

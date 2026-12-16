@@ -37,6 +37,13 @@ logging.getLogger("httpx").addFilter(omit_query)
 def public_link(url, engine=""):
     value = urldefrag(str(url or ""))[0]
     parts = urlsplit(value)
+    if parts.query:
+        query = "&".join(
+            x
+            for x in parts.query.split("&")
+            if not x.lower().startswith(("srsltid=", "utm_", "gclid=", "yclid="))
+        )
+        value = parts._replace(query=query).geturl()
     if (
         engine == "brave"
         and not parts.netloc
@@ -209,7 +216,9 @@ class OnlineClient:
         self.last_cleanup = 0
 
     def path(self, group, *keys):
-        return self.cache / (group + "-" + fingerprint(["v1", *keys]) + ".json")
+        return self.cache / (
+            group + "-" + fingerprint(["v1" if group == "search" else "v2", *keys]) + ".json"
+        )
 
     def get(self, path):
         try:

@@ -340,7 +340,14 @@ def profile(row):
     """Специализированный разбор дополняет общую грамматику, не перехватывая изделия по ГОСТ."""
     p = extract(row["name"])
     kind = p.get("kind")
-    if not kind or (kind in FASTENERS and ("гост" in norm(row["name"]) or "thread" not in p)):
+    if not kind or (
+        kind in FASTENERS
+        and (
+            re.search(r"гост|шаг|прочност|точност|[мm]\d+[-–]", norm(row["name"]))
+            or "thread" not in p
+            or "type" not in p
+        )
+    ):
         return {}
     if kind == "металлорукав" and not ("dn" in p and "isolation" in p):
         return {}
@@ -395,11 +402,23 @@ def plan(row, p):
             hints.append(p[key])
     if kind.startswith("крышка"):
         hints.extend(["крышк", "крышк"])
+    if "thread" in p:
+        hints.extend(["м" + p["thread"], "m" + p["thread"]])
+    if p.get("type") == "шестигранная":
+        hints.append("шестигр")
+    if family(kind) == "ответвитель":
+        hints.extend(["-образ", "-ответв"])
     if p.get("perforation") == "да":
         hints.append("перфор")
     if row.get("brand"):
         hints.append(row["brand"])
-    return ([code] if code else []), dict(profile=True, anchors=seeds, hints=hints, code=code)
+    return ([code] if code else []), dict(
+        profile=True,
+        anchors=seeds,
+        hints=hints,
+        code=code,
+        extended=kind in FASTENERS or family(kind) in SUPPORTS,
+    )
 
 
 def assess_profile(row, wanted, offer, own):
@@ -411,6 +430,12 @@ def assess_profile(row, wanted, offer, own):
     f = field_values(own)
     if "country" in wanted:
         p["country"] = f.get("страна происхождения") or f.get("страна производства")
+    if (
+        "class" in wanted
+        and not p.get("class")
+        and re.fullmatch(r"ip\s*\d\d", f.get("степень защиты", ""))
+    ):
+        p["class"] = f["степень защиты"].replace(" ", "")
     if "text" in wanted and contains(" ".join(re.findall(r"\w+", text)), wanted["text"]):
         p["text"] = wanted["text"]
     if "model" in wanted and not p.get("model") and contains(text, wanted["model"]):
@@ -455,6 +480,20 @@ def assess_profile(row, wanted, offer, own):
         and not re.search(r"[тt][- ](?:обр|ответ)", text)
     ):
         reasons.append("Не подтверждена крышка Т-образного ответвителя")
+    if (
+        kind == "болт"
+        and re.search(r"с гайк|с шайб|комплект|с фланц", text)
+        and "комплект" not in norm(row["name"])
+    ):
+        conflicts.append("Комплект вместо отдельного болта")
+    if (
+        family(kind) == "ответвитель"
+        and re.search(r"переходник|верт\.|вертикальн|с разворотом|редукц", text)
+        and "вертикал" not in wanted.get("axis", "")
+    ):
+        conflicts.append("Иное исполнение ответвителя")
+    if kind in {"переключатель", "розетка"} and kind_of(f.get("тип изделия", "")) not in {"", kind}:
+        conflicts.append("Противоречие типа товара и заголовка")
     if kind == "знак" and "text" not in wanted:
         conflicts.append("Не задана надпись")
     if kind == "хомут" and re.search("труб|сантех|червячный|силовой", text):

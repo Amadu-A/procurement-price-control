@@ -242,7 +242,23 @@ class OnlinePricing:
             report["queries"].append(dict(res, seconds=round(time.monotonic() - t, 2)))
             if res["errors"]:
                 report["errors"].append("Сбой части движков SearXNG")
-                if not res["results"] and not any(x.get("results") for x in report["queries"]):
+                if (
+                    not res["results"]
+                    and not any(x.get("results") for x in report["queries"])
+                    and all(
+                        any(
+                            t in str(err).lower()
+                            for t in (
+                                "suspended",
+                                "captcha",
+                                "too many",
+                                "access denied",
+                                "http error",
+                            )
+                        )
+                        for err in res["errors"]
+                    )
+                ):
                     break
             if (
                 pos == 0

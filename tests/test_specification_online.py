@@ -150,3 +150,14 @@ def test_product_scope():
     c = parse(body, URL, now())
     assert c["tariffs"][0]["amount"] == "85" and not c["conflicts"]
     assert parse(body.replace("related", "buy"), URL, now())["conflicts"]
+
+
+def test_main_offer_ignores_adjacent_price_and_expired_special():
+    html = '<main><h1>Гайка шестигранная M6</h1><table><tr><td class="price">134,07 ₽</td><td>шт.</td></tr></table><aside class="analogs"><span class="price">82 ₽</span></aside><p class="strikethrough price">380 ₽</p></main>'
+    c = parse(html, URL, now())
+    assert (
+        not c["conflicts"]
+        and c["tariffs"][0]["unit"] == "шт."
+        and c["tariffs"][0]["amount"] == "134.07"
+    )
+    assert public_link(URL + "?color=white&srsltid=z") == URL + "?color=white"
