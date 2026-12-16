@@ -141,3 +141,30 @@ async def test_loss_of_vectors_preserves_text_channel():
     await names.match([row], cache, "index")
     assert cache["0"]["vector_error"]
     assert cache["0"]["candidates"][0]["offers"][0]["pricing_eligibility"] == "reference_only"
+
+
+def test_rcd_and_overcurrent_are_distinct():
+    src = "Выключатель дифференциального тока УДТ 2P ≥16 А 30 мА 230 В"
+    assert check(src, "УЗО 2P 25А 30мА 230В")["pricing_eligibility"] == "reference_only"
+    a = "Автоматический выключатель дифференциального тока 2P B25А 30мА 230В"
+    assert check(src, a)["pricing_eligibility"] == "excluded"
+    b = assess_technical(
+        dict(name=src),
+        "УДТ",
+        requirements(dict(name=src), "УДТ"),
+        {"name": "Выключатель дифференциального тока 2P 25А 30мА 230В"},
+        [{"name": "Модельный ряд", "value": "АВДТ-16"}],
+    )
+    assert b["match_status"] == "conflict"
+
+
+def test_cut_length_without_package_dimensions():
+    line = dict(unit="м", quantity="5")
+    spec = dict(price_unit="шт.", price_quantity=1, original_name="DIN-рейка TH35-15")
+    attr = dict(name="Длина рейки", value="2000", unit="мм")
+    result = order_units(line, dict(spec, catalog_parameters=[attr]))
+    assert (result.quantity, result.actual, result.surplus) == (3, 6, 1)
+    with pytest.raises(PriceUnavailable):
+        order_units(line, dict(spec, catalog_parameters=[dict(attr, name="Длина упаковки")]))
+    with pytest.raises(PriceUnavailable):
+        order_units(line, dict(spec, catalog_parameters=[attr, dict(attr, value="3000")]))

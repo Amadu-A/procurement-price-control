@@ -82,7 +82,10 @@ def family_of(text):
         name,
     ):
         return "аксессуар"
-    if re.search(r"дифавтомат|дифференциальн\w* автомат|\bавдт\b|дифференциальн\w* тока с", name):
+    if re.search(
+        r"дифавтомат|дифференциальн\w* автомат|\bавдт\b|дифференциальн\w* тока с|автоматическ\w* выключател\w* дифференциальн",
+        name,
+    ):
         return "дифавтомат"
     head = re.split(r"\s+(?:для|под|на)\s+", name)[0]
     return next(
@@ -250,6 +253,8 @@ def supplier_facts(own):
         role, unit = target
         raw = str(item["value"])
         quote = f"{item['name']} {raw} {item.get('unit') or ''}".strip()
+        if role == "напряжение" and re.fullmatch(r"\d+\s*\(\d+\)", raw):
+            raw = re.sub(r"\s*\((\d+)\)", r"/\1", raw)
         if role == "кривая":
             yield fact(role, raw, normalized(raw).replace("с", "c").replace("в", "b"), quote=quote)
         elif (not unit or unit == item.get("unit")) and re.fullmatch(
@@ -300,6 +305,13 @@ def technical_plan(row, family, required):
 def assess_technical(row, family, required, offer, own):
     title = unescape(offer["name"])
     kind = family_of(title)
+    if kind == "УДТ" and any(
+        normalized(x["name"]) == "тип расцепления"
+        and normalized(x["value"]) in ("b", "c", "d", "с", "в")
+        or re.search(r"\bавдт\b", normalized(x["value"]))
+        for x in own
+    ):
+        kind = "дифавтомат"
     got = [fact("тип", title, kind)] if kind else []
     if kind == family:
         got.extend(parameters(title, family))
@@ -370,6 +382,16 @@ def assess_technical(row, family, required, offer, own):
         + issues
         + ["Не подтверждено — " + x["name"] + " " + x["required_value"] for x in missing]
     )
+    caution = []
+    if (
+        candidate
+        and family == "автомат"
+        and "icu" in normalized(row["name"])
+        and not any("icu" in normalized(x) for x in [title, *(f["name"] for f in own)])
+    ):
+        caution.append(
+            "Сопоставлена отключающая способность в кА. Обозначение Icu поставщиком не подтверждено"
+        )
     status = "conflict" if conflicts else "insufficient"
     return dict(
         accepted=False,
@@ -389,6 +411,8 @@ def assess_technical(row, family, required, offer, own):
         checks=checks,
         order_allowed=False,
         requires_confirmation=True,
-        reasons=reasons or ["Сопоставлены указанные признаки. Проверьте исполнение до заказа."],
+        reasons=reasons
+        or caution
+        or ["Сопоставлены указанные признаки. Проверьте исполнение до заказа."],
         technical_comment=". ".join(reasons),
     )

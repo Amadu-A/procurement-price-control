@@ -335,6 +335,37 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
                 and number(lengths[0]["value"]) == ONE
             ):
                 terms = {**terms, "piece_length_m": ONE}
+    if (
+        requested == "м"
+        and quoted == "шт."
+        and re.search(
+            r"\b(?:(?:din|дин)[ -]?рейка|рейка (?:din|дин)|кабель[ -]?канал|короб кабельный)\b",
+            str(offer.get("original_name") or ""),
+            re.I,
+        )
+    ):
+        # Основание пересчёта — длина самого изделия. Не используем упаковочные габариты и код L.
+        lengths = set()
+        for field in params.get("длина рейки", []) + params.get("длина", []):
+            length = number(field["value"])
+            if length and field.get("unit") in {"мм", "м"}:
+                lengths.add(length / 1000 if field["unit"] == "мм" else length)
+        if len(lengths) > 1:
+            raise PriceUnavailable("Длины отрезка в источнике противоречат друг другу")
+        if lengths and not (offer.get("pack_quantity") or terms.get("package_conversion")):
+            size = next(iter(lengths))
+            count = commercial_quantity(wanted / size, {**offer, "pack_quantity": ONE})
+            check_stock(offer, count)
+            return OrderUnits(
+                "шт.",
+                count,
+                size,
+                count * size,
+                count * size - wanted,
+                ONE / basis,
+                f"Цена за отрезок {display(size)} м. Проверьте раскрой.",
+                True,
+            )
     if requested != quoted and (terms.get("package_conversion") or terms.get("piece_length_m")):
         converted = documented_package(wanted, requested, quoted, basis, offer, terms)
         if converted is not None:
