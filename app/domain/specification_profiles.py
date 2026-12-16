@@ -148,7 +148,7 @@ def digits(value):
 def kind_of(text):
     for kind, pattern in KINDS:
         if pattern.search(text):
-            if kind in SUPPORTS and re.search("крышк", text):
+            if kind in SUPPORTS and re.search(r"\bкрышк[аиу]\b", text):
                 return "крышка " + kind
             return kind
     return ""
@@ -677,6 +677,8 @@ def assess_profile(row, wanted, offer, own):
         if direct and code in ids[:2]
         else "title"
         if token
+        else "variant"
+        if suffix and brand
         else "sku"
         if code and code == ids[2]
         else None,

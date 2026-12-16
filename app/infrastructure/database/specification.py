@@ -31,15 +31,17 @@ from app.infrastructure.database.schema import (
     versions,
 )
 
+BATCH_QUERIES = 12
 
-def candidate_query(plan):
+
+def candidate_query(plan, slot: int = 0):
     seeds = {s for word in plan["anchors"] for s in index_spellings(word)}
     indexed = or_(*(products.c.name.ilike(like(s), escape="\\") for s in sorted(seeds)))
     # Сначала GIN ограничивает набор карточек, затем проверяем границы и читаем их JSONB.
     candidates = (
         select(products.c.id, products.c.name, products.c.attributes)
         .where(products.c.archived_at.is_(None), indexed)
-        .cte()
+        .cte(f"candidate_{slot}")
         .prefix_with("MATERIALIZED")
     )
     name = candidates.c.name
@@ -61,7 +63,7 @@ def candidate_query(plan):
     return stmt.order_by(candidates.c.id).limit(24)
 
 
-def strategy_query(plan: dict):
+def strategy_query(plan: dict, slot: int = 0):
     """Один индексный отбор на семейство и раздельный верх выдачи каждой комбинации."""
     terms = sorted({s for a in plan["anchors"] for s in index_spellings(a) if len(s) >= 3})
     if not terms:
@@ -88,7 +90,7 @@ def strategy_query(plan: dict):
     suppliers_found = (
         select(offers.c.product_id.label("id"), offers.c.original_name.label("name"))
         .where(offers.c.is_available_in_source.is_(True), contains_term(indexed))
-        .cte()
+        .cte(f"supplier_{slot}")
         .prefix_with("MATERIALIZED")
     )
     seeds = (
@@ -100,7 +102,7 @@ def strategy_query(plan: dict):
             .join(suppliers_found, suppliers_found.c.id == products.c.id)
             .where(products.c.archived_at.is_(None)),
         )
-        .cte()
+        .cte(f"seed_{slot}")
         .prefix_with("MATERIALIZED")
     )
     features = []
@@ -113,7 +115,12 @@ def strategy_query(plan: dict):
             ),
         )
         features.append(func.bool_or(hit).label(role))
-    scores = select(seeds.c.id, *features).group_by(seeds.c.id).cte().prefix_with("MATERIALIZED")
+    scores = (
+        select(seeds.c.id, *features)
+        .group_by(seeds.c.id)
+        .cte(f"score_{slot}")
+        .prefix_with("MATERIALIZED")
+    )
     rank = sum(case((scores.c[k], v["weight"]), else_=0) for k, v in plan["signals"].items())
     # Не более шести срезов по восемь позиций, без перебора комбинаций.
     return union_all(
@@ -127,7 +134,7 @@ def strategy_query(plan: dict):
     )
 
 
-def profile_query(plan):
+def profile_query(plan, slot: int = 0):
     """Два индексных прохода. Совпадения в полях предложения не зависят от названия карточки."""
     idx = func.catalog_offer_text(
         *[
@@ -145,14 +152,14 @@ def profile_query(plan):
         ]
     )
 
-    def branch(terms, limit):
+    def branch(terms, limit, field):
         found = (
             select(offers.c.product_id.label("pid"), offers.c.original_name.label("title"))
             .where(
                 offers.c.is_available_in_source.is_(True),
                 or_(*(idx.ilike(like(seed), escape="\\") for seed in terms)),
             )
-            .cte()
+            .cte(f"profile_{slot}_{field}")
             .prefix_with("MATERIALIZED")
         )
 
@@ -173,9 +180,9 @@ def profile_query(plan):
             .limit(limit)
         )
 
-    by_name = branch(plan["anchors"], 144 if plan.get("extended") else 48)
+    by_name = branch(plan["anchors"], 144 if plan.get("extended") else 48, "name")
     if 3 <= len(plan["code"]) <= 100:
-        return union_all(branch([plan["code"]], 32), by_name)
+        return union_all(branch([plan["code"]], 32, "code"), by_name)
     return by_name
 
 
@@ -236,17 +243,21 @@ class SpecificationCatalog:
                     facts=[],
                 )
             if plan["anchors"]:
+                # Имена CTE уникальны в пределах UNION, независимо от адресов объектов SQLAlchemy.
+                slot = len(statements) % BATCH_QUERIES
                 query = (
-                    profile_query(plan)
+                    profile_query(plan, slot)
                     if plan.get("profile")
-                    else strategy_query(plan)
+                    else strategy_query(plan, slot)
                     if "groups" in plan
-                    else candidate_query(plan)
+                    else candidate_query(plan, slot)
                 )
                 statements.append(select(literal(row_id), query.subquery().c.id))
         async with self.engine.connect() as conn:
-            for start in range(0, len(statements), 12):
-                for key, pid in await conn.execute(union_all(*statements[start : start + 12])):
+            for start in range(0, len(statements), BATCH_QUERIES):
+                for key, pid in await conn.execute(
+                    union_all(*statements[start : start + BATCH_QUERIES])
+                ):
                     output[key].add(str(pid))
         return {k: sorted(v) for k, v in output.items()}
 

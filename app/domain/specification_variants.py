@@ -157,6 +157,7 @@ def menu_order(variants: list[dict], selected: str | None) -> list[dict]:
             v["pricing_eligibility"] == "reference_only",
             v["match_status"] != "exact",
             len(v["unconfirmed_characteristics"]),
+            v.get("article_evidence") not in {"field", "title", "variant"},
             len(v.get("differences", [])),
         )
 

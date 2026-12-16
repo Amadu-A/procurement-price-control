@@ -5,10 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import select, union_all
+from sqlalchemy.dialects import postgresql
 
 from app.application.specification_pricing import SpecificationPricing
 from app.domain.specification_profiles import assess_profile, clean_row, profile
 from app.domain.structured_matching import apply_requested_code
+from app.infrastructure.database.specification import BATCH_QUERIES, profile_query
 
 
 def query(name, code="", brand=""):
@@ -129,3 +132,32 @@ def test_article_in_names_fallback():
         assert result["pricing_eligibility"] == expected
     apply_requested_code(requested | dict(note="Замена запрещена"), {}, result)
     assert result["pricing_eligibility"] == "excluded"
+
+
+def test_cte_names_unique_in_mixed_profile_batch():
+    """Ветви сходных профилей компилируются вместе, даже если вторая ищет другой код."""
+    plan = dict(anchors=["лоток", "лотк"], hints=["50", "3000"], code="A100", extended=True)
+    branches = []
+    for slot in range(BATCH_QUERIES):
+        query = profile_query(plan | {"code": "A100" if slot % 2 else ""}, slot)
+        branches.append(select(query.subquery().c.id))
+    sql = str(union_all(*branches).compile(dialect=postgresql.dialect()))
+    for slot in range(BATCH_QUERIES):
+        assert sql.count(f"profile_{slot}_name AS MATERIALIZED") == 1
+        assert sql.count(f"profile_{slot}_code AS MATERIALIZED") == slot % 2
+
+
+def test_branch_including_cover_is_not_a_standalone_cover():
+    row = query("Крышка на ответвитель Т-образный DL, B=100мм")
+    assert check(row, "Крышка Т-ответвителя DL 100 мм")["accepted"]
+    assert (
+        check(row, "Т-образный ответвитель DL с крышкой 100х50")["pricing_eligibility"]
+        == "excluded"
+    )
+    assert (
+        check(
+            query("Крышка для лотка 3000х200мм DKC", "12345", "DKC"),
+            "Крышка DKC 200 мм L3000 12345DIY",
+        )["article_evidence"]
+        == "variant"
+    )
