@@ -6,10 +6,12 @@ from contextlib import asynccontextmanager
 
 import uvicorn
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import IntegrityError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.application.source_ports import SourceAccessError
@@ -19,6 +21,7 @@ from app.infrastructure.database.connection import ping
 from app.infrastructure.database.jobs import Conflict, NotFound
 from app.infrastructure.messaging import check
 from app.presentation import business_api, catalog_api, specification_pricing_api, web
+from app.presentation.onec_contract import GUIDE, TAG, install_schema
 from app.presentation.security import actor
 from app.settings import Settings
 
@@ -34,7 +37,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
         await container.engine.dispose()
 
-    app = FastAPI(title="Контроль закупочных цен", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title="Контроль закупочных цен",
+        version="0.1.0",
+        lifespan=lifespan,
+        docs_url=None,
+        openapi_tags=[{"name": TAG, "description": GUIDE}],
+    )
     app.state.container = container
     app.add_middleware(
         SessionMiddleware,
@@ -49,17 +58,61 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(business_api.router)
     app.include_router(specification_pricing_api.router)
     app.include_router(web.router)
+    install_schema(app)
+
+    @app.get("/docs", include_in_schema=False)
+    async def swagger():
+        return FileResponse(web.WEB / "static" / "onec" / "swagger.html", media_type="text/html")
+
+    def pricing(request):
+        return request.url.path.startswith("/api/v1/specification-pricing/")
+
+    def failure(request, status, code, detail):
+        data = {"detail": detail}
+        if pricing(request):
+            data["code"] = code
+        return JSONResponse(data, status_code=status)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, exc: StarletteHTTPException):
+        if not pricing(request):
+            return await http_exception_handler(request, exc)
+        return failure(
+            request,
+            exc.status_code,
+            {
+                401: "unauthorized",
+                403: "forbidden",
+                404: "not_found",
+                409: "conflict",
+                410: "expired",
+                413: "too_large",
+                422: "validation",
+                429: "rate_limit",
+            }.get(exc.status_code, "unavailable"),
+            exc.detail,
+        )
 
     @app.middleware("http")
     async def headers(request: Request, call_next):
         content_length = request.headers.get("content-length", "")
         if content_length.isdigit() and int(content_length) > settings.upload_max_bytes + 1_048_576:
-            return JSONResponse({"detail": "Превышен допустимый размер запроса"}, status_code=413)
-        response = await call_next(request)
+            return failure(request, 413, "too_large", "Превышен допустимый размер запроса")
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            if not pricing(request):
+                raise
+            logger.error("Внутренняя ошибка спецификации (%s)", type(exc).__name__)
+            return failure(request, 500, "internal_error", "Ошибка сервиса цен")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
         response.headers["X-Frame-Options"] = "DENY"
-        if request.url.path not in {"/docs", "/redoc", "/docs/oauth2-redirect"}:
+        if request.url.path == "/docs":
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'"
+            )
+        elif request.url.path not in {"/redoc", "/docs/oauth2-redirect"}:
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
                 + ("; img-src 'self' data:" if request.url.path == "/" else "")
@@ -68,11 +121,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(NotFound)
     async def not_found(request: Request, exc: NotFound):
-        return JSONResponse({"detail": str(exc)}, status_code=404)
+        return failure(request, 404, "not_found", str(exc))
 
     @app.exception_handler(Conflict)
     async def conflict(request: Request, exc: Conflict):
-        return JSONResponse({"detail": str(exc)}, status_code=409)
+        return failure(request, 409, "idempotency_conflict", str(exc))
 
     @app.exception_handler(IntegrityError)
     async def integrity(request: Request, exc: IntegrityError):
@@ -91,7 +144,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.exception_handler(RequestValidationError)
     async def invalid_input(request: Request, exc: RequestValidationError):
         detail = [{key: failure[key] for key in ("loc", "msg", "type")} for failure in exc.errors()]
-        return JSONResponse({"detail": detail}, status_code=422)
+        return failure(request, 422, "validation", detail)
 
     @app.post("/api/v1/operator/logout", include_in_schema=False)
     async def logout(request: Request) -> dict:

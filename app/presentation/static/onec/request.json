@@ -1,0 +1,84 @@
+{
+  "job_id": "00000000-0000-0000-0000-000000000001",
+  "file_name": "Пример.pdf",
+  "source_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "catalog_version": "example",
+  "algorithm_version": "example",
+  "status": "approved",
+  "approved_at": 1796123456,
+  "approved_revision": 2,
+  "items": [
+    {
+      "Caption": " Провод демонстрационный ",
+      "Units": "м",
+      "Quantity": "120.00",
+      "UserComment1": "  ",
+      "Pages": "01",
+      "Brand": "",
+      "Article": "A-004",
+      "Note": "Бухта 100 м",
+      "index": 0,
+      "onec": {
+        "guid": "00000000-0000-0000-0000-000000000002",
+        "onec_guid": "00000000-0000-0000-0000-000000000003",
+        "code": "0004",
+        "name": "Провод демонстрационный",
+        "unit": "м",
+        "article": "A-004",
+        "brand": "",
+        "manufacturer": "",
+        "group": "Провод",
+        "active": true
+      },
+      "matching": {
+        "status": "manual",
+        "confirmed": true,
+        "manually_reviewed": true,
+        "approved": true,
+        "score": null
+      }
+    },
+    {
+      "Caption": "Изделие под заказ",
+      "Units": "шт",
+      "Quantity": "01",
+      "UserComment1": "",
+      "Pages": "2",
+      "Brand": "",
+      "Article": "",
+      "Note": "",
+      "index": 1,
+      "onec": null,
+      "matching": {
+        "status": "not_found",
+        "confirmed": false,
+        "manually_reviewed": true,
+        "approved": true,
+        "score": null
+      },
+      "extra": {
+        "text": " 01 ",
+        "empty": null
+      }
+    },
+    {
+      "Caption": "Изделие под заказ",
+      "Units": "шт",
+      "Quantity": "01",
+      "UserComment1": "",
+      "Pages": "2",
+      "Brand": "",
+      "Article": "",
+      "Note": "",
+      "index": 2,
+      "onec": null,
+      "matching": {
+        "status": "not_found",
+        "confirmed": false,
+        "manually_reviewed": true,
+        "approved": true,
+        "score": null
+      }
+    }
+  ]
+}

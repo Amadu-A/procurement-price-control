@@ -299,6 +299,24 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
             "Не подтверждена единица цены или количество, за которое указана цена"
         )
     terms = offer.get("source_terms") or {}
+    block = re.search(
+        r"\b(?:блок|лист|набор)\s+по\s+([1-9]\d*)\s*шт\b",
+        str(offer.get("original_name") or ""),
+        re.I,
+    )
+    if (
+        block
+        and int(block[1]) > 1
+        and requested == quoted == "шт."
+        and not (
+            terms.get("package_conversion")
+            or basis == int(block[1])
+            or number(offer.get("pack_quantity")) == int(block[1])
+        )
+    ):
+        raise PriceUnavailable(
+            f"Блок по {block[1]} шт. Не подтверждено, за что указана цена — за блок или за штуку и возможна ли поштучная продажа."
+        )
     if (
         requested == "шт."
         and quoted == "м"

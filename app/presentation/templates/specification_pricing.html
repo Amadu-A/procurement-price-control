@@ -1,6 +1,37 @@
 <!-- app/presentation/templates/specification_pricing.html -->
 {% extends "base.html" %}
+{% block action %}
+<button class="button onec-open" type="button" aria-haspopup="dialog" aria-controls="onec-help" title="Открыть инструкцию по передаче спецификации из 1С">API для 1С</button>
+{% endblock %}
 {% block content %}
+<dialog class="onec-help" id="onec-help" aria-labelledby="onec-title">
+  <header><h2 id="onec-title">Заполнение цен из 1С</h2>
+    <form method="dialog"><button class="onec-close" aria-label="Закрыть инструкцию" title="Закрыть" autofocus>×</button></form>
+  </header>
+  <p>Передайте утверждённый JSON из Mapper без изменений. Все позиции сохранят исходный порядок.</p>
+  <ol>
+    {% for method, path, caption, info in [
+      ('POST', '/import-json?articles=true&names=true&refresh=true&budget=false&web=false', 'Отправьте JSON', 'Передайте X-API-Key сервиса цен и новый Idempotency-Key. Сохраните job_id.'),
+      ('GET', '/{job_id}', 'Проверяйте состояние', 'Подставьте job_id. Опрашивайте каждые 3 секунды до готовности или ошибки.'),
+      ('GET', '/{job_id}/result.json?version=automatic&view=onec', 'Получите цены и ссылки', 'Данные находятся в items[].pricing. Если цены нет, значение будет null, рядом указана причина.')
+    ] %}
+    <li><strong>{{ caption }}</strong><p>{{ info }}</p>
+      <div class="onec-endpoint"><b>{{ method }}</b><code data-path="/api/v1/specification-pricing{{ path }}">{{ path }}</code>
+        <button type="button" class="button" data-copy title="Скопировать полный адрес" aria-label="Скопировать адрес шага {{ loop.index }}">Копировать</button>
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
+  <p class="muted">Передавайте ключ в каждом запросе по HTTPS. Для утверждённой версии укажите <code>version=approved</code>. При повторе после обрыва сохраните прежние ключ операции, тело и параметры.</p>
+  <nav aria-label="Примеры интеграции">
+    <a class="button" href="/docs" target="_blank" rel="noopener">Swagger</a>
+    <a class="button" href="/static/onec/request.json" target="_blank" rel="noopener">Пример запроса</a>
+    <a class="button" href="/static/onec/automatic.json" target="_blank" rel="noopener">Пример ответа</a>
+    <a class="button" href="/static/onec/pricing.bsl" download>Код 1С</a>
+  </nav>
+  <div class="muted" role="status"></div>
+</dialog>
+<script type="module" src="/static/onec/help.js"></script>
 {% if operator %}
 <section class="spec-work" aria-label="Обработка спецификации">
   <div class="spec-work__sidebar">

@@ -1,0 +1,21 @@
+/* app/presentation/static/onec/help.css */
+.onec-open{white-space:nowrap;align-self:center}
+.onec-help{width:min(43rem,96vw);max-height:92dvh;overflow:auto;padding:1.35rem 1.5rem;color:var(--text);background:var(--paper);border:1px solid var(--border);border-radius:var(--radius);box-shadow:0 12px 40px #101e3421;font-size:.94rem}
+.onec-help::backdrop{background:#101e3466}
+.onec-help header,.onec-help nav,.onec-endpoint{display:flex;align-items:center;gap:.55rem}
+.onec-help header{justify-content:space-between;margin-bottom:.6rem}
+.onec-help h2{font-size:1.2rem}
+.onec-close{font-size:1.5rem;line-height:1;background:none;color:var(--muted);border:0;cursor:pointer}
+.onec-help ol{padding:0 0 0 1.2rem;margin:.75rem 0 1rem}
+.onec-help li{margin-top:1rem}
+.onec-help li::marker{font-weight:700;color:var(--heading)}
+.onec-help li p{margin-block:.15rem .4rem}
+.onec-help nav{flex-wrap:wrap;border-top:1px solid var(--border);margin-top:1rem;padding-top:1rem}
+.onec-endpoint{background:var(--bg);border-radius:.45rem;padding:.45rem .6rem;font-size:.81rem}
+.onec-endpoint code{flex:1;min-width:0;overflow-wrap:anywhere;user-select:all}
+.onec-endpoint b{color:var(--green)}
+.onec-help .button{font-size:.84rem;padding:.38rem .64rem}
+.onec-help [role=status]:not(:empty){margin-top:.55rem}
+.supplier-offer-line[aria-current=true]{outline:2px solid #58916f;outline-offset:3px;border-radius:.35rem}
+.offer-selection{padding:.35rem .6rem;background:var(--success);color:var(--green);font-weight:600}
+@media(max-width:34rem){.onec-help{padding:1rem}.onec-endpoint{flex-wrap:wrap}.onec-endpoint code{flex-basis:100%}}

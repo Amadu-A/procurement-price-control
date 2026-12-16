@@ -13,6 +13,8 @@ export function initializeCatalog() {
     function listUrl() {
         const url = new URL(location.href);
         url.searchParams.delete("product");
+        url.searchParams.delete("offer");
+        url.searchParams.delete("version");
         if (url.hash === "#offers") url.hash = "";
         return url;
     }
@@ -54,6 +56,27 @@ export function initializeCatalog() {
         for (const row of rows) if (row !== previous) row.remove();
     }
 
+    function focusOffer(drawer) {
+        const params = new URL(location.href).searchParams;
+        const id = params.get("offer");
+        if (!id) return;
+        const line = Array.from(drawer.querySelectorAll("[data-offer-id]")).find(
+            item => item.dataset.offerId === id && item.dataset.versionId === params.get("version")
+        );
+        const notice = document.createElement("p");
+        notice.className = "offer-selection";
+        notice.setAttribute("role", "status");
+        if (!line) {
+            notice.textContent = "Предложение или версия цены больше не действует. Сумма сохранена в спецификации.";
+            drawer.querySelector(".catalog-offers-title:last-of-type")?.after(notice);
+            return;
+        }
+        notice.textContent = "Выбрано в спецификации";
+        line.prepend(notice);
+        line.setAttribute("aria-current", "true");
+        line.scrollIntoView({block: "center"});
+    }
+
     async function render(id) {
         controller?.abort();
         active = id;
@@ -85,6 +108,7 @@ export function initializeCatalog() {
             drawer.querySelector(".catalog-close").href = listing.href;
             host.replaceChildren(drawer);
             drawer.focus({preventScroll: true});
+            focusOffer(drawer);
         } catch {
             if (request.signal.aborted || active !== id) return;
             host.firstElementChild.removeAttribute("aria-busy");
@@ -160,6 +184,8 @@ export function initializeCatalog() {
             close(true);
         }
     });
+    const opened = host.querySelector("aside[data-product-id]");
+    if (opened) focusOffer(opened);
     window.addEventListener("popstate", () => {
         const id = new URL(location.href).searchParams.get("product");
         if (!id) clear();

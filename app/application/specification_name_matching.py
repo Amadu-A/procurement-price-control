@@ -18,6 +18,7 @@ from app.domain.specification_evidence import validate_row
 from app.domain.specification_facts import FACTS_VERSION, caption_facts
 from app.domain.specification_profiles import plan, profile
 from app.domain.specification_strategies import expansion
+from app.domain.specification_technical import requirements, technical_family, technical_plan
 from app.domain.structured_matching import evaluate
 
 
@@ -110,7 +111,9 @@ class SpecificationNames:
             response = {}
             entries = defaultdict(list)
             try:
-                response = await self.models.caption_facts(batch)
+                response = await self.models.caption_facts(
+                    [dict(r, name=r["name"][:4096]) for r in batch]
+                )
                 data = json.loads(response["content"]) if response.get("finish") == "stop" else None
                 if isinstance(data, dict) and isinstance(data.get("items"), list):
                     for entry in data["items"]:
@@ -118,6 +121,7 @@ class SpecificationNames:
                             entries[entry["row_id"]].append(entry)
             except (SearchUnavailable, KeyError, ValueError, TypeError, TimeoutError):
                 entries.clear()
+                response = {"finish": "unavailable"}
             state["caption_calls"] = state.get("caption_calls", 0) + 1
             for r in batch:
                 matches = entries[r["row_id"]]
@@ -131,7 +135,17 @@ class SpecificationNames:
                         for v in props
                     )
                 )
-                facts = caption_facts(r["name"], [] if error else props)
+                valid = (
+                    [
+                        v
+                        for v in props
+                        if isinstance(v, dict)
+                        and all(isinstance(v.get(k), str) for k in ("name", "value", "evidence"))
+                    ]
+                    if isinstance(props, list) and len(props) <= 80
+                    else []
+                )
+                facts = caption_facts(r["name"], valid)
                 cache[keys[str(r["row_id"])]] = dict(
                     characteristics=facts,
                     status="error" if error else "extracted" if facts else "empty",
@@ -142,6 +156,19 @@ class SpecificationNames:
                     seconds=round(monotonic() - started, 3),
                     finish=response.get("finish"),
                     raw=matches,
+                    failure=(
+                        "service"
+                        if response.get("finish") == "unavailable"
+                        else "structure"
+                        if response.get("finish") != "stop"
+                        else "row_id"
+                        if len(matches) != 1
+                        else "structure"
+                        if error
+                        else "rejected"
+                        if props and not facts
+                        else None
+                    ),
                 )
             await save()
         return {k: cache[ident] for k, ident in keys.items()}
@@ -172,9 +199,9 @@ class SpecificationNames:
             request_rows = [dict(r, correction=correction) for r in batch] if correction else batch
             start = monotonic()
             try:
-                response = await self.models.extract(request_rows)
-            except SearchUnavailable as exc:
-                response = {"finish": "unavailable", "message": str(exc)}
+                response = await self.models.extract([model_row(r) for r in request_rows])
+            except (SearchUnavailable, TimeoutError):
+                response = {"finish": "unavailable", "message": "Сервис извлечения недоступен"}
             try:
                 content = (
                     json.loads(response["content"]) if response.get("finish") == "stop" else None
@@ -205,6 +232,15 @@ class SpecificationNames:
                     "usage": response.get("usage", {}),
                     "raw": result["raw"],
                     "errors": result["errors"],
+                    "failure": "service"
+                    if unavailable
+                    else "structure"
+                    if content is None
+                    else "row_id"
+                    if len(result["raw"]) != 1
+                    else "structure"
+                    if structural
+                    else None,
                     "unexpected_ids": result["unexpected_ids"],
                     "category": "service"
                     if unavailable
@@ -254,23 +290,52 @@ class SpecificationNames:
                 " ".join(
                     dict.fromkeys(
                         [
-                            r["name"],
-                            r["brand"],
+                            r["name"][:4096],
+                            r["brand"][:512],
                             *(f["evidence"] for f in features[str(r["row_id"])]["verified"]),
                         ]
                     )
                 ).strip()
                 for r in selected
             ]
-            vectors = await self.models.embed(texts)
-            ranked = await self.index.search(collection, vectors, self.settings.spec_top_k)
+            ranked = [[] for _ in selected]
+            if collection:
+                try:
+                    vectors = await self.models.embed([t[:6144] for t in texts])
+                    ranked = await self.index.search(collection, vectors, self.settings.spec_top_k)
+                except (SearchUnavailable, TimeoutError):
+                    for row in selected:
+                        features[str(row["row_id"])]["vector_error"] = True
             plans = {
                 str(r["row_id"]): plan(r, p)
                 if (p := profile(r))
                 else search_terms(r, features[str(r["row_id"])]["verified"])
                 for r in selected
             }
-            additional = await self.catalog.additional_candidates(plans)
+            # Профиль, исходные слова и модель независимо добавляют кандидатов.
+            for row in selected:
+                k = str(row["row_id"])
+                if profile(row):
+                    plans[k + ":words"] = search_terms(row, features[k]["verified"])
+                if kind := technical_family(row):
+                    required = requirements(row, kind)
+                    features[k]["requirements"] = required
+                    plans[k + ":technical"] = technical_plan(row, kind, required)
+            found = await self.catalog.additional_candidates(plans)
+            additional = {}
+            for row, vec in zip(selected, ranked, strict=True):
+                k = str(row["row_id"])
+                channels = {
+                    suffix: found.get(k + suffix, []) for suffix in ("", ":words", ":technical")
+                }
+                additional[k] = list(dict.fromkeys(pid for ids in channels.values() for pid in ids))
+                features[k]["channels"] = {
+                    "vector": len(vec),
+                    "primary": len(channels[""]),
+                    "words": len(channels[":words"]),
+                    "technical": len(channels[":technical"]),
+                }
+
             cards = {}
             for attempt in range(2):
                 if not additional:
@@ -310,6 +375,18 @@ class SpecificationNames:
                         features[k]["expanded_groups"] = strategy["groups"]
                 additional = await self.catalog.additional_candidates(retry) if retry else {}
         return results
+
+
+def model_row(row):
+    """Предел касается только текста запроса, исходный документ сохраняется целиком."""
+    return {
+        **row,
+        **{
+            k: (row.get(k) or "")[:limit]
+            for k, limit in (("name", 4096), ("article", 512), ("brand", 512), ("note", 1024))
+            if k in row
+        },
+    }
 
 
 def search_key(row):

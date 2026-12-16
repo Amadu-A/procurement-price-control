@@ -1,6 +1,7 @@
 # app/presentation/specification_pricing_api.py
 """Асинхронный API спецификаций и операторское управление товарным индексом."""
 
+from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
@@ -8,6 +9,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.application.specification_review import ReviewError, validate_job
@@ -15,9 +17,12 @@ from app.domain.catalog import fingerprint
 from app.domain.specification_review import InvalidSelection
 from app.infrastructure.storage import safe_name
 from app.presentation.catalog_api import c
+from app.presentation.onec_contract import ERRORS, TAG, Accepted, Job, PricedDocument, Review
 from app.presentation.security import actor, check
 
-router = APIRouter(prefix="/api/v1/specification-pricing", tags=["Заполнение цен"])
+router = APIRouter(
+    prefix="/api/v1/specification-pricing", tags=["Заполнение цен"], responses=ERRORS
+)
 
 
 class Options(BaseModel):
@@ -40,7 +45,10 @@ class Options(BaseModel):
     tax_comparison_mode: Literal["estimate", "with_vat", "without_vat"] = "estimate"
 
 
-def owner(request: Request):
+API_KEY = APIKeyHeader(name="X-API-Key", scheme_name="OneCKey", auto_error=False)
+
+
+def owner(request: Request, supplied: Annotated[str | None, Depends(API_KEY)] = None):
     settings = c(request).settings
     key = request.headers.get("X-API-Key", "")
     for name, value in (
@@ -49,6 +57,8 @@ def owner(request: Request):
     ):
         if check(key, value.get_secret_value()):
             return name
+    if supplied is not None and not check(key, settings.onec_api_key.get_secret_value()):
+        raise HTTPException(401, "Недействительный ключ API")
     return actor(request, onec=True)
 
 
@@ -58,12 +68,45 @@ Key = Annotated[str | None, Header(alias="Idempotency-Key", min_length=1, max_le
 Upload = Annotated[UploadFile, File()]
 
 
-def view(job):
+def links(ident):
+    path = f"/api/v1/specification-pricing/{ident}"
+    return dict(
+        status=path,
+        review=path + "/review",
+        automatic=path + "/result.json?version=automatic&view=onec",
+        approved=path + "/result.json?version=approved&view=onec",
+    )
+
+
+async def job_view(container, job):
+    done = job.get("finished_at")
+    hours = container.settings.spec_retention_hours
+    versions = []
+    state = {}
+    if job["status"] == "succeeded":
+        try:
+            validate_job(job, hours)
+        except ReviewError as error:
+            return problem(error)
+        state = await container.spec_documents.review_state(job)
+        versions.append("automatic")
+        if state["status"] == "approved":
+            versions.append("approved")
     return {
         "job_id": job["id"],
         "status": job["status"],
         "filename": job["filename"],
-        "error": job["error"],
+        "error": "Не удалось выполнить расчёт"
+        if job.get("error") and job.get("actor") == "1c"
+        else job["error"],
+        "error_code": job["status"] if job["status"] in ("failed", "cancelled") else None,
+        "ready": bool(versions),
+        "approval_status": state.get("status"),
+        "revision": state.get("revision"),
+        "available_versions": versions,
+        "retention_hours": hours,
+        "expires_at": done + timedelta(hours=hours) if done else None,
+        "links": links(job["id"]),
         "progress": {k: v for k, v in job["progress"].items() if k != "result_path"},
     }
 
@@ -88,7 +131,7 @@ async def submit(request, who, filename, body, params, key, *, preview=False):
             who, "spec_pricing", options, key, signature, ident=ident, filename=name, total=total
         )
         keep = actual == ident
-        return {"job_id": actual, "total": total}
+        return {"job_id": actual, "total": total, "links": links(actual)}
     finally:
         if not keep:
             await container.spec_documents.discard(ident)
@@ -120,31 +163,19 @@ async def upload(request: Request, who: Owner, file: Upload, params: Params, key
 @router.post(
     "/import-json",
     status_code=202,
-    openapi_extra={
-        "requestBody": {
-            "required": True,
-            "content": {
-                "application/json": {
-                    "schema": {
-                        "type": "object",
-                        "required": ["items"],
-                        "properties": {
-                            "file_name": {"type": "string"},
-                            "items": {"type": "array", "items": {"type": "object"}},
-                        },
-                    }
-                }
-            },
-        }
-    },
+    tags=[TAG],
+    responses={202: {"model": Accepted}},
+    summary="Передать исходный JSON Mapper",
 )
 async def import_json(request: Request, who: Owner, params: Params, key: Key = None):
     """Принимает исходный JSON Extracting или Mapper; реквизиты строки остаются в исходном контракте."""
+    if who == "1c" and params.web:
+        raise HTTPException(422, "Профиль 1С принимает только web=false")
     limit = c(request).settings.spec_max_bytes
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > limit:
-            raise HTTPException(413, "Превышен размер спецификации")
+            raise HTTPException(413, f"Тело запроса — не более {limit} байт")
         data.extend(chunk)
     return await submit(request, who, "specification.json", bytes(data), params, key)
 
@@ -176,14 +207,18 @@ async def index_start(
     return {"job_id": ident}
 
 
-@router.get("/{job_id}")
+@router.get(
+    "/{job_id}", tags=[TAG], responses={200: {"model": Job}}, summary="Проверить состояние расчёта"
+)
 async def status(request: Request, job_id: UUID, who: Owner):
-    return view(await c(request).spec_jobs.get(job_id, who))
+    return await job_view(c(request), await c(request).spec_jobs.get(job_id, who))
 
 
-@router.post("/{job_id}/cancel")
+@router.post(
+    "/{job_id}/cancel", tags=[TAG], responses={200: {"model": Job}}, summary="Отменить расчёт"
+)
 async def cancel(request: Request, job_id: UUID, who: Owner):
-    return view(await c(request).spec_jobs.cancel(job_id, who))
+    return await job_view(c(request), await c(request).spec_jobs.cancel(job_id, who))
 
 
 class Approval(BaseModel):
@@ -241,7 +276,12 @@ async def handle(operation):
         raise HTTPException(422, str(error)) from None
 
 
-@router.get("/{job_id}/review")
+@router.get(
+    "/{job_id}/review",
+    tags=[TAG],
+    responses={200: {"model": Review}},
+    summary="Получить ревизию и варианты",
+)
 async def review(request: Request, job_id: UUID, who: Owner):
     """Текущее состояние и не более трёх проверенных вариантов на строку."""
     return await handle(c(request).spec_review.review(job_id, who))
@@ -253,13 +293,23 @@ async def internet(request: Request, job_id: UUID, who: Owner, payload: Internet
     return await handle(c(request).spec_review.internet(job_id, who, payload.model_dump()))
 
 
-@router.patch("/{job_id}/selection")
+@router.patch(
+    "/{job_id}/selection",
+    tags=[TAG],
+    responses={200: {"model": Review}},
+    summary="Изменить выбор строки",
+)
 async def selection(request: Request, job_id: UUID, who: Owner, payload: Selection):
     """Изменяет выбор одной позиции с пересчётом связанных скидок."""
     return await handle(c(request).spec_review.change(job_id, who, payload.model_dump(mode="json")))
 
 
-@router.post("/{job_id}/approve")
+@router.post(
+    "/{job_id}/approve",
+    tags=[TAG],
+    responses={200: {"model": Review}},
+    summary="Зафиксировать текущую версию",
+)
 async def approve(request: Request, job_id: UUID, who: Owner, payload: FinalApproval):
     """Фиксирует согласованные файлы после проверки тарифов без оформления заказа."""
     return await handle(
@@ -267,7 +317,9 @@ async def approve(request: Request, job_id: UUID, who: Owner, payload: FinalAppr
     )
 
 
-async def result(request, job_id, who, ext, stem="result", *, revision=None, version="current"):
+async def result(
+    request, job_id, who, ext, stem="result", *, revision=None, version="current", view="full"
+):
     """Автоматический снимок сохраняется. Изменённый Excel публикуется только после утверждения."""
     container = c(request)
     job = await container.spec_jobs.get(job_id, who)
@@ -278,6 +330,10 @@ async def result(request, job_id, who, ext, stem="result", *, revision=None, ver
         return problem(error)
     state = await docs.review_state(job)
     folder = docs.auto_folder(job)
+    if version == "approved":
+        if state["status"] != "approved":
+            return problem(ReviewError("Документ ещё не утверждён", "not_approved"))
+        folder = docs.folder(job_id) / state["publication"]
     if version == "current":
         if revision is not None and state["revision"] != revision:
             raise HTTPException(409, "Документ изменён. Откройте последнюю версию")
@@ -290,6 +346,8 @@ async def result(request, job_id, who, ext, stem="result", *, revision=None, ver
                 raise HTTPException(409, "Сначала утвердите текущую версию документа")
             try:
                 doc = await docs.snapshot(job, await docs.registry(job), state)
+                if view == "onec":
+                    doc = await docs.onec_view(draft=doc)
             except FileNotFoundError:
                 raise HTTPException(410, "Срок хранения результата истёк") from None
             return JSONResponse(
@@ -304,6 +362,18 @@ async def result(request, job_id, who, ext, stem="result", *, revision=None, ver
         raise HTTPException(404, "Для этого задания извлечённые характеристики не сохранялись")
     if not path.is_file():
         raise HTTPException(410, "Срок хранения результата истёк")
+    if view == "onec":
+        try:
+            document = await docs.onec_view(path)
+        except FileNotFoundError:
+            raise HTTPException(410, "Срок хранения результата истёк") from None
+        return JSONResponse(
+            document,
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": 'attachment; filename="priced.json"',
+            },
+        )
     if stem == "characteristics":
         return JSONResponse(await docs.facts_view(path), headers={"Cache-Control": "no-store"})
     return FileResponse(
@@ -332,12 +402,20 @@ async def excel(
     return await result(request, job_id, who, "xlsx", revision=revision, version=version)
 
 
-@router.get("/{job_id}/result.json", response_class=FileResponse)
+@router.get(
+    "/{job_id}/result.json",
+    response_class=FileResponse,
+    tags=[TAG],
+    responses={200: {"model": PricedDocument}},
+    summary="Скачать JSON с ценами",
+)
 async def json_result(
     request: Request,
     job_id: UUID,
     who: Owner,
     revision: int | None = None,
-    version: Literal["current", "automatic"] = "current",
+    version: Literal["current", "automatic", "approved"] = "current",
+    view: Literal["full", "onec"] = "full",
 ):
-    return await result(request, job_id, who, "json", revision=revision, version=version)
+    """Для импорта в 1С укажите view=onec и версию automatic или approved. current включает черновики."""
+    return await result(request, job_id, who, "json", revision=revision, version=version, view=view)

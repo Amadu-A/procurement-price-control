@@ -29,6 +29,7 @@ from app.domain.specification_requirements import (
     offer_evidence,
     source_requirements,
 )
+from app.domain.specification_technical import assess_technical, requirements, technical_family
 from app.domain.valve_requirements import LIMIT
 from app.domain.vzlet_ter import COMPACT
 from app.domain.vzlet_ter import TYPE as METER
@@ -474,6 +475,8 @@ def apply_requested_code(row: dict, offer: dict, assessment: dict) -> None:
 def evaluate(row, features, ranked, cards):
     row = clean_row(row)
     custom = profile(row)
+    technical = technical_family(row)
+    required = features.get("requirements") or (requirements(row, technical) if technical else [])
     d = dictionary()
     wanted = [
         f
@@ -510,7 +513,9 @@ def evaluate(row, features, ranked, cards):
         matches = []
         for offer, common, own, shared, disputed in offer_contexts(card):
             assessment = (
-                assess_profile(row, custom, offer, own)
+                assess_technical(row, technical, required, offer, own)
+                if technical
+                else assess_profile(row, custom, offer, own)
                 if custom
                 else assess(
                     row,

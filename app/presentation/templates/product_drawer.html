@@ -32,7 +32,7 @@
   <article class="drawer__offer">
     <header><h4>{{ group.name }}</h4></header>
     {% for offer in group.offers %}
-    <section class="supplier-offer-line" data-offer-id="{{ offer.id }}">
+    <section class="supplier-offer-line" data-offer-id="{{ offer.id }}" data-version-id="{{ offer.current_version_id }}">
       {% if group.offers|length > 1 %}<h5>{{ offer.source_name }} · {{ offer.sku or offer.supplier_article or offer.source_item_key }}</h5>{% endif %}
       <div class="catalog-quote">{{ display_quote(offer.quote) }}</div>
       <dl class="catalog-facts">

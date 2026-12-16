@@ -2,6 +2,7 @@
 """Сравнение найденных предложений вне множества, разрешённого закупочным расчётом."""
 
 from decimal import Decimal
+from html import unescape
 
 from app.domain.catalog import fingerprint
 from app.domain.pricing import applies
@@ -20,6 +21,8 @@ def relevance(check: dict) -> tuple:
         check.get("accepted", False),
         check.get("pricing_eligibility") == "reference_only",
         "type" in roles,
+        -len(check.get("conflicting_characteristics", ())) if check.get("checks") else 0,
+        len(roles) if check.get("checks") else 0,
         bool(check.get("article_evidence") in ("field", "title")),
         "purpose" in roles,
         len(roles & _DIMENSIONS),
@@ -57,6 +60,7 @@ def shortlist(extraction: dict) -> list[tuple]:
                     continue
                 if (
                     not extraction.get("profile")
+                    and not check.get("checks")
                     and any(
                         f["name"] in {"Марка", "Модель", "Артикул"} for f in extraction["verified"]
                     )
@@ -221,7 +225,7 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
         source_url=tariff.get("source_url") or offer.get("product_url"),
         split_delivery=tariff.get("split_delivery", False),
         technical_comment=check.get("technical_comment", ""),
-        product_name=offer.get("original_name"),
+        product_name=unescape(offer.get("original_name") or ""),
         product_article=offer.get("supplier_article") or offer.get("mpn_raw"),
         product_model=offer.get("card_model"),
         supplier_sku=offer.get("sku"),
@@ -265,6 +269,7 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
         "discount_rule_ids",
         "discount_percent",
         "quote_warning",
+        "last_checked_at",
     ):
         data[k] = tariff.get(k)
     for k in (

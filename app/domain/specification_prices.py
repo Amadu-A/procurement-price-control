@@ -412,6 +412,11 @@ def price_offer(
         total=str(money(total)),
         currency=offer["currency"],
         price_date=day.isoformat(),
+        last_checked_at=str(
+            (offer.get("quote_seen") if from_quote else offer.get("catalog_seen")) or ""
+        )
+        or None,
+        refresh_status=offer.get("refresh_status"),
         price_type=kind,
         source_field=base.field,
         source_type="agreement"

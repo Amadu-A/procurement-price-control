@@ -210,68 +210,67 @@ class SpecificationPricing:
                     )
                 if collection:
                     await self.vectors.verify(collection, await self.names.models.identity())
-                    await stage("Извлечение характеристик", len(matched))
-                    cache = state.setdefault("features", {})
+            except (SearchUnavailable, TimeoutError):
+                collection = None
+                warning = "Векторный поиск недоступен. Использован локальный каталог"
+            await stage("Извлечение характеристик", len(matched))
+            cache = state.setdefault("features", {})
 
-                    async def extracted():
-                        await persist()
-                        await stage(
-                            "Извлечение характеристик",
-                            sum(
-                                len(group)
-                                for group in by_query.values()
-                                if str(group[0]["row_id"]) in cache
-                            ),
-                        )
+            async def extracted():
+                await persist()
+                await stage(
+                    "Извлечение характеристик",
+                    sum(
+                        len(group)
+                        for group in by_query.values()
+                        if str(group[0]["row_id"]) in cache
+                    ),
+                )
 
-                    await self.names.extract(targets, cache, extracted)
-                    await stage("Поиск по наименованиям", len(matched))
-                    if state.get("collection") != collection:
-                        state.update(collection=collection, semantic={})
-                    for offset in range(0, len(targets), self.s.spec_embedding_batch):
-                        part = [
-                            r
-                            for r in targets[offset : offset + self.s.spec_embedding_batch]
-                            if str(r["row_id"]) not in state["semantic"]
-                        ]
-                        choices = await self.names.match(part, cache, collection)
-                        state["semantic"].update(
-                            {str(r["row_id"]): choices.get(str(r["row_id"])) for r in part}
-                        )
-                        await persist()
-                    for group in by_query.values():
-                        k = str(group[0]["row_id"])
-                        for r in group:
-                            if selected := state["semantic"].get(k):
-                                rk = str(r["row_id"])
-                                if rk in matched:
-                                    base = matched[rk]
-                                    checks = {
-                                        o["id"]: o
-                                        for c in cache[k].get("candidates", [])
-                                        for o in c["offers"]
-                                        if o["accepted"]
-                                    }
-                                    if len(base) > 5:
-                                        checks.update(base[5])
-                                    extra = [
-                                        p for p in matched_products(selected) if p[0] != base[0]
-                                    ]
-                                    if extra:
-                                        matched[rk] = [
-                                            *base[:3],
-                                            base[3] if len(base) > 3 else None,
-                                            extra,
-                                            checks,
-                                        ]
-                                else:
-                                    matched[rk] = selected
-                            elif k not in cache:
-                                reasons[r["row_id"]] = (
-                                    "Извлечение обязательных признаков не подтверждено"
-                                )
-            except SearchUnavailable as exc:
-                warning = str(exc)
+            await self.names.extract(targets, cache, extracted)
+            await stage("Поиск по наименованиям", len(matched))
+            if "semantic" not in state or state.get("collection") != collection:
+                state.update(collection=collection, semantic={})
+            for offset in range(0, len(targets), self.s.spec_embedding_batch):
+                part = [
+                    r
+                    for r in targets[offset : offset + self.s.spec_embedding_batch]
+                    if str(r["row_id"]) not in state["semantic"]
+                ]
+                choices = await self.names.match(part, cache, collection)
+                if any(cache.get(str(r["row_id"]), {}).get("vector_error") for r in part):
+                    warning = "Векторный поиск недоступен. Использован локальный каталог"
+                state["semantic"].update(
+                    {str(r["row_id"]): choices.get(str(r["row_id"])) for r in part}
+                )
+                await persist()
+            for group in by_query.values():
+                k = str(group[0]["row_id"])
+                for r in group:
+                    if selected := state["semantic"].get(k):
+                        rk = str(r["row_id"])
+                        if rk in matched:
+                            base = matched[rk]
+                            checks = {
+                                o["id"]: o
+                                for c in cache[k].get("candidates", [])
+                                for o in c["offers"]
+                                if o["accepted"]
+                            }
+                            if len(base) > 5:
+                                checks.update(base[5])
+                            extra = [p for p in matched_products(selected) if p[0] != base[0]]
+                            if extra:
+                                matched[rk] = [
+                                    *base[:3],
+                                    base[3] if len(base) > 3 else None,
+                                    extra,
+                                    checks,
+                                ]
+                        else:
+                            matched[rk] = selected
+                    elif k not in cache:
+                        reasons[r["row_id"]] = "Извлечение обязательных признаков не подтверждено"
         ids = {pid for choice in matched.values() for pid, _, _ in matched_products(choice)}
         variants = {key: shortlist(v) for key, v in state.get("features", {}).items()}
         ids.update(pid for pairs in variants.values() for pid, _ in pairs)
@@ -485,9 +484,7 @@ class SpecificationPricing:
                     summary["priced"] += 1
                     summary["preliminary_priced"] += result["match_status"] == "preliminary"
                     summary["unknown_vat_priced"] += "unknown_vat" in result["estimation_reasons"]
-                if result or all(
-                    pid == price["product_id"] for pid, _, _ in matched_products(matched[k])
-                ):
+                if price["product_id"]:
                     export_rows.append(price)
             representative = features_by_row.get(k, k)
             extraction = state.get("features", {}).get(representative, {})
@@ -499,6 +496,9 @@ class SpecificationPricing:
                 if k in state.get("exact", {})
                 else reasons.get(r["row_id"]),
                 "name_search": bool(extraction.get("searched")),
+                "channels": extraction.get("channels", {}),
+                "requirements": extraction.get("requirements", []),
+                "vector_error": extraction.get("vector_error", False),
                 "country_hint": r.get("country_hint"),
                 "profile": extraction.get("profile", {}),
                 "dictionary_version": signature[2],
@@ -542,10 +542,16 @@ class SpecificationPricing:
                 context,
                 self.s.catalog_origin,
             )
-            if extraction.get("profile") and price["status"] == "not_found" and price["variants"]:
+            if (
+                (extraction.get("profile") or extraction.get("requirements"))
+                and price["status"] == "not_found"
+                and price["variants"]
+            ):
                 close = price["variants"][0]
                 if close["reasons"]:
-                    price["reason"] = " · ".join(close["reasons"][:3])
+                    price["reason"] = close.get("calculation_error") or " · ".join(
+                        close["reasons"][:3]
+                    )
             if reference is not None:
                 references += 1
                 reference_total += reference

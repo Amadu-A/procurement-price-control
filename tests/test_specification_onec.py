@@ -1,0 +1,197 @@
+# tests/test_specification_onec.py
+"""Совместимость Mapper, разных владельцев, строгих версий и тарифов одной партии."""
+
+import asyncio
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from io import BytesIO
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+from sqlalchemy import update
+
+from app.application.specification_name_matching import model_row
+from app.domain.specification_onec import links, quantities, reason_code
+from app.domain.specification_prices import choose_price
+from app.infrastructure.database.schema import jobs
+from app.infrastructure.specification_io import inspect_file, rows
+from app.main import create_app
+from app.presentation.onec_contract import PricedDocument, example
+from tests.test_postgres import flow as flow
+from tests.test_specification_pricing import offer, price_rule
+
+BASE = "/api/v1/specification-pricing"
+
+
+def strip(result):
+    result.pop("pricing_summary")
+    for item in result["items"]:
+        item.pop("pricing")
+    return result
+
+
+def test_examples_and_units():
+    for key in ("automatic", "unpriced"):
+        document = example(key)
+        PricedDocument.model_validate(document)
+        assert strip(document) == example("request")
+    sample = example("automatic")["items"][0]["pricing"]
+    assert sample["source_unit_price"] == "50.00" and sample["purchase_price"] == "5000.00"
+    assert sample["effective_unit_price"] == "83.333333333333"
+    assert links({"source_url": "https://example.org/"})["source_url"] is None
+    assert (
+        reason_code({"status": "no_price"}, {"calculation_error": "Неизвестна единица"}, {})
+        == "unknown_package"
+    )
+    assert reason_code({}, {"refresh_status": "withdrawn"}, {}) == "source_failed"
+    assert reason_code({}, {}, {"status": "error"}) == "extraction_failed"
+
+
+def test_reel_agreement_and_supplier_failure():
+    req = dict(unit="м", quantity="120", name="Провод")
+    tariff = offer(
+        price_unit="шт.",
+        original_name="Провод бухта 100 м",
+        vat_mode="unknown",
+        retail_price=Decimal(5000),
+    )
+    context = dict(
+        date=datetime(2026, 1, 1).date(),
+        tax_comparison_mode="estimate",
+        comparison_currency="RUB",
+        quote_errors={"o": "Нет ответа"},
+    )
+    price = choose_price(req, [tariff], {}, context)
+    assert price["total"] == "10000.00" and price["vat_rate"] is None
+    assert (
+        price["supplier_quantity"] == "2"
+        and price["actual_quantity"] == "200"
+        and price["excess_quantity"] == "80"
+    )
+    assert quantities(price, dict(Quantity="120", Units="м"))["source_unit_price"] == "50.00"
+    assert reason_code(price, {}, {}) == "saved_after_failure"
+    discounted = choose_price(
+        req, [dict(tariff, vat_mode="included")], {"s": [price_rule()]}, context
+    )
+    assert discounted["total"] == "9000.00"
+
+
+def test_limits_and_reserved(tmp_path):
+    source = dict(
+        Caption="Я" * 32000,
+        Note="Н" * 20000,
+        Brand="",
+        Article="",
+        UserComment1=" " * 32000,
+        Pages="01",
+        Units="м",
+        Quantity="01",
+    )
+    doc = dict(items=[dict(source=source, index=0, matching={}, onec=None)])
+    row = rows(doc, 1)[0]
+    assert len(model_row(row)["note"]) == 1024 and len(source["Note"]) == 20000
+    with pytest.raises(ValueError, match=r"items\[0\]\.source.Note.*20000"):
+        rows({"items": [{"source": dict(source, Note=source["Note"] + "я")}]}, 1)
+    with pytest.raises(ValueError, match="items"):
+        rows(doc | dict(items=doc["items"] * 2), 1)
+    path = tmp_path / "test.json"
+    for extra in (
+        dict(pricing_summary=None),
+        dict(review={}),
+        dict(items=[dict(source=source, pricing={})]),
+    ):
+        path.write_text(json.dumps(doc | extra), "utf8")
+        with pytest.raises(ValueError, match="зарезервировано"):
+            inspect_file(path, "test.json", 1, 1000000)
+
+
+def test_swagger_and_permissions(settings):
+    with TestClient(create_app(settings)) as c:
+        html = c.get("/docs").text
+        assert 'src="/static/swagger-ui/' in html and "https://" not in html
+        schema = c.get("/openapi.json").json()
+        assert schema["components"]["securitySchemes"]["OneCKey"]["name"] == "X-API-Key"
+        route = schema["paths"][BASE + "/import-json"]["post"]
+        assert route["security"] == [{"OneCKey": []}]
+        assert route["requestBody"]["content"]["application/json"]["example"] == example("request")
+        assert c.post(BASE + "/import-json", json={}).json()["code"] == "unauthorized"
+        headers = {"X-API-Key": settings.onec_api_key.get_secret_value()}
+        assert c.post(BASE + "/index", headers=headers).status_code == 401
+        assert c.post(BASE + "/import-json?web=true", json={}, headers=headers).status_code == 422
+        assert (
+            c.post(
+                BASE + "/import-json", headers=headers, content=b" " * (settings.spec_max_bytes + 1)
+            ).status_code
+            == 413
+        )
+
+
+@pytest.mark.skipif(not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Нужна изолированная БД")
+async def test_onec_concurrent_and_frozen(flow):
+    client, c = flow
+    headers = {
+        "X-API-Key": c.settings.onec_api_key.get_secret_value(),
+        "Idempotency-Key": str(uuid4()),
+    }
+    doc = example("request")
+    item = doc["items"][1]
+    doc["items"][1] = dict(
+        source={**item, "Note": "Ю" * 20000}, index=1, onec=None, matching=item["matching"]
+    )
+    url = BASE + "/import-json?names=false&refresh=false"
+
+    async def send():
+        response = await client.post(url, headers=headers, json=doc)
+        assert response.status_code == 202, response.text
+        return response.json()["job_id"]
+
+    a, b = await asyncio.gather(send(), send())
+    assert a == b
+    assert (await client.post(url + "&budget=true", headers=headers, json=doc)).status_code == 409
+    assert (await client.post(url, headers=headers, json=doc | dict(counter=2))).status_code == 409
+    path = BASE + "/" + a
+    assert (await client.get(path)).status_code == 404
+
+    async def result(version):
+        return await client.get(
+            path + "/result.json?version=" + version + "&view=onec", headers=headers
+        )
+
+    assert (await result("approved")).status_code == 409
+    job = await c.jobs.claim(UUID(a))
+    await c.spec_pricing.execute(job[0])
+    state = (await client.get(path, headers=headers)).json()
+    assert state["available_versions"] == ["automatic"] and state["expires_at"]
+    assert (await result("approved")).json()["code"] == "not_approved"
+    initial = await result("automatic")
+    assert initial.status_code == 200 and initial.json()["pricing_summary"]["unpriced"] == 3
+    assert strip(initial.json()) == doc
+    book = load_workbook(
+        BytesIO((await client.get(path + "/result.xlsx", headers=headers)).content)
+    )
+    assert book.active["I2"].value is None and book.active["S3"].value == item["Note"] + "Ю" * 20000
+    book.close()
+    approved = await client.post(path + "/approve", json={"revision": 0}, headers=headers)
+    assert approved.status_code == 200, approved.text
+    frozen = await result("approved")
+    assert strip(frozen.json()) == doc
+    assert (await result("automatic")).content == initial.content
+    assert (
+        await client.patch(
+            path + "/selection",
+            headers=headers,
+            json={"revision": 1, "row_id": "0", "action": "clear"},
+        )
+    ).status_code == 422
+    assert (await result("approved")).content == frozen.content
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(jobs)
+            .where(jobs.c.id == UUID(a))
+            .values(finished_at=datetime.now(UTC) - timedelta(days=120))
+        )
+    assert (await result("approved")).status_code == 410

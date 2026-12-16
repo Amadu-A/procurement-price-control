@@ -20,6 +20,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 
 from app.application.supplier_enrichment import product_url
 from app.domain.specification_facts import FACTS_VERSION, caption_facts
+from app.domain.specification_onec import compact, enrich
 from app.domain.specification_online import schedule
 from app.domain.specification_review import (
     MANUAL_REFERENCE,
@@ -135,7 +136,7 @@ def source(row: dict) -> dict:
 def rows(document: dict, maximum: int) -> list[dict]:
     items = document.get("items") if isinstance(document, dict) else None
     if not isinstance(items, list) or not 0 < len(items) <= maximum:
-        raise ValueError(f"Ожидается от 1 до {maximum} товарных позиций")
+        raise ValueError(f"items — ожидается от 1 до {maximum} товарных позиций")
     result = []
     for i, item in enumerate(items):
         src = source(item) if isinstance(item, dict) else None
@@ -145,11 +146,14 @@ def rows(document: dict, maximum: int) -> list[dict]:
             or not src["Caption"].strip()
         ):
             raise ValueError(f"Позиция {i + 1}: отсутствует исходная номенклатура Caption")
-        if any(
-            isinstance(src.get(f), (list, dict, bool)) or len(text(src.get(f))) > 4096
-            for f in FIELDS
-        ):
-            raise ValueError(f"Позиция {i + 1}: некорректные исходные поля")
+        for field in FIELDS:
+            value = src.get(field)
+            limit = {"Note": 20000, "Brand": 4096, "Article": 4096}.get(field, 32000)
+            path = f"items[{i}]." + ("source." if "source" in item else "") + field
+            if isinstance(value, (list, dict, bool)):
+                raise ValueError(f"{path} — ожидается строка, число или null")
+            if len(text(value)) > limit:
+                raise ValueError(f"{path} — допустимо не более {limit} символов")
         if any(
             item.get(f) is not None and not isinstance(item[f], dict) for f in ("onec", "matching")
         ):
@@ -209,6 +213,13 @@ def inspect_file(
         except (UnicodeError, ValueError, RecursionError) as exc:
             raise ValueError("Некорректный JSON спецификации") from exc
         rows(doc, maximum)
+        for key in ("review", "pricing_summary"):
+            if key in doc:
+                raise ValueError(f"{key} — поле зарезервировано сервисом цен")
+        for i, item in enumerate(doc["items"]):
+            for key in ("pricing", "characteristic_extraction", "web_observations"):
+                if key in item:
+                    raise ValueError(f"items[{i}].{key} — поле зарезервировано сервисом цен")
         return doc, list(range(2, len(doc["items"]) + 2))
     if path.suffix != ".xlsx":
         raise ValueError("Ожидается файл XLSX или JSON")
@@ -399,6 +410,17 @@ class SpecificationDocuments:
 
         return await asyncio.to_thread(load)
 
+    async def onec_view(self, path=None, *, draft=None):
+        """Компактная выгрузка из выбранной версии, без нового задания и пересчёта."""
+
+        def project():
+            doc = read_json(path) if draft is None else draft
+            if draft is not None or "exact_priced" not in doc["pricing_summary"]:
+                enrich(doc)
+            return compact(doc)
+
+        return await asyncio.to_thread(project)
+
     async def save_review(self, job: dict, state: dict) -> None:
         """Публикует изменения одной заменой файла под блокировкой задания."""
         await asyncio.to_thread(write_json, self.auto_folder(job) / "review.json", state)
@@ -472,6 +494,7 @@ class SpecificationDocuments:
                 ],
             }
             await asyncio.to_thread(write_json, target / "characteristics.json", summary)
+        await asyncio.to_thread(enrich, doc)
         await asyncio.to_thread(write_json, target / "result.json", doc)
         await asyncio.to_thread(export, path, doc, indices, target / "result.xlsx")
 
