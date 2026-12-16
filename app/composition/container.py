@@ -9,6 +9,7 @@ from app.application.mapper_matching import MapperMatching
 from app.application.offer_quote import RefreshOfferQuote
 from app.application.product_indexing import ProductIndexing
 from app.application.specification_name_matching import SpecificationNames
+from app.application.specification_online import OnlinePricing
 from app.application.specification_pricing import SpecificationPricing
 from app.application.specification_review import SpecificationReview
 from app.application.supplier_connections import SupplierConnections
@@ -100,6 +101,7 @@ from app.infrastructure.sources.vzlet_ter import VzletTerParser
 from app.infrastructure.sources.xotpipe import XotpipeParser
 from app.infrastructure.specification_io import SpecificationDocuments
 from app.infrastructure.specification_search import ProductVectors, SharedModels
+from app.infrastructure.specification_web import OnlineClient
 from app.infrastructure.storage import Storage, digest, safe_name
 from app.settings import Settings
 
@@ -191,8 +193,15 @@ class Container:
             self.spec_catalog, self.spec_jobs, self.models, self.vectors, settings
         )
         self.spec_names = SpecificationNames(self.models, self.vectors, self.spec_catalog, settings)
+        self.online = OnlinePricing(
+            self.spec_jobs,
+            self.spec_documents,
+            OnlineClient(settings, self.storage),
+            self.models,
+            settings,
+        )
         self.spec_review = SpecificationReview(
-            self.spec_jobs, self.spec_documents, self.spec_catalog, settings
+            self.spec_jobs, self.spec_documents, self.spec_catalog, settings, self.online
         )
         self.spec_pricing = SpecificationPricing(
             self.spec_documents,

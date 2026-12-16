@@ -25,6 +25,13 @@ class Options(BaseModel):
     names: bool = True
     refresh: bool = True
     budget: bool = Field(default=False, exclude_if=lambda v: not v)
+    web: bool = Field(default=False, exclude_if=lambda v: not v)
+    web_mode: Literal["missing", "unconfirmed", "all"] = Field(
+        default="missing", exclude_if=lambda v: v == "missing"
+    )
+    web_region: str | None = Field(
+        default=None, max_length=100, exclude_if=lambda v: not v, pattern=r"^[\w .,-]+$"
+    )
     organization_guid: UUID | None = None
     # Пустое новое поле сохраняет отпечаток запросов прежних клиентов.
     contract_guid: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -74,6 +81,8 @@ async def submit(request, who, filename, body, params, key, *, preview=False):
         if preview:
             return {"filename": name, "total": total}
         options = params.model_dump(mode="json")
+        if options.get("web") and not container.settings.spec_web_enabled:
+            raise HTTPException(422, "Поиск в интернете отключён")
         signature = fingerprint([name, sha256(body).hexdigest(), options])
         actual = await container.spec_jobs.create(
             who, "spec_pricing", options, key, signature, ident=ident, filename=name, total=total
@@ -185,6 +194,20 @@ class Approval(BaseModel):
     confirmation: str | None = Field(None, pattern="^[0-9a-f]{64}$")
 
 
+class FinalApproval(Approval):
+    keep_suggested: bool = Field(default=False, exclude_if=lambda v: not v)
+    finish_web: bool = Field(default=False, exclude_if=lambda v: not v)
+
+
+class Internet(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: int = Field(ge=0, strict=True)
+    action: Literal["start", "cancel"]
+    row_id: str | None = Field(None, pattern="^(0|[1-9][0-9]{0,5})$")
+    mode: Literal["missing", "unconfirmed", "all"] = "missing"
+    region: str | None = Field(default=None, max_length=100, pattern=r"^[\w .,-]+$")
+
+
 class Selection(Approval):
     """Запрос не принимает коммерческие значения или признаки допуска к заказу."""
 
@@ -224,6 +247,12 @@ async def review(request: Request, job_id: UUID, who: Owner):
     return await handle(c(request).spec_review.review(job_id, who))
 
 
+@router.post("/{job_id}/internet")
+async def internet(request: Request, job_id: UUID, who: Owner, payload: Internet):
+    """Только серверный поиск для строк загруженной спецификации."""
+    return await handle(c(request).spec_review.internet(job_id, who, payload.model_dump()))
+
+
 @router.patch("/{job_id}/selection")
 async def selection(request: Request, job_id: UUID, who: Owner, payload: Selection):
     """Изменяет выбор одной позиции с пересчётом связанных скидок."""
@@ -231,7 +260,7 @@ async def selection(request: Request, job_id: UUID, who: Owner, payload: Selecti
 
 
 @router.post("/{job_id}/approve")
-async def approve(request: Request, job_id: UUID, who: Owner, payload: Approval):
+async def approve(request: Request, job_id: UUID, who: Owner, payload: FinalApproval):
     """Фиксирует согласованные файлы после проверки тарифов без оформления заказа."""
     return await handle(
         c(request).spec_review.change(job_id, who, dict(payload.model_dump(), action="approve"))
@@ -254,7 +283,9 @@ async def result(request, job_id, who, ext, stem="result", *, revision=None, ver
             raise HTTPException(409, "Документ изменён. Откройте последнюю версию")
         if state["status"] == "approved":
             folder = docs.folder(job_id) / state["publication"]
-        elif state["status"] == "draft" and stem == "result":
+        elif (
+            state["status"] == "draft" or (state.get("web") and ext == "json")
+        ) and stem == "result":
             if ext == "xlsx":
                 raise HTTPException(409, "Сначала утвердите текущую версию документа")
             try:

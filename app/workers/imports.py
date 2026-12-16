@@ -128,12 +128,24 @@ async def run() -> None:
                         tasks.create_task(consume(container, queue))
                         tasks.create_task(dispatch(container, publisher))
                         tasks.create_task(enrich_catalog(container))
+                        tasks.create_task(public_prices(container))
                     raise ConnectionError("Канал обработчика закрылся")
             except Exception as error:
                 logger.warning("Обработчик переподключается, тип ошибки %s", type(error).__name__)
                 await asyncio.sleep(5)
     finally:
         await container.engine.dispose()
+
+
+async def public_prices(container: Container):
+    """Блокировки поисковой выдачи не останавливают импорт и локальный расчёт."""
+    while True:
+        try:
+            worked = await container.online.step()
+        except Exception as exc:
+            logger.warning("Сбой фоновой проверки сайтов (%s)", type(exc).__name__)
+            worked = False
+        await asyncio.sleep(0.2 if worked else 3)
 
 
 async def enrich_catalog(container: Container) -> None:

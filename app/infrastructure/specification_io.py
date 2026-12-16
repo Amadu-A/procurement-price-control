@@ -19,6 +19,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
 from app.application.supplier_enrichment import product_url
+from app.domain.specification_online import schedule
 from app.domain.specification_review import initial, make_registry, merge_document
 
 VARIANTS = "Варианты подбора"
@@ -333,9 +334,21 @@ class SpecificationDocuments:
 
         def combine() -> dict:
             """Не блокируем цикл API на больших документах."""
-            return merge_document(read_json(self.auto_folder(job) / "result.json"), entries, state)
+            folder = self.auto_folder(job)
+            result = merge_document(read_json(folder / "result.json"), entries, state)
+            for entry, item in zip(entries, result["items"], strict=True):
+                if online := state.get("online", {}).get(entry["row_id"]):
+                    item["web_observations"] = [
+                        read_json(folder / name) for name in online["files"]
+                    ]
+            return result
 
         return await asyncio.to_thread(combine)
+
+    async def observation(self, job, key, task, report):
+        name = f"web-{key}-{task['run']}.json"
+        await asyncio.to_thread(write_json, self.auto_folder(job) / name, report)
+        return name
 
     async def results(
         self, job: dict, doc: dict, indices: list[int], *, approved: bool = False
@@ -348,7 +361,18 @@ class SpecificationDocuments:
         if not approved:
             entries = await asyncio.to_thread(make_registry, doc, indices)
             await asyncio.to_thread(write_json, target / "choices.json", entries)
-            await asyncio.to_thread(merge_document, doc, entries, initial())
+            state = initial()
+            opts = job.get("parameters", {})
+            if opts.get("web") and self.s.spec_web_enabled:
+                state["budget"] = bool(opts.get("budget"))
+                schedule(
+                    entries,
+                    state,
+                    opts.get("web_mode", "missing"),
+                    opts.get("web_region") or self.s.spec_web_region,
+                )
+                await asyncio.to_thread(write_json, target / "review.json", state)
+            await asyncio.to_thread(merge_document, doc, entries, state)
         if all("characteristic_extraction" in item for item in doc["items"]):
             summary = {
                 "items": [

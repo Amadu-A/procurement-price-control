@@ -1,13 +1,15 @@
 # app/application/specification_review.py
 """Проверка ревизии и коммерческих условий для подтверждения расчёта без оформления заказа."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from app.application.timing import timed
 from app.domain.catalog import fingerprint
-from app.domain.specification_recalculation import propose, recalculate, targets
-from app.domain.specification_review import InvalidSelection, present, totals
+from app.domain.specification_online import cancel, display_job, schedule
+from app.domain.specification_recalculation import differences, propose, recalculate, targets
+from app.domain.specification_review import InvalidSelection, current, present, totals
 
 
 class ReviewError(Exception):
@@ -33,6 +35,7 @@ def response(job: dict, rows: list[dict], state: dict, changed: set | None = Non
     """Для изменения передаются только затронутые строки. Сумма всегда относится ко всей книге."""
     return dict(
         job_id=str(job["id"]),
+        web=display_job(state),
         filename=job["filename"],
         revision=state["revision"],
         status=state["status"],
@@ -48,7 +51,8 @@ def response(job: dict, rows: list[dict], state: dict, changed: set | None = Non
 class SpecificationReview:
     """Решения защищены теми же правами и сроками, что и исходное задание."""
 
-    def __init__(self, jobs, documents, catalog, settings):
+    def __init__(self, jobs, documents, catalog, settings, online=None):
+        self.online = online
         self.jobs, self.documents, self.catalog, self.settings = jobs, documents, catalog, settings
 
     async def load(self, job: dict) -> tuple[list[dict], dict]:
@@ -71,6 +75,79 @@ class SpecificationReview:
         rows, state = await self.load(job)
         return response(job, rows, state)
 
+    async def internet(self, ident, owner, payload):
+        async with self.jobs.locked(ident, owner) as (job, conn):
+            rows, state = await self.load(job)
+            if payload["revision"] != state["revision"]:
+                raise ReviewError("Обновите документ", "stale", review=response(job, rows, state))
+            if state["status"] == "approved":
+                raise InvalidSelection("Утверждённая версия зафиксирована")
+            if payload["action"] == "cancel":
+                cancel(state)
+            else:
+                if not self.settings.spec_web_enabled:
+                    raise InvalidSelection("Поиск отключён")
+                key = payload.get("row_id")
+                if key is not None and not any(r["row_id"] == key for r in rows):
+                    raise InvalidSelection("Нет такой строки")
+                if key is None and state.get("web", {}).get("todo"):
+                    raise InvalidSelection("Поиск уже выполняется")
+                state["budget"] = bool(job["parameters"].get("budget"))
+                schedule(
+                    rows,
+                    state,
+                    payload["mode"],
+                    payload.get("region") or self.settings.spec_web_region,
+                    key,
+                )
+            state["revision"] += 1
+            await self.jobs.mark_web(conn, job, bool(state.get("web", {}).get("todo")))
+            await self.documents.save_review(job, state)
+            return response(job, rows, state)
+
+    async def check_pages(self, job, rows, state, draft):
+        changes = []
+
+        async def verify(row):
+            key = row["row_id"]
+            old = current(row, state)
+            p = old["price"]
+            new = await self.online.recheck(job, row, p)
+            delta = differences(p, new)
+            delta.pop("offer_version_id", None)
+            for field in (
+                "region",
+                "availability",
+                "pricing_eligibility",
+                "match_status",
+                "differences",
+            ):
+                if p.get(field) != new.get(field):
+                    delta[field] = [p.get(field), new.get(field)]
+            if delta:
+                changes.append(dict(row_id=key, excel_row=row["excel_row"], fields=delta))
+            draft["updates"][key] = dict(source=old["source"], price=new)
+            options = draft["online"][key]
+            options["choices"] = [
+                new if v["offer_id"] == new["offer_id"] else v for v in options["choices"]
+            ]
+
+        selected = [r for r in rows if current(r, state)["price"].get("source_type") == "web"]
+        if not selected:
+            return []
+        if not self.settings.spec_web_enabled:
+            raise InvalidSelection(
+                "Проверка сайта отключена. Выберите местный тариф или снимите цену"
+            )
+        try:
+            async with asyncio.timeout(65):
+                await asyncio.gather(*(verify(row) for row in selected))
+        except TimeoutError:
+            raise InvalidSelection(
+                "Проверка продавцов не завершена. Повторите утверждение"
+            ) from None
+        return sorted(changes, key=lambda v: v["excel_row"])
+
     @timed
     async def change(self, ident: UUID, owner: str, request: dict) -> dict:
         """Сериализует проверку, пересчёт и публикацию для параллельных вкладок."""
@@ -89,7 +166,24 @@ class SpecificationReview:
                     "stale",
                     review=response(job, rows, state),
                 )
+            if approval and state.get("web"):
+                if state["web"]["todo"] and not request.get("finish_web"):
+                    raise ReviewError(
+                        "Дождитесь поиска или завершите с текущими результатами", "running"
+                    )
+                count = sum(present(r, state)["needs_source"] for r in rows)
+                if count and not request.get("keep_suggested"):
+                    raise ReviewError(
+                        "Выберите источник или оставьте предложенные варианты",
+                        "sources",
+                        count=count,
+                    )
             draft, suppliers = propose(rows, state, request)
+            if approval and draft.get("web"):
+                cancel(draft)
+                page_changes = await self.check_pages(job, rows, state, draft)
+            else:
+                page_changes = []
             rules = None
             if not approval:
                 rules = (
@@ -113,6 +207,8 @@ class SpecificationReview:
                 if v.get("quote_warning")
             }
             changed, deltas = recalculate(rows, state, draft, request, offers, rules, context)
+            deltas.extend(page_changes)
+            changed.update(v["row_id"] for v in page_changes)
             draft.update(revision=state["revision"] + 1, status="draft")
             for k in ("approved_at", "approved_from", "publication"):
                 draft.pop(k, None)
@@ -146,6 +242,8 @@ class SpecificationReview:
                     [row["excel_row"] for row in rows],
                     approved=True,
                 )
+                if draft.get("web"):
+                    await self.jobs.mark_web(connection, job, False)
                 result = response(job, rows, draft, changed)
             validate_job(job, self.settings.spec_retention_hours)
             await self.documents.save_review(job, draft)

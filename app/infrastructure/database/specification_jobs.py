@@ -152,6 +152,30 @@ class SpecificationJobs:
         async with self.engine.begin() as conn:
             await self.jobs.finish(conn, job, summary=summary)
 
+    async def pending_web(self):
+        """Признак в задании позволяет продолжить прерванную проверку без обхода файлов."""
+        async with self.engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    select(jobs.c.id, jobs.c.actor)
+                    .where(
+                        jobs.c.kind == "spec_pricing",
+                        jobs.c.status == "succeeded",
+                        jobs.c.progress["web_pending"].astext == "true",
+                    )
+                    .order_by(jobs.c.finished_at)
+                    .limit(1)
+                )
+            ).first()
+            return tuple(row) if row else None
+
+    async def mark_web(self, conn, job, pending):
+        await conn.execute(
+            update(jobs)
+            .where(jobs.c.id == job["id"])
+            .values(progress={**job["progress"], "web_pending": pending})
+        )
+
     async def latest_index(self, active=False):
         stmt = (
             select(jobs)

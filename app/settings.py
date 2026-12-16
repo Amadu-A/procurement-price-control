@@ -44,6 +44,24 @@ class Settings(BaseSettings):
     spec_max_bytes: int = Field(default=8388608, ge=8192, le=33554432)
     spec_retention_hours: int = Field(default=168, ge=1, le=2160)
     spec_search_concurrency: int = Field(default=1, ge=1, le=4)
+    spec_web_enabled: bool = True
+    spec_web_url: str = "http://searxng:8080/search"
+    spec_web_region: str = "Москва и Московская область"
+    spec_web_concurrency: int = Field(default=2, ge=1, le=4)
+    spec_web_pages: int = Field(default=8, ge=1, le=12)
+    spec_web_per_domain: int = Field(default=1, ge=1, le=2)
+    spec_web_results: int = Field(default=20, ge=1, le=20)
+    spec_web_first: int = Field(default=5, ge=1, le=10)
+    spec_web_max_pages: int = Field(default=10, ge=1, le=10)
+    spec_web_queries: int = Field(default=3, ge=1, le=3)
+    spec_web_search_hours: int = Field(default=24, ge=1, le=168)
+    spec_web_price_hours: int = Field(default=24, ge=1, le=168)
+    spec_web_facts_days: int = Field(default=30, ge=1, le=90)
+    spec_web_empty_hours: int = Field(default=6, ge=1, le=72)
+    spec_web_timeout: int = Field(default=12, ge=3, le=45)
+    spec_web_max_bytes: int = Field(default=3200000, ge=50000, le=8388608)
+    spec_web_interval: float = Field(default=2, ge=0.3, le=30)
+    spec_web_render: bool = True
     spec_extracting_key: SecretStr = SecretStr("")
     spec_mapper_key: SecretStr = SecretStr("")
     app_env: str

@@ -1,0 +1,184 @@
+# app/domain/specification_online.py
+"""Очередь наблюдений, независимый выбор и сравнение стоимости запрошенной партии."""
+
+from datetime import UTC, datetime
+from decimal import Decimal
+from uuid import uuid4
+
+
+def now():
+    return datetime.now(UTC).isoformat()
+
+
+def schedule(rows, state, mode, region, key=None):
+    """Каждый запуск получает свою метку. Результат отменённой попытки не применяется."""
+    previous = state.get("web", {})
+    todo = previous.get("todo", {}).copy() if key is not None else {}
+    run = str(uuid4())
+    for row in rows:
+        k = row["row_id"]
+        p = state["updates"].get(k, {}).get("price", row["automatic"])
+        if (
+            k == key
+            or key is None
+            and (
+                mode == "all"
+                or not p["total"]
+                or mode == "unconfirmed"
+                and (p["requires_confirmation"] or p["match_status"] != "exact")
+            )
+        ):
+            todo[k] = dict(run=run, region=region)
+    state["web"] = dict(
+        status="running" if todo else "completed",
+        mode=mode,
+        region=region,
+        todo=todo,
+        started_at=now(),
+        total=len(todo),
+        processed=0,
+        errors=0,
+        metrics={},
+        finished_at=None if todo else now(),
+    )
+    state.setdefault("online", {})
+
+
+def cancel(state):
+    job = state.get("web")
+    if job and job["todo"]:
+        job.update(status="cancelled", finished_at=now(), todo={})
+
+
+def display_job(state):
+    if not (job := state.get("web")):
+        return None
+    return {k: v for k, v in job.items() if k != "todo"}
+
+
+def websites(row, state):
+    return state.get("online", {}).get(row["row_id"], {}).get("choices", [])
+
+
+def suggested(row, state):
+    local = row["automatic"]
+    if local["total"]:
+        return local
+    return next(
+        (v for v in websites(row, state) if v["status"] != "reference" or state.get("budget")),
+        local,
+    )
+
+
+def comparison(a, b):
+    """Сравниваем суммы, а не тарифы. Неизвестный НДС не даёт оснований выбрать победителя."""
+    if not a or not b or not a.get("total") or not b.get("total"):
+        return dict(status="single", winner=None, reason="Недостаточно двух применимых цен")
+    reason = None
+    if a["currency"] != b["currency"]:
+        reason = "Разные валюты"
+    elif not all(p.get("vat_comparable") for p in (a, b)) or a["vat_basis"] != b["vat_basis"]:
+        reason = "Различается или не подтверждён НДС"
+    elif any(
+        p.get("pricing_eligibility") == "excluded"
+        or p.get("conflicting_characteristics")
+        or p.get("source_conflicts")
+        for p in (a, b)
+    ):
+        reason = "Разные технические требования"
+    elif any(p.get("conditional") or p.get("region_mismatch") for p in (a, b)):
+        reason = "Условия тарифа или регион не подтверждены"
+    elif any(p.get("split_delivery") for p in (a, b)) and bool(a.get("split_delivery")) != bool(
+        b.get("split_delivery")
+    ):
+        reason = "Нужно согласовать состав отрезков"
+    elif any(
+        p.get("unit_changed") and not p.get("pack_size") and not p.get("actual_quantity")
+        for p in (a, b)
+    ):
+        reason = "Неизвестно содержимое упаковки"
+    delivery = [v.get("agreed_delivery") for v in (a, b)]
+    if not reason and delivery.count(None) == 1:
+        reason = "Разный состав затрат"
+    if reason:
+        return dict(status="incomparable", winner=None, reason="Цены несопоставимы. " + reason)
+    totals = [Decimal(p["total"]) for p in (a, b)]
+    if None not in delivery:
+        totals = [x + Decimal(y) for x, y in zip(totals, delivery, strict=True)]
+    diff = totals[0] - totals[1]
+    return dict(
+        status="different" if diff else "equal",
+        winner="local" if diff < 0 else "web" if diff > 0 else None,
+        difference=str(abs(diff)),
+        currency=a["currency"],
+        estimated=any(
+            v.get("is_estimated") or v["pricing_eligibility"] == "reference_only" for v in (a, b)
+        ),
+        reason="Без доставки" if None in delivery else "С согласованной доставкой",
+    )
+
+
+def sides(row, state, entry, local):
+    k = row["row_id"]
+    result = state.get("online", {}).get(k, {})
+    p = entry["price"]
+    selection = (
+        "web"
+        if p.get("source_type") == "web"
+        else "local"
+        if p["total"]
+        else "cleared"
+        if entry["source"] == "cleared"
+        else None
+    )
+    memory = state.get("sides", {}).get(k, {})
+
+    def ordered(seq, side):
+        active = p["offer_id"] if side == selection else memory.get(side)
+        return sorted(seq, key=lambda x: x["offer_id"] != active)
+
+    a = ordered(local, "local")
+    b = ordered(websites(row, state), "web")
+    return dict(
+        choices=a,
+        web_choices=b,
+        selected_source=selection,
+        needs_source=bool(
+            a and b and entry["source"] == "automatic" and state["status"] != "approved"
+        ),
+        comparison=comparison(a[0] if a else None, b[0] if b else None),
+        web_status="running" if k in state.get("web", {}).get("todo", {}) else result.get("status"),
+        web_reason=result.get("reason"),
+        web_nearest=result.get("nearest"),
+    )
+
+
+def record(state, key, task, report, filename):
+    """На диск в журнале попадает полная проверка, в текущее состояние только компактный результат."""
+    job = state["web"]
+    if job["todo"].get(key) != task or state["status"] == "approved":
+        return False
+    previous = state["online"].get(key, {})
+    choices = report["choices"]
+    active = state["updates"].get(key, {}).get("price", {})
+    if active.get("source_type") == "web" and not any(
+        v["offer_id"] == active["offer_id"] for v in choices
+    ):
+        choices = [active, *choices[:2]]
+    state["online"][key] = dict(
+        status=report["status"],
+        reason=report["reason"],
+        choices=choices,
+        nearest=report.get("nearest"),
+        files=[*previous.get("files", []), filename],
+    )
+    job["processed"] += 1
+    job["errors"] += report["status"] in {"error", "partial"}
+    for k, n in report["metrics"].items():
+        job["metrics"][k] = job["metrics"].get(k, 0) + n
+    del job["todo"][key]
+    if not job["todo"]:
+        job.update(status="completed", finished_at=now())
+    if previous.get("choices") != choices and (previous.get("choices") or choices):
+        state.update(revision=state["revision"] + 1, status="draft")
+    return True

@@ -4,6 +4,7 @@
 from collections import defaultdict
 from decimal import Decimal
 
+from app.domain.specification_online import websites
 from app.domain.specification_prices import choose_price, group, specification_costs
 from app.domain.specification_review import (
     EMPTY,
@@ -50,13 +51,25 @@ def propose(rows: list[dict], state: dict, request: dict) -> tuple[dict, set[str
     if row is None:
         raise InvalidSelection("Исходная позиция не найдена")
     old = current(row, state)["price"]
+    draft["sides"] = state.get("sides", {}).copy()
     match request["action"]:
         case "reset":
             draft["updates"].pop(key, None)
+            draft["sides"].pop(key, None)
         case "clear":
             draft["updates"][key] = {"source": "cleared", "price": cleared(row)}
         case "select":
-            selected = choice(row, request["offer_id"])
+            selected = next(
+                (
+                    v
+                    for v in websites(row, state)
+                    if v["offer_id"] == request["offer_id"] and v["selectable"]
+                ),
+                None,
+            )
+            side = "web" if selected else "local"
+            selected = selected or choice(row, request["offer_id"])
+            draft["sides"][key] = {**draft["sides"].get(key, {}), side: selected["offer_id"]}
             draft["updates"][key] = {"source": "manual", "price": selected}
         case _:
             raise InvalidSelection("Неизвестная операция")
@@ -80,10 +93,14 @@ def targets(
     ids = set()
     for row in rows:
         p = current(row, state)["price"]
-        if p["offer_id"] and (
-            request["action"] == "approve"
-            or row["row_id"] == request["row_id"]
-            or (p["supplier_id"] in suppliers and p["discount_rule_ids"])
+        if (
+            p.get("source_type") != "web"
+            and p["offer_id"]
+            and (
+                request["action"] == "approve"
+                or row["row_id"] == request["row_id"]
+                or (p["supplier_id"] in suppliers and p["discount_rule_ids"])
+            )
         ):
             ids.add(p["product_id"])
         ids.update(v["product_id"] for v in row["choices"] if v["supplier_id"] in threshold)
@@ -172,7 +189,7 @@ def recalculate(
     for row in rows:
         k = row["row_id"]
         p = current(row, draft)["price"]
-        if not p["offer_id"]:
+        if not p["offer_id"] or p.get("source_type") == "web":
             continue
         if (
             not approval

@@ -110,7 +110,13 @@ def page(request: Request, template: str, title: str, **context):
 
 @router.get("/specification-pricing")
 async def pricing_specification(request: Request):
-    return page(request, "specification_pricing", "Заполнение цен")
+    return page(
+        request,
+        "specification_pricing",
+        "Заполнение цен",
+        web_enabled=c(request).settings.spec_web_enabled,
+        web_region=c(request).settings.spec_web_region,
+    )
 
 
 @router.get("/")

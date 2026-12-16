@@ -3,6 +3,7 @@
 
 from decimal import Decimal
 
+from app.domain.specification_online import display_job, sides, suggested, websites
 from app.domain.specification_variants import menu_order
 
 EMPTY = dict.fromkeys(
@@ -103,6 +104,7 @@ def make_registry(doc: dict, indices: list[int]) -> list[dict]:
                 name=src["Caption"],
                 quantity=str(src.get("Quantity") or ""),
                 unit=str(src.get("Units") or ""),
+                facts=item.get("characteristic_extraction", {}).get("evidence", []),
                 note=src.get("Note") or "",
                 brand=src.get("Brand") or "",
                 article=src.get("Article") or "",
@@ -135,7 +137,9 @@ def initial() -> dict:
 
 def current(row: dict, state: dict) -> dict:
     """Читает последнее подтверждённое сервером решение или исходный снимок."""
-    return state["updates"].get(row["row_id"], {"source": "automatic", "price": row["automatic"]})
+    return state["updates"].get(
+        row["row_id"], {"source": "automatic", "price": suggested(row, state)}
+    )
 
 
 def choice(row: dict, offer_id: str) -> dict:
@@ -177,7 +181,12 @@ def totals(rows: list[dict], state: dict, baseline: dict) -> dict:
         modified += item["source"] != "automatic"
         reference = p["status"] == "reference"
         option = next(
-            (v for v in row["choices"] if v["pricing_eligibility"] == "reference_only"), None
+            (
+                v
+                for v in row["choices"] + websites(row, state)
+                if v["pricing_eligibility"] == "reference_only"
+            ),
+            None,
         )
         if reference or option:
             references += 1
@@ -230,8 +239,26 @@ def present(row: dict, state: dict) -> dict:
             )
         options.append({k: values.get(k) for k in MENU_FIELDS})
     options.sort(key=lambda v: v["offer_id"] != p["offer_id"])
+    online = sides(row, state, item, options)
+    online["web_choices"] = [
+        {
+            k: v.get(k)
+            for k in (
+                *MENU_FIELDS,
+                "checked_at",
+                "region",
+                "seller_domain",
+                "availability",
+                "web_version",
+            )
+        }
+        for v in online["web_choices"]
+    ]
     clarify = p["status"] == "reference" or (
-        not p["total"] and any(v["pricing_eligibility"] == "reference_only" for v in options)
+        not p["total"]
+        and any(
+            v["pricing_eligibility"] == "reference_only" for v in options + online["web_choices"]
+        )
     )
     return {k: row[k] for k in ("row_id", "excel_row", "name", "quantity", "unit")} | dict(
         automatic_offer_id=row["automatic"]["offer_id"],
@@ -241,7 +268,8 @@ def present(row: dict, state: dict) -> dict:
         selection_source=item["source"],
         reason=p["reason"],
         warnings=p["warnings"],
-        choices=options,
+        nearest=row.get("nearest"),
+        **online,
         match_status=p["match_status"],
         pricing_eligibility=p["pricing_eligibility"],
         requires_confirmation=p["requires_confirmation"],
@@ -260,6 +288,8 @@ def merge_document(doc: dict, rows: list[dict], state: dict) -> dict:
         "status": state["status"],
         "approved_at": state.get("approved_at"),
     }
+    if state.get("web"):
+        doc["review"]["web"] = display_job(state)
     for row, item in zip(rows, doc["items"], strict=True):
         resolved = current(row, state)
         p = resolved["price"]
@@ -276,8 +306,16 @@ def merge_document(doc: dict, rows: list[dict], state: dict) -> dict:
                         if k in p and k not in {"product_name", "product_article"}
                     }
                 )
+        view = present(row, state)
         item["pricing"] = dict(
             p,
+            selected_source=view["selected_source"],
+            suggested_offer_id=suggested(row, state)["offer_id"],
+            local_offer_id=next((v["offer_id"] for v in view["choices"]), None),
+            web_offer_id=next((v["offer_id"] for v in view["web_choices"]), None),
+            web_variants=websites(row, state),
+            comparison=view["comparison"],
+            needs_source=view["needs_source"],
             variants=variants,
             automatic_pricing=row["automatic"],
             row_id=row["row_id"],

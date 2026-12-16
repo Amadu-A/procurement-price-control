@@ -499,4 +499,6 @@ class SpecificationPricing:
         summary.update(doc["pricing_summary"])
         summary.update(unpriced=total - summary["priced"], processed=total, stage="Завершено")
         await self.documents.results(job, doc, indices)
+        if options.get("web") and self.s.spec_web_enabled:
+            summary["web_pending"] = True
         await self.jobs.finish(job, summary | {"result_path": str(job["lease_token"])})
