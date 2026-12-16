@@ -1,7 +1,9 @@
 /* app/presentation/static/specification_web.css */
+.spec-work .spec-form { min-width:0; grid-template-columns:minmax(0,1fr); }
+.spec-form > *, #spec-online-options > * { min-width:0; max-width:100%; overflow-wrap:anywhere; }
 #spec-online-options { display:grid; gap:.55rem; background:#f4f7fb; border-radius:.55rem; padding:.75rem; }
-#spec-online-options label { justify-content:space-between; font-size:.86rem; }
-#spec-online-options :is(input, select) { min-width:0; flex:1; padding:.3rem; font-size:.86rem; }
+#spec-online-options label { display:grid; grid-template-columns:auto minmax(0,1fr); font-size:.86rem; }
+#spec-online-options :is(input, select) { width:100%; min-width:0; flex:1; padding:.3rem; font-size:.86rem; }
 #spec-online-options .button, .spec-online-status .button { font-size:.82rem; min-height:2rem; }
 .spec-review__header h2, [data-source-confirm] p { margin:0; }
 .spec-online-status { margin-top:.4rem; display:flex; gap:.7rem; align-items:center; font-size:.84rem; color:#465f78; }
@@ -15,7 +17,7 @@
 .spec-work.is-reviewed.is-comparing { grid-template-columns:minmax(17rem,24fr) minmax(0,76fr); }
 .spec-work.is-reviewed.is-folded { grid-template-columns:minmax(0,1fr); }
 .spec-work.is-folded .spec-work__sidebar { display:none; }
-.is-comparing .spec-table { min-width:54rem; font-size:.86rem; }
+.is-comparing .spec-table { min-width:51rem; font-size:.86rem; }
 .is-comparing .spec-table__source { width:21%; }
 .is-comparing .spec-table :is(col:nth-child(2),col:nth-child(4)) { width:24%; }
 .is-comparing .spec-table tbody > tr > * { vertical-align:top; padding:.55rem .45rem; }

@@ -60,6 +60,10 @@ PROTECTION = {
 FASTENERS = {"болт", "гайка", "шайба"}
 KINDS = tuple((k, re.compile(pattern)) for k, pattern in KINDS)
 ALIAS = {
+    "лоток": ["лоток", "лотк"],
+    "угол": ["угол", "угла"],
+    "шайба": ["шайб"],
+    "гайка": ["гайк"],
     "сборка": ["шкаф", "щит", "вру"],
     "индикатор": ["индикатор напряж", "указатель напряж"],
     "галоши": ["галош", "калош"],
@@ -494,6 +498,11 @@ def assess_profile(row, wanted, offer, own):
         conflicts.append("Иное исполнение ответвителя")
     if kind in {"переключатель", "розетка"} and kind_of(f.get("тип изделия", "")) not in {"", kind}:
         conflicts.append("Противоречие типа товара и заголовка")
+    if kind == "гайка" and re.search(
+        r"удлиненн|колпач|din\s*(?:6334|1587|985)\b|врезн|мебельн|забивн|заклепочн|с нейлонов|самоконтр",
+        text,
+    ):
+        conflicts.append("Специальное исполнение гайки")
     if kind == "знак" and "text" not in wanted:
         conflicts.append("Не задана надпись")
     if kind == "хомут" and re.search("труб|сантех|червячный|силовой", text):

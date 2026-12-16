@@ -276,6 +276,14 @@ export function reviewPanel(form,result) {
             }
         }
     }
+    confirmSources.querySelector("[data-keep]").addEventListener("click",()=>{
+        change({keep_suggested:true,finish_web:online?.status==="running"});
+    });
+    confirmSources.querySelector("[data-decide]").addEventListener("click",()=>{
+        confirmSources.hidden=true;
+        const first=[...rows.values()].find(row=>row.needs_source);
+        if (first) focusRow(first.row_id);
+    });
     approve.addEventListener("click",()=>{
         const unresolved=[...rows.values()].filter(row=>row.needs_source);
         const waiting=online?.status==="running";
@@ -288,10 +296,8 @@ export function reviewPanel(form,result) {
         const keep=confirmSources.querySelector("[data-keep]");
         keep.textContent=unresolved.length ? "Оставить предложенные варианты ("+unresolved.length+")" : "Завершить с текущими результатами";
         if (unresolved.length && waiting) keep.textContent+=" и остановить поиск";
-        keep.onclick=()=>change({keep_suggested:true,finish_web:waiting});
         const decide=confirmSources.querySelector("[data-decide]");
         decide.textContent=unresolved.length ? "Перейти к выбору" : "Дождаться";
-        decide.onclick=()=>{confirmSources.hidden=true; if (unresolved.length) focusRow(unresolved[0].row_id);};
         decide.focus();
     });
     panel.querySelector("[data-confirm]").addEventListener("click",()=>{ if (pending) change(pending); });

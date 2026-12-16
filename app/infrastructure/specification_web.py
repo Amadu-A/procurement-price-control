@@ -231,7 +231,7 @@ class OnlineClient:
 
     def put(self, path, value, hours):
         path.parent.mkdir(exist_ok=True, parents=True)
-        tmp = path.with_suffix("." + str(uuid4()) + ".part")
+        tmp = path.with_name(uuid4().hex + ".part")
         tmp.write_text(
             json.dumps(
                 dict(expires=time.time() + hours * 3600, value=value),

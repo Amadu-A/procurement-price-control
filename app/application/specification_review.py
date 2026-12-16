@@ -166,6 +166,8 @@ class SpecificationReview:
                     "stale",
                     review=response(job, rows, state),
                 )
+            if state.get("web") and state["status"] == "approved":
+                raise InvalidSelection("Утверждённая версия зафиксирована")
             if approval and state.get("web"):
                 if state["web"]["todo"] and not request.get("finish_web"):
                     raise ReviewError(
@@ -244,7 +246,7 @@ class SpecificationReview:
                 )
                 if draft.get("web"):
                     await self.jobs.mark_web(connection, job, False)
-                result = response(job, rows, draft, changed)
+                result = response(job, rows, draft, None if draft.get("web") else changed)
             validate_job(job, self.settings.spec_retention_hours)
             await self.documents.save_review(job, draft)
             return result

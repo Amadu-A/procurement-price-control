@@ -20,7 +20,7 @@ from app.domain.specification_characteristic_matching import (
 )
 from app.domain.specification_decisions import details, eligibility, pressure_discrepancy
 from app.domain.specification_evidence import cable_designations, comparable, interpreted
-from app.domain.specification_profiles import assess_profile, profile
+from app.domain.specification_profiles import COUNTRIES, assess_profile, clean_row, profile
 from app.domain.specification_requirements import (
     IDENTITY,
     comment,
@@ -441,10 +441,48 @@ def article_options(row, card, options):
     return results
 
 
+def apply_requested_code(row: dict, offer: dict, assessment: dict) -> None:
+    """Совпадение по свойствам без запрошенного кода даёт только ориентир."""
+    code = canonical(str(row.get("article") or ""))
+    if not code or not assessment["accepted"]:
+        return
+    if code in {canonical(str(offer.get(k) or "")) for k in ("article", "mpn")} or contains(
+        canonical(offer.get("name") or ""), code
+    ):
+        return
+    restriction = re.search(
+        r"только данн|замена запрещена|без замен|аналог\w* не допуска",
+        canonical(row["name"] + " " + (row.get("note") or "")),
+    )
+    difference = "Не подтверждён артикул " + code
+    assessment.update(
+        accepted=False,
+        relation="analogue",
+        differences=[difference],
+        match_status="insufficient",
+        pricing_eligibility="excluded" if restriction else "reference_only",
+        requires_confirmation=True,
+        order_allowed=False,
+        reasons=[
+            difference,
+            *(["Замена запрещена"] if restriction else []),
+            *assessment["reasons"],
+        ],
+    )
+
+
 def evaluate(row, features, ranked, cards):
-    wanted = features.get("verified", [])
+    row = clean_row(row)
     custom = profile(row)
     d = dictionary()
+    wanted = [
+        f
+        for f in features.get("verified", [])
+        if not (
+            d.definitions.get(f["name"], {}).get("role") in {"brand", "maker", "organization"}
+            and canonical(str(f["value"])) in COUNTRIES
+        )
+    ]
     specific = any(f["name"] != d.roles["type"] for f in wanted)
     typed = any(f["name"] == d.roles["type"] for f in wanted)
     residual = required_designations(row, wanted)
@@ -489,6 +527,8 @@ def evaluate(row, features, ranked, cards):
                     or (None if typed and specific else "Недостаточно исходных признаков"),
                 )
             )
+            if not custom:
+                apply_requested_code(row, offer, assessment)
             report["offers"].append({"id": offer["id"], **assessment})
             if assessment["accepted"]:
                 matches.append(offer["id"])

@@ -66,6 +66,20 @@ class OnlinePricing:
             settings,
         )
         self.vlm = asyncio.Semaphore(1)
+        self.batch = {}
+        self.batch_job = None
+
+    async def lookup(self, query, region, metrics, run):
+        """Один ответ на повторяющийся запрос внутри прохода, включая частичный сбой движков."""
+        if not run:
+            return await self.client.search(query, region, metrics)
+        key = (run, region, query)
+        if key in self.batch:
+            metrics["shared_queries"] += 1
+            return dict(await self.batch[key], shared=True)
+        task = asyncio.create_task(self.client.search(query, region, metrics))
+        self.batch[key] = task
+        return await task
 
     async def prompt(self, system, schema, values, report):
         try:
@@ -197,7 +211,7 @@ class OnlinePricing:
             report["errors"].append("Страница — " + reason)
             return [], None
 
-    async def process(self, job, row, region):
+    async def process(self, job, row, region, run=None):
         metrics = Counter()
         report = dict(
             region=region,
@@ -210,13 +224,13 @@ class OnlinePricing:
             version=prompts.VERSION,
         )
         try:
-            await self.find(job, row, region, report)
+            await self.find(job, row, region, report, run)
         except Exception as exc:
             report.update(status="error", reason="Проверка прервана. " + error_text(exc))
         report["finished_at"] = now()
         return report
 
-    async def find(self, job, row, region, report):
+    async def find(self, job, row, region, report, run):
         s = self.s
         queue = queries(row)
         if not queue:
@@ -234,7 +248,7 @@ class OnlinePricing:
                 continue
             t = time.monotonic()
             try:
-                res = await self.client.search(q, region, report["metrics"])
+                res = await self.lookup(q, region, report["metrics"], run)
             except Exception as exc:
                 report["queries"].append(dict(query=q, error=error_text(exc)))
                 report["errors"].append("SearXNG — " + error_text(exc))
@@ -354,6 +368,7 @@ class OnlinePricing:
 
     async def step(self):
         if not (pair := await self.jobs.pending_web()):
+            self.batch.clear()
             await asyncio.to_thread(self.client.expire)
             return False
         async with self.jobs.locked(*pair) as (job, conn):
@@ -372,9 +387,14 @@ class OnlinePricing:
                 return True
             rows = await self.documents.registry(job)
             tasks = list(work.items())[: self.s.spec_web_concurrency]
+            if job["id"] != self.batch_job:
+                self.batch.clear()
+                self.batch_job = job["id"]
+            active = {v["run"] for v in work.values()}
+            self.batch = {k: v for k, v in self.batch.items() if k[0] in active}
         # Ожидание сети не удерживает транзакцию и не мешает редактированию.
         reports = await asyncio.gather(
-            *(self.process(job, rows[int(k)], task["region"]) for k, task in tasks)
+            *(self.process(job, rows[int(k)], task["region"], task["run"]) for k, task in tasks)
         )
         async with self.jobs.locked(*pair) as (job, conn):
             state = await self.documents.review_state(job)
@@ -388,6 +408,7 @@ class OnlinePricing:
                 record(state, k, task, report, filename)
             await self.documents.save_review(job, state)
             if not todo:
+                self.batch.clear()
                 await self.jobs.mark_web(conn, job, False)
         return True
 

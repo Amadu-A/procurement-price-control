@@ -562,7 +562,7 @@ def best_price(choices: list[dict]) -> dict:
         len(
             {
                 (
-                    c["supplier_id"],
+                    c.get("seller_domain") or c["supplier_id"],
                     c["source_type"],
                     c["source_field"],
                     c["source_vat_mode"],

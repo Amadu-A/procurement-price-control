@@ -7,6 +7,7 @@ from decimal import Decimal
 from uuid import UUID, uuid5
 
 from app.domain.catalog import fingerprint
+from app.domain.specification_evidence import validate_row
 from app.domain.specification_prices import price_offer
 from app.domain.specification_profiles import assess_profile, clean_row, norm, profile
 from app.domain.specification_quantities import PriceUnavailable, number, unit
@@ -67,9 +68,19 @@ def check_product(row, card):
     )
     if p := profile(src):
         return assess_profile(src, p, offer, card.get("properties", []))
-    candidate = dict(name=offer["name"], common=[], provenance={}, offer_facts=[offer])
+    candidate = dict(
+        name=offer["name"],
+        common=[],
+        provenance={
+            "text_sources": [{"offer_id": offer["id"], "facts": card.get("properties", [])}]
+        },
+        offer_facts=[offer],
+    )
     _, reports = evaluate(
-        src, {"verified": src.get("facts", [])}, [("single", None)], {"single": candidate}
+        src,
+        {"verified": src.get("facts") or validate_row(src, [])[0]},
+        [("single", None)],
+        {"single": candidate},
     )
     return reports[0]["offers"][0]
 
@@ -198,6 +209,8 @@ def quote(job, row, card, tariff, region, check):
             source_description=card["seller"],
             seller_domain=card["domain"],
             region=card.get("region"),
+            region_mismatch=not card.get("region") and bool(region),
+            conditional=not tariff.get("availability"),
             search_region=region,
             availability=tariff.get("availability"),
             status="reference" if ref else "matched",

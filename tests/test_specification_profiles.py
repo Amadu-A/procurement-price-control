@@ -8,6 +8,7 @@ import pytest
 
 from app.application.specification_pricing import SpecificationPricing
 from app.domain.specification_profiles import assess_profile, clean_row, profile
+from app.domain.structured_matching import apply_requested_code
 
 
 def query(name, code="", brand=""):
@@ -46,6 +47,16 @@ def test_accessories_markings_and_suffix():
         check(row, "Крышка лотка DKC осн.200 L3000 12345K")["pricing_eligibility"]
         == "reference_only"
     )
+
+
+def test_hex_nut_construction():
+    row = query("Гайка шестигранная М6")
+    assert check(row, "Гайка шестигранная DIN 934 M6")["accepted"]
+    for title in (
+        "Гайка удлиненная шестигранная DIN 6334 M6х17",
+        "Гайка шестигранная колпачковая М6",
+    ):
+        assert check(row, title)["pricing_eligibility"] == "excluded"
     wire = query("Провод ПуГПнг(A)-HF 1x4 желто-зеленый")
     assert not check(wire, "Провод ПуГПнг(A)-HF 1x4 синий")["accepted"]
     assert check(wire, "Провод ПуГПнг(A)-HF 1x4 зелено-желтый")["accepted"]
@@ -104,3 +115,17 @@ def test_branch_connection_and_body_are_distinct():
         ]
         == "reference_only"
     )
+
+
+def test_article_in_names_fallback():
+    requested = query("Фланец", "F2")
+    for item, expected in (
+        (dict(sku="F2"), "reference_only"),
+        (dict(mpn="F2"), "automatic"),
+        (dict(name="Фланец F2"), "automatic"),
+    ):
+        result = dict(accepted=True, reasons=[], pricing_eligibility="automatic")
+        apply_requested_code(requested, item, result)
+        assert result["pricing_eligibility"] == expected
+    apply_requested_code(requested | dict(note="Замена запрещена"), {}, result)
+    assert result["pricing_eligibility"] == "excluded"

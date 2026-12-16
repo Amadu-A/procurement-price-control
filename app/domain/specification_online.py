@@ -144,7 +144,11 @@ def sides(row, state, entry, local):
         web_choices=b,
         selected_source=selection,
         needs_source=bool(
-            a and b and entry["source"] == "automatic" and state["status"] != "approved"
+            a
+            and b
+            and p["total"]
+            and entry["source"] == "automatic"
+            and state["status"] != "approved"
         ),
         comparison=comparison(a[0] if a else None, b[0] if b else None),
         web_status="running" if k in state.get("web", {}).get("todo", {}) else result.get("status"),
@@ -161,10 +165,9 @@ def record(state, key, task, report, filename):
     previous = state["online"].get(key, {})
     choices = report["choices"]
     active = state["updates"].get(key, {}).get("price", {})
-    if active.get("source_type") == "web" and not any(
-        v["offer_id"] == active["offer_id"] for v in choices
-    ):
-        choices = [active, *choices[:2]]
+    if active.get("source_type") == "web":
+        others = [v for v in choices if v["offer_id"] != active["offer_id"]]
+        choices = [active, *others[:2]]
     state["online"][key] = dict(
         status=report["status"],
         reason=report["reason"],

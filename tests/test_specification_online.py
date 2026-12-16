@@ -1,6 +1,9 @@
 # tests/test_specification_online.py
 """Публичные предложения и сохранение приоритета ручного решения."""
 
+import asyncio
+import threading
+import time
 from collections import Counter
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -60,8 +63,9 @@ def page(text):
     )
 
 
-def value(text):
+def value(text, region=REGION):
     c = page(text)
+    c["region"] = region
     return quote(JOB, source(), c, c["tariffs"][0], REGION, check_product(source(), c))
 
 
@@ -99,7 +103,7 @@ def test_queries():
 
 def test_revisions():
     row = source()
-    offer = value("85 ₽/шт.")
+    offer = value("85 ₽/шт.", None)
     state = initial()
     schedule([row], state, "all", REGION)
     task = state["web"]["todo"]["0"]
@@ -161,3 +165,51 @@ def test_main_offer_ignores_adjacent_price_and_expired_special():
         and c["tariffs"][0]["amount"] == "134.07"
     )
     assert public_link(URL + "?color=white&srsltid=z") == URL + "?color=white"
+
+
+async def test_batch_isolated_quantities_and_failures(settings, tmp_path):
+    client = OnlineClient(settings, Storage(tmp_path))
+    online = OnlinePricing(None, None, client, None, settings)
+    client.search = AsyncMock(return_value=dict(results=[dict(url=URL)], errors=[]))
+    client.page = AsyncMock(return_value=page("85 ₽/шт"))
+    rows = (source(), source(row_id="1", quantity="2"))
+    a, b = await asyncio.gather(*(online.process(JOB, row, REGION, "run") for row in rows))
+    assert a["choices"][0]["total"] == "4080.00"
+    assert b["choices"][0]["total"] == "170.00"
+    assert client.search.await_count == 2
+    assert a["metrics"]["shared_queries"] + b["metrics"]["shared_queries"] == 2
+    client.search = AsyncMock(side_effect=SourceAccessError("Недоступен"))
+    assert (await online.process(JOB, source(), REGION, "retry"))["status"] == "error"
+    assert client.search.await_count == 1
+
+
+async def test_page_limits(settings, tmp_path, monkeypatch):
+    cfg = settings.model_copy(update={"spec_web_pages": 8, "spec_web_per_domain": 1})
+    client = OnlineClient(cfg, Storage(tmp_path))
+    gate = threading.Lock()
+    busy = Counter()
+    marks = Counter()
+    metrics = Counter()
+
+    def load(url, settings, render):
+        host = url.split("/")[2]
+        with gate:
+            busy[host] += 1
+            marks["domain"] = max(marks["domain"], busy[host])
+            marks["all"] = max(marks["all"], sum(busy.values()))
+        time.sleep(0.03)
+        with gate:
+            busy[host] -= 1
+        if url.endswith("/failed"):
+            raise SourceAccessError("Ошибка страницы")
+        return dict(body="<main><h1>Товар</h1></main>", final=url, digest="1", rendered=False)
+
+    monkeypatch.setattr("app.infrastructure.specification_web.load_page", load)
+    urls = [f"https://s{i}.example/{j}" for i in range(10) for j in range(2)]
+    await asyncio.gather(*(client.page(u, REGION, metrics) for u in [*urls, *urls]))
+    assert 1 < marks["all"] <= 8 and marks["domain"] == 1
+    assert metrics["sites"] == metrics["page_hits"] == len(urls)
+    for _ in range(2):
+        with pytest.raises(SourceAccessError):
+            await client.page(URL + "/failed", REGION, metrics)
+    assert metrics["sites"] == len(urls) + 2

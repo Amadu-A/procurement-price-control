@@ -145,7 +145,7 @@ export function reviewRow(row, navigate, open, controls) {
                 price.className="spec-cheaper";
                 price.append(element("small","Дешевле на "+money(row.comparison.difference,row.comparison.currency)+(row.comparison.estimated ? " · оценка" : "")));
             }
-        } else if (!manual && (near?.purchase_price || near?.tariff?.amount) && !(near.reasons||[]).length && !near?.tariff?.restriction) {
+        } else if (!manual && (near?.purchase_price || near?.tariff?.amount) && (web || ["exact","preliminary"].includes(near.match_status)) && !near?.tariff?.restriction) {
             price.append(element("small","Справочный тариф"),element("strong",money(near.purchase_price||near.tariff.amount,near.currency||near.tariff?.currency||"")),
                 element("small",near.supplier_unit || near.tariff?.unit || "Единица не подтверждена"));
         } else price.append("—");

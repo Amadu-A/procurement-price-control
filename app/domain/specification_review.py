@@ -57,6 +57,10 @@ MENU_FIELDS = (
     "vat_basis",
     "vat_comparable",
     "split_delivery",
+    "unit_changed",
+    "actual_quantity",
+    "source_conflicts",
+    "conflicting_characteristics",
     "offer_id",
     "offer_version_id",
     "product_id",
@@ -105,9 +109,9 @@ def make_registry(doc: dict, indices: list[int]) -> list[dict]:
                 quantity=str(src.get("Quantity") or ""),
                 unit=str(src.get("Units") or ""),
                 facts=item.get("characteristic_extraction", {}).get("evidence", []),
-                note=src.get("Note") or "",
-                brand=src.get("Brand") or "",
-                article=src.get("Article") or "",
+                note=str(src.get("Note") or ""),
+                brand=str(src.get("Brand") or ""),
+                article=str(src.get("Article") or ""),
                 nearest=next(
                     (
                         {k: v.get(k) for k in MENU_FIELDS}
