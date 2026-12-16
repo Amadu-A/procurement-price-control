@@ -557,29 +557,25 @@ def best_price(choices: list[dict]) -> dict:
                 x["offer_id"],
             ),
         )
+
     # При неизвестном налоге разные основания нельзя сортировать по номинальной сумме.
-    same_basis = (
-        len(
-            {
-                (
-                    c.get("seller_domain") or c["supplier_id"],
-                    c["source_type"],
-                    c["source_field"],
-                    c["source_vat_mode"],
-                    c["vat_rate"],
-                    c["price_type"],
-                )
-                for c in choices
-            }
+    def basis(value):
+        return (
+            value.get("seller_domain") or value["supplier_id"],
+            value["source_type"],
+            value["source_field"],
+            value["source_vat_mode"],
+            value["vat_rate"],
+            value["price_type"],
         )
-        == 1
-    )
+
+    same_basis = len({basis(c) for c in choices}) == 1
     if len(choices) > 1 and not same_basis:
         for c in choices:
             c["warnings"].append(
                 "Налоговая база альтернатив не подтверждена, суммы разных предложений несопоставимы."
             )
-    return min(
+    winner = min(
         choices,
         key=lambda x: (
             x["price_type"] != "contract",
@@ -590,6 +586,20 @@ def best_price(choices: list[dict]) -> dict:
             x["offer_id"],
         ),
     )
+    # Сохранённые тарифы XML не должны лишать нас сравнения уже известных котировок
+    # одного поставщика. Сам приоритет основания, НДС и технический допуск сохраняются.
+    if not same_basis and winner["source_type"] == "openapi_products":
+        peers = [c for c in choices if basis(c) == basis(winner)]
+        return min(
+            peers,
+            key=lambda x: (
+                Decimal(x["total"]),
+                Decimal(x["excess_quantity"]),
+                x["unit_changed"],
+                x["offer_id"],
+            ),
+        )
+    return winner
 
 
 def specification_costs(rows, matches, offers, rules, context):

@@ -15,6 +15,8 @@ from app.application.specification_name_matching import SearchUnavailable, Speci
 from app.application.specification_pricing import SpecificationPricing
 from app.application.specification_refresh import WITHDRAWN, annotate, channel, update_selected
 from app.domain.specification_facts import caption_facts
+from app.domain.specification_prices import best_price
+from app.domain.specification_quantities import PriceUnavailable, order_units
 from app.domain.specification_recalculation import propose, recalculate
 from app.domain.specification_review import (
     EMPTY,
@@ -325,3 +327,46 @@ async def test_selected_recheck_inside_ttl_and_outage(settings):
     p, _ = await verify()
     assert p["total"] is None and not p["raw_price"] and p["refresh_status"] == "withdrawn"
     assert service.refresh.await_count == 2
+
+
+def test_catalog_outside_menu_does_not_hide_better_fresh_quote():
+    """Артикулы с одной налоговой базой сравнимы даже при наличии сторонней цены XML."""
+    quote = dict(
+        supplier_id="seller",
+        source_type="openapi_products",
+        source_field="wholesale_price",
+        price_type="contract",
+        vat_comparable=False,
+        source_vat_mode="unknown",
+        vat_rate=None,
+        unit_changed=False,
+        excess_quantity="0",
+        offer_id="a",
+        total="9348.00",
+        warnings=[],
+    )
+    other = quote | {"offer_id": "b", "total": "6333.00", "warnings": []}
+    xml = quote | {
+        "offer_id": "c",
+        "source_type": "price_list",
+        "price_type": "catalog",
+        "total": "99.00",
+        "warnings": [],
+    }
+    assert best_price([quote, other, xml])["offer_id"] == "b"
+    assert best_price([quote, dict(other, supplier_id="another"), xml])["offer_id"] == "a"
+
+
+def test_uncertain_piece_or_box_is_not_a_lot():
+    box = seller(
+        source_kind="openapi",
+        price_unit="Штука",
+        original_name="Ввод PG13,5 50 шт. код123",
+        catalog_parameters=[dict(name="Количество в упаковке", unit="шт", value="50.000")],
+    )
+    line = dict(quantity=150, unit="шт.")
+    with pytest.raises(PriceUnavailable, match="за одну штуку или за упаковку"):
+        order_units(line, box)
+    units = order_units(line, box | dict(price_unit="Упаковка 50 шт"))
+    assert units.quantity == 3 and units.actual == 150
+    assert order_units(line, box | dict(original_name="Одиночный ввод")).quantity == 150

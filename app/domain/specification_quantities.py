@@ -329,6 +329,26 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
     if informational:
         raise PriceUnavailable("Количество в упаковке указано справочно, пересчёт не подтверждён")
     kind, size, content = package(offer, params, quoted, requested)
+    if (
+        offer.get("source_kind") == "openapi"
+        and not catalog_unit
+        and not kind
+        and not offer.get("pack_quantity")
+        and quoted == requested == content == "шт."
+        and basis == ONE
+        and size
+        and size > ONE
+        and re.search(
+            r"(?<![\w.,])" + re.escape(display(size)) + r"\s*шт\b",
+            str(offer.get("original_name") or ""),
+            re.I,
+        )
+    ):
+        # В каталоге указано содержимое набора, но API не уточняет смысл одной «Штуки».
+        raise PriceUnavailable(
+            f"В названии и параметрах указано {display(size)} шт. "
+            "Не подтверждено, за что указана цена API — за одну штуку или за упаковку."
+        )
     label = _CONTENT.fullmatch(quoted.rstrip(")"))
     pack_price = unit(label[1]) if label else quoted
     container = kind and pack_price in {kind, "шт."}

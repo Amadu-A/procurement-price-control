@@ -2683,6 +2683,48 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     assert listed["amount"] == xml_price and listed["date"] == seen
     assert "Официальный API (OpenAPI)" in (await client.get("/suppliers")).text
 
+    # Одна и та же котировка в карточке, таблице расчёта и книге, несмотря на старую цену в БД.
+    from unittest.mock import AsyncMock
+
+    sku_price = 799
+
+    def fixed(r):
+        paths.append(r.url.path)
+        product = quoted(sku_price, stock) | {"unit": "Штука"}
+        return httpx.Response(200, json={"regionId": MOSCOW, "products": [product]})
+
+    monkeypatch.setattr(container.vi, "transport", lambda: httpx.MockTransport(fixed))
+    matched = [str(linked_product), "article", None, [str(target)]]
+    monkeypatch.setattr(
+        container.spec_pricing, "exact", AsyncMock(return_value={"0": matched, "1": matched})
+    )
+    paths.clear()
+    url = "/api/v1/specification-pricing"
+    line = dict(Caption="Widget VT.051.N.05", Article="VT.051.N.05", Quantity=2, Units="шт.")
+    answer = ok(
+        await client.post(
+            url + "/import-json?names=false&refresh=true",
+            json={"file_name": "ВИ", "items": [line, line]},
+        ),
+        202,
+    )
+    job, _ = await container.jobs.claim(UUID(answer["job_id"]))
+    await container.spec_pricing.execute(job)
+    uri = url + "/" + answer["job_id"]
+    assert paths == ["/open-api/v1/products"]
+    card = next(
+        o for o in await container.catalog.product_offers(linked_product) if o["id"] == target
+    )
+    amount = next(p["amount"] for p in card["prices"] if p["field"] == "wholesale_price")
+    review = ok(await client.get(uri + "/review"))
+    assert amount == sku_price and review["summary"]["priced"] == 2
+    for row in review["rows"]:
+        assert Decimal(row["choices"][0]["purchase_price"]) == amount
+        assert str(card["current_version_id"]) == row["selected_offer_version_id"]
+    book = load_workbook(BytesIO((await client.get(uri + "/result.xlsx")).content))
+    assert book.active["I2"].value == amount and book.active["L3"].value == amount * 2
+    book.close()
+
 
 async def test_specification_job_api_and_product_changes(flow):
     from app.infrastructure.database.schema import index_changes
