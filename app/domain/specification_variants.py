@@ -38,21 +38,31 @@ def shortlist(extraction: dict) -> list[tuple]:
     for c in extraction.get("candidates", ()):
         for check in c["offers"]:
             roles = set(check.get("confirmed_roles", ()))
-            if not check["accepted"]:
+            if not check["accepted"] and check.get("pricing_eligibility") != "reference_only":
                 if any(
                     s.startswith(("Работа по", "Требуется изготовление", "Недостаточно исходных"))
                     for s in check.get("source_conflicts", ())
                 ):
                     continue
-                if not (roles & _IDENTIFIERS or "type" in roles or {"cores", "section"} <= roles):
+                if not extraction.get("profile") and not (
+                    roles & _IDENTIFIERS or "type" in roles or {"cores", "section"} <= roles
+                ):
                     continue
                 if (
-                    any(f["name"] in {"Марка", "Модель", "Артикул"} for f in extraction["verified"])
+                    not extraction.get("profile")
+                    and any(
+                        f["name"] in {"Марка", "Модель", "Артикул"} for f in extraction["verified"]
+                    )
                     and not roles & _IDENTIFIERS
                 ):
                     continue
             selected.append((c["product_id"], check))
-    return sorted(selected, key=lambda pair: relevance(pair[1]), reverse=True)[:16]
+    ordered = sorted(selected, key=lambda pair: relevance(pair[1]), reverse=True)
+    return [
+        v
+        for i, v in enumerate(ordered)
+        if i < 16 or v[1].get("pricing_eligibility") == "reference_only" or v[1]["accepted"]
+    ]
 
 
 def _tariff(offer: dict, context: dict) -> dict:
@@ -146,6 +156,12 @@ def menu_order(variants: list[dict], selected: str | None) -> list[dict]:
         rank = min(map(level, rest))
         group = [v for v in rest if level(v) == rank]
         choice = best_price([dict(v, warnings=list(v["warnings"])) for v in group])
+        if (
+            len(options) == 2
+            and any(o.get("split_delivery") for o in options)
+            and (whole := [v for v in group if not v.get("split_delivery")])
+        ):
+            choice = best_price([dict(v, warnings=list(v["warnings"])) for v in whole])
         options.append(choice)
         rest = [v for v in rest if v["offer_id"] != choice["offer_id"]]
     return options
@@ -172,6 +188,11 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
         supplier_id=str(offer["supplier_id"]),
         technical_key=technical_key(offer),
         threshold_key=threshold_key(offer, rules),
+        relation=check.get("relation", "same"),
+        differences=check.get("differences", []),
+        article_evidence=check.get("article_evidence"),
+        source_url=tariff.get("source_url") or offer.get("product_url"),
+        split_delivery=tariff.get("split_delivery", False),
         technical_comment=check.get("technical_comment", ""),
         product_name=offer.get("original_name"),
         product_article=offer.get("supplier_article") or offer.get("mpn_raw"),
@@ -312,6 +333,9 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
     price["variants"] = variants
     if reference:
         v, value = reference
+        if v.get("relation") == "analogue":
+            v = menu_order(variants, None)[0]
+            value = next(x for _, o, x in ranked if o["offer_id"] == v["offer_id"])
         price["pricing_eligibility"] = "reference_only"
         if context.get("budget"):
             price.update(

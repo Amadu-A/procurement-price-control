@@ -13,6 +13,7 @@ from app.domain.kpsr_request import request as valve_request
 from app.domain.specification_candidates import search_terms
 from app.domain.specification_characteristic_matching import canonical
 from app.domain.specification_evidence import validate_row
+from app.domain.specification_profiles import plan, profile
 from app.domain.specification_strategies import expansion
 from app.domain.structured_matching import evaluate
 
@@ -94,8 +95,13 @@ class SpecificationNames:
                 cache[k] = {"verified": explicit[1], "attempts": [], "status": "extracted"}
                 continue
             facts, _ = validate_row(row, [])
-            if fully_described(row, facts):
-                cache[k] = {"verified": facts, "attempts": [], "status": "extracted"}
+            if profile(row) or fully_described(row, facts):
+                cache[k] = {
+                    "verified": facts,
+                    "attempts": [],
+                    "status": "extracted",
+                    "profile": profile(row),
+                }
             else:
                 pending.append(row)
         await save()
@@ -179,9 +185,7 @@ class SpecificationNames:
         results = {}
         batch = self.settings.spec_embedding_batch
         for i in range(0, len(rows), batch):
-            selected = [
-                r for r in rows[i : i + batch] if features.get(str(r["row_id"]), {}).get("verified")
-            ]
+            selected = [r for r in rows[i : i + batch] if str(r["row_id"]) in features]
             if not selected:
                 continue
             texts = [
@@ -199,7 +203,9 @@ class SpecificationNames:
             vectors = await self.models.embed(texts)
             ranked = await self.index.search(collection, vectors, self.settings.spec_top_k)
             plans = {
-                str(r["row_id"]): search_terms(r, features[str(r["row_id"])]["verified"])
+                str(r["row_id"]): plan(r, p)
+                if (p := profile(r))
+                else search_terms(r, features[str(r["row_id"])]["verified"])
                 for r in selected
             }
             additional = await self.catalog.additional_candidates(plans)
@@ -228,9 +234,16 @@ class SpecificationNames:
                         row, features[k], candidates if previous else fresh, cards
                     )
                     features[k]["candidates"] = report
+                    features[k]["searched"] = True
+                    if attempt and not choice:
+                        results.pop(k, None)
                     if choice:
                         results[k] = choice
-                    elif not attempt and (strategy := expansion(row, features[k]["verified"])):
+                    if (
+                        not attempt
+                        and not profile(row)
+                        and (strategy := expansion(row, features[k]["verified"]))
+                    ):
                         retry[k] = ([], strategy)
                         features[k]["expanded_groups"] = strategy["groups"]
                 additional = await self.catalog.additional_candidates(retry) if retry else {}

@@ -49,6 +49,13 @@ EMPTY = dict.fromkeys(
 MANUAL = "Предложение выбрано вручную для расчёта спецификации."
 CLEARED = "Пользователь оставил позицию без цены."
 MENU_FIELDS = (
+    "relation",
+    "differences",
+    "source_url",
+    "product_card_url",
+    "vat_basis",
+    "vat_comparable",
+    "split_delivery",
     "offer_id",
     "offer_version_id",
     "product_id",
@@ -96,6 +103,17 @@ def make_registry(doc: dict, indices: list[int]) -> list[dict]:
                 name=src["Caption"],
                 quantity=str(src.get("Quantity") or ""),
                 unit=str(src.get("Units") or ""),
+                note=src.get("Note") or "",
+                brand=src.get("Brand") or "",
+                article=src.get("Article") or "",
+                nearest=next(
+                    (
+                        {k: v.get(k) for k in MENU_FIELDS}
+                        for v in price["variants"]
+                        if not v["selectable"]
+                    ),
+                    None,
+                ),
                 automatic={k: v for k, v in price.items() if k != "variants"},
                 choices=[
                     {

@@ -1,0 +1,89 @@
+# tests/test_specification_profiles.py
+"""Регрессии по очереди подбора и несовместимым модификациям."""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.application.specification_pricing import SpecificationPricing
+from app.domain.specification_profiles import assess_profile, clean_row, profile
+
+
+def query(name, code="", brand=""):
+    return dict(name=name, article=code, brand=brand, unit="шт.", quantity="1", row_id=0, note="")
+
+
+def check(row, name, own=(), **kwargs):
+    row = clean_row(row)
+    return assess_profile(row, profile(row), dict(name=name, **kwargs), own)
+
+
+@pytest.mark.parametrize(
+    "section", ["5х35", "5х4", "5х1,5", "4х4", "4х1,5", "3х1,5", "2х1,5", "3*1.5"]
+)
+def test_origin_and_designation(section):
+    row = query(f"Кабель ППГнг(A)-HF {section} Россия", brand="Россия")
+    title = f"Кабель ППГ нг А-HF ПРОВОДНИК {section.replace('х', '×')} мм2"
+    assert check(row, title)["accepted"]
+    assert row["brand"] == "Россия"
+    for other in ("FRHF", "LS"):
+        assert not check(row, title.replace("-HF", "-" + other))["accepted"]
+    assert not check(row, title.replace("ППГ", "ППГЭ"))["accepted"]
+    assert not check(row | dict(note="Только Россия"), title + " Россия")["accepted"]
+    assert not check(row | dict(brand="ООО Свет"), title)["accepted"]
+
+
+def test_accessories_markings_and_suffix():
+    row = query("Крышка для лотка 3000х200мм DKC", "12345", "DKC")
+    assert not check(row, "Лоток DKC 3000х200х50 мм 12345")["accepted"]
+    assert not check(row, "Крышка лотка DKC 3000х400 мм 12345")["accepted"]
+    assert (
+        check(row, "Крышка лотка DKC осн.200 L3000 12345DIY", article="12345")["match_status"]
+        == "preliminary"
+    )
+    assert (
+        check(row, "Крышка лотка DKC осн.200 L3000 12345K")["pricing_eligibility"]
+        == "reference_only"
+    )
+    wire = query("Провод ПуГПнг(A)-HF 1x4 желто-зеленый")
+    assert not check(wire, "Провод ПуГПнг(A)-HF 1x4 синий")["accepted"]
+    assert check(wire, "Провод ПуГПнг(A)-HF 1x4 зелено-желтый")["accepted"]
+    bolt = query("Болт с шестигранной головкой М6х20 DKC", "A", "DKC")
+    assert check(bolt, "Болт шестигранный M6x20 другой")["relation"] == "analogue"
+    assert not check(bolt, "Крюк болт с шестигранной головкой М6х20 DKC A")["accepted"]
+
+
+@pytest.mark.parametrize(
+    "articles,names", [(True, True), (False, True), (True, False), (False, False)]
+)
+async def test_missed_article(articles, names):
+    row = query("Кабель ППГнг(A)-HF 4х4", "unlisted")
+    doc = {"items": [{"source": {"Caption": row["name"]}}]}
+    documents = AsyncMock()
+    documents.load.return_value = doc, [2], [row]
+    documents.checkpoint.return_value = {}
+    catalog = AsyncMock()
+    catalog.articles.return_value = {}
+    catalog.commercial.return_value = ({}, {})
+    names_service = AsyncMock()
+    names_service.match.return_value = {}
+    vectors = AsyncMock()
+    vectors.current.return_value = ("current", True)
+    options = dict(articles=articles, names=names, refresh=False, comparison_currency="RUB")
+    service = SpecificationPricing(
+        documents,
+        catalog,
+        names_service,
+        vectors,
+        AsyncMock(),
+        None,
+        SimpleNamespace(spec_embedding_batch=10, catalog_origin="https://example.org"),
+    )
+    await service.execute(dict(parameters=options, lease_token="unit-test"))
+    assert catalog.articles.await_count == int(articles)
+    assert names_service.match.await_count == int(names)
+    if names:
+        assert names_service.match.await_args.args[0][0]["article"] == (
+            "unlisted" if articles else ""
+        )

@@ -20,6 +20,7 @@ from app.domain.specification_characteristic_matching import (
 )
 from app.domain.specification_decisions import details, eligibility, pressure_discrepancy
 from app.domain.specification_evidence import cable_designations, comparable, interpreted
+from app.domain.specification_profiles import assess_profile, profile
 from app.domain.specification_requirements import (
     IDENTITY,
     comment,
@@ -442,6 +443,7 @@ def article_options(row, card, options):
 
 def evaluate(row, features, ranked, cards):
     wanted = features.get("verified", [])
+    custom = profile(row)
     d = dictionary()
     specific = any(f["name"] != d.roles["type"] for f in wanted)
     typed = any(f["name"] == d.roles["type"] for f in wanted)
@@ -469,19 +471,23 @@ def evaluate(row, features, ranked, cards):
         report["name"] = card["name"]
         matches = []
         for offer, common, own, shared, disputed in offer_contexts(card):
-            assessment = assess(
-                row,
-                wanted,
-                offer,
-                common,
-                own,
-                shared,
-                residual,
-                kind,
-                material,
-                disputed,
-                source_problem=problem
-                or (None if typed and specific else "Недостаточно исходных признаков"),
+            assessment = (
+                assess_profile(row, custom, offer, own)
+                if custom
+                else assess(
+                    row,
+                    wanted,
+                    offer,
+                    common,
+                    own,
+                    shared,
+                    residual,
+                    kind,
+                    material,
+                    disputed,
+                    source_problem=problem
+                    or (None if typed and specific else "Недостаточно исходных признаков"),
+                )
             )
             report["offers"].append({"id": offer["id"], **assessment})
             if assessment["accepted"]:
@@ -500,15 +506,19 @@ def evaluate(row, features, ranked, cards):
                 "mark",
                 "series",
             }
-            signature = tuple(
-                sorted(
-                    (f["name"], comparable(f))
-                    for f, _ in interpreted(card["name"], card["name"])
-                    if d.definitions[f["name"]].get("role") in identifying
+            signature = (
+                ()
+                if custom
+                else tuple(
+                    sorted(
+                        (f["name"], comparable(f))
+                        for f, _ in interpreted(card["name"], card["name"])
+                        if d.definitions[f["name"]].get("role") in identifying
+                    )
                 )
             )
             roles = {d.definitions[f["name"]].get("role") or f["name"] for f in wanted}
-            if core and core <= roles:
+            if not custom and core and core <= roles:
                 signature = tuple(sorted((f["name"], comparable(f)) for f in wanted))
             accepted.append((pid, score, matches, signature))
     if not accepted:

@@ -1,6 +1,7 @@
 # app/infrastructure/database/specification.py
 """Пакетные выборки товаров, коммерческих условий и состояния поискового индекса."""
 
+import re
 from collections import defaultdict
 from contextlib import nullcontext
 from datetime import datetime
@@ -126,6 +127,58 @@ def strategy_query(plan: dict):
     )
 
 
+def profile_query(plan):
+    """Два индексных прохода. Совпадения в полях предложения не зависят от названия карточки."""
+    idx = func.catalog_offer_text(
+        *[
+            offers.c[k]
+            for k in (
+                "source_item_key",
+                "supplier_article",
+                "mpn_raw",
+                "original_name",
+                "original_brand",
+                "ens_number",
+                "jde_number",
+                "sku",
+            )
+        ]
+    )
+
+    def branch(terms, limit):
+        found = (
+            select(offers.c.product_id.label("pid"), offers.c.original_name.label("title"))
+            .where(
+                offers.c.is_available_in_source.is_(True),
+                or_(*(idx.ilike(like(seed), escape="\\") for seed in terms)),
+            )
+            .cte()
+            .prefix_with("MATERIALIZED")
+        )
+
+        def signal(k):
+            escaped = re.escape(k).replace(r"\.", "[.,]")
+            escaped = re.sub(r"(?<=\d)[хx](?=\d)", "[xх×*]", escaped)
+            if k[0].isdigit():
+                escaped = "(^|[^0-9])" + escaped
+            if k[-1].isdigit():
+                escaped += "([^0-9]|$)"
+            return case((found.c.title.op("~*")(escaped), 1), else_=0)
+
+        rank = sum((signal(h) for h in plan["hints"] if 0 < len(h) <= 80), literal(0))
+        return (
+            select(found.c.pid.label("id"))
+            .group_by(found.c.pid)
+            .order_by(func.max(rank).desc(), found.c.pid)
+            .limit(limit)
+        )
+
+    by_name = branch(plan["anchors"], 48)
+    if 3 <= len(plan["code"]) <= 100:
+        return union_all(branch([plan["code"]], 32), by_name)
+    return by_name
+
+
 class SpecificationCatalog:
     def __init__(self, engine, agreements):
         self.engine = engine
@@ -183,7 +236,13 @@ class SpecificationCatalog:
                     facts=[],
                 )
             if plan["anchors"]:
-                query = strategy_query(plan) if "groups" in plan else candidate_query(plan)
+                query = (
+                    profile_query(plan)
+                    if plan.get("profile")
+                    else strategy_query(plan)
+                    if "groups" in plan
+                    else candidate_query(plan)
+                )
                 statements.append(select(literal(row_id), query.subquery().c.id))
         async with self.engine.connect() as conn:
             for start in range(0, len(statements), 12):
@@ -277,6 +336,7 @@ class SpecificationCatalog:
                                     "sku": row["sku"],
                                     "supplier_id": str(row["supplier_id"]),
                                     "mpn": row["mpn_raw"],
+                                    "article": row["supplier_article"],
                                     "brand": row["original_brand"],
                                     "manufacturer": row["original_manufacturer"],
                                 }

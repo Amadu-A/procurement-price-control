@@ -12,8 +12,8 @@ from app.domain.vzlet_ter import requirements as meter_requirements
 
 FIELDS = ("name", "article", "brand", "note")
 _CABLE_LS = re.compile(
-    r"(?<![\w-])(?P<family>[АК]?ВВГ)[-\s]*нг[-\s]*(?:\((?P<category>[АAБBВCСДD])\)[-\s]*|(?P<bare>[АA])[-\s]*)?"
-    r"(?P<class>FRLSLTx|FRLS|LSLTx|LS)(?![\w-])",
+    r"(?<![\w-])(?P<family>[АК]?ВВГ|ППГЭ?|МКШ|ПуГП)[-‐‑–\s]*нг[-‐‑–\s]*(?:\((?P<category>[АAБBВCСДD])\)[-\s]*|(?P<bare>[АA])[-\s]*)?"
+    r"(?P<class>FRLSLTx|FRLS|LSLTx|LS|FRHF|HF)(?![\w-])",
     re.I,
 )
 
@@ -24,7 +24,12 @@ def cable_designations(text):
         category = match["category"] or match["bare"]
         if category and category.upper() in {"А", "A"}:
             category = "А"
-        mark = match["family"].upper() + "нг" + (f"({category.upper()})" if category else "")
+        family = match["family"].upper()
+        mark = (
+            ("ПуГП" if family == "ПУГП" else family)
+            + "нг"
+            + (f"({category.upper()})" if category else "")
+        )
         yield mark + "-" + match["class"].upper(), match[0]
 
 
@@ -139,6 +144,8 @@ def interpreted(text: str, context: str):
                 and re.search(r"\d\s*$", text[: match.start()])
             ):
                 # В расходе «15 м3/ч» и объёме «10 м3» единица не обозначает резьбу.
+                continue
+            if name == d.roles["cable_mark"] and key(match["value"]) == "проводник":
                 continue
             fact, error = d.fact(name, match["value"], match.groupdict().get("unit") or unit)
             if not error:

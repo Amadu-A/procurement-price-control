@@ -1,6 +1,7 @@
 # app/domain/specification_prices.py
 """Расчёт одного предложения и выбор стоимости всей партии на согласованной налоговой базе."""
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -13,7 +14,7 @@ from app.domain.pricing import (
     discount_candidates,
     needs_public_retail,
 )
-from app.domain.specification_quantities import PriceUnavailable, display, number, order_units
+from app.domain.specification_quantities import PriceUnavailable, display, number, order_units, unit
 
 CENT = Decimal(".01")
 ZERO = Decimal(0)
@@ -449,11 +450,33 @@ def price_offer(
     if err:
         result["quote_warning"] = err
     assessment = offer.get("technical_match") or {}
+    result["relation"] = assessment.get("relation", "same")
+    result["differences"] = assessment.get("differences", [])
+    pieces = unit(row["unit"]) == "м" and re.search(
+        r"\b(?:кабель|провод)\b", row.get("name", ""), re.I
+    )
+    split = bool(pieces and units.pack and units.quantity > 1)
+    if (
+        pieces
+        and re.search(
+            r"одним отрезком|без разрыва|непрерывн|цельн\w* отрез",
+            row.get("name", "") + " " + (row.get("note") or ""),
+            re.I,
+        )
+        and (split or not units.pack)
+    ):
+        raise PriceUnavailable("Не подтверждена требуемая непрерывная длина")
+    if split:
+        result["split_delivery"] = True
+        warnings.append(
+            f"Партия — {display(units.quantity)} отрезков по {display(units.pack)} м. Уточните допустимость раскроя."
+        )
     result["match_status"] = assessment.get("match_status", "exact")
     result["unconfirmed_characteristics"] = assessment.get("unconfirmed_characteristics", [])
     result["estimation_reasons"] = [
         name
         for name, applies_here in (
+            ("split_delivery", split),
             ("unknown_vat", not base.comparable),
             ("retail_only", retail_estimate),
             ("unknown_discount", applied.discount_unknown),

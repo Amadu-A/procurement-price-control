@@ -13,10 +13,11 @@ from app.domain.characteristics import dictionary
 from app.domain.kpsr_request import requested_mark
 from app.domain.specification_article_matching import article, exact_match, possible_codes
 from app.domain.specification_prices import specification_costs
+from app.domain.specification_profiles import characteristics, clean_row, profile
 from app.domain.specification_requirements import source_requirements
 from app.domain.specification_review import EMPTY
 from app.domain.specification_variants import compare, shortlist
-from app.domain.structured_matching import article_options
+from app.domain.structured_matching import article_options, evaluate
 from app.domain.valve_requirements import requested
 
 
@@ -104,7 +105,7 @@ class SpecificationPricing:
         ids = {v for group in hits.values() for v in group}
         cards = (
             await self.catalog.cards(ids, structured=True)
-            if any(requested(r) for r in rows)
+            if any(requested(r) or profile(r) for r in rows)
             else await self.catalog.cards(ids)
         )
         result = {}
@@ -112,7 +113,13 @@ class SpecificationPricing:
             if not (ident := exact_match(r, hits, cards)):
                 continue
             match = [ident, "article" if r["article"] else "article_in_name", None]
-            if (options := requested(r)) and cards[ident].get("offer_facts"):
+            if profile(r) and cards[ident].get("offer_facts"):
+                choice, report = evaluate(r, {}, [(ident, None)], cards)
+                if not choice:
+                    continue
+                allowed = {v["id"]: v for v in report[0]["offers"] if v["accepted"]}
+                match.extend([list(allowed), [], allowed])
+            elif (options := requested(r)) and cards[ident].get("offer_facts"):
                 selected = article_options(r, cards[ident], options)
                 if not selected:
                     continue
@@ -123,6 +130,7 @@ class SpecificationPricing:
     @timed
     async def execute(self, job):
         doc, indices, rows = await self.documents.load(job)
+        rows = [clean_row(r) for r in rows]
         state = await self.documents.checkpoint(job)
         signature = [CHECKPOINT_VERSION, PROMPT_VERSION, dictionary().version]
         if state.get("extraction_version") != signature:
@@ -143,14 +151,41 @@ class SpecificationPricing:
             state["exact"] = await self.exact(rows) if options["articles"] else {}
             await persist()
         matched = dict(state["exact"])
+        # Без поиска по артикулу колонка N не ограничивает технический подбор.
+        if not options["articles"]:
+            rows = [dict(r, article="") for r in rows]
+        retry = set()
+        if matched and options["names"]:
+            pids = {v[0] for v in matched.values()}
+            existing, agreements = await self.catalog.commercial(pids)
+            context = {**options, "date": datetime.now(UTC).date(), "quote_errors": {}}
+            for field in ("organization_guid", "contract_guid"):
+                if context.get(field):
+                    context[field] = UUID(str(context[field]))
+            first = specification_costs(
+                rows,
+                {k: [k] for k in matched},
+                offers_for_rows(matched, existing),
+                agreements,
+                context,
+            )
+            by_id = {str(r["row_id"]): r for r in rows}
+            for k, (price, _) in first.items():
+                if not price or price.get("pack_size") or profile(by_id[k]):
+                    retry.add(k)
         reasons = {}
         by_query = defaultdict(list)
         for r in rows:
-            if str(r["row_id"]) in matched:
+            if str(r["row_id"]) in matched and str(r["row_id"]) not in retry:
                 continue
-            if r["article"] and not requested_mark(r["article"]):
+            if (
+                options["articles"]
+                and r["article"]
+                and str(r["row_id"]) not in matched
+                and not requested_mark(r["article"])
+            ):
                 reasons[r["row_id"]] = "Явный артикул не подтверждён"
-            else:
+            if options["names"]:
                 by_query[search_key(r)].append(r)
         warning = None
         targets = [group[0] for group in by_query.values()]
@@ -198,7 +233,29 @@ class SpecificationPricing:
                         k = str(group[0]["row_id"])
                         for r in group:
                             if selected := state["semantic"].get(k):
-                                matched[str(r["row_id"])] = selected
+                                rk = str(r["row_id"])
+                                if rk in matched:
+                                    base = matched[rk]
+                                    checks = {
+                                        o["id"]: o
+                                        for c in cache[k].get("candidates", [])
+                                        for o in c["offers"]
+                                        if o["accepted"]
+                                    }
+                                    if len(base) > 5:
+                                        checks.update(base[5])
+                                    extra = [
+                                        p for p in matched_products(selected) if p[0] != base[0]
+                                    ]
+                                    if extra:
+                                        matched[rk] = [
+                                            *base[:3],
+                                            base[3] if len(base) > 3 else None,
+                                            extra,
+                                            checks,
+                                        ]
+                                else:
+                                    matched[rk] = selected
                             elif k not in cache:
                                 reasons[r["row_id"]] = (
                                     "Извлечение обязательных признаков не подтверждено"
@@ -324,17 +381,19 @@ class SpecificationPricing:
                     price["product_id"] = next(
                         pid
                         for pid, _, allowed in matched_products(matched[k])
-                        if best["id"] in allowed
+                        if best["id"] in (allowed or [best["id"]])
                     )
                 if result:
                     if len(matched[k]) > 4:
                         pid, score = next(
                             (pid, rank)
                             for pid, rank, allowed in matched_products(matched[k])
-                            if result["offer_id"] in allowed
+                            if allowed is None or result["offer_id"] in allowed
                         )
                         price.update(product_id=pid, similarity_score=score)
                     price.update(result, status="matched", reason=None)
+                    if price["product_id"] != ident:
+                        price["match_method"] = "name"
                     if result["match_status"] == "preliminary":
                         active = {str(o["offer_id"]) for o in allowed_offers[k]}
                         for absent in assessments.get(k, {}).values():
@@ -361,13 +420,20 @@ class SpecificationPricing:
             extraction = state.get("features", {}).get(representative, {})
             verified = extraction.get("verified", [])
             item["characteristic_extraction"] = {
+                "article_stage": "disabled"
+                if not options["articles"]
+                else "matched"
+                if k in state.get("exact", {})
+                else reasons.get(r["row_id"]),
+                "name_search": bool(extraction.get("searched")),
+                "country_hint": r.get("country_hint"),
+                "profile": extraction.get("profile", {}),
                 "dictionary_version": signature[2],
                 "prompt_version": signature[1],
                 "status": extraction.get("status")
                 or ("error" if k in features_by_row and options["names"] else "not_required"),
-                "characteristics": [
-                    {field: f[field] for field in ("name", "value", "unit")} for f in verified
-                ],
+                "characteristics": characteristics(extraction.get("profile", {}))
+                or [{field: f[field] for field in ("name", "value", "unit")} for f in verified],
                 "evidence": verified,
                 "expanded_groups": extraction.get("expanded_groups", []),
                 "reference_row_id": int(representative),
@@ -381,7 +447,9 @@ class SpecificationPricing:
                 ),
             }
             if price["status"] == "not_found" and extraction:
-                if extraction["status"] == "error":
+                if extraction.get("profile"):
+                    price["reason"] = "Нет подтверждённых предложений в проверенной выборке"
+                elif extraction["status"] == "error":
                     price["reason"] = "Не удалось подтвердить извлечение характеристик"
                 elif extraction["status"] == "empty":
                     price["reason"] = "В исходной строке нет подтверждённых характеристик"
@@ -399,6 +467,10 @@ class SpecificationPricing:
                 context,
                 self.s.catalog_origin,
             )
+            if extraction.get("profile") and price["status"] == "not_found" and price["variants"]:
+                close = price["variants"][0]
+                if close["reasons"]:
+                    price["reason"] = " · ".join(close["reasons"][:3])
             if reference is not None:
                 references += 1
                 reference_total += reference
