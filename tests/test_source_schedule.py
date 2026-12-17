@@ -1,6 +1,7 @@
 # tests/test_source_schedule.py
 """Плановые сроки, повторные попытки и изоляция от расчёта спецификаций."""
 
+import socket
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -9,7 +10,7 @@ import pytest
 from app.application.source_ports import SourceAccessError
 from app.domain.source_schedule import next_check, retry_time
 from app.infrastructure.messaging import destination
-from app.infrastructure.sources.http import require_ok
+from app.infrastructure.sources.http import public_ip, require_ok
 
 NOW = datetime(2026, 12, 17, 0, 0, tzinfo=UTC)
 
@@ -48,3 +49,16 @@ def test_temporary_response_and_deadline():
     assert retry_time(3, NOW, 0) is None and retry_time(1, NOW, 100000) is None
     assert not SourceAccessError("Отказ", 403).temporary
     assert destination("spec_pricing") != destination("refresh") == destination("upload")
+
+
+@pytest.mark.parametrize(
+    ("code", "temporary"), [(socket.EAI_AGAIN, True), (socket.EAI_NONAME, False)]
+)
+def test_retry_only_temporary_dns_failures(monkeypatch, code, temporary):
+    def unavailable(*args, **kwargs):
+        raise socket.gaierror(code, "Ошибка разрешения имени")
+
+    monkeypatch.setattr(socket, "getaddrinfo", unavailable)
+    with pytest.raises(SourceAccessError) as error:
+        public_ip("supplier.example", 443)
+    assert error.value.temporary is temporary

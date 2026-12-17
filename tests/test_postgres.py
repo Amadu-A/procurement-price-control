@@ -807,7 +807,24 @@ async def test_one_refresh_deferred_and_exhausted(flow, monkeypatch):
     assert current["next_refresh_at"].isoformat().replace("+00:00", "Z") == source[
         "next_refresh_at"
     ].replace("+00:00", "Z")
-    await client.patch(endpoint, json={"refresh_interval_hours": 0})
+    # При смене адреса ожидающее задание не должно обращаться к новому поставщику.
+    pending = ok(await client.post(endpoint + "/refresh"), 202)["id"]
+    message.body = pending.encode()
+    await process(c, message)
+    assert execute.await_count == 4
+    ok(
+        await client.patch(
+            endpoint, json={"refresh_interval_hours": 0, "url": "https://supplier.example/new.csv"}
+        )
+    )
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(jobs).where(jobs.c.id == UUID(pending)).values(retry_at=func.now())
+        )
+    await process(c, message)
+    stopped = await c.jobs.get(UUID(pending))
+    assert stopped["status"] == "failed" and "изменён" in stopped["error"]
+    assert execute.await_count == 4
 
 
 async def test_schedule_downloads_new_publication_into_same_series(flow, monkeypatch):

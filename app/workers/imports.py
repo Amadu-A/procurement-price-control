@@ -55,6 +55,12 @@ async def process(container: Container, message) -> None:
                     pass
             return
         try:
+            if job["kind"] == "refresh":
+                revision = job["parameters"].get("retry_revision", source["revision"])
+                if not source["enabled"] or not source["url"] or revision != source["revision"]:
+                    raise Conflict(
+                        "Источник отключён или изменён. Проверьте настройки перед новым запуском"
+                    )
             operation = (
                 container.refresh_offer_quote
                 if job["kind"] == "offer_quote"
@@ -66,7 +72,9 @@ async def process(container: Container, message) -> None:
                 job["kind"] == "refresh"
                 and isinstance(error, SourceAccessError)
                 and error.temporary
-                and await container.jobs.defer_refresh(job, str(error), error.retry_after)
+                and await container.jobs.defer_refresh(
+                    job, source["revision"], str(error), error.retry_after
+                )
             ):
                 return
             await container.import_store.finish(job, error=str(error))

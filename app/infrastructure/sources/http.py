@@ -83,7 +83,9 @@ def public_ip(host: str, port: int) -> str:
             for address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         }
     except socket.gaierror as error:
-        raise SourceAccessError("Не удалось разрешить имя поставщика") from error
+        raise SourceAccessError(
+            "Не удалось разрешить имя поставщика", temporary=error.errno == socket.EAI_AGAIN
+        ) from error
     if not addresses or any(
         not addr.is_global
         or addr.is_multicast

@@ -355,7 +355,7 @@ class JobRepository:
             .with_for_update()
         )
 
-    async def defer_refresh(self, job: dict, error: str, retry_after: float) -> bool:
+    async def defer_refresh(self, job: dict, revision: int, error: str, retry_after: float) -> bool:
         """Сохраняет то же задание и блокировку источника, освобождая worker до повтора."""
         deadline = retry_time(job["attempts"], now(), retry_after)
         if deadline is None:
@@ -369,6 +369,7 @@ class JobRepository:
                 .values(
                     status="queued",
                     retry_at=deadline,
+                    parameters={**job["parameters"], "retry_revision": revision},
                     lease_token=None,
                     lease_until=None,
                     updated_at=func.now(),
