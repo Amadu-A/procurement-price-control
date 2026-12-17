@@ -16,12 +16,18 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from app.application.source_ports import SourceFormatError
 from app.application.timing import timed
 from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.domain.catalog import normalized
 from app.domain.ld_fittings import ld_marking
-from app.domain.product_identity import FIELDS, CodeIndex, Evidence, conflict, group_products, known
+from app.domain.product_identity import (
+    FIELDS,
+    CodeIndex,
+    Evidence,
+    differences,
+    group_products,
+    known,
+)
 from app.domain.xlsx_profile import (
     EFI_PROFILES,
     EKOMERA_PROFILE,
@@ -247,6 +253,7 @@ class Plan:
     reasons: Counter = field(default_factory=Counter)
     examples: list = field(default_factory=list)
     comparisons: int = 0
+    disputes: dict[str, dict] = field(default_factory=dict)
 
 
 _LOAD = """
@@ -311,23 +318,27 @@ def make_plan(
     protected_candidates: set,
     manufacturer_scopes: set,
     order_pairs: list[tuple[Key, Key]],
+    frozen: set[UUID] | None = None,
 ) -> Plan:
     """Распределяет исходные предложения до записи, сохраняя старейшие пригодные UUID."""
+    frozen = set(frozen or ())
+    disputes = {}
     for key, values, row in incoming:
         previous = entries.get(key)
         facts = known(values)
+        if not previous and row.get("disagreements"):
+            disputes[key[1]] = row["disagreements"]
+            row["_identity"] = facts
+            continue
         if previous:
             a, b = Evidence.from_values(previous.values), Evidence.from_values(facts)
-            mismatch = conflict(a, b)
-            if mismatch or (
-                a.values.get("article")
-                and b.values.get("article")
-                and a.values["article"] != b.values["article"]
-                and not a.codes & b.codes
-            ):
-                raise SourceFormatError(
-                    f"Позиция {key[1]}: код повторно использован для другого товара"
-                )
+            changes = differences(a, b)
+            changes.update(row.get("disagreements", {}))
+            if changes:
+                disputes[key[1]] = changes
+                frozen.add(previous.product)
+                row["_identity"] = facts
+                continue
             facts = {**previous.values, **facts}
             previous.values = facts
         else:
@@ -347,6 +358,12 @@ def make_plan(
             variants[key[0], signature].append(key)
     order_pairs = [*order_pairs, *((a[0], a[1]) for a in variants.values() if len(a) == 2)]
     del variants
+    if disputes:
+        order_pairs = [
+            (a, b)
+            for a, b in order_pairs
+            if not any(k[0] == source["id"] and k[1] in disputes for k in (a, b))
+        ]
     groups = group_products(
         {k: Evidence.from_values(v.values, k[0]) for k, v in entries.items()},
         order_pairs=order_pairs,
@@ -356,7 +373,7 @@ def make_plan(
             if entries[a].product is not None and entries[a].product == entries[b].product
         ),
     )
-    plan = Plan(reasons=groups.reasons, comparisons=groups.comparisons)
+    plan = Plan(reasons=groups.reasons, comparisons=groups.comparisons, disputes=disputes)
     memberships = defaultdict(set)
     old_members = defaultdict(list)
     for n, group in enumerate(groups.members):
@@ -368,6 +385,8 @@ def make_plan(
     rejected = set()
     keepers = {}
     for pid, numbers in memberships.items():
+        if pid in frozen:
+            rejected.update(numbers)
         if len(numbers) > 1 and (pid in mapped or pid in scoped or pid in protected_candidates):
             rejected.update(numbers)
             plan.reasons["linked_split"] += 1
@@ -671,6 +690,25 @@ class ProductIdentityRepository:
             .one_or_none()
         )
 
+        # Ни разделение, ни консолидация не должны перенести ручную привязку или историю спора.
+        frozen = set(
+            (
+                await conn.execute(
+                    text("""
+            SELECT product_id FROM source_conflicts WHERE product_id IS NOT NULL AND
+                (decision IS NULL OR decision IN ('different','same'))
+            UNION SELECT o.product_id FROM source_conflicts c JOIN supplier_offers o ON o.id=c.result_offer_id
+            WHERE c.decision='different'
+        """)
+                )
+            ).scalars()
+        )
+
+        # После перехода с прежней серии повторный импорт открытого каталога
+        # не меняет UUID у уже зарегистрированных предложений отключённой серии.
+        if source and series and any(r["source_id"] == series[1] for r in raw):
+            frozen.update(r["product_id"] for r in raw if r["source_id"] == series[0])
+
         def compute() -> Plan:
             entries = {}
             populated = Counter(r["product_id"] for r in raw)
@@ -712,6 +750,7 @@ class ProductIdentityRepository:
                 referenced,
                 manufacturer_scopes,
                 vi_order_pairs(raw, incoming or [], series),
+                frozen,
             )
 
         return await asyncio.to_thread(compute), cards

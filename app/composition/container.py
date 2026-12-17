@@ -34,6 +34,7 @@ from app.domain.xlsx_profile import (
 )
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
+from app.infrastructure.database.conflict_review import ConflictReview
 from app.infrastructure.database.connection import database
 from app.infrastructure.database.enrichment_jobs import EnrichmentJobs
 from app.infrastructure.database.import_store import ImportStore
@@ -154,12 +155,20 @@ class Container:
         self.storage = Storage(settings.data_dir)
         self.identity = ProductIdentityRepository(self.engine, settings.import_batch_size)
         self.import_store = ImportStore(
-            self.jobs, Publisher(settings.import_batch_size, self.identity), self.storage
+            self.jobs,
+            Publisher(
+                settings.import_batch_size,
+                self.identity,
+                settings.import_conflict_limit,
+                settings.import_conflict_percent,
+            ),
+            self.storage,
         )
         santech = SantechParser(settings)
         generic = GenericParser(settings)
         cipher = CredentialsCipher(settings.supplier_credentials_key.get_secret_value())
         self.vi = OpenAPI(settings.vi_openapi_token, settings.http_timeout_seconds)
+        self.reviews = ConflictReview(self.import_store)
         self.offer_prices = OfferPrices(self.import_store)
         self.refresh_offer_quote = RefreshOfferQuote(self.offer_prices, self.vi.quote)
         self.spec_jobs = SpecificationJobs(self.jobs)

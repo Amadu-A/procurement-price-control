@@ -399,6 +399,38 @@ Index(
     observations.c.id.desc(),
     postgresql_where=text("is_primary AND price_list_id IS NOT NULL"),
 )
+source_conflicts = Table(
+    "source_conflicts",
+    metadata,
+    pk(),
+    fk("source_id", "supplier_sources"),
+    Column("source_item_key", Text, nullable=False),
+    fk("price_list_id", "price_lists"),
+    fk("offer_id", "supplier_offers", optional=True),
+    fk("product_id", "products", optional=True),
+    fk("version_id", "offer_versions", optional=True),
+    Column("evidence", JSONB, nullable=False),
+    Column("fingerprint", Text, nullable=False),
+    Column("revision", Uuid, nullable=False),
+    Column("decision", Text),
+    Column("actor", Text),
+    Column("decided_at", DateTime(timezone=True)),
+    Column("selected_row", Integer),
+    fk("result_offer_id", "supplier_offers", optional=True),
+    created(),
+    CheckConstraint("decision IS NULL OR decision IN ('same','different','expired','superseded')"),
+    CheckConstraint("(decision IS NULL) = (decided_at IS NULL)"),
+)
+Index(
+    "uq_review_key",
+    source_conflicts.c.source_id,
+    source_conflicts.c.source_item_key,
+    unique=True,
+    postgresql_where=source_conflicts.c.decision.is_(None),
+)
+Index("ix_review_offer", source_conflicts.c.offer_id)
+Index("ix_review_price", source_conflicts.c.price_list_id)
+
 agreements = Table(
     "agreements",
     metadata,

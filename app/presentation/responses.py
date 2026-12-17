@@ -148,6 +148,7 @@ class OfferResult(ObjectResult):
     terms_price_with_vat: Decimal | None
     terms_price_without_vat: Decimal | None
     is_available_in_source: bool
+    under_review: bool = False
 
 
 class OfferVersion(ObjectResult):

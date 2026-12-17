@@ -16,7 +16,7 @@ from lxml import etree
 from app.application.source_ports import SourceFormatError, SourcePriceList
 from app.application.vi_openapi import catalog_price
 
-VERSION = "vi-openapi-yml/2"
+VERSION = "vi-openapi-yml/3"
 MAX_ZIP = 1024**3
 MAX_XML = 6 * 1024**3
 MEMBER = "new_msk.xml"
@@ -120,8 +120,6 @@ def inspect_catalog(path: Path) -> date:
         for _, node in nodes:
             if node.tag == "offer":
                 sku = validate_offer(node)
-                if sku in seen:
-                    raise SourceFormatError(f"Повтор SKU {sku} в каталоге OpenAPI", 200)
                 seen.add(sku)
             elif node.tag == "yml_catalog" and node.getparent() is None:
                 generated = generation(node)
@@ -195,7 +193,7 @@ def offer_row(node, sku: str, n: int, groups: list[str]) -> dict:
 def parse_catalog(path: Path, source: dict, checkpoint: Callable) -> SourcePriceList:
     rows = DiskRows(path.parent)
     categories, paths, seen = {}, {}, set()
-    priced = 0
+    total = priced = 0
     stamp = None
     try:
         with events(path) as nodes:
@@ -204,24 +202,27 @@ def parse_catalog(path: Path, source: dict, checkpoint: Callable) -> SourcePrice
                     categories[node.get("id")] = (node.text or "", node.get("parentId"))
                 elif node.tag == "offer":
                     sku = validate_offer(node)
-                    if sku in seen:
-                        raise SourceFormatError(f"Повтор SKU {sku} в каталоге OpenAPI", 200)
+                    total += 1
+                    repeated = sku in seen
                     seen.add(sku)
                     group = category_path(node.findtext("categoryId", ""), categories, paths)
-                    row = offer_row(node, sku, len(seen), group)
+                    row = offer_row(node, sku, total, group)
+                    if repeated:
+                        row.update(primary=False, check_duplicate=True)
                     rows.append(row)
                     priced += row["values"]["listed_price"] is not None
-                    if len(seen) % 2000 == 0:
-                        checkpoint(len(seen), None)
+                    if total % 2000 == 0:
+                        checkpoint(total, None)
                 elif node.getparent() is None:
                     stamp = generation(node)
                 if node.getparent() is not None:
                     clear_element(node)
         if not seen or not stamp:
             raise SourceFormatError("Каталог пуст, неполон или не содержит выбранный SKU", 200)
-        checkpoint(len(seen), len(seen))
+        checkpoint(total, total)
         counts = {
-            "product_rows": len(seen),
+            "product_rows": total,
+            "repeat_rows": total - len(seen),
             "unique_items": len(seen),
             "priced_rows": priced,
             "categories": len(categories),

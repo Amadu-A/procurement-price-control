@@ -96,7 +96,7 @@ def test_santech_reports_conflicting_repeated_ens(tmp_path, xlsx, settings):
         ],
     )
     result = SantechParser(settings).parse(path, lambda *_: None)
-    assert result.counts["errors"] == 1
+    assert result.counts["errors"] == 0 and result.rows[1]["duplicate_conflict"]
     assert result.issues == [
         {"row": 4, "ens": "212", "previous_row": 3, "reason": "Противоречащий ЕНС"}
     ]

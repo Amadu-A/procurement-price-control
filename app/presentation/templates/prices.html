@@ -1,5 +1,6 @@
 <!-- app/presentation/templates/prices.html -->
 {% extends "base.html" %}
+{% block action %}<a class="button" href="/prices/review" title="Открыть все спорные коды поставщиков">Позиции на проверке</a>{% endblock %}
 {% block content %}
 {% if operator %}
 <form class="panel form" data-upload>
@@ -22,7 +23,10 @@
       <div>
         <strong data-filename>{{ job.filename or job.progress.filename or ('Уточнение цены SKU' if job.kind == 'offer_quote' else 'Обновление прайса') }}</strong>
         <div>{{ job.supplier_name }} · {{ job.source_name }}</div>
-        <div class="muted">{{ job.created_at|local_moment(supplier_timezone) }} {{ supplier_timezone }} · {{ 'По расписанию' if job.actor == 'scheduler' else 'Вручную · оператор' if job.actor == 'operator' else job.actor }}</div>
+        <div class="muted">{{ job.created_at|local_moment(supplier_timezone) }} {{ supplier_timezone }} · {{ 'По расписанию' if job.actor == 'scheduler' else 'Из расчёта спецификации' if job.from_calculation else 'Вручную · оператор' if job.actor == 'operator' else job.actor }}</div>
+        {% if job.kind == 'refresh' %}<div class="muted">Последняя проверка · {{ job.last_checked_at|local_moment(supplier_timezone) }}<br>
+          Дата прайса · {{ job.current_date.strftime('%d.%m.%Y') if job.current_date else '—' }}<br>
+          По плану · {{ job.next_refresh_at|local_moment(supplier_timezone) }} {{ supplier_timezone }}</div>{% endif %}
       </div>
       <div data-progress>
         {% if job.progress.stage %}{{ job.progress.stage }}{% if job.error %} · {% endif %}{% endif %}
@@ -31,13 +35,14 @@
         {% elif job.progress.unchanged_file or job.progress.not_modified %}Проверено без изменений
         {% elif job.progress.product_rows %}Опубликовано · {{ job.progress.product_rows }} строк
         {% elif job.status == 'succeeded' %}Завершено{% endif %}
+        {% if job.pending %}<p><a href="/prices/review?source={{ job.source_id }}" title="Сравнить прежние данные и поступившие строки">На проверке — {{ job.pending }}</a></p>{% endif %}
       </div>
-      <span data-badge class="badge badge--{{ job.status }}">{{ 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
+      <span data-badge class="badge badge--{{ job.status }}">{{ 'Обработан с замечаниями' if job.status == 'succeeded' and job.progress.conflicts and not (job.progress.unchanged_file or job.progress.not_modified) else 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
       {% if job.status == 'succeeded' %}<details class="record__details"><summary title="Показать результаты принятого прайса">Сводка</summary>
         {% if job.progress.published_on %}<p>Дата публикации на сайте · {{ job.progress.published_on }}</p>{% endif %}
         {% if job.progress.refreshed_characteristics %}<p>Прайс уже принят. Обновлены характеристики карточек · {{ job.progress.refreshed_characteristics }}. Цены не изменились.</p>
         {% elif job.progress.unchanged_file or job.progress.not_modified %}<p>Прайс уже принят. Каталог не изменился.</p>
-        {% else %}<p>Товарных строк: {{ job.progress.product_rows|default('—') }} · Создано товаров: {{ job.progress.new_products|default('—') }} · Обновлено предложений: {{ job.progress.updated_offers|default('—') }} · Изменилось цен: {{ job.progress.changed_prices|default('—') }} · Цены без изменений: {{ job.progress.unchanged_prices|default('—') }} · Всего товаров поставщика: {{ job.progress.supplier_products|default('—') }}</p>
+        {% else %}<p>Товарных строк: {{ job.progress.product_rows|default('—') }} · Создано товаров: {{ job.progress.new_products|default('—') }} · Обновлено предложений: {{ job.progress.updated_offers|default('—') }} · Изменилось цен: {{ job.progress.price_changes|default(job.progress.changed_prices)|default('—') }} · Цены без изменений: {{ (job.progress.updated_offers - job.progress.price_changes) if job.progress.price_changes is defined else job.progress.unchanged_prices|default('—') }} · Всего товаров поставщика: {{ job.progress.supplier_products|default('—') }}</p>
         {% if job.progress.categorized_rows is defined %}<p>Категорий: {{ job.progress.categories }} · Товарных строк с категорией: {{ job.progress.categorized_rows }} · Розничных цен: {{ job.progress.retail_prices }} · Оптовых цен: {{ job.progress.wholesale_prices }}</p>{% endif %}{% endif %}
       </details>{% endif %}
     </article>

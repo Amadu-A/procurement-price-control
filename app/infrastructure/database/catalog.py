@@ -41,6 +41,8 @@ from app.infrastructure.database.schema import (
     operations,
     price_lists,
     products,
+    requests,
+    source_conflicts,
     sources,
     suppliers,
     versions,
@@ -1246,6 +1248,13 @@ class Catalog:
                     sources.c.name.label("source_name"),
                     sources.c.kind.label("source_kind"),
                     current_source().label("current_source"),
+                    select(source_conflicts.c.id)
+                    .where(
+                        source_conflicts.c.offer_id == offers.c.id,
+                        source_conflicts.c.decision.is_(None),
+                    )
+                    .exists()
+                    .label("under_review"),
                     sources.c.enabled.label("source_enabled"),
                     sources.c.config["region_id"].astext.label("region_id"),
                     last_list.c.catalog_seen,
@@ -1449,6 +1458,26 @@ class Catalog:
                 jobs.c.actor,
                 jobs.c.kind,
                 jobs.c.retry_at,
+                sources.c.last_checked_at,
+                sources.c.next_refresh_at,
+                select(price_lists.c.price_date)
+                .where(price_lists.c.source_id == jobs.c.source_id, price_lists.c.is_current)
+                .scalar_subquery()
+                .label("current_date"),
+                select(requests.c.result_id)
+                .where(
+                    requests.c.result_id == jobs.c.id,
+                    requests.c.key.like("spec-%"),
+                    requests.c.created_at == jobs.c.created_at,
+                )
+                .exists()
+                .label("from_calculation"),
+                select(func.count())
+                .select_from(source_conflicts)
+                .join(price_lists, price_lists.c.id == source_conflicts.c.price_list_id)
+                .where(price_lists.c.job_id == jobs.c.id, source_conflicts.c.decision.is_(None))
+                .scalar_subquery()
+                .label("pending"),
                 sources.c.name.label("source_name"),
                 suppliers.c.name.label("supplier_name"),
             )

@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 
 from app.application.source_ports import SourceFormatError
 from app.presentation.responses import (
@@ -202,6 +203,21 @@ async def upload(
         target.unlink(missing_ok=True)
         raise
     return job_link(accepted)
+
+
+class ReviewDecision(BaseModel):
+    revision: UUID
+    decision: Literal["same", "different", "defer"]
+    selected: int | None = Field(default=None, ge=0)
+    confirm_separation: bool = False
+
+
+@router.post("/price-conflicts/{ident}/decision")
+async def review_decision(ident: UUID, body: ReviewDecision, request: Request) -> dict:
+    user = actor(request)
+    if body.decision == "different" and not body.confirm_separation:
+        raise HTTPException(409, "Подтвердите создание отдельной карточки")
+    return await c(request).reviews.decide(ident, body.revision, body.decision, body.selected, user)
 
 
 @router.get("/price-lists", response_model=list[PriceListResult])

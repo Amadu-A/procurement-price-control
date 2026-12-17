@@ -34,6 +34,7 @@ from app.infrastructure.database.schema import (
     products,
     scopes,
     sessions,
+    source_conflicts,
     sources,
     versions,
 )
@@ -2813,6 +2814,26 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     assert book.active["I2"].value == amount and book.active["L3"].value == amount * 2
     book.close()
 
+    # Полная выгрузка с несовместимой моделью блокирует и отдельную старую котировку.
+    XML = XML.replace(b"<model>VT.051.N.05</model>", b"<model>VT.051.N.05-R</model>")
+    monkeypatch.setattr(container.vi, "transport", lambda: httpx.MockTransport(serve))
+    paths.clear()
+    contested = await refresh()
+    assert (
+        contested["conflicts"] == 1
+        and contested["disabled_items"] == 0
+        and contested["published_codes"] == 1
+    )
+    assert paths == ["/open-api/v1/catalog"]
+    assert (await client.post(quote_url)).status_code == 409
+    assert not (await container.spec_catalog.commercial([linked_product]))[0].get(
+        str(linked_product)
+    )
+    assert (await container.offer_prices.restore(ident, 1))["new_versions"] == 0
+    assert not (await container.spec_catalog.commercial([linked_product]))[0].get(
+        str(linked_product)
+    )
+
 
 async def test_caption_mpn_with_blank_or_unrelated_article_and_no_tariff(flow):
     """Проверяем поиск по полю MPN, когда в заголовке карточки нет обозначения."""
@@ -3955,3 +3976,136 @@ async def test_equipment_matrix_reparse_and_selection(flow, monkeypatch):
             )
             assert picked and picked["match_status"] == expected
             assert Decimal(picked["purchase_price"]).quantize(Decimal("0.01")) == Decimal(amount)
+
+
+@pytest.mark.asyncio
+async def test_conflict_review_atomic_bindings(flow, xlsx, monkeypatch):
+    client, c = flow
+    _, src = await create_supplier(client, "Проверка кода")
+    sid = src["id"]
+
+    def book(day, article, price, *, more=False, duplicate=False):
+        rows = [
+            [f"Прайс {day:02d}.12.2026"],
+            ["ЕНС", "Наименование", "Артикул", "Цена с НДС", "Ед. изм."],
+        ]
+        for j in range(1, 11):
+            number = j if day == 1 or j != 10 else 11
+            code = article if j == 1 else ("X2" if more and j == 2 else f"A{number}")
+            rows.append(
+                [
+                    f"{number:03d}",
+                    f"Деталь {sid[:6]} {code}",
+                    code,
+                    price if j == 1 else (200 if day > 1 and j == 2 else j),
+                    "шт.",
+                ]
+            )
+        if duplicate:
+            rows.append(["001", "Другой вариант", "X08", 515, "шт."])
+        return xlsx(rows)
+
+    async def publish(doc):
+        job = ok(await upload(client, sid, doc), 202)
+        return await consume(c, job["id"])
+
+    async def active():
+        async with c.engine.connect() as conn:
+            return {
+                r.source_item_key: r
+                for r in await conn.execute(
+                    select(offers, versions.c.price_with_vat)
+                    .join(versions, versions.c.id == offers.c.current_version_id)
+                    .where(offers.c.source_id == UUID(sid))
+                )
+            }
+
+    async def pending():
+        return (await c.reviews.page(UUID(sid), "", 1))["conflicts"]
+
+    async def decide(case, action, n=0, confirm=False):
+        return await client.post(
+            f"/api/v1/price-conflicts/{case['id']}/decision",
+            json={
+                "revision": str(case["revision"]),
+                "selected": n,
+                "decision": action,
+                "confirm_separation": confirm,
+            },
+        )
+
+    assert (await publish(book(1, "A1", 100)))["status"] == "succeeded"
+    old = (await active())["001"]
+    bad = await publish(book(2, "B1", 110, more=True))
+    assert bad["status"] == "failed" and "2 из 10" in bad["error"]
+    assert not await pending() and (await active())["001"] == old
+    document = book(2, "B1", 110)
+    with monkeypatch.context() as patch:
+
+        async def fail(*args, **kwargs):
+            raise SourceFormatError("Сбой записи")
+
+        patch.setattr(c.import_store.publisher, "apply_batch", fail)
+        assert (await publish(document))["error"] == "Сбой записи"
+    assert not await pending() and (await active())["001"] == old
+    job = await publish(document)
+    assert job["status"] == "succeeded", job["error"]
+    stats = job["progress"]
+    assert [
+        stats[k]
+        for k in (
+            "new_offers",
+            "changed_items",
+            "unchanged_items",
+            "conflicts",
+            "disabled_items",
+            "price_changes",
+        )
+    ] == [1, 1, 7, 1, 1, 1]
+    result = await active()
+    assert not result["001"].is_available_in_source and result["001"].price_with_vat == 100
+    assert not result["010"].is_available_in_source and result["011"].is_available_in_source
+    assert "Обработан с замечаниями" in (await client.get("/prices")).text
+    assert "Это тот же товар" in (await client.get("/prices/review", params={"source": sid})).text
+    assert "исключена" in (await client.get(f"/?product={old.product_id}")).text
+    assert not (await c.spec_catalog.commercial([str(old.product_id)]))[0].get(str(old.product_id))
+    (case,) = await pending()
+    ok(await decide(case, "defer"))
+    assert (await decide(case, "same")).status_code == 409
+    assert (await publish(document))["progress"]["unchanged_file"]
+    (case,) = await pending()
+    assert (await publish(book(3, "B1", 110)))["status"] == "succeeded"
+    (repeated,) = await pending()
+    assert repeated["id"] == case["id"] and (await decide(case, "same")).status_code == 409
+    assert (await publish(book(4, "B1", 120)))["status"] == "succeeded"
+    (changed,) = await pending()
+    assert changed["id"] != case["id"] and (await decide(repeated, "same")).status_code == 409
+    results = await asyncio.gather(decide(changed, "same"), decide(changed, "same"))
+    assert sorted(r.status_code for r in results) == [200, 409]
+    same = (await active())["001"]
+    assert (
+        same.id == old.id
+        and same.product_id == old.product_id
+        and same.price_with_vat == 120
+        and same.is_available_in_source
+    )
+    assert not await pending()
+    assert (await publish(book(5, "B1", 130, duplicate=True)))["status"] == "succeeded"
+    (last,) = await pending()
+    assert (
+        len(last["evidence"]["rows"]) == 2 and (await decide(last, "different")).status_code == 409
+    )
+    assert (await decide(last, "different", None, True)).status_code == 409
+    ok(await decide(last, "different", 1, True))
+    final = await active()
+    new = final["001"]
+    assert new.id != old.id and new.product_id != old.product_id and new.price_with_vat == 515
+    assert final["retired:" + str(old.id)].price_with_vat == 120
+    assert len(ok(await client.get(f"/api/v1/offers/{old.id}/history"))) == 2
+    assert len(ok(await client.get(f"/api/v1/offers/{new.id}/history"))) == 1
+    async with c.engine.connect() as conn:
+        assert (
+            await conn.scalars(
+                select(source_conflicts.c.decision).where(source_conflicts.c.source_id == UUID(sid))
+            )
+        ).all().count("different") == 1

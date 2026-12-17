@@ -209,8 +209,12 @@ def test_unsafe_ambiguities_fail_before_publication(settings, tmp_path, case):
             sheet.append(["ORPHAN", None, "01"])
         else:
             sheet.append(["A", "Товар", "01", 3])
-    with pytest.raises(SourceFormatError):
-        parse(settings, tmp_path, book, cfg)
+    if case == "conflicting_ids":
+        result = parse(settings, tmp_path, book, cfg)
+        assert result.rows[1]["duplicate_conflict"] and not result.rows[1]["primary"]
+    else:
+        with pytest.raises(SourceFormatError):
+            parse(settings, tmp_path, book, cfg)
 
 
 @pytest.mark.parametrize(

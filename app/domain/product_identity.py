@@ -194,6 +194,15 @@ def complete_configuration(values: Mapping) -> tuple | None:
     return None
 
 
+def differences(left: Evidence, right: Evidence) -> dict[str, tuple[str, str]]:
+    """Все известные расхождения по одному коду источника, без потери суффиксов."""
+    return {
+        k: (left.values[k], right.values[k])
+        for k in (*CONSTRAINTS, "article")
+        if left.values.get(k) and right.values.get(k) and left.values[k] != right.values[k]
+    }
+
+
 def conflict(left: Evidence, right: Evidence) -> str | None:
     """Возвращает первый известный конфликт, пропуская отсутствующие признаки."""
     return next(

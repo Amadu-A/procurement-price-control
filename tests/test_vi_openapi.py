@@ -239,5 +239,9 @@ def test_matching_region_sku_and_shape(tmp_path):
             client(lambda r, body=body: httpx.Response(200, json=body)).quote(SOURCE, "15637706")
     path = tmp_path / "catalog.zip"
     path.write_bytes(archive(XML.replace(b"<sku>0002", b"<sku>15637706")))
-    with pytest.raises(SourceFormatError, match="Повтор SKU"):
-        parse_catalog(path, SOURCE, lambda *_: None)
+    parsed = parse_catalog(path, SOURCE, lambda *_: None)
+    try:
+        assert parsed.counts["repeat_rows"] == 1
+        assert any(row.get("check_duplicate") for row in parsed.rows)
+    finally:
+        parsed.rows.close()

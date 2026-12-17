@@ -31,6 +31,8 @@ from app.infrastructure.database.schema import (
     price_lists,
     versions,
 )
+from app.infrastructure.database.source_conflicts import item_key as item_key
+from app.infrastructure.database.source_conflicts import prepare, separate
 
 _COMMERCIAL = (
     "currency",
@@ -66,8 +68,15 @@ _DECIMALS = {
 }
 
 
-def item_key(row: dict) -> str:
-    return row.get("source_key") or row["values"]["ens_number"]
+_PRICES = ("listed_price", "price_with_vat", "price_without_vat", "retail_price", "wholesale_price")
+_DESCRIPTION = (
+    "original_name",
+    "supplier_article",
+    "original_brand",
+    "original_manufacturer",
+    "mpn_raw",
+    "is_available_in_source",
+)
 
 
 def price_record(values: dict, source_type: str) -> dict:
@@ -191,7 +200,7 @@ def verify_snapshot(
         return
     if parsed.price_date and previous["price_date"] and parsed.price_date < previous["price_date"]:
         raise SourceFormatError("Дата прайса раньше действующей версии")
-    if not source["full_catalog"]:
+    if not source["full_catalog"] and source["kind"] != "openapi":
         return
     reasons = issues(parsed.counts, previous["summary"], source["config"], retained)
     if reasons:
@@ -202,11 +211,21 @@ class SavedVersion(NamedTuple):
     offer_id: UUID
     version_id: UUID | None
     value_hash: str | None
+    prices: tuple
+    description: int
 
 
 class Publisher:
-    def __init__(self, batch_size: int, identity: ProductIdentityRepository) -> None:
+    def __init__(
+        self,
+        batch_size: int,
+        identity: ProductIdentityRepository,
+        conflict_limit: int,
+        conflict_percent: float,
+    ) -> None:
         self.identity = identity
+        self.conflict_limit = conflict_limit
+        self.conflict_percent = conflict_percent
         self.batch_size = batch_size
 
     async def publish(
@@ -220,6 +239,9 @@ class Publisher:
         links: dict[str, tuple[UUID, UUID]] = {}
         totals = {
             "new_products": 0,
+            "changed_items": 0,
+            "price_changes": 0,
+            "disabled_items": 0,
             "updated_offers": 0,
             "new_offers": 0,
             "new_versions": 0,
@@ -230,25 +252,35 @@ class Publisher:
         if source["config"].get("parser") in RASHWORK_PROFILES:
             historical, promoted = await reconcile(conn, source, parsed.rows)
             totals["matched_series_offers"] = promoted + len(historical)
-        incoming = [
-            (
-                (source["id"], item_key(row)),
-                known(dict(row["values"], param=row["raw"].get("param")))
-                if "ТЭР" in row["values"]["name"].upper()
-                else known(row["values"]),
-                {"missing_order_brand": True} if not row["values"].get("brand") else {},
-            )
-            for row in parsed.rows
-            if row["primary"] and item_key(row) not in historical
-        ]
+        incoming, pending = await prepare(conn, source, parsed.rows, historical)
         identity_start = perf_counter()
         plan, old = await self.identity.plan(conn, incoming, source)
+        facts = {key[1]: context["_identity"] for key, _, context in incoming}
+        total = len(facts) + len(historical)
+        blocked, verified = await separate(
+            conn,
+            source,
+            parsed.rows,
+            plan.disputes,
+            facts,
+            pending,
+            price_id,
+            total,
+            self.conflict_limit,
+            self.conflict_percent,
+        )
+        totals.update(
+            unique_codes=total,
+            verified_codes=len(verified),
+            conflicts=len(blocked),
+            pending_conflicts=len(blocked),
+            published_codes=total - len(blocked),
+        )
         await self.identity.apply(conn, plan, old, "import")
         totals["identity_seconds"] = round(perf_counter() - identity_start, 3)
         new_cards = plan.cards.keys() - old.keys()
         totals["new_products"] = len(new_cards)
         totals["merged_products"] = len(plan.redirects)
-        facts = {key[1]: context["_identity"] for key, _, context in incoming}
         targets = plan.targets
         # Парсеры с полным набором полей направляют в очередь только сложные описания.
         selective = parsed.counts.get("selective_enrichment")
@@ -260,11 +292,13 @@ class Publisher:
         )
         quotes = {}
         if source["kind"] == "openapi":
-            quotes = {
-                r.source_item_key: r for r in await conn.execute(observed_quotes(source["id"]))
-            }
+            quotes = {r.offer_id: r for r in await conn.execute(observed_quotes(source["id"]))}
         for batch in batched(
-            (r for r in parsed.rows if r["primary"] and item_key(r) not in historical),
+            (
+                r
+                for r in parsed.rows
+                if r["primary"] and item_key(r) not in historical and item_key(r) not in blocked
+            ),
             self.batch_size,
         ):
             await self.apply_batch(conn, source, batch, links, totals, targets, saved, quotes)
@@ -293,7 +327,9 @@ class Publisher:
                     totals["new_versions"] += 1
                 links[key] = ident, version
         del saved, targets
-        for batch in batched(parsed.rows, self.batch_size):
+        for batch in batched(
+            (r for r in parsed.rows if item_key(r) not in blocked), self.batch_size
+        ):
             await conn.execute(
                 insert(observations),
                 [
@@ -307,6 +343,11 @@ class Publisher:
                         "source_item_key": item_key(row),
                         "original_payload": {
                             **row["raw"],
+                            **(
+                                {"_equivalence": verified[item_key(row)]}
+                                if item_key(row) in verified
+                                else {}
+                            ),
                             **(
                                 {"_available": False}
                                 if row["values"].get("is_available_in_source") is False
@@ -332,15 +373,18 @@ class Publisher:
                 )
                 .exists()
             )
-            await conn.execute(
+            disabled = await conn.execute(
                 update(offers)
                 .where(
                     offers.c.source_id == source["id"],
                     ~present,
+                    offers.c.source_item_key.not_in(blocked) if blocked else True,
                     offers.c.is_available_in_source.is_(True),
                 )
                 .values(is_available_in_source=False, updated_at=func.now())
             )
+            totals["disabled_items"] = disabled.rowcount
+        totals["unchanged_items"] = totals["updated_offers"] - totals["changed_items"]
         await refresh_file_changes(conn, price_id, previous_id)
         if (
             not source["config"].get("structured_only")
@@ -380,6 +424,8 @@ class Publisher:
                 offers.c.id,
                 offers.c.current_version_id,
                 versions.c.value_hash,
+                *(versions.c[k] for k in _PRICES),
+                *(offers.c[k] for k in _DESCRIPTION),
             )
             .outerjoin(versions, offers.c.current_version_id == versions.c.id)
             .where(offers.c.source_id == source_id)
@@ -388,8 +434,8 @@ class Publisher:
             query = query.where(offers.c.source_item_key.in_(keys))
         async with conn.stream(query.execution_options(yield_per=4096)) as stream:
             return {
-                key: SavedVersion(offer, version, digest)
-                async for key, offer, version, digest in stream
+                row[0]: SavedVersion(row[1], row[2], row[3], tuple(row[4:9]), hash(tuple(row[9:])))
+                async for row in stream
             }
 
     async def apply_batch(
@@ -441,10 +487,19 @@ class Publisher:
                 for f in ("available_quantity", "lead_time_days")
                 if row["raw"].get(f) and commercial.get(f) is None
             }
-            observed = quotes.get(key)
+            observed = quotes.get(ident)
             if observed and observed.region == source["config"].get("region_id", MOSCOW):
                 descriptive.update(quote_terms(commercial, observed.product, key, observed.region))
             signature = commercial_hash(commercial, descriptive)
+            if old:
+                description = hash(
+                    tuple(offer_values[k] for k in _DESCRIPTION[:-1])
+                    + (val.get("is_available_in_source", True),)
+                )
+                totals["changed_items"] += int(
+                    old.value_hash != signature or description != old.description
+                )
+                totals["price_changes"] += int(tuple(commercial[k] for k in _PRICES) != old.prices)
             if old and old.value_hash == signature:
                 version_id = old.version_id
                 totals["unchanged_prices"] += 1

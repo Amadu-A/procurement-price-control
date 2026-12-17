@@ -1,0 +1,63 @@
+<!-- app/presentation/templates/price_review.html -->
+{% extends "base.html" %}
+{% block action %}<a class="button" href="/prices">К прайсам</a>{% endblock %}
+{% macro prices(data) %}
+  {% for key, label in [('listed_price','Прайс'),('price_with_vat','С НДС'),('price_without_vat','Без НДС'),('retail_price','Розница'),('wholesale_price','Опт')] if data.get(key) is not none %}
+    <div>{{ label }} · <strong>{{ data[key]|money }} {{ data.get('currency') or '' }}</strong></div>
+  {% else %}Цена не указана{% endfor %}
+{% endmacro %}
+{% block content %}
+<form class="panel form review-filter" method="get">
+  {% if source %}<input type="hidden" name="source" value="{{ source }}">{% endif %}
+  <label>Код позиции <input name="code" value="{{ code }}" maxlength="240" placeholder="Все коды"></label>
+  <button class="button" title="Найти точный код в очереди">Найти</button>
+  <a href="/prices/review">Все поставщики</a>
+</form>
+<p>На проверке — {{ count }}. До решения цены этих предложений исключены из расчётов и новых заказов.</p>
+{% set labels={'article':'Артикул','model':'Модель','brand':'Бренд','unit':'Единица','manufacturer':'Производитель','mpn':'MPN','size':'Размер','execution':'Исполнение','variant':'Вариант','pack_quantity':'В упаковке','series':'Серия','configuration':'Комплектация','duplicate':'Повтор кода','pending':'Спорный код','technical_characteristics':'Характеристики','configuration_key':'Ключ исполнения','mark':'Маркировка','kit':'Комплект'} %}
+{% for c in conflicts %}
+{% set old=c.evidence.before %}
+<article class="panel review-row" id="case-{{ c.id }}">
+  <h2>{{ c.supplier }} · {{ c.source_item_key }}</h2>
+  <p class="muted">{{ c.series }} · {{ c.price_date.strftime('%d.%m.%Y') if c.price_date else 'Дата не указана' }}</p>
+  <div class="review-compare">
+    <div><h3>Было</h3>
+      {% if old %}<p><a href="/?product={{ c.product_id }}">{{ old.name }}</a></p>{{ prices(old) }}
+        <p class="muted">{{ old.price_date or old.observed_at[:10] }}</p>
+      {% else %}Прежней привязки нет{% endif %}
+    </div>
+    <div><h3>Поступило</h3>
+      {% for row in c.evidence.rows %}
+        {% set v=row['values'] %}
+        <p><strong>Строка {{ row.row }}</strong> · {{ v.name }}</p>
+        <p class="muted">{{ [v.get('article'),v.get('mpn'),v.get('brand'),v.get('model'),v.get('unit')]|select|join(' · ') }}</p>
+        {{ prices(v) }}
+      {% endfor %}
+    </div>
+  </div>
+  <h3>{{ 'Для кода поступили разные строки' if c.evidence.changes.duplicate else 'Требуется подтверждение соответствия товара' }}</h3>
+  {% for k, values in c.evidence.changes.items() %}
+    <div>{{ labels.get(k,k) }} · {{ values[0] }} → {{ values[1] }}</div>
+  {% endfor %}
+  {% if operator %}
+    <form class="form" data-review="{{ c.id }}" data-revision="{{ c.revision }}">
+      {% if c.evidence.rows|length > 1 %}
+        <label>Проверенная строка <select name="selected"><option value="">Выберите строку</option>
+          {% for row in c.evidence.rows %}<option value="{{ loop.index0 }}">{{ row.sheet }} · {{ row.row }} — {{ row['values'].name }}</option>{% endfor %}
+        </select></label>
+      {% endif %}
+      <div class="form__actions">
+        {% if old %}<button class="button button--primary" value="same" title="Применить данные и цену к прежней карточке">Это тот же товар</button>{% endif %}
+        <button class="button" value="different" title="Создать отдельную карточку с новой историей">Это другой товар</button>
+        <button class="button button--plain" value="defer" title="Сохранить спор без применения цены">Отложить</button>
+      </div>
+      <output data-message aria-live="polite"></output>
+    </form>
+  {% else %}<a href="/login">Войдите как оператор, чтобы принять решение</a>{% endif %}
+</article>
+{% endfor %}
+<nav class="form__actions" aria-label="Страницы проверки">
+  {% if page_number > 1 %}<a class="button" href="?{{ filters }}&amp;p={{ page_number-1 }}">Назад</a>{% endif %}
+  {% if more %}<a class="button" href="?{{ filters }}&amp;p={{ page_number+1 }}">Далее</a>{% endif %}
+</nav>
+{% endblock %}

@@ -228,6 +228,26 @@ async def product_drawer(
     )
 
 
+@router.get("/prices/review")
+async def price_review(
+    request: Request,
+    source: UUID | None = None,
+    code: str = Query("", max_length=240),
+    p: int = Query(1, ge=1, le=100000),
+):
+    data = await c(request).reviews.page(source, code.strip(), p)
+    filters = urlencode({k: v for k, v in (("source", source), ("code", code.strip())) if v})
+    return page(
+        request,
+        "price_review",
+        "Проверка позиций",
+        source=source,
+        code=code.strip(),
+        filters=filters,
+        **data,
+    )
+
+
 @router.get("/suppliers")
 async def suppliers(request: Request, q: str = Query("", max_length=240)):
     catalog = c(request).catalog

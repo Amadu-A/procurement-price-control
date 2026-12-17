@@ -17,7 +17,7 @@ from app.infrastructure.database.imports import Publisher, item_key, latest, ver
 from app.infrastructure.database.jobs import Conflict, JobRepository
 from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.rashwork_offers import CATALOG
-from app.infrastructure.database.schema import observations, price_lists, sources
+from app.infrastructure.database.schema import observations, price_lists, source_conflicts, sources
 from app.infrastructure.storage import Storage, digest
 
 
@@ -88,6 +88,9 @@ class ImportStore:
             new_offers=0,
             updated_offers=0,
             changed_prices=0,
+            changed_items=0,
+            price_changes=0,
+            disabled_items=0,
             merged_products=0,
         )
         await self.jobs.finish(conn, job, summary=summary)
@@ -127,6 +130,15 @@ class ImportStore:
             )
             .tuples()
             .all()
+        )
+        rows.extend(
+            (key, None)
+            for key in await conn.scalars(
+                select(source_conflicts.c.source_item_key).where(
+                    source_conflicts.c.price_list_id == previous["id"],
+                    source_conflicts.c.decision.is_(None),
+                )
+            )
         )
         incoming, new_jde = set(), set()
         for row in parsed.rows:
@@ -200,14 +212,6 @@ class ImportStore:
                     )
             verify_snapshot(parsed, source, previous, retained)
             price_id = uuid4()
-            if previous:
-                await conn.execute(
-                    update(price_lists)
-                    .where(price_lists.c.id == previous["id"])
-                    .values(
-                        is_current=False,
-                    )
-                )
             original = previous if same_file else {}
             validator = {
                 "validator_url": original.get("validator_url"),
@@ -236,7 +240,7 @@ class ImportStore:
                     source_url=source_url,
                     origin=original.get("origin", file.origin),
                     received_at=original.get("received_at", file.received_at),
-                    is_current=True,
+                    is_current=False,
                     parser_version=parsed.parser_version,
                     summary={},
                     **validator,
@@ -245,6 +249,12 @@ class ImportStore:
             metrics = await self.publisher.publish(
                 conn, source, parsed, price_id, previous["id"] if previous else None
             )
+            if previous:
+                await conn.execute(
+                    update(price_lists)
+                    .where(price_lists.c.id == previous["id"])
+                    .values(is_current=False)
+                )
             relative = await asyncio.to_thread(
                 self.storage.keep,
                 file.staged,
@@ -269,7 +279,12 @@ class ImportStore:
             await conn.execute(
                 update(price_lists)
                 .where(price_lists.c.id == price_id)
-                .values(summary=summary, path=relative, accepted_at=func.clock_timestamp())
+                .values(
+                    is_current=True,
+                    summary=summary,
+                    path=relative,
+                    accepted_at=func.clock_timestamp(),
+                )
             )
             await self.jobs.finish(conn, job, summary=summary)
 

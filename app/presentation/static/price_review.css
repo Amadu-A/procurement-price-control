@@ -1,0 +1,10 @@
+/* app/presentation/static/price_review.css */
+.review-row {margin-bottom: 16px; overflow-wrap: anywhere}
+.review-row h2 {font-size: 17px}
+.review-row h3 {font-size: 15px}
+.review-row .form {margin-top: 16px}
+.review-compare {display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); gap: 16px}
+.review-compare > div, .review-warning {padding: 12px; background: var(--surface-muted, #f3f6fa); border-radius: 8px}
+.review-filter.form {display: flex; flex-wrap: wrap; align-items: end; gap: 12px}
+.review-filter a {padding-bottom: 8px}
+.job-list .badge {white-space: normal; max-width: 13em; text-align: center}

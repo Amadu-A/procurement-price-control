@@ -38,7 +38,7 @@ from app.infrastructure.sources.xlsx_structure import (
     structure,
 )
 
-XLSX_VERSION = "generic-xlsx-v6"
+XLSX_VERSION = "generic-xlsx-v7"
 WEB_VERSION = "generic-web-v1"
 _QUANTITIES = {
     "pack_quantity",
@@ -384,9 +384,7 @@ class GenericParser(SantechParser):
                     }
                 )
                 if key in signatures and signatures[key] != signature:
-                    raise SourceFormatError(
-                        f"{item['sheet']}:{item['row']}: конфликт ключа товарной позиции"
-                    )
+                    item["duplicate_conflict"] = True
                 item["primary"] = key not in signatures
                 signatures[key] = signature
                 rows.append(item)

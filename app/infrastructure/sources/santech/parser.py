@@ -29,7 +29,7 @@ from app.infrastructure.sources.santech.rules import (
 )
 from app.settings import Settings
 
-VERSION = "santech-xlsx-v2"
+VERSION = "santech-xlsx-v3"
 HEADER_SCAN_ROWS = 128
 EXPLICIT_FIELDS = (
     "mpn",
@@ -233,8 +233,10 @@ class SantechParser:
             signature = fingerprint({k: v for k, v in values.items() if k != "category_path"})
             previous = primary.get(ens)
             conflict = previous is not None and previous[0] != signature
+            if conflict:
+                row["duplicate_conflict"] = True
             if invalid or conflict:
-                errors += 1
+                errors += int(invalid)
                 if len(issues) < 100:
                     issues.append(
                         {
