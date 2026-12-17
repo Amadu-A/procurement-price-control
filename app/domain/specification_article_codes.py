@@ -156,7 +156,13 @@ def evidence(code: str, card: dict) -> dict:
     if "mpn" not in card and "offer_facts" not in card and not card.get("articles"):
         sources.append("mpn_index")
     if not sources and not card.get("mpn") and not any(o.get("mpn") for o in offers):
-        named = whole(code, card["name"])
+        # Марка или серия внутри наименования с отдельным полным кодом исполнения
+        # остаётся условием подбора по характеристикам.
+        separate = any(
+            (other := article(o.get("article"))) and other != code and whole(other, card["name"])
+            for o in offers
+        )
+        named = whole(code, card["name"]) and not separate
         if named and not any(article(o.get("sku")) == code for o in offers):
             if article(card.get("model")) == code:
                 sources.append("products.model")

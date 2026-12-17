@@ -172,8 +172,11 @@ def _assess_card(row, features, card, code, brands):
                 "Исполнение",
             }:
                 check["execution"][f["name"]] = canonical(f["value"])
+        check["explicit_execution"] = []
         for key, value in re.findall(r"\b(dn|pn)(\d+)\b", canonical(offer.get("name") or "")):
-            check["execution"]["Условный проход" if key == "dn" else "Номинальное давление"] = value
+            name = "Условный проход" if key == "dn" else "Номинальное давление"
+            check["explicit_execution"].append(name)
+            check["execution"][name] = value
         checks.append(check)
     return checks
 
@@ -199,6 +202,18 @@ def _choose(groups, cards):
     for check in checks:
         for key, value in check["execution"].items():
             variants[key].add(value)
+    # В одной карточке поставщики могут расходиться в описании свойства,
+    # не заданного покупателем. Это повод проверить заказ, а не второй MPN.
+    if len(compatible) == 1:
+        card = cards[next(iter(compatible))]
+        meta = card.get("provenance") or {}
+        for name in meta.get("current_conflicts", meta.get("conflicts", ())):
+            values = variants.get(name, set())
+            if len(values) > 1 and not any(name in check["explicit_execution"] for check in checks):
+                warning = f"Расхождение поставщиков — {name} ({', '.join(sorted(values))}). До заказа требуется согласование"
+                for check in checks:
+                    check.setdefault("supplier_warnings", []).append(warning)
+                del variants[name]
     if any(len(values) > 1 for values in variants.values()):
         return (
             [],
@@ -340,7 +355,16 @@ def decide(
         )
     if kind == "conflict" and len(set(brands.values())) > 1 and "в каталоге" in reason:
         labels += ", " + ", ".join(f"{_LABEL[k]} — {v}" for k, v in brands.items())
-    decision.update(kind=kind, reason=reason, summary=labels + " · " + reason, product_ids=chosen)
+    warnings = sorted(
+        {w for pid in chosen for check in groups[pid] for w in check.get("supplier_warnings", ())}
+    )
+    decision.update(
+        kind=kind,
+        reason=reason,
+        summary=" · ".join([labels, reason, *warnings]),
+        product_ids=chosen,
+        warnings=warnings,
+    )
     report = features["candidates"] = []
     accepted = {}
     for pid, checks in groups.items():
@@ -357,7 +381,7 @@ def decide(
                 f"Неизвестно — {m['name']} {m.get('required_value') or ''}".strip() for m in unknown
             ]
             reasons = (
-                notes
+                notes + warnings
                 if ok
                 else list(
                     dict.fromkeys(
@@ -388,12 +412,14 @@ def decide(
                 else "insufficient",
                 pricing_eligibility="automatic" if ok else "excluded",
                 relation="same" if ok else "analogue",
-                requires_confirmation=not ok or bool(unknown),
-                order_allowed=ok and not unknown,
+                requires_confirmation=not ok or bool(unknown or warnings),
+                order_allowed=ok and not unknown and not warnings,
                 reasons=reasons,
                 differences=[] if ok else reasons,
                 technical_comment=". ".join(reasons),
             )
+            if ok:
+                o["source_conflicts"].extend(warnings)
             if o["id"]:
                 options.append(o)
                 if ok:

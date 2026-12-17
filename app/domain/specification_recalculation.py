@@ -143,6 +143,7 @@ def materialize(row: dict, checked: dict, offer: dict, result: dict, source: str
     allowed = (
         checked["match_status"] == "exact"
         and not result["unconfirmed_characteristics"]
+        and not checked.get("source_conflicts")
         and not reference
         and not issues
         and not result["is_estimated"]

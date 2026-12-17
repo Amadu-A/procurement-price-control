@@ -302,6 +302,7 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
 
 def compare(row, item, price, candidates, offers, allowed, rules, context, origin):
     """Оценка не влияет на пороги скидок штатного расчёта и запросы котировок."""
+    decision = item.get("characteristic_extraction", {}).get("article_decision") or {}
     issues = mapper_issues(row, item.get("onec"))
     price["mapper_conflicts"] = issues
     price["warnings"].extend(issues)
@@ -311,6 +312,7 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
             price["total"]
             and price["match_status"] == "exact"
             and not price.get("unconfirmed_characteristics")
+            and not decision.get("warnings")
             and not issues
             and not price.get("is_estimated")
         ),
@@ -318,6 +320,7 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
             issues
             or price["match_status"] != "exact"
             or price.get("unconfirmed_characteristics")
+            or decision.get("warnings")
             or not price["total"]
             or price.get("is_estimated")
         ),
@@ -380,7 +383,6 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
         ):
             reference = (v, value)
         variants.append(v)
-    decision = item.get("characteristic_extraction", {}).get("article_decision") or {}
     if decision.get("kind") in {"conflict", "ambiguous", "insufficient"}:
         first = {}
         for v in variants:

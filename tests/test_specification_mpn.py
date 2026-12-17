@@ -197,3 +197,46 @@ async def test_article_queries_batch_db_fields_and_titles():
     assert await catalog.articles({"ab-123"}) == {"ab-123": {"a", "b"}}
     statements = [str(call.args[0]) for call in conn.execute.await_args_list]
     assert "spec_article" in statements[0] and "~*" in statements[-1]
+
+
+def test_disputed_catalog_attribute_is_not_an_unrequested_requirement():
+    pn = dict(name="Номинальное давление", value="16", unit=None)
+    offered = card(
+        common=[pn],
+        offer_facts=[dict(id=i, name="Кран Ду15", supplier_id=i) for i in ("1", "2")],
+        provenance=dict(
+            current_conflicts=[pn["name"]],
+            sources=[
+                dict(signature=["1"]),
+                dict(signature=["2"], excluded=[pn["name"]], additional=[dict(pn, value="25")]),
+            ],
+        ),
+    )
+
+    def choose(name):
+        row = query(name, "AB-0007", "Acme")
+        return decide(row, {"ab-0007": ["p"]}, {"p": offered}, prepare(row, []))
+
+    selected = choose("Кран Ду15")
+    assert selected[3] == ["1", "2"]
+    for entry in selected[5].values():
+        assert entry["match_status"] == "exact" and not entry["order_allowed"]
+        assert "16, 25" in entry["technical_comment"]
+    assert choose("Кран Ду15 PN25")[3] == ["2"]
+    assert not choose("Кран Ду25")
+
+
+def test_series_in_titles_with_different_full_articles_is_not_mpn():
+    row = query("Эмаль серия AZ-099")
+    props = prepare(row, [])
+    cards = {}
+    for suffix in ("001", "002"):
+        name = f"Эмаль Acme AZ-099, 25 кг 00-{suffix}"
+        cards[suffix] = card(
+            None,
+            title=name,
+            model="AZ-099",
+            offer_facts=[dict(name=name, id=suffix, article="00-" + suffix, supplier_id="seller")],
+        )
+    assert not decide(row, {"az-099": list(cards)}, cards, props)
+    assert props["article_decision"]["kind"] == "supplier_only"
