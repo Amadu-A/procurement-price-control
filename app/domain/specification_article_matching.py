@@ -3,6 +3,7 @@
 
 import re
 from collections import defaultdict
+from itertools import pairwise
 
 from app.domain.specification_article_codes import article as article
 from app.domain.specification_article_codes import (
@@ -11,6 +12,7 @@ from app.domain.specification_article_codes import (
     extended_code,
     makers,
     mentions,
+    other_execution,
     requested_codes,
     whole,
 )
@@ -18,6 +20,7 @@ from app.domain.specification_article_codes import possible_codes as possible_co
 from app.domain.specification_characteristic_matching import (
     brand_agrees,
     canonical,
+    organization,
     product_type,
 )
 from app.domain.specification_evidence import interpreted
@@ -67,8 +70,6 @@ def _properties(facts: list[dict]) -> list[dict]:
 def _compare(row, features, card, offer, common, own, shared, disputed, code):
     title = offer.get("name") or card["name"]
     offer = dict(offer, name=title)
-    if not card.get("provenance") and not own:
-        own = common
     facts = _properties(own)
     if card["name"] != title:
         # Краткое наименование продавца не должно скрывать явно указанный в карточке Ду.
@@ -123,14 +124,24 @@ def _compare(row, features, card, offer, common, own, shared, disputed, code):
             roles.add("type")
         elif "type" not in roles:
             conflicts.append(f"Тип в C — {request}, в каталоге — {actual}")
-    if extended := extended_code(code, row["name"]):
-        conflicts.append(f"В C — {extended}, найден только {code}")
-    if offer.get("mpn") and article(offer["mpn"]) != code:
-        conflicts.append(f"В запросе {code}, MPN предложения {offer['mpn']}")
+    if extra := extended_code(code, title):
+        conflicts.append(f"В запросе {code}, в названии поставщика — {extra}")
+    elif title != card["name"] and (extra := extended_code(code, card["name"])):
+        conflicts.append(f"В запросе {code}, в названии карточки — {extra}")
+    mpn = offer.get("mpn") or card.get("mpn")
+    if mpn and article(mpn) != code:
+        conflicts.append(f"В запросе {code}, MPN предложения {mpn}")
     if card.get("configuration_key") and not check["accepted"]:
         check["source_conflicts"].append("Не подтверждена запрошенная комплектация")
     check.update(confirmed_roles=sorted(roles | {"article"}), id=offer.get("id"))
     return check
+
+
+def _same_maker(value: str, owner: dict) -> bool:
+    # Упоминание чужой марки в описании совместимости не отменяет явный бренд.
+    if owner.get("brand") or owner.get("manufacturer"):
+        owner = dict(owner, name="")
+    return brand_agrees(value, owner)
 
 
 def _assess_card(row, features, card, code, brands):
@@ -142,6 +153,8 @@ def _assess_card(row, features, card, code, brands):
     )
     checks = []
     for offer, common, own, shared, disputed in contexts:
+        if not card.get("provenance") and not own:
+            own = common
         check = _compare(row, features, card, offer, common, own, shared, disputed, code)
         check["article_evidence"] = (
             "field" if article(offer.get("mpn") or card.get("mpn")) == code else "title"
@@ -152,23 +165,31 @@ def _assess_card(row, features, card, code, brands):
         }
         matches = []
         for field, value in brands.items():
-            if brand_agrees(value, owner):
+            if _same_maker(value, owner):
                 matches.append(field)
             elif other := owner["brand"] or owner["manufacturer"]:
+                check["maker_conflict"] = True
                 check["conflicting_characteristics"].append(
                     f"{_LABEL[field]} — {value}, в каталоге — {other}"
                 )
+        if len({organization(v) for v in brands.values()}) > 1 and len(matches) < len(brands):
+            check["conflicting_characteristics"].append("Расходятся производители в исходных полях")
         check["brand_confirmed"] = bool(matches)
         check["execution"] = {
             k: article(offer.get(k) or card.get(k))
             for k in ("variant", "execution", "configuration", "configuration_key", "kit")
             if offer.get(k) or card.get(k)
         }
+        if maker := owner["brand"] or owner["manufacturer"]:
+            check["execution"]["Производитель"] = organization(maker)
+        if mpn := offer.get("mpn") or card.get("mpn"):
+            check["execution"]["MPN"] = article(mpn)
         for f in _properties(own):
             if f["name"] in {
                 "Условный проход",
                 "Номинальное давление",
                 "Напряжение питания",
+                "Тип крана",
                 "Исполнение",
             }:
                 check["execution"][f["name"]] = canonical(f["value"])
@@ -183,6 +204,29 @@ def _assess_card(row, features, card, code, brands):
 
 def _viable(check):
     return not (check["conflicting_characteristics"] or check["source_conflicts"])
+
+
+def _same_product(compatible, cards):
+    """Допускаем сокращённую подпись того же артикула, но не два разных описания."""
+    signatures = set()
+    descriptions = []
+    for pid in compatible:
+        card = cards[pid]
+        maker = organization(card.get("brand") or card.get("manufacturer") or "")
+        mpn = article(card.get("mpn"))
+        if not maker or not mpn:
+            return False
+        signatures.add((maker, mpn))
+        title = canonical(article(card["name"]).replace(mpn, ""))
+        descriptions.append(set(title.split()) - set(maker.split()))
+    # У всех пар должно быть общее описание. Краткое название третьего
+    # продавца не доказывает тождество двух разных исполнений.
+    descriptions.sort(key=len)
+    return (
+        len(signatures) == 1
+        and bool(descriptions[0])
+        and all(a <= b for a, b in pairwise(descriptions))
+    )
 
 
 def _choose(groups, cards):
@@ -209,6 +253,8 @@ def _choose(groups, cards):
         meta = card.get("provenance") or {}
         for name in meta.get("current_conflicts", meta.get("conflicts", ())):
             values = variants.get(name, set())
+            if name in {"Производитель", "MPN", "Исполнение", "Условный проход"}:
+                continue
             if len(values) > 1 and not any(name in check["explicit_execution"] for check in checks):
                 warning = f"Расхождение поставщиков — {name} ({', '.join(sorted(values))}). До заказа требуется согласование"
                 for check in checks:
@@ -219,21 +265,13 @@ def _choose(groups, cards):
             [],
             "ambiguous",
             "Несколько исполнений. Уточните "
-            + ", ".join(k for k, v in variants.items() if len(v) > 1),
+            + ", ".join(f"{k} ({', '.join(sorted(v))})" for k, v in variants.items() if len(v) > 1),
         )
-    if len(compatible) > 1:
-        signatures = {
-            (
-                article(card.get("brand") or card.get("manufacturer")),
-                article(card.get("mpn")),
-                canonical(card["name"]),
-            )
-            for pid in compatible
-            for card in [cards[pid]]
-        }
-        if len(signatures) != 1 or not all(next(iter(signatures))):
-            return [], "ambiguous", "Несколько изделий с одним кодом. Требуется выбрать исполнение"
+    if len(compatible) > 1 and not _same_product(compatible, cards):
+        return [], "ambiguous", "Несколько изделий с одним кодом. Требуется выбрать исполнение"
     branded = any(o["brand_confirmed"] for o in checks)
+    if not branded and any(o.get("maker_conflict") for o in excluded):
+        return [], "ambiguous", "Не подтверждён производитель, различающий изделия с одним кодом"
     if not branded and not any("type" in o["confirmed_roles"] for o in checks):
         return (
             [],
@@ -267,11 +305,60 @@ def _identifies(record, card, brands):
         return True
     # Код в заголовке без поля MPN не превращает номенклатуру другой марки
     # в точное изделие. Числовые ключи особенно часто пересекаются у продавцов.
-    if any(brand_agrees(b, card) for b in brands.values()):
+    if record["code"].isdecimal() and record["suppliers"] and "products.model" not in sources:
+        return False
+    if any(_same_maker(b, card) for b in brands.values()):
         return True
     return not record["code"].isdecimal() and (
         "products.model" in sources or bool(record["suppliers"])
     )
+
+
+def _code_labels(row, codes):
+    return [
+        dict(
+            source=field,
+            code=code,
+            value=row["article"] if field == "Article" else caption_code(row["name"], code),
+        )
+        for field, values in codes.items()
+        for code in sorted(values)
+    ]
+
+
+def _explain(decision, row, codes, kind, reason, **details):
+    labels = _code_labels(row, codes)
+    parts = [f"{_LABEL[q['source']]} — {q['value']}" for q in labels]
+    brands = decision.get("manufacturers", {})
+    if kind == "conflict" and len({organization(v) for v in brands.values()}) > 1:
+        parts.extend(f"{_LABEL[k]} — {v}" for k, v in brands.items())
+    decision.update(kind=kind, reason=reason, codes=labels, **details)
+    if parts:
+        decision["summary"] = " · ".join([", ".join(parts), reason, *details.get("warnings", ())])
+
+
+def _caption_hits(row, codes, hits, cards):
+    found = mentions(row["name"], codes)
+    # «Кран для манометра Acme …» описывает назначение самого крана.
+    # Возвращаем код после оборота с «для» лишь при независимом подтверждении
+    # типа и марки. Прямое «для Acme …» остаётся ссылкой на совместимость.
+    if not codes - found or not (kind := _kind(row["name"])):
+        return found
+    for code in codes - found:
+        prefix, sep, _ = row["name"].rpartition(caption_code(row["name"], code))
+        if not sep or re.search(r"\b(?:аналог|совместим\w*|кроме|подходит|взамен)\b", prefix, re.I):
+            continue
+        for pid in hits[code]:
+            card = cards.get(pid)
+            if not card or _kind(card["name"]) != kind:
+                continue
+            maker = article(card.get("brand") or card.get("manufacturer"))
+            if maker and re.search(
+                r"\bдля\s+\w[^.;:]*\s+" + re.escape(maker) + r"$", article(prefix)
+            ):
+                found.add(code)
+                break
+    return found
 
 
 def decide(
@@ -281,7 +368,7 @@ def decide(
     keys = keys or requested_codes(row)
     found = {
         "Article": keys["Article"] & hits.keys(),
-        "Caption": mentions(row["name"], keys["Caption"] & hits.keys()),
+        "Caption": _caption_hits(row, keys["Caption"] & hits.keys(), hits, cards),
     }
     records = []
     for field, codes in found.items():
@@ -289,10 +376,21 @@ def decide(
             for pid in sorted(hits[code]):
                 if pid in cards:
                     records.append(dict(evidence(code, cards[pid]), product_id=pid, source=field))
-    decision = features["article_decision"] = dict(
-        matches=records, kind="miss", reason="Полный артикул не найден"
-    )
+    decision = features["article_decision"] = dict(matches=records)
     if not records:
+        # В диагностике пропуска показываем обозначения, а не все поисковые комбинации слов.
+        compact = {
+            k
+            for k in keys["Caption"]
+            if " " not in k and re.fullmatch(r"[a-zа-яё]+[-./][\w./+-]+", k)
+        }
+        _explain(
+            decision,
+            row,
+            {"Article": keys["Article"], "Caption": compact},
+            "miss",
+            "Полный артикул не найден",
+        )
         return None
     brands = makers(
         row, features, [cards[r["product_id"]] for r in records], set.union(*found.values())
@@ -308,8 +406,12 @@ def decide(
             continue
         by_code[code].add(pid)
     if not by_code:
-        decision.update(
-            kind="supplier_only", reason="Код поставщика или фрагмент модели не подтверждает MPN"
+        _explain(
+            decision,
+            row,
+            found,
+            "supplier_only",
+            "Код поставщика или фрагмент модели не подтверждает MPN",
         )
         return None
     facts = features["characteristics"]
@@ -318,53 +420,39 @@ def decide(
     for code in sorted(found["Caption"] & by_code.keys()):
         raw = caption_code(row["name"], code)
         merge(facts, characteristic("Артикул", raw, raw, origin="rule", compare=True))
-    decision["codes"] = [
-        dict(
-            source=field,
-            code=code,
-            value=row["article"] if field == "Article" else caption_code(row["name"], code),
-        )
-        for field, v in found.items()
-        for code in sorted(v & by_code.keys())
-    ]
-    labels = ", ".join(f"{_LABEL[q['source']]} — {q['value']}" for q in decision["codes"])
-    shared_ids = set.intersection(*by_code.values())
+    codes = {field: values & by_code.keys() for field, values in found.items()}
+    # Проверяем и отсутствующее в каталоге исполнение. Отдельный неизвестный
+    # номер продавца в N не препятствует поиску полного обозначения в C.
+    mismatch = False
+    if len(by_code) == 1:
+        code = next(iter(by_code))
+        for field, values in keys.items():
+            alternatives = {k for k in values if other_execution(code, k)}
+            if field == "Caption":
+                alternatives = mentions(row["name"], alternatives)
+            if alternatives:
+                codes[field].update(alternatives)
+                mismatch = True
     groups = {}
     for code, ids in by_code.items():
         for pid in sorted(ids):
             if pid not in groups:
                 groups[pid] = _assess_card(row, features, cards[pid], code, brands)
-            extra = next(
-                (
-                    x["extended"]
-                    for x in records
-                    if x["product_id"] == pid and x["code"] == code and x["extended"]
-                ),
-                None,
-            )
-            if extra:
-                for o in groups[pid]:
-                    o["conflicting_characteristics"].append(
-                        f"В запросе {code}, в названии поставщика — {extra}"
-                    )
-    if len(by_code) > 1 and not shared_ids:
-        chosen, kind, reason = [], "conflict", "Разные коды указывают на разные изделия"
-    else:
-        chosen, kind, reason = _choose(
-            {pid: groups[pid] for pid in groups if pid in shared_ids}, cards
+    if mismatch:
+        chosen, kind, reason = [], "conflict", "Указаны разные исполнения артикула"
+    elif len(by_code) > 1:
+        # Даже одна карточка может содержать разные MPN в предложениях продавцов.
+        chosen, kind, reason = (
+            [],
+            "conflict",
+            "Разные коды указывают на разные изделия или исполнения",
         )
-    if kind == "conflict" and len(set(brands.values())) > 1 and "в каталоге" in reason:
-        labels += ", " + ", ".join(f"{_LABEL[k]} — {v}" for k, v in brands.items())
+    else:
+        chosen, kind, reason = _choose(groups, cards)
     warnings = sorted(
         {w for pid in chosen for check in groups[pid] for w in check.get("supplier_warnings", ())}
     )
-    decision.update(
-        kind=kind,
-        reason=reason,
-        summary=" · ".join([labels, reason, *warnings]),
-        product_ids=chosen,
-        warnings=warnings,
-    )
+    _explain(decision, row, codes, kind, reason, product_ids=chosen, warnings=warnings)
     report = features["candidates"] = []
     accepted = {}
     for pid, checks in groups.items():

@@ -36,6 +36,18 @@ def relevance(check: dict) -> tuple:
     )
 
 
+def _prioritize_executions(items, identity):
+    """Сначала по одному продавцу каждого изделия и исполнения в порядке релевантности."""
+    seen = set()
+    first, rest = [], []
+    for item in items:
+        pid, execution = identity(item)
+        key = pid, tuple(sorted(execution.items()))
+        (rest if key in seen else first).append(item)
+        seen.add(key)
+    return first + rest
+
+
 def shortlist(extraction: dict) -> list[tuple]:
     """Ограничиваем чтение коммерческих данных уже после технической проверки."""
     selected = []
@@ -74,11 +86,9 @@ def shortlist(extraction: dict) -> list[tuple]:
         "ambiguous",
         "insufficient",
     }:
-        # Три продавца первого изделия не должны вытеснить второе из ручного выбора.
-        first = {}
-        for pid, check in ordered:
-            first.setdefault(pid, check)
-        ordered.sort(key=lambda pair: pair[1] is not first[pair[0]])
+        ordered = _prioritize_executions(
+            ordered, lambda pair: (pair[0], pair[1].get("execution", {}))
+        )
     return [
         v
         for i, v in enumerate(ordered)
@@ -384,10 +394,10 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
             reference = (v, value)
         variants.append(v)
     if decision.get("kind") in {"conflict", "ambiguous", "insufficient"}:
-        first = {}
-        for v in variants:
-            first.setdefault(v["product_id"], v)
-        variants.sort(key=lambda v: v is not first[v["product_id"]])
+        executions = {check["id"]: check.get("execution", {}) for _, check in candidates}
+        variants = _prioritize_executions(
+            variants, lambda v: (v["product_id"], executions.get(v["offer_id"], {}))
+        )
     price["variants"] = variants
     if reference:
         v, value = reference

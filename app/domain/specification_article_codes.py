@@ -24,6 +24,16 @@ _MEASURE = re.compile(
     r"(?:[фø]|осн\.)\d+(?:-\d+)?|(?:м|m)\d+[-/](?:[мm]?\d+|[0-9][gh]\w*.*)|"
     r"\d+(?:но|нз)(?:\+\d+(?:но|нз))?|\d+/\d+[ав]?|\d+[.,]\d+)"
 )
+# Не допускаем ни всю размерную цепочку, ни отдельные её фрагменты в индексный запрос.
+_NUMBER = r"\d+(?:[.,]\d+)?"
+_DIMENSION = re.compile(
+    r"(?<![\w./+-])(?:"
+    r"(?:гост|gost|дин|din|iso|исо|iec|мэк|ту|ост|ен|en)\s*(?:р\s+)?"
+    r"(?:(?:исо|iso|iec|мэк|en|ен)[ /]+)*\d+(?:[.-]\d+)*|"
+    rf"[мm]?{_NUMBER}(?:\s*[xх×*]\s*{_NUMBER}){{1,3}}(?:\s*(?:мм|см|м|mm))?|"
+    rf"{_NUMBER}\s+(?:мм[²2]?|см|м|кг|вт|гц|квт|мм/с|mm)"
+    r")(?![\w/+-]|\.\w)"
+)
 _STANDARD = re.compile(r"\b(?:гост|gost|дин|din|iso|iec|ту|ост|рал|ral|en)\s*(?:р\s*)?$")
 _MARKED = re.compile(r"(?:\bарт(?:икул)?\.?|\bmpn|\bкод изделия)\s*[:№#]?\s*$")
 
@@ -41,20 +51,28 @@ def spellings(code: str) -> set[str]:
     if len(parts) == 1:
         return {code}
     dashes = set(unicodedata.normalize("NFKC", DASHES))
-    if len(parts) == 3 and " " not in code:
-        return {parts[0] + a + parts[1] + b + parts[2] for a, b in product(dashes, repeat=2)}
+    if len(parts) in (3, 4) and " " not in code:
+        # Смешанные тире. Ограничиваем число комбинаций на длинных обозначениях.
+        return {
+            parts[0] + "".join(d + part for d, part in zip(seps, parts[1:], strict=True))
+            for seps in product(dashes, repeat=len(parts) - 1)
+        }
     return {d.join(parts) for d in dashes}
 
 
 def valid_code(code: str) -> bool:
     return bool(
-        code and len(code) <= 240 and not _MEASURE.fullmatch(code) and re.search(r"\w", code)
+        code
+        and len(code) <= 240
+        and not _MEASURE.fullmatch(code)
+        and not _DIMENSION.fullmatch(code)
+        and re.search(r"\w", code)
     )
 
 
 def possible_codes(name: str) -> set[str]:
     """Возможный ключ ещё не факт. Не склеиваем слова через запятую или скобки."""
-    s = article(name)
+    s = _DIMENSION.sub(",", article(name))
     tokens = list(_TOKEN.finditer(s))
     result = set()
     for i, first in enumerate(tokens):
@@ -128,11 +146,25 @@ def caption_code(name: str, code: str) -> str:
 def extended_code(code: str, name: str) -> str | None:
     if whole(code, name):
         return None
-    match = re.search(
-        r"(?<![\w./+-])" + re.escape(code) + r"[./+-]?[\w]+(?:[./+-][\w]+)*(?![\w./+-])",
-        article(name),
-    )
-    return match[0] if match else None
+    text = article(name)
+    for match in re.finditer(re.escape(code) + r"[./+-]?\w+(?:[./+-]\w+)*", text):
+        if bounded(text, *match.span()):
+            return match[0]
+    return None
+
+
+def other_execution(code: str, candidate: str) -> bool:
+    """Сходство допустимо только как повод для проверки, не как доказательство MPN."""
+    if code == candidate or " " in candidate or not any(c.isdigit() for c in code):
+        return False
+    if candidate.startswith(code) and _TOKEN.fullmatch(candidate):
+        return True
+    # Нули остаются значимыми, в том числе в середине составного кода.
+    zeros = r"(?<!\d)0+(?=\d)"
+    if re.sub(zeros, "", code) == re.sub(zeros, "", candidate):
+        return True
+    base = re.fullmatch(r"(.+\d\w*[./+-])\w+", code)
+    return bool(base and re.fullmatch(re.escape(base[1]) + r"\w+", candidate))
 
 
 def whole(code: str, title: str) -> bool:
@@ -168,7 +200,7 @@ def evidence(code: str, card: dict) -> dict:
                 sources.append("products.model")
             if card.get("brand") or card.get("manufacturer"):
                 sources.append("products.name")
-    extended = extended_code(code, card["name"]) if sellers else None
+    extended = extended_code(code, card["name"]) if sellers or sources else None
     return dict(code=code, sources=sorted(set(sources)), suppliers=sellers, extended=extended)
 
 
@@ -191,13 +223,23 @@ def makers(row: dict, features: dict, cards: list[dict], codes: set[str]) -> dic
     ):
         result["Caption"] = explicit[1]
         return result
-    candidates = {str(c[k]) for c in cards for k in ("brand", "manufacturer") if c.get(k)}
+    candidates = {
+        str(c[k])
+        for card in cards
+        for c in (card, *card.get("offer_facts", ()))
+        for k in ("brand", "manufacturer")
+        if c.get(k)
+    }
     for value in sorted(candidates, key=lambda v: (-len(v), v)):
         label = organization(value)
         if (
             label
             and label not in codes
-            and (match := re.search(r"(?<!\w)" + re.escape(label) + r"(?![\w-])", text, re.I))
+            and (
+                match := re.search(
+                    r"(?<![\w./+-])" + re.escape(label) + r"(?![\w/-]|\.\w)", text, re.I
+                )
+            )
         ):
             result["Caption"] = match[0]
             break

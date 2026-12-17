@@ -239,3 +239,151 @@ def test_series_in_titles_with_different_full_articles_is_not_mpn():
         )
     assert not decide(row, {"az-099": list(cards)}, cards, props)
     assert props["article_decision"]["kind"] == "supplier_only"
+
+
+@pytest.mark.parametrize("suffix", ["-X", ".02", "/A", "B", "‑01"])
+def test_missing_extension_in_either_column_never_becomes_exact(suffix):
+    full = "AB-0007" + suffix
+    for direct, caption in (("AB-0007", full), (full, "AB-0007")):
+        pid, d = match(query("Кран Acme " + caption, direct), {"p": card()})
+        assert not pid and d["kind"] == "conflict"
+        assert f"Артикул (N) — {direct}" in d["summary"]
+        assert f"Наименование (C) — {caption}" in d["summary"]
+    assert match(query("Кран Acme " + full, "неизвестный"), {"p": card(full)})[0] == "p"
+
+
+def test_offer_execution_is_checked_even_inside_one_card():
+    a = card(
+        offer_facts=[
+            dict(id="1", mpn="AB-0007", name="Кран"),
+            dict(id="2", mpn="CD-0031", name="Кран"),
+        ]
+    )
+    hits = {"ab-0007": ["p"], "cd-0031": ["p"]}
+    row = query("Кран ACME AB-0007", "CD-0031")
+    detail = prepare(row, [])
+    assert not decide(row, hits, {"p": a}, detail)
+    assert detail["article_decision"]["kind"] == "conflict"
+    assert all(not o["accepted"] for o in detail["candidates"][0]["offers"])
+    row = query("Кран ACME AB-0007")
+    assert decide(row, hits, {"p": a}, prepare(row, []))[3] == ["1"]
+    a["offer_facts"][1] = dict(id="2", name="Кран Acme AB-0007-X")
+    assert decide(row, hits, {"p": a}, prepare(row, []))[3] == ["1"]
+
+
+def test_distinct_brands_in_one_card_and_accessory_title():
+    a = card(
+        offer_facts=[
+            dict(id="1", brand="Acme", name="Кран"),
+            dict(id="2", brand="Orion", name="Кран для Acme"),
+        ]
+    )
+    assert match(query("Кран AB-0007"), {"p": a})[1]["kind"] == "ambiguous"
+    row = query("Кран Acme AB-0007")
+    assert decide(row, {"ab-0007": ["p"]}, {"p": a}, prepare(row, []))[3] == ["1"]
+    assert (
+        match(query("Кран Acme AB-0007"), {"p": card(brand="Orion", title="Кран для Acme")})[1][
+            "kind"
+        ]
+        == "conflict"
+    )
+
+
+def test_ambiguous_mpn_menu_prioritizes_different_versions():
+    from app.domain.specification_variants import shortlist
+
+    row = query("Кран Acme AB-0007")
+    c = card(
+        offer_facts=[
+            dict(id=str(i), supplier_id=str(i), name="Кран Ду" + dn)
+            for i, dn in enumerate(["15", "15", "15", "25", "40"])
+        ]
+    )
+    props = prepare(row, [])
+    assert not decide(row, {"ab-0007": ["p"]}, {"p": c}, props)
+    assert {o["execution"]["Условный проход"] for _, o in shortlist(props)[:3]} == {
+        "15",
+        "25",
+        "40",
+    }
+
+
+def test_dimensions_standards_and_supplier_sku_are_not_codes():
+    from app.domain.specification_article_codes import requested_codes
+
+    for value in ("100 x 50 мм", "M20 x 80", "25 мм", "10000 х 20000 мм", "ГОСТ Р ИСО 12345-2021"):
+        codes = requested_codes(query(value, value))
+        assert not codes["Article"] and not codes["Caption"]
+        assert "ab-0007" in possible_codes(f"Кран {value}, AB-0007")
+    row = query("Кран Acme", "000987")
+    seller = card(
+        None,
+        title="Кран Acme 000987",
+        offer_facts=[
+            dict(id="o", supplier_id="s", article="000987", sku="000987", name="Кран Acme 000987")
+        ],
+    )
+    data = prepare(row, [])
+    assert not decide(row, {"000987": ["p"]}, {"p": seller}, data)
+    assert "Артикул (N) — 000987" in data["article_decision"]["summary"]
+
+
+def test_same_manufacturer_and_mpn_different_supplier_descriptions():
+    row = query("Кран Acme AB-0007")
+    cards = {
+        pid: card(title=name, offer_facts=[dict(id=pid, name=name, supplier_id=pid)])
+        for pid, name in [("a", "Кран ACME AB-0007"), ("b", "Кран шаровой AB-0007 Acme")]
+    }
+    selected = decide(row, {"ab-0007": list(cards)}, cards, prepare(row, []))
+    assert set(selected[5]) == {"a", "b"}
+    cards["b"]["execution"] = "другое"
+    cards["a"]["execution"] = "основное"
+    assert match(row, cards)[1]["kind"] == "ambiguous"
+
+
+def test_unknown_does_not_confirm_a_distinguishing_attribute():
+    row = query("Кран Acme AB-0007")
+    assert not match(row, {"a": card(brand="Orion"), "b": card(brand=None)})[0]
+    assert not match(dict(row, brand="Orion"), {"b": card(brand=None)})[0]
+    assert not match(
+        row, {"p": card(title="Кран Acme AB-0007-X", offer_facts=[dict(id="o", name="Кран")])}
+    )[0]
+    assert not match(row, {"a": card(title="Кран шаровой"), "b": card(title="Кран игольчатый")})[0]
+    cards = {
+        dn: card(
+            common=[dict(name="Условный проход", value=dn, unit=None)],
+            offer_facts=[dict(id=dn, name="Кран")],
+        )
+        for dn in ("15", "25")
+    }
+    assert match(row, cards)[1]["kind"] == "ambiguous"
+    assert match(query("Кран Acme AB-0007 Ду25"), cards)[0] == "25"
+
+
+def test_bare_numeric_seller_code_repeated_in_title_needs_independent_proof():
+    row = query("Кран Acme", "000987")
+    seller = card(
+        None,
+        title="Кран Acme 000987",
+        offer_facts=[dict(id="o", supplier_id="s", article="000987", name="Кран Acme 000987")],
+    )
+    hits = {"000987": ["p"]}
+    assert not decide(row, hits, {"p": seller}, prepare(row, []))
+    assert decide(row, hits, {"p": dict(seller, mpn="000987")}, prepare(row, []))[0] == "p"
+
+
+def test_purpose_before_manufacturer_is_not_a_reference_to_an_accessory():
+    assert match(query("Кран для манометра Acme AB-0007"), {"p": card()})[0] == "p"
+    for phrase in ("Кран для", "Крышка для крана", "Кран аналог", "Кран совместимый с"):
+        assert not match(query(phrase + " Acme AB-0007"), {"p": card()})[0]
+
+
+def test_zeros_mixed_dashes_and_other_unlisted_execution():
+    assert "ab‐1–2-03" in spellings("ab-1-2-03")
+    for caption, direct, code in (
+        ("AB-0007-X.", "AB-0007", "AB-0007"),
+        ("AB-0007", "AB-007", "AB-0007"),
+        ("AB-0007-X", "AB-0007-Y", "AB-0007-X"),
+    ):
+        result, decision = match(query("Кран Acme " + caption, direct), {"p": card(code)})
+        assert not result and decision["kind"] == "conflict"

@@ -2814,6 +2814,48 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     book.close()
 
 
+async def test_caption_mpn_with_blank_or_unrelated_article_and_no_tariff(flow):
+    """Проверяем поиск по полю MPN, когда в заголовке карточки нет обозначения."""
+    client, c = flow
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            insert(products).values(
+                id=uuid4(),
+                identity_key=uuid4().hex,
+                name="Вольтметр цифровой",
+                attributes={"brand": "EKF"},
+                mpn="vd–963",
+            )
+        )
+    api = "/api/v1/specification-pricing"
+    source = dict(Caption="Вольтметр EKF VD-963", Quantity="1", Units="шт.")
+    answer = ok(
+        await client.post(
+            api + "/import-json?names=false&articles=true",
+            json=dict(
+                file_name="проверка.xlsx",
+                items=[
+                    dict(source=dict(source, Article=code))
+                    for code in ("", "SELLER-79125", "VD-963-X")
+                ],
+            ),
+            headers={"Idempotency-Key": uuid4().hex},
+        ),
+        202,
+    )
+    job, _ = await c.jobs.claim(UUID(answer["job_id"]))
+    await c.spec_pricing.execute(job)
+    uri = f"{api}/{answer['job_id']}"
+    data = ok(await client.get(uri + "/result.json"))["items"]
+    for row in data[:2]:
+        price = row["pricing"]
+        assert price["match_status"] == "exact" and price["match_method"] == "article_in_name"
+        assert price["product_mpn"] == "vd–963" and price["status"] == "no_price"
+        assert not price["order_allowed"]
+    assert data[2]["pricing"]["match_status"] == "conflict"
+    assert not data[2]["pricing"]["product_id"]
+
+
 async def test_specification_job_api_and_product_changes(flow):
     from app.infrastructure.database.schema import index_changes
 
