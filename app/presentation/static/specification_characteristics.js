@@ -16,6 +16,7 @@ function describe(quote, fact) {
     if (fact.original_name && fact.name !== fact.original_name) {
         quote.append(element("small","Исходное название — " + fact.original_name));
     }
+    if (fact.compared_value) quote.append(element("small","Для сравнения — " + fact.compared_value));
     if (fact.limitation) quote.append(element("small",fact.limitation));
 }
 

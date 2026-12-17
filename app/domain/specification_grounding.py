@@ -80,6 +80,34 @@ def literal(text: str) -> str:
     return re.sub(r"\s+", "", text).replace("≥", ">=").replace("≤", "<=")
 
 
+AXIS_ORDER = re.compile(r"[вшгд](?:\s*[xх×*]\s*[вшгд]){2}", re.I)
+AXIS_NAMES = {"высота": "в", "ширина": "ш", "глубина": "г", "длина": "д"}
+
+
+def axes_confirmed(label: str, token: str, quote: str, line: str) -> bool:
+    """Без подписи размерного ряда известен порядок чисел, но не названия осей."""
+    order = AXIS_ORDER.search(line)
+    letters = re.findall("[вшгд]", key(order[0])) if order else []
+    if declared := AXIS_ORDER.search(label):
+        return letters == re.findall("[вшгд]", key(declared[0]))
+    axis = AXIS_NAMES.get(key(label))
+    if not axis or not token[0].isdigit():
+        return True
+    dimensions = re.search(rf"{NUMBER}×{NUMBER}×{NUMBER}", literal(quote))
+    if not dimensions:
+        return True
+    return axis in letters and dimensions[0].split("×")[letters.index(axis)] == token
+
+
+def unit_confirmed(token: str, unit: str, quote: str) -> bool:
+    """Пробел после единицы отделяет следующее слово, в том числе в «230 В AC»."""
+    for match in re.finditer(re.escape(unit) + r"(?![а-яa-z²³\d])", quote, re.I):
+        preceding = literal(quote[: match.start()])
+        if re.search(re.escape(token) + rf"(?:×{NUMBER}){{0,2}}$", preceding):
+            return True
+    return False
+
+
 def grounded(row: dict, proposals: list) -> tuple[list, list]:
     """Значение и единица должны быть частью одной цитаты, включая границы чисел."""
     facts, errors = [], []
@@ -106,6 +134,11 @@ def grounded(row: dict, proposals: list) -> tuple[list, list]:
         token = literal(value)
         at = sample.find(token)
         match = bool(field and token and at >= 0)
+        if field and token == "да" and not unit:
+            match = bool(
+                re.search(r"(?<!\w)" + re.escape(label) + r"(?!\w)", quote, re.I)
+                and not re.search(r"\b(?:не|без|нет)\b", quote, re.I)
+            )
         if match and any(c.isdigit() for c in token):
             left = literal(line[:position])[-2:] + sample[:at]
             right = sample[at + len(token) :] + literal(line[position + len(quote) :])[:2]
@@ -113,13 +146,11 @@ def grounded(row: dict, proposals: list) -> tuple[list, list]:
                 match = False
             if token[-1].isdigit() and re.match(r"[.]?\d", right):
                 match = False
-        if unit and not re.search(
-            re.escape(token)
-            + rf"(?:×{NUMBER}){{0,2}}"
-            + re.escape(literal(unit))
-            + r"(?![а-яa-z²³\d])",
-            sample,
-        ):
+        if unit and not unit_confirmed(token, unit, quote):
+            match = False
+        if match and not axes_confirmed(label, token, quote, line):
+            match = False
+        if "гост" in key(label) and "гост" not in key(quote):
             match = False
         if name in {"Стандарт", "ГОСТ"} and not re.search(
             r"ГОСТ|DIN|ISO|EN\b|ОСТ\b|ТУ\b", quote, re.I
@@ -151,6 +182,8 @@ def grounded(row: dict, proposals: list) -> tuple[list, list]:
                     quote = line[prior.start() : position + len(quote)]
                     context = prior
             op = operator(context[1] if context else "")
+            if op == "=":
+                op = {"неменее": ">=", "неболее": "<="}.get(before[-7:], op)
             if prefix and operator(prefix) != op:
                 errors.append(
                     dict(proposal=item, reason="В цитате другой оператор", category="ungrounded")

@@ -37,6 +37,32 @@ def test_dictionary_resolution_is_conservative():
     assert resolve("Регулировка наклона рамы", idx) == ("Регулировка наклона рамы", "original")
 
 
+def test_units_with_context_and_unlabelled_axes():
+    row = query("Корпус 300×500×200 мм, питание 230 В AC, с козырьком")
+    props, errors = grounded(
+        row,
+        [
+            proposed("Размер (В×Ш×Г)", "300×500×200", "300×500×200 мм", "мм"),
+            proposed("Высота", "300", "300×500×200 мм", "мм"),
+            proposed("Размеры", "300×500×200", "300×500×200 мм", "мм"),
+            proposed("Напряжение питания", "230", "230 В AC", "В"),
+            proposed("С козырьком", "да", "с козырьком"),
+            proposed("С дверью", "да", "с козырьком"),
+        ],
+    )
+    assert len(errors) == 3
+    assert [f["name"] for f in props] == ["Размеры", "Напряжение питания", "С козырьком"]
+    line = query("Шкаф 300×500×200 мм (Ш×В×Г)")
+    valid, errors = grounded(
+        line,
+        [
+            proposed("Высота", "300", line["name"], "мм"),
+            proposed("Высота", "500", line["name"], "мм"),
+        ],
+    )
+    assert len(errors) == 1 and valid[0]["value"] == "500"
+
+
 def test_unknown_literal_and_fabricated_values():
     row = query("Обтекатель, фактура чешуйчатая, нахлёст ≤12 мм, ход 5–9 мм")
     props, errors = grounded(

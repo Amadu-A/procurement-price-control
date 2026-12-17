@@ -41,6 +41,7 @@
 #spec-facts dl { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); border-top: 1px solid var(--border,#d6dee5); margin: .7rem 0 0; padding-top: .6rem; gap: .32rem 1rem; }
 #spec-facts dt { color: var(--muted); overflow-wrap: anywhere; }
 #spec-facts summary { cursor: pointer; }
+#spec-facts .spec-evidence summary::after { top: 0; }
 #spec-facts dd .spec-evidence[open] small { line-height: 1.4; overflow-wrap: anywhere; }
 #spec-facts dd:has(.spec-evidence[open]) { grid-column: 1 / -1; text-align: left; }
 #spec-facts .spec-evidence[open] { background: #f4f6f8; padding: .5rem; }

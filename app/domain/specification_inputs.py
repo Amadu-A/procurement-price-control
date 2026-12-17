@@ -12,8 +12,8 @@ from app.domain.specification_evidence import comparable, parsed_fields
 from app.domain.specification_facts import literal_facts
 from app.domain.specification_grounding import SOURCES, literal, resolve, source_field
 from app.domain.specification_measurements import measurements
-from app.domain.specification_profiles import LABELS, UNITS, profile
-from app.domain.specification_technical import requirements, technical_family
+from app.domain.specification_profiles import KINDS, LABELS, UNITS, profile
+from app.domain.specification_technical import FAMILIES, requirements, technical_family
 from app.domain.structured_matching import comparison_input
 from app.domain.valve_requirements import requested
 
@@ -30,7 +30,7 @@ TECH_LABELS = {
     "ось г": "Глубина",
     "ось д": "Длина",
     "защита": "Степень защиты",
-    "цвет RAL": "Цвет RAL",
+    "цвет RAL": "Цвет",
     "климат": "Климатическое исполнение",
     "двери": "Количество дверей",
     "замок": "Дверной замок",
@@ -102,7 +102,12 @@ def technical_fact(f: dict) -> dict:
     scope = f.get("scope", "")
     if scope:
         name = {"рама": "Толщина рамы", "сталь": "Толщина стали"}[scope]
-    if role == "защита":
+    if role == "тип":
+        if fragment := re.search(FAMILIES[value][0] + r"\w*", quote, re.I):
+            value = quote = fragment[0]
+    elif role == "цвет RAL":
+        value = quote
+    elif role == "защита":
         value = "IP" + value
     elif role == "климат":
         value = quote
@@ -130,7 +135,15 @@ def profile_facts(row: dict, custom: dict, technical: bool, literals: list) -> I
         match = re.search(re.escape(v), line, re.I)
         quote = match[0] if match else line
         label = LABELS.get(k, k)
-        if k == "kind" and v != "сборка":
+        if k == "kind" and technical:
+            # Поиск по семейству детали дополняет техническую ветвь. Это не второй тип изделия.
+            pattern = next((p for kind, p in KINDS if kind == v), None)
+            trigger = pattern.search(line.casefold()) if pattern else None
+            if trigger:
+                end = re.match(r"\w*", line[trigger.end() :]).end()
+                v = quote = line[trigger.start() : trigger.end() + end]
+                label = "Признак профиля"
+        elif k == "kind" and v != "сборка":
             if prefix := next((f for f in literals if f["name"] == label), None):
                 v = quote = prefix["evidence"]
         if k == "kind" and v == "сборка":
@@ -164,6 +177,20 @@ def merge(facts: list, item: dict) -> None:
             or other["scope"] != item["scope"]
         ):
             continue
+        if (
+            other["role"] == "тип"
+            and item["origin"] == "vlm"
+            and key(item["value"]).startswith(key(other["value"]) + " ")
+            and item["evidence"].startswith(other["evidence"])
+            and not item["unit"]
+        ):
+            # Полный исходный тип сохраняем вместе с фактически проверяемой частью.
+            other.update(
+                compared_value=other["value"],
+                value=item["value"],
+                display_value=item["display_value"],
+                evidence=item["evidence"],
+            )
         if literal(other["display_value"]) != literal(item["display_value"]):
             continue
         if other["evidence"] not in item["evidence"] and item["evidence"] not in other["evidence"]:
