@@ -76,7 +76,7 @@ def vocabulary(d):
     return index
 
 
-def prompt(rows, mode="selected", *, specification=False):
+def prompt(rows, *, specification=False):
     d = dictionary()
     roles = d.roles
     guidance = (
@@ -86,8 +86,6 @@ def prompt(rows, mode="selected", *, specification=False):
         "Не объединяй размер и давление в одно значение.\n"
     )
     base = (SPEC_PROMPT if specification else PROMPT) + guidance
-    if mode != "selected":
-        raise ValueError("Неизвестный вариант представления словаря")
     names = set(d.roles.values())
     words = set(
         re.findall(

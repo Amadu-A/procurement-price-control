@@ -117,7 +117,7 @@ def characteristic(
 
 def technical_fact(f: dict) -> dict:
     role, value, quote = f["role"], f["value"], f["evidence"]
-    name = TECH_LABELS.get(role, role[:1].upper() + role[1:])
+    name = f.get("label") or TECH_LABELS.get(role, role[:1].upper() + role[1:])
     scope = f.get("scope", "")
     if scope:
         name = {"рама": "Толщина рамы", "сталь": "Толщина стали"}[scope]
@@ -241,7 +241,9 @@ def model_constraint(row: dict, item: dict) -> dict | None:
     d = dictionary()
     n, v = item["name"], item["value"]
     role = d.definitions[n].get("role")
-    if d.definitions[n].get("custom_role") or (item["resolution"] == "alias" and not role):
+    if d.definitions[n].get("custom_role") or (
+        (item["resolution"] == "alias" or d.definitions[n]["aliases"]) and not role
+    ):
         label, value, unit, issue = d.normalized(n, v, item["unit"] or "", item.get("area", ""))
         typed = dict(name=label, value=value, unit=unit)
         return None if issue else dict(**typed, evidence=item["evidence"], origin="vlm")

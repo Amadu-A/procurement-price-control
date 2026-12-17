@@ -182,7 +182,7 @@ async def enrich_catalog(container: Container) -> None:
 
 async def dictionary_jobs(container: Container):
     """Отдельный цикл не задерживает импорт или расчёт. Пустая база не запускает сборку."""
-    sync_at = 0
+    sync_at = review_at = 0
     while True:
         worked = False
         try:
@@ -193,10 +193,11 @@ async def dictionary_jobs(container: Container):
                 sync_at = now + 30
                 await container.resolve_terms.store.clean()
                 state = await container.terms.status()
-                if state["collection"] and state["indexed"] < d.revision and not state["build"]:
+                if state["build"] or state["collection"] and state["indexed"] < d.revision:
                     await container.term_index.sync()
-            if not worked:
-                worked = await container.resolve_terms.step()
+            if not worked or now >= review_at:
+                review_at = now + 10
+                worked = await container.resolve_terms.step() or worked
         except Exception as exc:
             logger.warning("Отложена проверка справочника (%s)", type(exc).__name__)
         await asyncio.sleep(0.2 if worked else 5)

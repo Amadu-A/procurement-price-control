@@ -7,15 +7,26 @@ from uuid import UUID
 
 from app.domain.term_seed import RESOURCE
 from app.domain.terms import key
-from app.infrastructure.database.term_refresh import schedule
+from app.infrastructure.database.term_refresh import resume, schedule
 
 
 def configure(modes):
     p = modes.add_parser("characteristics", help="Справочник свойств и отдельный индекс")
     p.add_argument(
         "action",
-        choices=("init", "import", "status", "export", "sync", "build", "rollback", "recalc"),
+        choices=(
+            "init",
+            "import",
+            "status",
+            "export",
+            "sync",
+            "build",
+            "rollback",
+            "recalc",
+            "resume",
+        ),
     )
+    p.add_argument("--job", type=UUID)
     p.add_argument("--file", type=Path)
     p.add_argument("--apply", action="store_true")
     p.add_argument("--source", type=UUID)
@@ -45,6 +56,8 @@ async def execute(c, args):
     if action == "status":
         return await c.terms.status()
     await c.terms.pin()
+    if action == "resume":
+        return await resume(c.engine, args.job)
     if action == "recalc":
         return await schedule(
             c.engine,

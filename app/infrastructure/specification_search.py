@@ -72,16 +72,16 @@ class SharedModels:
             "preparation": 1,
         }
 
-    async def extract(self, rows, mode="selected"):
+    async def extract(self, rows):
         return await self._chat(
             inputs(rows),
-            prompt(rows, mode, specification=True),
+            prompt(rows, specification=True),
             min(self.s.spec_vlm_tokens, max(768, 640 * len(rows))),
             self.s.spec_model_timeout,
         )
 
     async def extract_catalog(self, rows):
-        system = prompt(rows, "selected") + (
+        system = prompt(rows) + (
             "\nТип фланца|literal|\nРяд фланца|literal|\nИсполнение уплотнительной поверхности|literal|"
             "\nИзвлеки свойства каждого конкретного предложения. Категория и имя общей карточки дают контекст. "
             "Доказательство — цитата из имени, описания или технического поля этого предложения. "

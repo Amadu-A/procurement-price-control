@@ -18,7 +18,7 @@ function describe(quote, fact) {
     }
     if (fact.resolution_source) {
         const methods = {general:"Группировка", canonical:"Точное имя", alias:"Алиас", redirect:"Перенаправление", original:"Исходное поле"};
-        const sources = {operator:"оператор", source:"источник", general:"правило роли", abbreviation:"сокращение"};
+        const sources = {json:"справочник",v22:"проверено в v22",operator:"оператор", source:"источник", general:"правило роли", abbreviation:"сокращение"};
         quote.append(element("small", [methods[fact.resolution], sources[fact.resolution_source] || fact.resolution_source,
             fact.scope, fact.role, fact.dictionary_revision && "рев. " + fact.dictionary_revision].filter(Boolean).join(" · ")));
     }

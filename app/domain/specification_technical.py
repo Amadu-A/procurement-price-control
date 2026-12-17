@@ -2,10 +2,13 @@
 """Сопоставление назначения и параметров изделия в исходной строке и отдельном предложении."""
 
 import re
+from functools import lru_cache
 from html import unescape
 
+from app.domain.characteristics import dictionary
 from app.domain.specification_measurements import (
     NUMBER,
+    OP,
     compare_facts,
     fact,
     measurements,
@@ -13,6 +16,7 @@ from app.domain.specification_measurements import (
     numeric,
     operator,
 )
+from app.domain.terms import area_for
 
 # В первую очередь определяем целое изделие. Упоминание детали не является её заказом.
 FAMILIES = {
@@ -123,6 +127,7 @@ def parameters(title, family):
     """Доказательства извлекаются только из переданного фрагмента, до перевода единиц."""
     s = unescape(title)
     output = measurements(s, family)
+    output.extend(labelled(s))
 
     def take(role, pattern, value=None, unit=None):
         if m := re.search(pattern, s, re.I):
@@ -255,6 +260,40 @@ FIELDS = {
     "количество жил": ("жилы", "шт"),
     "напряжение катушки": ("напряжение катушки", "В"),
 }
+
+
+@lru_cache(maxsize=2)
+def labels(d):
+    # FIELDS задаёт допустимые технические роли и их размерности. Написания берём из текущей ревизии.
+    names = {
+        re.escape(t.spelling).replace(r"\ ", r"\s+")
+        for t in d.index.points.values()
+        if t.relation != "general" and normalized(t.name) in FIELDS and len(t.spelling) >= 4
+    }
+    return re.compile(
+        r"(?<!\w)("
+        + "|".join(sorted(names, key=len, reverse=True))
+        + rf")(?:\s*[:=]\s*|\s+)({OP})\s*({NUMBER})(?![\d.,]\d)(?!\s*[-–/×x]\s*\d)",
+        re.I,
+    )
+
+
+def labelled(title):
+    d = dictionary()
+    for m in labels(d).finditer(title):
+        term = d.find(m[1], area=area_for(title))
+        if not term or term.relation == "general" or normalized(term.name) not in FIELDS:
+            continue
+        role, unit = FIELDS[normalized(term.name)]
+        suffix = ""
+        if unit:
+            tail = re.match(r"\s*" + re.escape(unit) + r"(?!\w)", title[m.end() :], re.I)
+            if not tail:
+                continue
+            suffix = tail[0]
+        elif re.match(r"\w", title[m.end() :]):
+            continue
+        yield dict(numeric(role, m[3], unit, m[0] + suffix, operator(m[2])), label=m[1])
 
 
 def supplier_facts(own):

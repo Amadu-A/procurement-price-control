@@ -57,6 +57,7 @@ def test_unknown_from_import_and_model():
         ("Напряжение AC", "Напряжение DC"),
         ("Канал входа", "Канал выхода"),
         ("Покрытие рамы", "Материал рамы"),
+        ("Толщина рамы", "Материал рамы"),
     ],
 )
 def test_guards(a, b):
@@ -125,3 +126,40 @@ async def test_outage_and_separate_collection(settings):
     with pytest.raises(TimeoutError):
         await Resolution(store, index, index.models, settings).step()
     store.complete.assert_not_called()
+
+
+def test_legacy_sources_and_redirects():
+    from app.infrastructure.database.term_refresh import affected
+
+    assert affected({}, {"число полюсов"}, [{"name": "Число полюсов"}])
+    assert affected({"sources": [{"additional": [{"name": "Число полюсов"}]}]}, {"число полюсов"})
+    assert affected(
+        {"sources": [{"bindings": [["Кол-во полюсов", "id", "a", "Количество полюсов"]]}]},
+        {"кол-во полюсов"},
+    )
+    assert not affected({"sources": [{"issues": [{"name": "Ширина"}]}]}, {"высота"})
+
+
+def test_named_requirement_uses_active_spelling():
+    from app.domain.specification_inputs import prepare
+    from app.domain.specification_technical import assess_technical
+
+    d = dictionary()
+    for label in ("Количество полюсов", "Кол-во полюсов"):
+        row = dict(name=f"Автоматический выключатель {label}: 3", article="", brand="", note="")
+        f = prepare(row, [])
+        value = next(x for x in f["characteristics"] if x.get("role") == "полюса")
+        assert (
+            value["original_name"] == label
+            and value["definition_id"] == d.find("Количество полюсов").id
+        )
+        assert value["usage"] == ["search", "comparison"]
+        offer = dict(name="Автоматический выключатель")
+        result = assess_technical(
+            row,
+            f["family"],
+            f["requirements"],
+            offer,
+            [dict(name="Количество полюсов", value="2", unit="шт")],
+        )
+        assert result["conflicting_characteristics"]

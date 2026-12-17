@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from sqlalchemy import text
 
+from app.application.term_resolution import version
 from app.domain.characteristics import dictionary
 from app.domain.terms import key, stable
 from app.infrastructure.database.term_registry import dump, state
@@ -106,7 +107,7 @@ class Observations:
             limit=limit,
             lease=self.s.characteristic_timeout + 20,
             rev=dictionary().revision,
-            version=self.s.spec_embedding_model + "/" + self.s.spec_vlm_model + "/1",
+            version=version(self.s),
         )
         async with self.engine.begin() as conn:
             return [
@@ -153,9 +154,7 @@ class Observations:
                 )
                 if old is None:
                     continue
-                decision.update(
-                    version=self.s.spec_embedding_model + "/" + self.s.spec_vlm_model + "/1"
-                )
+                decision.update(version=version(self.s))
                 if old.get("proposal"):
                     prev = old["proposal"]
                     if prev["table"] in ("aliases", "definitions"):

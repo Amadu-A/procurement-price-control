@@ -8,7 +8,8 @@ const dialog = $("dialog"), inputs = $("#term-inputs"), form = $("dialog form");
 const search = $("#term-search"), rows = $("#term-rows"), pages = $("#term-pages");
 const kinds = {alias:"Новый алиас", definition:"Новая характеристика", ambiguous:"Неоднозначно"};
 const types = {literal:"Текст", string:"Строка", integer:"Целое", number:"Число", measurement:"Величина", range:"Диапазон", designation:"Обозначение"};
-const sources = {operator:"Оператор", observation:"Наблюдение", semantic:"Модель", general:"Группировка", abbreviation:"Сокращение"};
+const authors = {import:"Импорт",operator:"Оператор",worker:"Обработчик"};
+const sources = {json:"Справочник",v22:"Проверено в v22",operator:"Оператор", observation:"Наблюдение", semantic:"Модель", general:"Группировка", abbreviation:"Сокращение"};
 const date = value => new Date(value).toLocaleString("ru-RU");
 const area = value => value || "Все изделия";
 const join = (...items) => items.filter(Boolean).join(" · ");
@@ -130,7 +131,7 @@ function definition(r) {
         const label = element("div");
         label.append(element("strong",link.name),element("p",join(area(link.area),
             link.relation==="general" ? "Группировка" : "",link.role,link.scope, sources[link.source] || link.source,
-            link.actor,date(link.updated_at))));
+            authors[link.actor] || link.actor,date(link.updated_at))));
         const entry = line(label);
         if (link.relation!=="redirect") entry.append(button("Отключить",()=>promptDecision("Отключить алиас",
             link.name+" → "+r.name,{action:"disable",id:link.id})));
@@ -167,7 +168,7 @@ function review(r) {
 function history(r) {
     const info = element("div");
     const names = {bind:"Привязка",batch:"Группа",merge:"Объединение",disable:"Отключение",undo:"Отмена",reject:"Отклонение",create:"Создание",defer:"Отложено",import:"Импорт"};
-    info.append(element("strong",join("Рев. "+r.revision,names[r.action],r.actor,date(r.created_at))),element("p",r.summary));
+    info.append(element("strong",join("Рев. "+r.revision,names[r.action],authors[r.actor] || r.actor,date(r.created_at))),element("p",r.summary));
     const item = line(info);
     if (!["undo","import"].includes(r.action)) item.append(button("Отменить решение",()=>
         promptDecision("Вернуть прежние связи",r.summary,{action:"undo",undo_of:r.revision})));

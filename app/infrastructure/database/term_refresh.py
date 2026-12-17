@@ -14,6 +14,13 @@ from app.infrastructure.database.term_registry import dump
 
 
 async def cohort(conn):
+    # После публикации меняются и физический порядок строк, и сами критерии отбора.
+    pinned = await conn.scalar(
+        text("""SELECT selector->'ids' FROM characteristic_refresh
+        WHERE selector ? 'ids' ORDER BY created_at LIMIT 1""")
+    )
+    if pinned:
+        return pinned
     ids = list(
         await conn.scalars(
             text("""SELECT DISTINCT z.product_id FROM supplier_sources s CROSS JOIN LATERAL
@@ -39,9 +46,13 @@ async def cohort(conn):
     return sorted(map(str, dict.fromkeys(ids)))[:997]
 
 
-def affected(meta, names):
+def affected(meta, names, common=()):
+    if any(key(f["name"]) in names for f in common):
+        return True
     for src in meta.get("sources", ()):
-        if any(key(f["name"]) in names for f in src["issues"]):
+        if any(
+            key(f["name"]) in names for f in (*src.get("issues", ()), *src.get("additional", ()))
+        ):
             return True
         if any(
             key(label) in names or key(target) in names
@@ -78,7 +89,11 @@ async def select_batch(conn, selector, after):
         )
     if args["ids"] is not None:
         parts.append("p.id=ANY(CAST(:ids AS uuid[]))")
-    fields = "p.attributes->'characteristic_provenance'" if selector.get("names") else "NULL"
+    fields = (
+        "p.attributes->'characteristic_provenance',p.attributes->'characteristics'"
+        if selector.get("names")
+        else "NULL,NULL"
+    )
     sql = (
         "SELECT p.id,"
         + fields
@@ -88,12 +103,16 @@ async def select_batch(conn, selector, after):
     )
     rows = (await conn.execute(text(sql), args)).all()
     names = set(selector.get("names", []))
-    return rows, [pid for pid, meta in rows if not names or affected(meta or {}, names)]
+    return rows, [
+        pid for pid, meta, common in rows if not names or affected(meta or {}, names, common or ())
+    ]
 
 
 async def schedule(engine, selector, apply=False):
+    if not 1 <= selector.get("batch", 100) <= 500:
+        raise ValueError("Размер пакета от 1 до 500")
     selector = {k: v for k, v in selector.items() if v}
-    if not selector.keys() - {"batch"} or not 1 <= selector.get("batch", 100) <= 500:
+    if not selector.keys() - {"batch"}:
         raise ValueError("Нужен ограниченный отбор и пакет от 1 до 500")
     async with engine.begin() as conn:
         if selector.pop("sample", False):
@@ -151,20 +170,40 @@ async def advance(engine):
         )
         if not job:
             return False
-        rows, ids = await select_batch(conn, job["selector"], job["cursor_id"])
-        stats = Counter(job["stats"])
-        stats["scanned"] += len(rows)
-        if ids:
-            await catalog_lock(conn)
-            stats.update(await refresh_products(conn, ids))
-        await conn.execute(
-            text("""UPDATE characteristic_refresh SET cursor_id=:cursor,stats=CAST(:stats AS jsonb),
-            state=:status,updated_at=now() WHERE id=:id"""),
-            dict(
-                cursor=rows[-1][0] if rows else job["cursor_id"],
-                stats=dump(stats),
-                status="running" if rows else "completed",
-                id=job["id"],
-            ),
-        )
+        try:
+            async with conn.begin_nested():
+                rows, ids = await select_batch(conn, job["selector"], job["cursor_id"])
+                stats = Counter(job["stats"])
+                stats["scanned"] += len(rows)
+                if ids:
+                    await catalog_lock(conn)
+                    stats.update(await refresh_products(conn, ids))
+                await conn.execute(
+                    text("""UPDATE characteristic_refresh SET cursor_id=:cursor,stats=CAST(:stats AS jsonb),
+                    state=:status,updated_at=now() WHERE id=:id"""),
+                    dict(
+                        cursor=rows[-1][0] if rows else job["cursor_id"],
+                        stats=dump(stats),
+                        status="running" if rows else "completed",
+                        id=job["id"],
+                    ),
+                )
+        except Exception as exc:
+            await conn.execute(
+                text("""UPDATE characteristic_refresh SET state='failed',error=:reason,
+                updated_at=now() WHERE id=:id"""),
+                dict(id=job["id"], reason=type(exc).__name__),
+            )
         return True
+
+
+async def resume(engine, job):
+    async with engine.begin() as conn:
+        ident = await conn.scalar(
+            text("""UPDATE characteristic_refresh SET state='queued',error=NULL,
+            updated_at=now() WHERE id=:id AND state='failed' RETURNING id"""),
+            dict(id=job),
+        )
+        if not ident:
+            raise ValueError("Нет остановленного задания с таким ID")
+        return {"job": ident, "state": "queued"}

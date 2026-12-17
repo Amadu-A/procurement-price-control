@@ -6,13 +6,16 @@ import asyncio
 import json
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
-from app.application.specification_name_matching import check_response, validate_features
+from app.application.specification_name_matching import check_response
 from app.domain.specification_characteristic_matching import canonical
+from app.domain.specification_inputs import prepare
 from app.domain.structured_matching import evaluate
+from app.infrastructure.database.connection import database
+from app.infrastructure.database.term_registry import Registry
 from app.infrastructure.specification_io import inspect_file, rows, write_json
 from app.infrastructure.specification_search import SearchUnavailable, SharedModels
+from app.settings import Settings
 
 # Размеченные обозначения из контрольной спецификации. Названия используются исключительно из файла.
 GOLD = (
@@ -81,35 +84,22 @@ def sample(path):
 
 
 async def run(args):
+    settings = Settings()
+    engine = database(settings)
+    try:
+        await Registry(engine).pin()
+    finally:
+        await engine.dispose()
     client = SharedModels(
-        SimpleNamespace(
-            spec_vlm_url=args.url,
-            spec_vlm_model="shared-vlm",
-            spec_model_timeout=args.timeout,
-            spec_vlm_tokens=24576,
+        settings.model_copy(
+            update={
+                "spec_vlm_url": args.url or settings.spec_vlm_url,
+                "spec_model_timeout": args.timeout,
+            }
         )
     )
     cases = sample(args.input)
     report = {}
-    if args.compare_prompts:
-        actual = [cases[i][0] for i in (3, 14, 15, 16, 17, 23, 25)]
-        for mode in ("selected", "compact", "full"):
-            started = time.monotonic()
-            result = await client.extract(actual, mode)
-            try:
-                content = json.loads(result["content"]) if result["finish"] == "stop" else None
-            except ValueError:
-                content = None
-            report[mode] = {
-                "rows": actual,
-                "requests": 1,
-                "retries": 0,
-                "seconds": round(time.monotonic() - started, 3),
-                **result,
-                "validation": check_response(content, actual),
-            }
-            write_json(args.output, report)
-        return
     for size in (10, 25, 50, 100, 200):
         stats = dict(
             requests=0,
@@ -144,19 +134,25 @@ async def run(args):
                 stats["json_valid"] += 1
             except ValueError:
                 content = {}
-            valid = validate_features(content, actual) if result["finish"] == "stop" else {}
-            stats["accepted_rows"] += len(valid)
             checked = check_response(content, actual)
+            valid = {
+                row["row_id"]: prepare(row, checked[row["row_id"]]["proposals"])
+                for row in actual
+                if result["finish"] == "stop" and not checked[row["row_id"]]["errors"]
+            }
+            stats["accepted_rows"] += len(valid)
             stats["invented"] += sum(len(v["errors"]) for v in checked.values())
             for row, gold, negative in part:
                 features = valid.get(row["row_id"], {})
                 collected = canonical(
                     " ".join(
-                        f["evidence"] for f in features.get("verified", []) if f["origin"] == "vlm"
+                        f["evidence"]
+                        for f in features.get("characteristics", [])
+                        if f["origin"] == "vlm"
                     )
                 )
                 stats["omitted"] += sum(canonical(x) not in collected for x in gold)
-                if negative:
+                if negative and features:
                     stats["negative_pairs"] += 1
                     for key, name in (
                         ("positive_matches", row["name"]),
@@ -181,11 +177,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--url", default="http://shared-vlm:8000/v1")
-    parser.add_argument(
-        "--compare-prompts",
-        action="store_true",
-        help="Сравнить три варианта словаря на семи реальных позициях",
-    )
+    parser.add_argument("--url")
     parser.add_argument("--timeout", type=int, default=300)
     asyncio.run(run(parser.parse_args()))

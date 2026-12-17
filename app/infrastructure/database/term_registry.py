@@ -166,6 +166,16 @@ class Registry:
                     summary=f"Импорт v{data['version']}, определений {len(defs)}, связей {len(aliases)}",
                 ),
             )
+            # Изменённый снимок проходит полную проверку до публикации.
+            if header["revision"]:
+                Dictionary.from_snapshot(await snapshot(conn))
+                names = sorted({e["norm"] for e in defs + aliases if e["status"] == "active"})
+                if names:
+                    await conn.execute(
+                        text("""INSERT INTO characteristic_refresh(id,revision,selector)
+                        VALUES(gen_random_uuid(),:rev,CAST(:selector AS jsonb))"""),
+                        dict(rev=rev, selector=dump(dict(names=names))),
+                    )
             return dict(report, revision=rev)
 
     async def export(self):
@@ -212,7 +222,8 @@ class Registry:
                 for r in (
                     await conn.execute(
                         text(
-                            "SELECT * FROM characteristic_refresh ORDER BY created_at DESC LIMIT 5"
+                            """SELECT id, revision, selector-'ids' AS selector, jsonb_array_length(selector->'ids') AS sample_size,
+                               cursor_id,stats,state,error,created_at,updated_at FROM characteristic_refresh ORDER BY created_at DESC LIMIT 5"""
                         )
                     )
                 ).mappings()

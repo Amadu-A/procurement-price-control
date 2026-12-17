@@ -17,12 +17,30 @@ GUARDS = (
     ("вход", "выход"),
     ("створ", "двер"),
     ("рам", "стал"),
-    ("материал", "покрыт"),
+    ("материал", "покрыт", "толщин", "длин", "ширин", "высот", "глубин", "диаметр", "радиус"),
     ("изготовител", "бренд"),
+    ("производител", "бренд"),
     ("переменн", "постоянн"),
     ("минималь", "максималь"),
 )
 SYMBOLS = re.compile(r"\b(?:ac|dc|н[оз]|min|max|без|не|[0-9]+)\b")
+
+
+def version(settings):
+    return "/".join(
+        map(
+            str,
+            (
+                settings.spec_embedding_model,
+                settings.spec_vlm_model,
+                2,
+                settings.characteristic_low,
+                settings.characteristic_high,
+                settings.characteristic_gap,
+                settings.characteristic_auto,
+            ),
+        )
+    )
 
 
 def incompatible(row, t):
@@ -171,10 +189,7 @@ class Resolution:
         try:
             async with asyncio.timeout(self.s.characteristic_budget):
                 for ident, decision in (await self.store.current(refs)).items():
-                    if (
-                        decision.get("version")
-                        != self.s.spec_embedding_model + "/" + self.s.spec_vlm_model + "/1"
-                    ):
+                    if decision.get("version") != version(self.s):
                         continue
                     for f in refs[ident]:
                         f.update(review=decision["decision"], suggestion=decision.get("target"))
