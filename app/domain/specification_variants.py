@@ -69,6 +69,16 @@ def shortlist(extraction: dict) -> list[tuple]:
                     continue
             selected.append((c["product_id"], check))
     ordered = sorted(selected, key=lambda pair: relevance(pair[1]), reverse=True)
+    if (extraction.get("article_decision") or {}).get("kind") in {
+        "conflict",
+        "ambiguous",
+        "insufficient",
+    }:
+        # Три продавца первого изделия не должны вытеснить второе из ручного выбора.
+        first = {}
+        for pid, check in ordered:
+            first.setdefault(pid, check)
+        ordered.sort(key=lambda pair: pair[1] is not first[pair[0]])
     return [
         v
         for i, v in enumerate(ordered)
@@ -300,12 +310,14 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
         order_allowed=bool(
             price["total"]
             and price["match_status"] == "exact"
+            and not price.get("unconfirmed_characteristics")
             and not issues
             and not price.get("is_estimated")
         ),
         requires_confirmation=bool(
             issues
             or price["match_status"] != "exact"
+            or price.get("unconfirmed_characteristics")
             or not price["total"]
             or price.get("is_estimated")
         ),
@@ -368,6 +380,12 @@ def compare(row, item, price, candidates, offers, allowed, rules, context, origi
         ):
             reference = (v, value)
         variants.append(v)
+    decision = item.get("characteristic_extraction", {}).get("article_decision") or {}
+    if decision.get("kind") in {"conflict", "ambiguous", "insufficient"}:
+        first = {}
+        for v in variants:
+            first.setdefault(v["product_id"], v)
+        variants.sort(key=lambda v: v is not first[v["product_id"]])
     price["variants"] = variants
     if reference:
         v, value = reference

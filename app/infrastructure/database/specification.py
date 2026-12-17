@@ -13,7 +13,7 @@ from app.application.supplier_enrichment import product_url
 from app.application.vi_openapi import MOSCOW
 from app.domain.catalog import fingerprint
 from app.domain.ld_fittings import ld_source_key
-from app.domain.specification_article_matching import article
+from app.domain.specification_article_codes import DASHES, article, spellings, title_key
 from app.domain.specification_candidates import index_spellings, token_pattern
 from app.infrastructure.database.catalog import (
     current_source,
@@ -192,19 +192,25 @@ class SpecificationCatalog:
         self.agreements = agreements
 
     async def articles(self, codes: set[str]) -> dict:
+        found = await self._article_fields(codes)
+        for key, ids in (await self.article_titles(codes)).items():
+            found[key].update(ids)
+        return found
+
+    async def _article_fields(self, codes: set[str]) -> dict:
         found = defaultdict(set)
         async with self.engine.connect() as conn:
-            queries = list(codes)
+            queries = sorted({key for code in codes for key in spellings(code)})
             for i in range(0, len(queries), 512):
                 keys = queries[i : i + 512]
-                spellings = defaultdict(list)
+                ld_codes = defaultdict(list)
                 for code in keys:
                     if normalized := ld_source_key(code):
-                        spellings[normalized].append(code)
-                if spellings:
-                    for key, ident in await conn.execute(ld_fitting_products(list(spellings))):
-                        for spelling in spellings[key]:
-                            found[spelling].add(str(ident))
+                        ld_codes[normalized].append(code)
+                if ld_codes:
+                    for key, ident in await conn.execute(ld_fitting_products(list(ld_codes))):
+                        for spelling in ld_codes[key]:
+                            found[article(spelling)].add(str(ident))
                 for col in (products.c.mpn, offers.c.mpn_raw, offers.c.supplier_article):
                     code = func.spec_article(col)
                     stmt = select(code, products.c.id).where(
@@ -224,12 +230,36 @@ class SpecificationCatalog:
                                 )
                             )
                     for key, ident in await conn.execute(stmt):
-                        found[key].add(str(ident))
+                        found[article(key)].add(str(ident))
         return found
+
+    async def article_titles(self, codes: set[str]) -> dict:
+        """Полные обозначения в старых прайсах без отдельной колонки MPN. Используем GIN имени."""
+        queries = []
+        for code in sorted(filter(title_key, codes)):
+            pattern = re.escape(code).replace(r"\-", f"[{DASHES}]")
+            edge = rf"[\w./+{DASHES[1:]}-]"
+            queries.append(
+                select(literal(code), products.c.id)
+                .where(
+                    products.c.archived_at.is_(None),
+                    products.c.name.op("~*")(rf"(?<!{edge}){pattern}(?!{edge})"),
+                )
+                .limit(51)
+            )
+        found = defaultdict(set)
+        async with self.engine.connect() as conn:
+            for start in range(0, len(queries), BATCH_QUERIES):
+                for code, pid in await conn.execute(
+                    union_all(*queries[start : start + BATCH_QUERIES])
+                ):
+                    found[code].add(str(pid))
+        # Усечённая выдача не может доказывать уникальность.
+        return {key: ids for key, ids in found.items() if len(ids) <= 50}
 
     async def additional_candidates(self, plans):
         """Дополняет векторную выдачу адресными запросами к GIN имени и индексам артикулов."""
-        exact = await self.articles(
+        exact = await self._article_fields(
             {article(code) for codes, _ in plans.values() for code in codes}
         )
         output = {}

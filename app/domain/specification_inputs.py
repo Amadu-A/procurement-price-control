@@ -352,7 +352,7 @@ def describe_constraints(
 def prepare(row: dict, proposals: list, *, names: bool = True) -> dict:
     """Объединение до запроса к каталогу. Проекции хранятся вместе в контрольной точке."""
     custom = profile(row)
-    family = technical_family(row) if names else None
+    family = technical_family(row)
     technical = requirements(row, family) if family else []
     facts = [technical_fact(f) for f in technical]
     if (
@@ -381,11 +381,12 @@ def prepare(row: dict, proposals: list, *, names: bool = True) -> dict:
         describe_constraints(row, facts, verified, comparison, ordinary)
     else:
         # При выборе одного артикульного канала проверяются исполнение, тип и обозначения.
-        must = [dict(**f, evidence=quote) for f, quote in options]
-        if options:
-            must.extend(
-                f for f in verified if f["name"] in {"Условный проход", "Номинальное давление"}
-            )
+        must = list(comparison["wanted"]) if ordinary else []
+        must.extend(
+            dict(**f, evidence=quote)
+            for f, quote in options
+            if not any(x["name"] == f["name"] for x in must)
+        )
         if kind := product_type(row["name"]):
             must.append(dict(name="Тип изделия", value=kind))
         describe_constraints(

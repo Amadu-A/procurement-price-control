@@ -12,16 +12,15 @@ from app.application.specification_refresh import annotate, channel, request_pri
 from app.application.timing import timed
 from app.domain.characteristics import dictionary
 from app.domain.kpsr_request import requested_mark
-from app.domain.specification_article_matching import article, exact_match, possible_codes
+from app.domain.specification_article_codes import requested_codes
+from app.domain.specification_article_matching import decide
 from app.domain.specification_facts import FACTS_VERSION
 from app.domain.specification_inputs import prepare
 from app.domain.specification_prices import specification_costs
-from app.domain.specification_profiles import clean_row, profile
+from app.domain.specification_profiles import clean_row
 from app.domain.specification_requirements import source_requirements
 from app.domain.specification_review import EMPTY, local_menu
 from app.domain.specification_variants import compare, shortlist
-from app.domain.structured_matching import article_options, evaluate
-from app.domain.valve_requirements import requested
 
 
 def matched_products(match):
@@ -101,43 +100,23 @@ class SpecificationPricing:
 
     @timed
     async def exact(self, rows, features=None):
-        def inputs(r):
-            return (
-                features[str(r["row_id"])]
-                if features
-                else {"profile": profile(r), "article_options": requested(r)}
-            )
-
-        codes = set()
-        for r in rows:
-            direct = {article(r["article"])} if r["article"] else possible_codes(r["name"])
-            codes.update(direct)
-            if features:
-                inputs(r)["query"] = {"articles": sorted(direct)}
+        queries = {search_key(r): requested_codes(r) for r in rows}
+        codes = {key for query in queries.values() for keys in query.values() for key in keys}
         hits = await self.catalog.articles(codes)
-        ids = {v for group in hits.values() for v in group}
-        cards = (
-            await self.catalog.cards(ids, structured=True)
-            if any(inputs(r)["article_options"] or inputs(r)["profile"] for r in rows)
-            else await self.catalog.cards(ids)
-        )
+        ids = {pid for group in hits.values() for pid in group}
+        cards = await self.catalog.cards(ids, structured=True) if ids else {}
+        unique = {}
         result = {}
-        for r in rows:
-            if not (ident := exact_match(r, hits, cards, inputs(r) if features else None)):
-                continue
-            match = [ident, "article" if r["article"] else "article_in_name", None]
-            if inputs(r)["profile"] and cards[ident].get("offer_facts"):
-                choice, report = evaluate(r, inputs(r), [(ident, None)], cards)
-                if not choice:
-                    continue
-                allowed = {v["id"]: v for v in report[0]["offers"] if v["accepted"]}
-                match.extend([list(allowed), [], allowed])
-            elif (options := inputs(r)["article_options"]) and cards[ident].get("offer_facts"):
-                selected = article_options(r, cards[ident], options)
-                if not selected:
-                    continue
-                match.extend([list(selected), [], selected])
-            result[str(r["row_id"])] = match
+        for row in rows:
+            key = search_key(row)
+            k = str(row["row_id"])
+            if key not in unique:
+                props = features[k] if features else prepare(row, [])
+                q = queries[key]
+                props["query"] = {"articles": sorted(q["Article"] | q["Caption"])}
+                unique[key] = decide(row, hits, cards, props, q)
+            if unique[key]:
+                result[k] = unique[key]
         return result
 
     @timed
@@ -205,28 +184,12 @@ class SpecificationPricing:
             state["exact"] = await self.exact(rows, features) if options["articles"] else {}
             await persist()
         matched = dict(state["exact"])
-        retry = set()
-        if matched and options["names"]:
-            pids = {v[0] for v in matched.values()}
-            existing, agreements = await self.catalog.commercial(pids)
-            context = {**options, "date": datetime.now(UTC).date(), "quote_errors": {}}
-            for field in ("organization_guid", "contract_guid"):
-                if context.get(field):
-                    context[field] = UUID(str(context[field]))
-            first = specification_costs(
-                rows,
-                {k: [k] for k in matched},
-                offers_for_rows(matched, existing),
-                agreements,
-                context,
-            )
-            for k, (price, _) in first.items():
-                if not price or price.get("pack_size") or features[k]["profile"]:
-                    retry.add(k)
         reasons = {}
         by_query = defaultdict(list)
         for r in rows:
-            if str(r["row_id"]) in matched and str(r["row_id"]) not in retry:
+            k = str(r["row_id"])
+            decision = features[k].get("article_decision", {})
+            if k in matched or decision.get("kind") in {"conflict", "ambiguous", "insufficient"}:
                 continue
             if (
                 options["articles"]
@@ -274,26 +237,7 @@ class SpecificationPricing:
                 for r in group:
                     if selected := state["semantic"].get(k):
                         rk = str(r["row_id"])
-                        if rk in matched:
-                            base = matched[rk]
-                            checks = {
-                                o["id"]: o
-                                for c in cache[k].get("candidates", [])
-                                for o in c["offers"]
-                                if o["accepted"]
-                            }
-                            if len(base) > 5:
-                                checks.update(base[5])
-                            extra = [p for p in matched_products(selected) if p[0] != base[0]]
-                            if extra:
-                                matched[rk] = [
-                                    *base[:3],
-                                    base[3] if len(base) > 3 else None,
-                                    extra,
-                                    checks,
-                                ]
-                        else:
-                            matched[rk] = selected
+                        matched[rk] = selected
                     elif k not in cache:
                         reasons[r["row_id"]] = "Извлечение обязательных признаков не подтверждено"
         ids = {pid for choice in matched.values() for pid, _, _ in matched_products(choice)}
@@ -488,8 +432,6 @@ class SpecificationPricing:
                         )
                         price.update(product_id=pid, similarity_score=score)
                     price.update(result, status="matched", reason=None)
-                    if price["product_id"] != ident:
-                        price["match_method"] = "name"
                     if result["match_status"] == "preliminary":
                         active = {str(o["offer_id"]) for o in allowed_offers[k]}
                         for absent in assessments.get(k, {}).values():
@@ -531,6 +473,7 @@ class SpecificationPricing:
                 else "matched"
                 if k in state.get("exact", {})
                 else reasons.get(r["row_id"]),
+                "article_decision": extraction.get("article_decision"),
                 "name_search": bool(extraction.get("searched")),
                 "channels": extraction.get("channels", {}),
                 "requirements": extraction.get("requirements", []),
@@ -591,6 +534,12 @@ class SpecificationPricing:
                     price["reason"] = close.get("calculation_error") or " · ".join(
                         close["reasons"][:3]
                     )
+            decision = extraction.get("article_decision") or {}
+            if decision.get("kind") in {"conflict", "ambiguous", "insufficient"}:
+                price.update(
+                    reason=decision["summary"],
+                    match_status="conflict" if decision["kind"] == "conflict" else "insufficient",
+                )
             if reference is not None:
                 references += 1
                 reference_total += reference

@@ -213,6 +213,9 @@ def make_registry(doc: dict, indices: list[int]) -> list[dict]:
                     ),
                     None,
                 ),
+                article_note=(
+                    item.get("characteristic_extraction", {}).get("article_decision") or {}
+                ).get("summary"),
                 automatic={k: v for k, v in price.items() if k != "variants"},
                 choices=menu,
                 menu_version=2,
@@ -367,6 +370,7 @@ def present(row: dict, state: dict) -> dict:
         )
     )
     return {k: row[k] for k in ("row_id", "excel_row", "name", "quantity", "unit")} | dict(
+        article_note=row.get("article_note"),
         automatic_offer_id=row["automatic"]["offer_id"],
         selected_offer_id=p["offer_id"],
         selected_offer_version_id=p["offer_version_id"],

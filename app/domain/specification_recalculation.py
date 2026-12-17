@@ -142,6 +142,7 @@ def materialize(row: dict, checked: dict, offer: dict, result: dict, source: str
         warnings.extend(checked["reasons"])
     allowed = (
         checked["match_status"] == "exact"
+        and not result["unconfirmed_characteristics"]
         and not reference
         and not issues
         and not result["is_estimated"]

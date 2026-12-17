@@ -177,6 +177,7 @@ export function reviewRow(row, navigate, open, controls) {
             product.classList.toggle("is-chosen",selected);
         }
         product.append(wrapper);
+        if (!web && row.article_note) product.append(element("small", row.article_note));
         if (web && v) product.append(element("small",[v.region || "Регион не подтверждён",new Date(v.checked_at).toLocaleString("ru-RU",{dateStyle:"short",timeStyle:"short"})].join(" · ")));
         if (selected && row.manual_reference) {
             const badge=element("small","Выбрано вручную · ориентир");
