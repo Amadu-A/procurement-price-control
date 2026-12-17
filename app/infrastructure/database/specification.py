@@ -465,6 +465,9 @@ class SpecificationCatalog:
                         current_source(),
                     )
                 )
+                if connection is not None:
+                    # При фиксации решения версия и доступность не меняются до конца транзакции.
+                    stmt = stmt.with_for_update(of=offers, read=True)
                 for mapping in (await conn.execute(stmt)).mappings():
                     row = dict(mapping)
                     row["quote_currency_confirmed"] = (

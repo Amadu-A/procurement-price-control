@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import APIKeyHeader
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.application.specification_review import ReviewError, validate_job
 from app.domain.catalog import fingerprint
@@ -25,29 +25,52 @@ router = APIRouter(
 )
 
 
-class Options(BaseModel):
-    articles: bool = True
-    names: bool = True
-    refresh: bool = Field(
-        default=False,
-        deprecated=True,
-        description="Устарел. Любое значение, включая true, использует только сохранённые цены. "
-        "Обновление поставщиков выполняется отдельно.",
-    )
-    budget: bool = Field(default=False, exclude_if=lambda v: not v)
-    web: bool = Field(default=False, exclude_if=lambda v: not v)
-    web_mode: Literal["missing", "unconfirmed", "all"] = Field(
-        default="missing", exclude_if=lambda v: v == "missing"
-    )
-    web_region: str | None = Field(
-        default=None, max_length=100, exclude_if=lambda v: not v, pattern=r"^[\w .,-]+$"
-    )
+class Commercial(BaseModel):
+    """Реквизиты совместимости, не опции запуска поиска."""
+
     organization_guid: UUID | None = None
     # Пустое новое поле сохраняет отпечаток запросов прежних клиентов.
     contract_guid: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     project_code: str | None = Field(default=None, max_length=120)
     comparison_currency: str = Field(default="RUB", pattern="^[A-Z]{3}$")
     tax_comparison_mode: Literal["estimate", "with_vat", "without_vat"] = "estimate"
+
+
+class Options(Commercial):
+    web: bool = False
+    web_mode: Literal["missing", "unconfirmed", "all"] = "missing"
+    web_region: str | None = Field(default=None, max_length=100, pattern=r"^[\w .,-]+$")
+
+    def effective(self, settings, *, machine: bool) -> dict:
+        data = self.model_dump(mode="json", exclude={"web_mode", "web_region"})
+        data.update(articles=True, names=True, budget=True, refresh=False)
+        if self.web:
+            data.update(
+                web_mode=settings.spec_web_mode if machine else self.web_mode,
+                web_region=settings.spec_web_region
+                if machine
+                else self.web_region or settings.spec_web_region,
+            )
+        return data
+
+
+def mapper_options(request: Request, web: bool = False) -> Options:
+    """Старые коммерческие query-поля читаются вне публичных настроек запуска."""
+    try:
+        return Options(
+            web=web,
+            **{
+                k: request.query_params[k]
+                for k in Commercial.model_fields
+                if k in request.query_params
+            },
+        )
+    except ValidationError as error:
+        raise HTTPException(
+            422,
+            "Некорректные коммерческие реквизиты: "
+            + ", ".join(str(entry["loc"][0]) for entry in error.errors()),
+        ) from None
 
 
 API_KEY = APIKeyHeader(name="X-API-Key", scheme_name="OneCKey", auto_error=False)
@@ -128,21 +151,18 @@ async def submit(request, who, filename, body, params, key, *, preview=False):
     try:
         if preview:
             return {"filename": name, "total": total}
-        options = params.model_dump(mode="json")
+        options = params.effective(container.settings, machine=who == "1c")
         if options.get("web") and not container.settings.spec_web_enabled:
             raise HTTPException(422, "Поиск в интернете отключён")
-        options["refresh"] = False
         digest = sha256(body).hexdigest()
         signature = fingerprint([name, digest, options])
-        # До отключения обновлений в отпечаток мог попасть refresh=true.
-        previous_signature = fingerprint([name, digest, options | {"refresh": True}])
         actual = await container.spec_jobs.create(
             who,
             "spec_pricing",
             options,
             key,
             signature,
-            previous_signature=previous_signature,
+            document_digest=digest,
             ident=ident,
             filename=name,
             total=total,
@@ -184,10 +204,13 @@ async def upload(request: Request, who: Owner, file: Upload, params: Params, key
     responses={202: {"model": Accepted}},
     summary="Передать исходный JSON Mapper",
 )
-async def import_json(request: Request, who: Owner, params: Params, key: Key = None):
-    """Принимает исходный JSON Extracting или Mapper; реквизиты строки остаются в исходном контракте."""
-    if who == "1c" and params.web:
-        raise HTTPException(422, "Профиль 1С принимает только web=false")
+async def import_json(
+    request: Request,
+    who: Owner,
+    params: Annotated[Options, Depends(mapper_options)],
+    key: Key = None,
+):
+    """Принимает исходный документ Mapper. Для дополнительного поиска в интернете укажите web=true."""
     limit = c(request).settings.spec_max_bytes
     data = bytearray()
     async for chunk in request.stream():

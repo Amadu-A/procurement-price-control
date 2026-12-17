@@ -6,7 +6,9 @@ import json
 import os
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from hashlib import sha256
 from io import BytesIO
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -15,6 +17,7 @@ from openpyxl import load_workbook
 from sqlalchemy import update
 
 from app.application.specification_name_matching import model_row
+from app.domain.catalog import fingerprint
 from app.domain.specification_onec import links, quantities, reason_code
 from app.domain.specification_prices import choose_price
 from app.infrastructure.database.schema import jobs
@@ -117,6 +120,14 @@ def test_swagger_and_permissions(settings):
         assert schema["components"]["securitySchemes"]["OneCKey"]["name"] == "X-API-Key"
         route = schema["paths"][BASE + "/import-json"]["post"]
         assert route["security"] == [{"OneCKey": []}]
+        assert [p["name"] for p in route["parameters"] if p["in"] == "query"] == ["web"]
+        assert not {p["name"] for p in schema["paths"][BASE]["post"]["parameters"]} & {
+            "refresh",
+            "budget",
+            "articles",
+            "names",
+        }
+        assert "ВключатьОриентиры" not in c.get("/static/onec/pricing.bsl").text
         assert route["requestBody"]["content"]["application/json"]["example"] == example("request")
         assert c.post(BASE + "/import-json", json={}).json()["code"] == "unauthorized"
         headers = {"X-API-Key": settings.onec_api_key.get_secret_value()}
@@ -151,7 +162,11 @@ async def test_onec_concurrent_and_frozen(flow):
 
     a, b = await asyncio.gather(send(), send())
     assert a == b
-    assert (await client.post(url + "&budget=true", headers=headers, json=doc)).status_code == 409
+    for suffix in ("", "?web=false", "?articles=false&names=false&budget=false&refresh=true"):
+        assert (
+            await client.post(BASE + "/import-json" + suffix, headers=headers, json=doc)
+        ).json()["job_id"] == a
+    assert (await client.post(url + "&web=true", headers=headers, json=doc)).status_code == 409
     assert (await client.post(url, headers=headers, json=doc | dict(counter=2))).status_code == 409
     path = BASE + "/" + a
     assert (await client.get(path)).status_code == 404
@@ -163,6 +178,10 @@ async def test_onec_concurrent_and_frozen(flow):
 
     assert (await result("approved")).status_code == 409
     job = await c.jobs.claim(UUID(a))
+    assert (
+        all(job[0]["parameters"][flag] for flag in ("articles", "names", "budget"))
+        and not job[0]["parameters"]["refresh"]
+    )
     await c.spec_pricing.execute(job[0])
     state = (await client.get(path, headers=headers)).json()
     assert state["available_versions"] == ["automatic"] and state["expires_at"]
@@ -195,3 +214,89 @@ async def test_onec_concurrent_and_frozen(flow):
             .values(finished_at=datetime.now(UTC) - timedelta(days=120))
         )
     assert (await result("approved")).status_code == 410
+
+
+@pytest.mark.skipif(not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Нужна изолированная БД")
+async def test_old_fingerprint_and_optional_web(flow, monkeypatch):
+    client, c = flow
+    header = {
+        "X-API-Key": c.settings.onec_api_key.get_secret_value(),
+        "Idempotency-Key": str(uuid4()),
+        "Content-Type": "application/json",
+    }
+    raw = json.dumps(
+        {"items": [{"Caption": "Болт М20х80 ГОСТ 7798-70", "Units": "шт", "Quantity": 5}]}
+    ).encode()
+    doc = sha256(raw).hexdigest()
+    prior = dict(
+        articles=False,
+        names=False,
+        refresh=True,
+        organization_guid=None,
+        project_code=None,
+        comparison_currency="RUB",
+        tax_comparison_mode="estimate",
+    )
+    filename = "specification.json"
+    old = await c.spec_jobs.create(
+        "1c",
+        "spec_pricing",
+        prior,
+        header["Idempotency-Key"],
+        fingerprint([filename, doc, prior]),
+        filename=filename,
+        total=1,
+    )
+    url = BASE + "/import-json"
+
+    async def send(suffix, body=raw):
+        return await client.post(url + suffix, headers=header, content=body)
+
+    repeated = await send("?names=false&articles=false&refresh=true&budget=false")
+    assert repeated.json()["job_id"] == str(old)
+    assert (await send("", raw + b" ")).status_code == 409
+    assert (await send("?web=true")).status_code == 409
+    assert (await send("?project_code=renamed")).status_code == 409
+    header["Idempotency-Key"] = str(uuid4())
+    org, contract = str(uuid4()), str(uuid4())
+    c.settings.spec_web_mode = "all"
+    c.settings.spec_web_region = "Омск"
+    response = await send(
+        f"?web=true&web_mode=missing&web_region=ignored&organization_guid={org}&contract_guid={contract}&project_code=shop&comparison_currency=RUB&tax_comparison_mode=with_vat&refresh=true"
+    )
+    assert response.status_code == 202, response.text
+    ident = response.json()["job_id"]
+    job, _ = await c.jobs.claim(UUID(ident))
+    params = job["parameters"]
+    assert params == dict(
+        articles=True,
+        names=True,
+        budget=True,
+        refresh=False,
+        web=True,
+        web_region="Омск",
+        web_mode="all",
+        organization_guid=org,
+        contract_guid=contract,
+        project_code="shop",
+        comparison_currency="RUB",
+        tax_comparison_mode="with_vat",
+    )
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Запрос к поставщику из спецификации")
+
+    for service, method in (
+        (c.jobs, "enqueue"),
+        (c.vi, "quote"),
+        (c.import_price, "execute"),
+        (c.refresh_offer_quote, "execute"),
+    ):
+        monkeypatch.setattr(service, method, forbidden)
+    provider = AsyncMock(return_value={"results": [], "errors": []})
+    monkeypatch.setattr(c.online.client, "search", provider)
+    await c.spec_pricing.execute(job)
+    assert await c.online.step()
+    assert provider.await_count > 0
+    review = (await client.get(BASE + "/" + ident + "/review", headers=header)).json()
+    assert review["web"]["status"] == "completed" and review["web"]["processed"] == 1

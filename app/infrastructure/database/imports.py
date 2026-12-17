@@ -366,24 +366,9 @@ class Publisher:
                 ],
             )
         if source["full_catalog"] or source["kind"] == "openapi":
-            present = (
-                select(observations.c.offer_id)
-                .where(
-                    observations.c.price_list_id == price_id, observations.c.offer_id == offers.c.id
-                )
-                .exists()
+            totals["disabled_items"] = await self.disable_missing(
+                conn, source["id"], links, blocked
             )
-            disabled = await conn.execute(
-                update(offers)
-                .where(
-                    offers.c.source_id == source["id"],
-                    ~present,
-                    offers.c.source_item_key.not_in(blocked) if blocked else True,
-                    offers.c.is_available_in_source.is_(True),
-                )
-                .values(is_available_in_source=False, updated_at=func.now())
-            )
-            totals["disabled_items"] = disabled.rowcount
         totals["unchanged_items"] = totals["updated_offers"] - totals["changed_items"]
         await refresh_file_changes(conn, price_id, previous_id)
         if (
@@ -412,6 +397,32 @@ class Publisher:
             )
         )
         return {**parsed.counts, **totals}
+
+    async def disable_missing(
+        self, conn: AsyncConnection, source_id: UUID, links: dict, blocked: set[str]
+    ) -> int:
+        """Новая версия ещё не видна статистике PostgreSQL. Сверяем уже построенный набор ключей."""
+        active = select(offers.c.id, offers.c.source_item_key).where(
+            offers.c.source_id == source_id, offers.c.is_available_in_source.is_(True)
+        )
+        missing = []
+        async with conn.stream(active.execution_options(yield_per=8192)) as stream:
+            async for ident, key in stream:
+                if key not in blocked and (key not in links or links[key][0] != ident):
+                    missing.append(ident)
+        count = 0
+        for batch in batched(missing, self.batch_size):
+            result = await conn.execute(
+                update(offers)
+                .where(
+                    offers.c.source_id == source_id,
+                    offers.c.id.in_(batch),
+                    offers.c.is_available_in_source.is_(True),
+                )
+                .values(is_available_in_source=False, updated_at=func.now())
+            )
+            count += result.rowcount
+        return count
 
     @staticmethod
     async def saved_versions(

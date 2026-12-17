@@ -11,7 +11,7 @@
     "total": 3,
     "priced": 0,
     "unpriced": 3,
-    "budget": false,
+    "budget": true,
     "currency": "RUB",
     "preliminary_priced": 0,
     "reference_count": 0,

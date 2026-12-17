@@ -149,7 +149,7 @@ def test_source_conflict_does_not_short_circuit_technical_check_or_override_mapp
             warnings=[],
             reason="Недостаточно подтверждения",
         )
-        ctx = dict(Options(budget=budget).model_dump(), date=date.today())
+        ctx = dict(Options().model_dump(), budget=budget, date=date.today())
         assert (
             compare(r, item, price, pairs, offers, [], {}, ctx, "https://catalog.example") == 29712
         )

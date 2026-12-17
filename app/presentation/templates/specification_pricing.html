@@ -9,9 +9,10 @@
     <form method="dialog"><button class="onec-close" aria-label="Закрыть инструкцию" title="Закрыть" autofocus>×</button></form>
   </header>
   <p>Передайте утверждённый JSON из Mapper без изменений. Все позиции сохранят исходный порядок.</p>
+  <p>Поиск по артикулу и названию включён. При отсутствии обычной цены подходящий ориентир входит в бюджет и требует согласования. Поставщики обновляются отдельно.</p>
   <ol>
     {% for method, path, caption, info in [
-      ('POST', '/import-json?articles=true&names=true&refresh=false&budget=false&web=false', 'Отправьте JSON', 'Устаревший refresh игнорируется даже при true. Расчёт использует сохранённые цены. Передайте X-API-Key сервиса цен и новый Idempotency-Key. Сохраните job_id.'),
+      ('POST', '/import-json', 'Отправьте JSON', 'Передайте X-API-Key сервиса цен и новый Idempotency-Key. Сохраните job_id. Для поиска в интернете добавьте ?web=true. По умолчанию поиск идёт в локальной базе.'),
       ('GET', '/{job_id}', 'Проверяйте состояние', 'Подставьте job_id. Опрашивайте каждые 3 секунды до готовности или ошибки.'),
       ('GET', '/{job_id}/result.json?version=automatic&view=onec', 'Получите цены и ссылки', 'Данные находятся в items[].pricing. Если цены нет, значение будет null, рядом указана причина.')
     ] %}

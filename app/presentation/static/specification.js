@@ -100,7 +100,7 @@ if (form) {
         event.preventDefault();
         if (busy || !ready) return;
         const body = new FormData(); body.set("file",file.files[0]);
-        const params = new URLSearchParams({articles:"true", names:"true", budget:"true", refresh:"false"});
+        const params = new URLSearchParams();
         if (form.elements.web?.checked) {
             params.set("web","true");
             params.set("web_mode",form.elements.web_mode.value);
@@ -109,7 +109,7 @@ if (form) {
         review.clear(); sessionStorage.removeItem("spec-pricing-job");
         lock(true); message(form,""); result.hidden = true;
         try {
-            const data = await api(root + "?" + params, "POST", body, {"Idempotency-Key":crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-")});
+            const data = await api(params.size ? root + "?" + params : root, "POST", body, {"Idempotency-Key":crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-")});
             sessionStorage.setItem("spec-pricing-job",data.job_id);
             await monitor(data.job_id);
         } catch (error) { message(form,error.message,true); lock(false); }

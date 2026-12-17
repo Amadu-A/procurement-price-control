@@ -8,8 +8,31 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import func, insert, select, update
 
+from app.domain.catalog import fingerprint
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.schema import jobs, outbox, requests
+
+
+def compatible_request(
+    original: dict, parameters: dict, filename: str, digest: str, signature: str
+) -> bool:
+    """Воспроизводит старый отпечаток по сохранённой политике, не изменяя исходное задание."""
+    saved = {k: v for k, v in original.items() if k != "expired"}
+    if fingerprint([filename, digest, saved]) != signature:
+        return False
+    if bool(saved.get("web")) != bool(parameters.get("web")):
+        return False
+    obsolete = {"articles", "names", "budget", "refresh", "web"}
+    if not parameters.get("web"):
+        obsolete.update(("web_region", "web_mode"))
+    elif "web_mode" not in saved:
+        # В старом контракте режим missing и регион по умолчанию не сериализовались.
+        saved["web_mode"] = "missing"
+    if parameters.get("web") and "web_region" not in saved:
+        saved["web_region"] = parameters["web_region"]
+    return {k: v for k, v in saved.items() if k not in obsolete} == {
+        k: v for k, v in parameters.items() if k not in obsolete
+    }
 
 
 class SpecificationJobs:
@@ -25,7 +48,7 @@ class SpecificationJobs:
         key,
         signature,
         *,
-        previous_signature=None,
+        document_digest=None,
         ident=None,
         filename=None,
         total=0,
@@ -51,7 +74,19 @@ class SpecificationJobs:
                     .first()
                 )
                 if previous:
-                    if previous["request_hash"] not in (signature, previous_signature):
+                    if previous["request_hash"] == signature:
+                        return previous["result_id"]
+                    prior = await conn.scalar(
+                        select(jobs.c.parameters).where(jobs.c.id == previous["result_id"])
+                    )
+                    if not (
+                        kind == "spec_pricing"
+                        and document_digest
+                        and prior
+                        and compatible_request(
+                            prior, parameters, filename, document_digest, previous["request_hash"]
+                        )
+                    ):
                         raise Conflict(
                             "Ключ уже использован с другой спецификацией или параметрами"
                         )

@@ -5,6 +5,7 @@ from base64 import b64decode
 from binascii import Error as DecodeError
 from ipaddress import ip_address
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -56,6 +57,7 @@ class Settings(BaseSettings):
     spec_search_concurrency: int = Field(default=1, ge=1, le=4)
     spec_web_enabled: bool = True
     spec_web_url: str = "http://searxng:8080/search"
+    spec_web_mode: Literal["missing", "unconfirmed", "all"]
     spec_web_region: str = "Москва и Московская область"
     spec_web_concurrency: int = Field(default=2, ge=1, le=4)
     spec_web_pages: int = Field(default=8, ge=1, le=12)
