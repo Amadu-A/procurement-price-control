@@ -174,8 +174,34 @@ def zenon_header(grid: Grid) -> tuple[date, dict]:
     raise SourceFormatError("Зенон A4. Проверьте дату филиала ДД.ММ.ГГГГ")
 
 
+# Подтверждённые марки из каталога поставщика. Регистр букв и формат SKU
+# недостаточны для определения бренда. В частности, «3м» бывает длиной.
+_ZENON_MARK = re.compile(
+    r"(?<![\w-])(?:GROSSBOND|ZENOCRYL|INFINILITE|TEXTILLER|AVERY|SISER|SUN CHEMICAL|"
+    r"CHEMICA|POLI-TAPE|FESTOOL|OLFA|JHF|3M(?=™))(?![\w-])",
+    re.I,
+)
+_REFERENCE = re.compile(
+    r"[,;(/+]|\b(?:для|под|на|к|с|из|вместо|аналог\w*|совместим\w*|замен\w*|"
+    r"каталог|веер|карта|образ\w*|палитра)\b",
+    re.I,
+)
+
+
+def zenon_brand(name: str) -> str | None:
+    """Берём марку изделия до пояснений и ссылок на совместимое оборудование."""
+    head = _REFERENCE.split(name, maxsplit=1)[0]
+    matches = _ZENON_MARK.findall(head)
+    if len(matches) != 1:
+        return None
+    mark = matches[0]
+    if mark.upper() == "JHF" and "принтер" not in head.casefold():
+        return None
+    return mark
+
+
 class ZenonParser(GenericParser):
-    version = "zenon-v1"
+    version = "zenon-v2"
 
     def read_book(self, book, archive, config, checkpoint):
         grid = sheet_grid(
@@ -225,7 +251,10 @@ class ZenonParser(GenericParser):
                 terms["reported_zero"] = True
             # Внутренний SKU ищется в своей серии и не служит доказательством MPN.
             data = dict(
-                name=name, sku=code.strip(), retail_price=raw if status == "on_request" else number
+                name=name,
+                sku=code.strip(),
+                brand=zenon_brand(name),
+                retail_price=raw if status == "on_request" else number,
             )
             append(
                 rows,

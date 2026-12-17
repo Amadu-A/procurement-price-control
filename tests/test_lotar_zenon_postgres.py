@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from app.domain.specification_inputs import prepare
 from app.infrastructure.database.schema import offers, price_lists, versions
+from app.infrastructure.sources import coded_xlsx
 from tests.test_lotar_zenon import FIRST, PANEL, SECOND, book
 from tests.test_postgres import consume, ok
 from tests.test_postgres import flow as flow
@@ -21,7 +22,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.asyncio
-async def test_two_books_keep_identity_and_restrict_costs(flow):
+async def test_two_books_keep_identity_and_restrict_costs(flow, monkeypatch):
     client, c = flow
     buyer = uuid4()
 
@@ -92,8 +93,21 @@ async def test_two_books_keep_identity_and_restrict_costs(flow):
 
     fillers = [(f"00-{i:08d}", f"Лист ПВХ {i} мм", 10.05) for i in range(1, 11)]
     sheet = book(False, [PANEL, *fillers, PANEL])
-    assert (await send(zenon, sheet))["new_products"] == 11
+    with monkeypatch.context() as legacy:
+        legacy.setattr(coded_xlsx.ZenonParser, "version", "zenon-v1")
+        legacy.setattr(coded_xlsx, "zenon_brand", lambda _: None)
+        assert (await send(zenon, sheet))["new_products"] == 11
     current = await state(zenon)
+    changed = await send(zenon, sheet)
+    assert changed["new_products"] == changed["new_versions"] == changed["new_offers"] == 0
+    assert current == await state(zenon)
+    async with c.engine.connect() as conn:
+        assert (
+            await conn.scalar(
+                select(offers.c.original_brand).where(offers.c.id == current[PANEL[0]].id)
+            )
+            == "GROSSBOND"
+        )
     assert (await send(zenon, sheet))["unchanged_file"]
     assert len(current) == 11 and current[PANEL[0]].listed_price == 16879
     await send(zenon, first, failure=True)

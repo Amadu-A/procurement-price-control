@@ -23,7 +23,7 @@ SECOND = (
     TITLE.replace("304", "316").replace("CF8", "CF8M").replace("/4", "/6"),
     None,
 )
-PANEL = ("00000080520", "Панель, лист 1,22 × 50 м", 16879)
+PANEL = ("00000080520", "Панель GROSSBOND, лист 1,22 × 50 м", 16879)
 
 
 def book(lotar, rows, *, bad=False):
@@ -97,6 +97,27 @@ def test_lotar_price_limits_and_facts(settings, tmp_path):
     after = import_hashes(source, "v1")
     assert before["key_profile_hash"] == after["key_profile_hash"]
     assert before["import_profile_hash"] != after["import_profile_hash"]
+
+
+def test_zenon_brand_belongs_to_product(settings, tmp_path):
+    cases = [
+        ("Рулонный УФ-принтер JHF Venus, 3 м", "JHF"),
+        ("Лента Infinilite IP65", "Infinilite"),
+        ("Краска трафаретная SUN CHEMICAL, 20 мл", "SUN CHEMICAL"),
+        ("Круг 3M™", "3M"),
+        ("Рулон 3m", None),
+        ("Фильтр JHF", None),
+        ("Плёнка для принтера JHF", None),
+        ("Цветовой каталог термоплёнок SISER", None),
+        ("Панель GROSSBOND и ZENOCRYL", None),
+        ("Лист ПВХ NONAME", None),
+        ("Нож OLFA-совместимый", None),
+    ]
+    rows = [(f"{i:011d}", name, 5) for i, (name, _) in enumerate(cases, 1)]
+    doc = parse(settings, tmp_path, False, rows)
+    for (name, brand), row in zip(cases, doc.rows, strict=True):
+        assert row["values"]["brand"] == brand
+        assert row["values"]["name"] == name and not row["values"]["mpn"]
 
 
 def test_zenon_codes_zero_and_duplicate(settings, tmp_path):
