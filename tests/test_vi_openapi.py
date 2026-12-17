@@ -212,8 +212,12 @@ def test_source_limits_and_errors(tmp_path, caplog, monkeypatch):
     responses = iter(
         [httpx.Response(429, headers={"Retry-After": "4"}), httpx.Response(200, content=archive())]
     )
+    # Каталог возвращает срок повтора worker, не удерживая место в очереди.
+    with pytest.raises(SourceAccessError) as limited:
+        client(lambda r: next(responses)).download(SOURCE, path, None)
+    assert limited.value.temporary and limited.value.retry_after == 4
     client(lambda r: next(responses)).download(SOURCE, path, None)
-    assert waits == [4] and str(inspect_catalog(path)) == "2026-12-09"
+    assert not waits and str(inspect_catalog(path)) == "2026-12-09"
     with pytest.raises(SourceAccessError, match="304"):
         client(lambda r: httpx.Response(304)).download(SOURCE, path, None)
     previous = SourceDownload(BASE + "/v1/catalog", etag='"abc"')

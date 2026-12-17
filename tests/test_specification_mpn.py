@@ -172,7 +172,6 @@ async def test_mapper_keeps_match_without_tariff_and_prohibits_fallback_for_conf
         names,
         None,
         AsyncMock(),
-        None,
         SimpleNamespace(catalog_origin="https://example.org"),
     )
     options = dict(articles=True, names=True, budget=True, refresh=False, comparison_currency="RUB")

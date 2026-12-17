@@ -1,6 +1,6 @@
 <!-- app/presentation/templates/suppliers.html -->
 {% extends "base.html" %}
-{% from "supplier_form.html" import supplier_editor, extra_source, advanced_source %}
+{% from "supplier_form.html" import supplier_editor, extra_source, advanced_source with context %}
 {% block action %}
 {% if operator %}<button class="button button--primary" type="button" data-add-supplier>＋ Добавить</button>{% endif %}
 {% endblock %}

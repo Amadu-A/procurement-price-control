@@ -69,6 +69,9 @@ class SourceResult(ObjectResult):
     connection_ok: bool | None = None
     connection_error: str | None = None
     refresh_interval_hours: int = 0
+    refresh_time: str = "03:00"
+    refresh_weekday: int = 0
+    accepted_at: datetime | None = None
     next_refresh_at: datetime | None = None
 
 

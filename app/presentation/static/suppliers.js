@@ -60,7 +60,19 @@ function initializeEditor(form) {
         status.textContent = text;
     }
 
+    function scheduleFields() {
+        const period = Number(fields.refresh_interval_hours.value);
+        const calendar = !fields.refresh_interval_hours.disabled && [24,168].includes(period);
+        form.querySelector("[data-calendar]").hidden = !calendar;
+        form.querySelector("[data-weekday]").hidden = period !== 168;
+        fields.refresh_time.disabled = !calendar;
+        fields.refresh_weekday.disabled = !calendar || period !== 168;
+    }
+    fields.refresh_interval_hours.addEventListener("change", scheduleFields);
+
     function readiness() {
+        fields.refresh_interval_hours.disabled = !fields.price_url.value.trim();
+        scheduleFields();
         if (!flag) {
             indicator.disabled = !enabled;
             if (refresh) refresh.disabled = !enabled;
@@ -69,7 +81,6 @@ function initializeEditor(form) {
         auth.hidden = !flag.checked;
         auth.disabled = !flag.checked;
         const url = fields.price_url.value.trim();
-        fields.refresh_interval_hours.disabled = !url;
         const needCredentials = Boolean(url && flag.checked && !storedCredentials());
         fields.auth_username.required = needCredentials;
         fields.auth_password.required = needCredentials;
@@ -144,6 +155,8 @@ function initializeEditor(form) {
         withFeedback(event.submitter, form, async () => {
             const connection = connectionData(form);
             connection.refresh_interval_hours = connection.url ? Number(fields.refresh_interval_hours.value) : 0;
+            if (!fields.refresh_time.disabled) connection.refresh_time = fields.refresh_time.value;
+            if (!fields.refresh_weekday.disabled) connection.refresh_weekday = Number(fields.refresh_weekday.value);
             let data;
             if (form.hasAttribute("data-supplier-editor")) {
                 data = {connection};

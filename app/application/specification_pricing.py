@@ -8,7 +8,7 @@ from uuid import UUID
 
 from app.application.specification_name_matching import SearchUnavailable, search_key
 from app.application.specification_prompts import CHECKPOINT_VERSION, PROMPT_VERSION
-from app.application.specification_refresh import annotate, channel, request_price
+from app.application.specification_refresh import annotate
 from app.application.timing import timed
 from app.domain.characteristics import dictionary
 from app.domain.kpsr_request import requested_mark
@@ -19,7 +19,7 @@ from app.domain.specification_inputs import prepare
 from app.domain.specification_prices import specification_costs
 from app.domain.specification_profiles import clean_row
 from app.domain.specification_requirements import source_requirements
-from app.domain.specification_review import EMPTY, local_menu
+from app.domain.specification_review import EMPTY
 from app.domain.specification_variants import compare, shortlist
 
 
@@ -94,9 +94,9 @@ def unmatched_reason(row, extraction):
 
 
 class SpecificationPricing:
-    def __init__(self, documents, catalog, names, vectors, jobs, refresh, settings):
+    def __init__(self, documents, catalog, names, vectors, jobs, settings):
         self.documents, self.catalog, self.names, self.vectors = documents, catalog, names, vectors
-        self.jobs, self.refresh, self.s = jobs, refresh, settings
+        self.jobs, self.s = jobs, settings
 
     @timed
     async def exact(self, rows, features=None):
@@ -136,7 +136,8 @@ class SpecificationPricing:
             ):
                 state.pop(field, None)
             state["extraction_version"] = signature
-        options = job["parameters"]
+        options = job["parameters"] | {"refresh": False}
+        state.pop("supplier_checks", None)
         total = len(rows)
 
         async def stage(name, processed=0):
@@ -216,15 +217,26 @@ class SpecificationPricing:
             except (SearchUnavailable, TimeoutError):
                 collection = None
                 warning = "Векторный поиск недоступен. Использован локальный каталог"
-            await stage("Поиск по наименованиям", len(matched))
             if "semantic" not in state or state.get("collection") != collection:
                 state.update(collection=collection, semantic={})
+
+            async def search_progress():
+                pending = sum(
+                    len(group)
+                    for group in by_query.values()
+                    if str(group[0]["row_id"]) not in state["semantic"]
+                )
+                await stage("Поиск по наименованиям", total - pending)
+
+            await search_progress()
             for offset in range(0, len(targets), self.s.spec_embedding_batch):
                 part = [
                     r
                     for r in targets[offset : offset + self.s.spec_embedding_batch]
                     if str(r["row_id"]) not in state["semantic"]
                 ]
+                if not part:
+                    continue
                 choices = await self.names.match(part, cache, collection)
                 if any(cache.get(str(r["row_id"]), {}).get("vector_error") for r in part):
                     warning = "Векторный поиск недоступен. Использован локальный каталог"
@@ -232,6 +244,7 @@ class SpecificationPricing:
                     {str(r["row_id"]): choices.get(str(r["row_id"])) for r in part}
                 )
                 await persist()
+                await search_progress()
             for key, group in by_query.items():
                 k = str(groups[key][0]["row_id"])
                 for r in group:
@@ -243,7 +256,7 @@ class SpecificationPricing:
         ids = {pid for choice in matched.values() for pid, _, _ in matched_products(choice)}
         variants = {key: shortlist(v) for key, v in state.get("features", {}).items()}
         ids.update(pid for pairs in variants.values() for pid, _ in pairs)
-        await stage("Уточнение цен", 0)
+        await stage("Расчёт по сохранённым ценам", total)
         offers, rules = await self.catalog.commercial(ids)
         assessments = {
             k: {
@@ -254,62 +267,35 @@ class SpecificationPricing:
             }
             for k, rep in features_by_row.items()
         }
-        checks = state.setdefault("supplier_checks", {})
-        while True:
-            quote_errors = {}
-            context = {
-                **options,
-                "date": datetime.now(UTC).date(),
-                "quote_errors": quote_errors,
-                "contract_guid": UUID(options["contract_guid"])
-                if options.get("contract_guid")
-                else None,
-                "organization_guid": UUID(options["organization_guid"])
-                if options.get("organization_guid")
-                else None,
-            }
-            annotate(offers, rules, context, checks)
-            allowed_offers = offers_for_rows(matched, offers, assessments)
-            summary, export_rows, main_total, reference_total, references = self.calculate(
-                rows,
-                doc,
-                features_by_row,
-                matched,
-                allowed_offers,
-                assessments,
-                variants,
-                offers,
-                rules,
-                context,
-                reasons,
-                warning,
-                signature,
-                state,
-            )
-            targets = {}
-            if options["refresh"]:
-                available = {str(o["offer_id"]): o for group in offers.values() for o in group}
-                for item in doc["items"]:
-                    price = item["pricing"]
-                    for candidate in local_menu(price["variants"], price["offer_id"]):
-                        offer = available[candidate["offer_id"]]
-                        if (key := channel(offer, context)) and key not in checks:
-                            targets[key] = offer
-            if not targets:
-                break
-            # Пересчёт может изменить порядок или вернуть ранее отсутствовавший тариф.
-            # Каждый проход добавляет ещё не проверенные ключи из конечного набора.
-            expected = len(checks) + len(targets)
-            for key, offer in targets.items():
-                await self.jobs.pulse(
-                    job, stage="Уточнение цен поставщиков", processed=len(checks), total=expected
-                )
-                checks[key] = await request_price(self.refresh, job, offer, key, "initial")
-                if len(checks) % 10 == 0:
-                    await persist()
-            await persist()
-            offers, rules = await self.catalog.commercial(ids)
-        await stage("Формирование результата")
+        context = {
+            **options,
+            "date": datetime.now(UTC).date(),
+            "contract_guid": UUID(options["contract_guid"])
+            if options.get("contract_guid")
+            else None,
+            "organization_guid": UUID(options["organization_guid"])
+            if options.get("organization_guid")
+            else None,
+        }
+        annotate(offers, rules, context)
+        allowed_offers = offers_for_rows(matched, offers, assessments)
+        summary, export_rows, main_total, reference_total, references = self.calculate(
+            rows,
+            doc,
+            features_by_row,
+            matched,
+            allowed_offers,
+            assessments,
+            variants,
+            offers,
+            rules,
+            context,
+            reasons,
+            warning,
+            signature,
+            state,
+        )
+        await stage("Формирование результата", total)
         if export_rows:
             selected = await self.catalog.export_products(
                 {(p["product_id"], p["offer_id"]) for p in export_rows}
@@ -353,7 +339,6 @@ class SpecificationPricing:
     ):
         """Общий расчёт первоначального меню и его ревизий после уточнения цен."""
         options = context
-        checks = state["supplier_checks"]
         summary = dict(
             total=len(rows),
             by_article=0,
@@ -371,8 +356,6 @@ class SpecificationPricing:
             caption_errors=sum(
                 state["features"][k]["status"] == "error" for k in features_by_row.values()
             ),
-            quotes_checked=len(checks),
-            quote_errors=sum(bool(v.get("error")) for v in checks.values()),
         )
         costs = specification_costs(rows, {k: [k] for k in matched}, allowed_offers, rules, context)
         export_rows = []

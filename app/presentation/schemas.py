@@ -24,6 +24,8 @@ class Input(BaseModel):
 
 class ConnectionInput(Input):
     respect_robots_txt: bool | None = None
+    refresh_time: str | None = Field(default=None, pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+    refresh_weekday: int | None = Field(default=None, ge=0, le=6)
     refresh_interval_hours: int | None = Field(default=None, ge=0, le=720)
     url: str | None = Field(default=None, max_length=1500)
     auth_required: bool | None = None

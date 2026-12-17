@@ -10,7 +10,7 @@ from app.application.source_ports import SourceAccessError, SourceFormatError
 from app.application.specification_name_matching import SearchUnavailable
 from app.composition.container import Container
 from app.infrastructure.database.jobs import Conflict
-from app.infrastructure.messaging import QUEUE_NAME, connect, publish
+from app.infrastructure.messaging import PRICING_QUEUE, QUEUE_NAME, connect, publish
 from app.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -62,6 +62,13 @@ async def process(container: Container, message) -> None:
             )
             await operation.execute(job, source, container.jobs.progress)
         except (SourceAccessError, SourceFormatError, Conflict) as error:
+            if (
+                job["kind"] == "refresh"
+                and isinstance(error, SourceAccessError)
+                and error.temporary
+                and await container.jobs.defer_refresh(job, str(error), error.retry_after)
+            ):
+                return
             await container.import_store.finish(job, error=str(error))
         except Exception as error:
             logger.error("Импорт %s прерван, тип ошибки %s", job_id, type(error).__name__)
@@ -77,8 +84,8 @@ async def consume(container: Container, queue) -> None:
 
 
 async def dispatch(container: Container, channel) -> None:
-    async def send(ident):
-        await publish(channel, ident)
+    async def send(ident, kind):
+        await publish(channel, ident, kind)
 
     last_cleanup = 0.0
     while True:
@@ -121,11 +128,12 @@ async def run() -> None:
                 connection = await connect(container.settings)
                 async with connection:
                     publisher = await connection.channel()
-                    consumer = await connection.channel()
-                    await consumer.set_qos(prefetch_count=1)
-                    queue = await consumer.declare_queue(QUEUE_NAME, durable=True)
                     async with asyncio.TaskGroup() as tasks:
-                        tasks.create_task(consume(container, queue))
+                        for name in (QUEUE_NAME, PRICING_QUEUE):
+                            consumer = await connection.channel()
+                            await consumer.set_qos(prefetch_count=1)
+                            queue = await consumer.declare_queue(name, durable=True)
+                            tasks.create_task(consume(container, queue))
                         tasks.create_task(dispatch(container, publisher))
                         tasks.create_task(enrich_catalog(container))
                         tasks.create_task(public_prices(container))

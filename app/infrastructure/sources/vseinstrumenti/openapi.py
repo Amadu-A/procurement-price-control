@@ -4,8 +4,6 @@
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
-from email.utils import parsedate_to_datetime
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from time import monotonic, sleep
@@ -15,7 +13,7 @@ from pydantic import SecretStr
 
 from app.application.source_ports import SourceAccessError, SourceDownload, SourceFormatError
 from app.application.vi_openapi import profile
-from app.infrastructure.sources.http import PinnedTransport, limited_chunks
+from app.infrastructure.sources.http import PinnedTransport, limited_chunks, retry_delay
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import MAX_ZIP, inspect_catalog
 
 
@@ -96,16 +94,22 @@ class OpenAPI:
                             )
                         ):
                             raise SourceAccessError(
-                                f"OpenAPI отклонил авторизацию · HTTP {status}", status
+                                f"OpenAPI отклонил авторизацию · HTTP {status}",
+                                status,
+                                temporary=False,
                             )
-                        if attempt == 0 and status in (429, 502, 503, 504):
+                        if method != "catalog" and attempt == 0 and status in (429, 502, 503, 504):
                             delay = retry_delay(result.headers.get("Retry-After"))
                             if delay <= 30:
                                 sleep(delay)
                                 continue
                         raise SourceAccessError(
-                            f"OpenAPI /v1/{method} вернул HTTP {status}", status
+                            f"OpenAPI /v1/{method} вернул HTTP {status}",
+                            status,
+                            retry_after=retry_delay(result.headers.get("Retry-After")),
                         )
+        except (httpx.TimeoutException, httpx.NetworkError):
+            raise SourceAccessError("Ошибка соединения с OpenAPI", temporary=True) from None
         except httpx.HTTPError:
             raise SourceAccessError("Ошибка защищённого соединения с OpenAPI") from None
 
@@ -193,14 +197,3 @@ class OpenAPI:
         except BaseException:
             path.unlink(missing_ok=True)
             raise
-
-
-def retry_delay(value: str | None) -> float:
-    if not value:
-        return 1.0
-    if value.isascii() and value.isdecimal():
-        return float(value[:10])
-    try:
-        return max(0, (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds())
-    except (TypeError, ValueError, OverflowError):
-        return 1.0

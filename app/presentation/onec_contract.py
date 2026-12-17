@@ -22,7 +22,7 @@ GUIDE = """Передайте байты утверждённого докуме
 | draft | selection → draft, approve → approved |
 | approved | неизменяемый снимок владельца |
 
-При stale заново запросите review. При terms проверьте changes и только после согласования повторите запрос с confirmation. Версия current может быть черновиком. Для переноса используйте automatic или approved и view=onec. Стоимость партии берите из total. Цену за исходную единицу берите из source_unit_price. Бюджетные ориентиры включаются явно через budget=true. Профиль 1С использует web=false."""
+При stale заново запросите review. При terms проверьте changes и только после согласования повторите запрос с confirmation. Версия current может быть черновиком. Для переноса используйте automatic или approved и view=onec. Стоимость партии берите из total. Цену за исходную единицу берите из source_unit_price. Бюджетные ориентиры включаются явно через budget=true. Профиль 1С использует web=false. Параметр refresh устарел. При любом значении используются только сохранённые цены без запросов к поставщикам."""
 EXAMPLES = Path(__file__).parent / "static" / "onec"
 
 

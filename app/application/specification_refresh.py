@@ -1,12 +1,7 @@
 # app/application/specification_refresh.py
-"""Ограничение обращений коротким списком и контроль свежести перед фиксацией версии."""
-
-from datetime import UTC, datetime, timedelta
+"""Версии сохранённых условий для локальной сверки при подтверждении."""
 
 from app.domain.catalog import fingerprint
-from app.domain.specification_review import choice, current
-
-WITHDRAWN = "Поставщик не предоставил действующий тариф для этого SKU"
 
 
 def channel(offer: dict, context: dict) -> str | None:
@@ -65,77 +60,10 @@ def commercial_key(offer: dict, rules: dict, context: dict) -> str:
     )
 
 
-def annotate(offers: dict, rules: dict, context: dict, checks: dict) -> None:
-    """Помечает чтение сохранённой цены отдельно от удачной проверки у поставщика."""
+def annotate(offers: dict, rules: dict, context: dict) -> None:
+    """Сохраняет отпечаток условий без подмены времени наблюдения временем расчёта."""
     for group in offers.values():
-        for o in group:
-            key = channel(o, context)
-            check = checks.get(key, {})
-            error = check.get("error")
-            o["refresh_status"] = "saved" if key else "file"
-            o["refresh_key"] = commercial_key(o, rules, context)
-            o["checked_at"] = check.get("at")
-            if check:
-                o["refresh_status"] = "failed" if error else "updated"
-            if error == WITHDRAWN:
-                o["refresh_status"] = "withdrawn"
-            elif error:
-                context["quote_errors"][str(o["offer_id"])] = error
-
-
-async def request_price(refresh, job, offer, key, attempt):
-    """Идемпотентность ограничена расчётом либо конкретной сверкой условий."""
-    try:
-        error = await refresh(job, dict(offer, request_key=fingerprint([key, attempt])))
-    except (TimeoutError, ConnectionError, OSError):
-        error = "Нет ответа поставщика"
-    return dict(at=datetime.now(UTC).isoformat(), error=error)
-
-
-async def update_selected(
-    service, job, rows, state, draft, request, offers, rules, ids, connection, context
-):
-    """Перечитывает условия после внешней проверки. Подменить строку или товар запросом нельзя."""
-    if not job["parameters"].get("refresh") or not service.refresh:
-        return offers, rules
-    cutoff = datetime.now(UTC) - timedelta(hours=service.settings.spec_quote_ttl_hours)
-    index = {str(o["offer_id"]): o for group in offers.values() for o in group}
-    checks = {}
-    todo = {}
-    for row in rows:
-        k = row["row_id"]
-        if request["action"] != "approve" and k != request["row_id"]:
-            continue
-        p = current(row, draft)["price"]
-        oid = p.get("offer_id")
-        if not oid or p.get("source_type") == "web" or not (o := index.get(oid)):
-            continue
-        v = choice(row, oid)
-        if str(o["product_id"]) != v["product_id"] or not (key := channel(o, context)):
-            continue
-        old = current(row, state)["price"]
-        last = old if old.get("offer_id") == oid and old.get("refresh_key") else v
-        if (
-            last.get("refresh_key") != commercial_key(o, rules, context)
-            or not last.get("checked_at")
-            or datetime.fromisoformat(last["checked_at"]) < cutoff
-            or last.get("refresh_status") == "failed"
-        ):
-            todo[key] = (o, last.get("refresh_key"))
-        else:
-            checks[key] = dict(
-                at=last["checked_at"],
-                error=WITHDRAWN if last.get("refresh_status") == "withdrawn" else None,
-            )
-    for key, (o, shown) in todo.items():
-        # При подтверждении изменений повторно читаем БД, но не повторяем уже сделанный запрос.
-        attempt = [state["revision"], request["action"], request.get("row_id"), shown]
-        checks[key] = await request_price(service.refresh, job, o, key, attempt)
-    if todo:
-        offers, rules = await service.catalog.commercial(ids, connection=connection)
-    for group in offers.values():
-        for o in group:
-            if channel(o, context) in checks:
-                context["quote_errors"].pop(str(o["offer_id"]), None)
-                annotate({"selected": [o]}, rules, context, checks)
-    return offers, rules
+        for offer in group:
+            offer["refresh_status"] = "saved" if channel(offer, context) else "file"
+            offer["refresh_key"] = commercial_key(offer, rules, context)
+            offer["checked_at"] = None

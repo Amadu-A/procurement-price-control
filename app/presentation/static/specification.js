@@ -76,7 +76,7 @@ if (form) {
                 if (data.status === "succeeded") {
                     filename.textContent = data.filename;
                     count.textContent = "Номенклатурных позиций: " + p.total;
-                    result.querySelector("[data-warning]").textContent = [p.warning,p.quote_errors ? "Ошибок уточнения цен: " + p.quote_errors : ""].filter(Boolean).join(". ");
+                    result.querySelector("[data-warning]").textContent = p.warning || "";
                     remove.hidden = false;
                     await review.load(root + "/" + id, p);
                     break;
@@ -100,8 +100,7 @@ if (form) {
         event.preventDefault();
         if (busy || !ready) return;
         const body = new FormData(); body.set("file",file.files[0]);
-        const params = new URLSearchParams();
-        for (const name of ["articles","names","refresh","budget"]) params.set(name, form.elements[name].checked);
+        const params = new URLSearchParams({articles:"true", names:"true", budget:"true", refresh:"false"});
         if (form.elements.web?.checked) {
             params.set("web","true");
             params.set("web_mode",form.elements.web_mode.value);

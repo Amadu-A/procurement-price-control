@@ -105,7 +105,6 @@ async def test_missed_article(articles, names):
         names_service,
         vectors,
         AsyncMock(),
-        None,
         SimpleNamespace(spec_embedding_batch=10, catalog_origin="https://example.org"),
     )
     await service.execute(dict(parameters=options, lease_token="unit-test"))

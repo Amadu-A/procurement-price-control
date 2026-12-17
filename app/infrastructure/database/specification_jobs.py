@@ -18,7 +18,17 @@ class SpecificationJobs:
         self.engine = repository.engine
 
     async def create(
-        self, owner, kind, parameters, key, signature, *, ident=None, filename=None, total=0
+        self,
+        owner,
+        kind,
+        parameters,
+        key,
+        signature,
+        *,
+        previous_signature=None,
+        ident=None,
+        filename=None,
+        total=0,
     ):
         ident = ident or uuid4()
         scope = f"{kind}:{owner}"
@@ -41,7 +51,7 @@ class SpecificationJobs:
                     .first()
                 )
                 if previous:
-                    if previous["request_hash"] != signature:
+                    if previous["request_hash"] not in (signature, previous_signature):
                         raise Conflict(
                             "Ключ уже использован с другой спецификацией или параметрами"
                         )

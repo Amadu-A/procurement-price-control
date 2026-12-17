@@ -745,6 +745,71 @@ async def test_catalog_enrichment_import_batches_and_checkpoints(flow, xlsx, mon
 
 
 @pytest.mark.asyncio
+async def test_one_refresh_deferred_and_exhausted(flow, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.application.source_ports import SourceAccessError
+    from app.workers.imports import process
+
+    client, c = flow
+    supplier, original = await create_supplier(client, "Ночные слоты")
+    endpoint = "/api/v1/sources/" + original["id"]
+    source = ok(
+        await client.patch(
+            endpoint,
+            json=dict(
+                enabled=True,
+                url="https://supplier.example/file.csv",
+                refresh_interval_hours=168,
+                refresh_time="04:19",
+                refresh_weekday=2,
+            ),
+        )
+    )
+    assert source["refresh_weekday"] == 2 and source["refresh_time"] == "04:19"
+    assert (await client.patch(endpoint, json=dict(refresh_time="24:00"))).status_code == 422
+    other = ok(
+        await client.post(
+            f"/api/v1/suppliers/{supplier['id']}/sources",
+            json=dict(name="Другая серия", enabled=True, url="https://supplier.example/other.csv"),
+        ),
+        201,
+    )
+    manual = await asyncio.gather(*(client.post(endpoint + "/refresh") for _ in range(2)))
+    first, second = [ok(r, 202)["id"] for r in manual]
+    assert first == second
+    ident = UUID(first)
+    execute = AsyncMock(side_effect=SourceAccessError("Лимит", 429, retry_after=420))
+    monkeypatch.setattr(c.import_price, "execute", execute)
+    message = SimpleNamespace(body=first.encode(), process=lambda **kw: nullcontext())
+    for attempt in (1, 2):
+        await process(c, message)
+        async with c.engine.begin() as conn:
+            entry = (await conn.execute(select(jobs).where(jobs.c.id == ident))).mappings().one()
+            assert entry["status"] == "queued" and entry["attempts"] == attempt
+            assert entry["retry_at"] >= entry["started_at"] + timedelta(seconds=419)
+            assert not await conn.scalar(
+                select(jobs.c.id).where(jobs.c.source_id == UUID(other["id"]))
+            )
+        assert await c.jobs.claim(ident) is None
+        assert ok(await client.post(endpoint + "/refresh"), 202)["id"] == first
+        send = AsyncMock()
+        await c.jobs.dispatch(send)
+        assert not any(call.args[0] == ident for call in send.await_args_list)
+        async with c.engine.begin() as conn:
+            await conn.execute(update(jobs).where(jobs.c.id == ident).values(retry_at=func.now()))
+    await process(c, message)
+    assert execute.await_count == 3 and (await c.jobs.get(ident))["status"] == "failed"
+    current = await c.catalog.get_source(UUID(source["id"]))
+    assert current["last_error"] == "Лимит" and current["last_checked_at"] is None
+    assert current["next_refresh_at"].isoformat().replace("+00:00", "Z") == source[
+        "next_refresh_at"
+    ].replace("+00:00", "Z")
+    await client.patch(endpoint, json={"refresh_interval_hours": 0})
+
+
 async def test_schedule_downloads_new_publication_into_same_series(flow, monkeypatch):
     client, container = flow
     day = 3
@@ -799,6 +864,7 @@ async def test_schedule_downloads_new_publication_into_same_series(flow, monkeyp
     assert not await container.jobs.schedule_due()
     manual = ok(await client.post(f"/api/v1/sources/{ident}/refresh"), 202)
     assert (await consume(container, manual["id"]))["status"] == "succeeded"
+    assert ok(await client.get(path))[0]["next_refresh_at"] == before_schedule
     day = 8
     async with container.engine.begin() as conn:
         await conn.execute(
@@ -2159,7 +2225,7 @@ async def test_whole_card_under_supplier_and_source_filters(flow, xlsx, monkeypa
     client, container = flow
     from app.infrastructure.database.catalog import Catalog
 
-    other_process = Catalog(container.engine, 60, 300)
+    other_process = Catalog(container.engine, 60, 300, container.settings.supplier_timezone)
     old_totals = await other_process.totals()
     await other_process.supplier_choices()
     code = "FX-" + uuid4().hex[:12]
@@ -2494,7 +2560,8 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
                 ),
             )
         return httpx.Response(
-            200, json={"regionId": MOSCOW, "products": [quoted(sku_price, stock)]}
+            200,
+            json={"regionId": MOSCOW, "products": [quoted(sku_price, stock) | {"unit": "Штука"}]},
         )
 
     from pydantic import SecretStr
@@ -2686,12 +2753,9 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     # Одна и та же котировка в карточке, таблице расчёта и книге, несмотря на старую цену в БД.
     from unittest.mock import AsyncMock
 
-    sku_price = 799
-
     def fixed(r):
         paths.append(r.url.path)
-        product = quoted(sku_price, stock) | {"unit": "Штука"}
-        return httpx.Response(200, json={"regionId": MOSCOW, "products": [product]})
+        raise AssertionError("Спецификация обратилась к поставщику")
 
     monkeypatch.setattr(container.vi, "transport", lambda: httpx.MockTransport(fixed))
     matched = [str(linked_product), "article", None, [str(target)]]
@@ -2699,6 +2763,10 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
         container.spec_pricing, "exact", AsyncMock(return_value={"0": matched, "1": matched})
     )
     paths.clear()
+    # Реальный активный импорт в БД. Расчёт читает предыдущую публикацию без его завершения.
+    before = (await container.catalog.get_source(ident))["next_refresh_at"]
+    pending = ok(await client.post(endpoint + "/refresh"), 202)
+    running, _ = await container.jobs.claim(UUID(pending["id"]))
     url = "/api/v1/specification-pricing"
     line = dict(Caption="Widget VT.051.N.05", Article="VT.051.N.05", Quantity=2, Units="шт.")
     answer = ok(
@@ -2711,7 +2779,10 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     job, _ = await container.jobs.claim(UUID(answer["job_id"]))
     await container.spec_pricing.execute(job)
     uri = url + "/" + answer["job_id"]
-    assert paths == ["/open-api/v1/products"]
+    assert not paths and not job["parameters"]["refresh"]
+    assert (await container.jobs.get(running["id"]))["status"] == "running"
+    assert (await container.catalog.get_source(ident))["next_refresh_at"] == before
+    await container.import_store.finish(running, error="Остановка тестового импорта")
     card = next(
         o for o in await container.catalog.product_offers(linked_product) if o["id"] == target
     )
@@ -2762,7 +2833,8 @@ async def test_specification_job_api_and_product_changes(flow):
                 source_id=UUID(source["id"]),
                 source_item_key=code,
                 supplier_article="0007-П",
-                mpn_raw="0008-М",
+                mpn_raw=code,
+                original_brand="Завод",
                 original_name="Наименование в прайсе поставщика",
             )
         )
@@ -2815,7 +2887,14 @@ async def test_specification_job_api_and_product_changes(flow):
     key = {"Idempotency-Key": code}
     url = api + "/import-json?names=false&refresh=false"
     answer = ok(await client.post(url, json=doc, headers=key), 202)
-    assert ok(await client.post(url, json=doc, headers=key), 202)["job_id"] == answer["job_id"]
+    for repeat in (
+        url,
+        url.replace("false&refresh=false", "false&refresh=true"),
+        url.split("&refresh")[0],
+    ):
+        assert (
+            ok(await client.post(repeat, json=doc, headers=key), 202)["job_id"] == answer["job_id"]
+        )
     assert (
         await client.post(url, json=doc | {"file_name": "иная.pdf"}, headers=key)
     ).status_code == 409
@@ -2837,7 +2916,7 @@ async def test_specification_job_api_and_product_changes(flow):
     assert (chosen["product_name"], chosen["product_article"], chosen["product_mpn"]) == (
         "Адаптер " + code,
         "0007-П",
-        "0008-М",
+        code,
     )
     assert chosen["product_card_url"] == f"{c.settings.catalog_origin}/?product={product_id}"
     assert unpriced["status"] == "no_price" and unpriced["source_description"] is None
@@ -2855,7 +2934,7 @@ async def test_specification_job_api_and_product_changes(flow):
     sheet = book.active
     assert (sheet["Z2"].value, sheet["AA2"].value, sheet["AC2"].hyperlink.target) == (
         chosen["product_name"],
-        "0007-П / 0008-М",
+        "0007-П / " + code,
         chosen["product_card_url"],
     )
     assert tuple(cell.value for cell in sheet["Z4:AC4"][0]) == (

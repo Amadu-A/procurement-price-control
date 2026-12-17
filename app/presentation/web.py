@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlencode
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -85,7 +86,12 @@ def characteristic_value(fact: dict) -> str:
     )
 
 
+def local_moment(value, timezone: str) -> str:
+    return value.astimezone(ZoneInfo(timezone)).strftime("%d.%m.%Y %H:%M") if value else "—"
+
+
 templates.env.filters.update(
+    local_moment=local_moment,
     money=money,
     number=number,
     days=days,
@@ -100,6 +106,7 @@ def page(request: Request, template: str, title: str, **context):
         name=template + ".html",
         context={
             "nav": NAV,
+            "supplier_timezone": c(request).settings.supplier_timezone,
             "title": title,
             "operator": request.session.get("operator"),
             "csrf": request.session.get("csrf", ""),

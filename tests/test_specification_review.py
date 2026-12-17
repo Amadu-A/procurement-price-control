@@ -24,7 +24,7 @@ from app.domain.specification_review import (
     totals,
 )
 from app.domain.specification_variants import compare
-from app.infrastructure.database.schema import jobs, offers, products, versions
+from app.infrastructure.database.schema import offers, products, versions
 from app.infrastructure.specification_io import AUTHOR, VARIANT_HEADERS, export
 from tests.test_postgres import create_supplier, ok
 from tests.test_postgres import flow as flow
@@ -220,18 +220,39 @@ async def test_review_revisions_and_publication(flow, monkeypatch):
             await conn.execute(
                 update(offers).where(offers.c.id == oid).values(current_version_id=vid)
             )
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Запуск обновления поставщика из спецификации")
+
+    for service, method in (
+        (c.jobs, "enqueue"),
+        (c.import_price, "execute"),
+        (c.refresh_offer_quote, "execute"),
+        (c.vi, "quote"),
+    ):
+        monkeypatch.setattr(service, method, forbidden)
     endpoint = "/api/v1/specification-pricing"
     item = {"Caption": "Адаптер", "Article": code, "Quantity": 2, "Units": "шт."}
     data = ok(
         await client.post(
-            endpoint + "/import-json?names=false&refresh=false",
+            endpoint + "/import-json?names=false&refresh=true",
             json=dict(items=[item, item, dict(item, Article="другой")]),
         ),
         202,
     )
     jid = UUID(data["job_id"])
     url = endpoint + "/" + str(jid)
+    # Восстановление уже принятого прежней версией задания.
+    async with c.engine.begin() as conn:
+        from app.infrastructure.database.schema import jobs
+
+        await conn.execute(
+            update(jobs)
+            .where(jobs.c.id == jid)
+            .values(parameters=jobs.c.parameters.concat({"refresh": True}))
+        )
     job, _ = await c.jobs.claim(jid)
+    assert job["parameters"]["refresh"]
     await c.spec_pricing.execute(job)
 
     async def unexpected(*args, **kwargs):

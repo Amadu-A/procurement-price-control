@@ -58,8 +58,7 @@
     {%- endif -%}
   </p>
   {% if api %}
-  <p>Импорт каталога · {{ source.last_error or ('принят ' ~ source.last_checked_at.strftime('%d.%m.%Y %H:%M UTC') if source.last_checked_at else 'ожидает обновления') }} · <a href="/prices">История прайсов</a></p>
-  <p>Договорные цены и остатки запрашиваются для SKU, указанных в профиле источника.</p>
+  <p class="muted">Обновление каталога не запрашивает индивидуальные цены для всех SKU. Уточнить цену можно в карточке товара.</p>
   {% else %}
   <label><input type="checkbox" name="auth_required" {% if required %}checked{% endif %}> Нужна авторизация</label>
   <fieldset class="supplier-form__pair supplier-form__auth" data-auth-fields {% if not required %}hidden disabled{% endif %}>
@@ -88,6 +87,27 @@
     {% if hours and hours not in [1,6,12,24,168] %}<option value="{{ hours }}" selected>Каждые {{ hours }} ч</option>{% endif %}
   </select>
 </label>
+<div class="supplier-form__pair" data-calendar {% if hours not in [24,168] %}hidden{% endif %}>
+  <label>Время · {{ supplier_timezone }}
+    <input name="refresh_time" type="time" required value="{{ source.refresh_time if source else '03:00' }}">
+  </label>
+  <label data-weekday {% if hours != 168 %}hidden{% endif %}>День недели
+    <select name="refresh_weekday">
+      {% for day in ['Понедельник','Вторник','Среда','Четверг','Пятница','Суббота','Воскресенье'] %}
+      <option value="{{ loop.index0 }}" {% if source and source.refresh_weekday == loop.index0 %}selected{% endif %}>{{ day }}</option>
+      {% endfor %}
+    </select>
+  </label>
+</div>
+{% if source %}
+<dl class="supplier-form__schedule">
+  <dt>Последняя успешная проверка</dt><dd>{{ source.last_checked_at|local_moment(supplier_timezone) }}</dd>
+  <dt>Прайс принят</dt><dd>{{ source.accepted_at|local_moment(supplier_timezone) }}</dd>
+  <dt>Следующая проверка</dt><dd>{{ source.next_refresh_at|local_moment(supplier_timezone) if hours else 'Расписание отключено' }}</dd>
+  <dt>Последняя ошибка</dt><dd {% if source.last_error %}class="supplier-form__error"{% endif %}>{{ source.last_error or '—' }}</dd>
+</dl>
+<small class="muted">Время · {{ supplier_timezone }} · <a href="/prices">История проверок</a></small>
+{% endif %}
 {% endmacro %}
 
 {% macro supplier_editor(row=none, source=none) %}
@@ -100,7 +120,7 @@
     {% if not row %}<button class="button" type="button" data-cancel-new-supplier>Отмена</button>{% endif %}
     {% if source and source.enabled %}
     <button class="button" type="button" data-refresh-supplier {% if not source.url %}disabled{% endif %}
-        title="Скачать и обработать актуальный прайс">Обновить цены</button>
+        title="Проверить и обработать только этот источник без изменения расписания">{{ 'Обновить каталог' if source.kind == 'openapi' else 'Обновить прайс' }}</button>
     {% endif %}
     <button class="button button--primary" type="submit">{{ 'Сохранить' if row else 'Добавить поставщика' }}</button>
   </div>
@@ -121,7 +141,7 @@
   <div class="form__actions supplier-form__actions">
     {% if source and source.enabled %}
     <button class="button" type="button" data-refresh-supplier {% if not source.url %}disabled{% endif %}
-        title="Скачать и обработать актуальный прайс">Обновить цены</button>
+        title="Проверить и обработать только этот источник без изменения расписания">{{ 'Обновить каталог' if source.kind == 'openapi' else 'Обновить прайс' }}</button>
     {% endif %}
     <button class="button" type="submit">{{ 'Сохранить источник' if source else 'Добавить источник' }}</button>
   </div>

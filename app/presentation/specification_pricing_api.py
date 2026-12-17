@@ -28,7 +28,12 @@ router = APIRouter(
 class Options(BaseModel):
     articles: bool = True
     names: bool = True
-    refresh: bool = True
+    refresh: bool = Field(
+        default=False,
+        deprecated=True,
+        description="Устарел. Любое значение, включая true, использует только сохранённые цены. "
+        "Обновление поставщиков выполняется отдельно.",
+    )
     budget: bool = Field(default=False, exclude_if=lambda v: not v)
     web: bool = Field(default=False, exclude_if=lambda v: not v)
     web_mode: Literal["missing", "unconfirmed", "all"] = Field(
@@ -62,7 +67,7 @@ def owner(request: Request, supplied: Annotated[str | None, Depends(API_KEY)] = 
     return actor(request, onec=True)
 
 
-Params = Annotated[Options, Depends()]
+Params = Annotated[Options, Query()]
 Owner = Annotated[str, Depends(owner)]
 Key = Annotated[str | None, Header(alias="Idempotency-Key", min_length=1, max_length=160)]
 Upload = Annotated[UploadFile, File()]
@@ -126,9 +131,21 @@ async def submit(request, who, filename, body, params, key, *, preview=False):
         options = params.model_dump(mode="json")
         if options.get("web") and not container.settings.spec_web_enabled:
             raise HTTPException(422, "Поиск в интернете отключён")
-        signature = fingerprint([name, sha256(body).hexdigest(), options])
+        options["refresh"] = False
+        digest = sha256(body).hexdigest()
+        signature = fingerprint([name, digest, options])
+        # До отключения обновлений в отпечаток мог попасть refresh=true.
+        previous_signature = fingerprint([name, digest, options | {"refresh": True}])
         actual = await container.spec_jobs.create(
-            who, "spec_pricing", options, key, signature, ident=ident, filename=name, total=total
+            who,
+            "spec_pricing",
+            options,
+            key,
+            signature,
+            previous_signature=previous_signature,
+            ident=ident,
+            filename=name,
+            total=total,
         )
         keep = actual == ident
         return {"job_id": actual, "total": total, "links": links(actual)}

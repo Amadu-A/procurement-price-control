@@ -328,7 +328,6 @@ export function reviewPanel(form,result) {
             throw e;
         }
         if (generation!==epoch) return;
-        for (const [name,value] of Object.entries(data.options)) form.elements[name].checked=value;
         update(data,progress);
         panel.closest(".spec-work").classList.add("is-reviewed");
         panel.hidden=false; result.hidden=false; approve.disabled=false;

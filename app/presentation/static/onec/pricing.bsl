@@ -5,7 +5,8 @@
 // Результат шага запишите в регистр проекта. Не выводите заголовки в журнал.
 
 Функция НачатьРасценку(ТелоMapper, ВключатьОриентиры = Ложь) Экспорт
-    Путь = "/api/v1/specification-pricing/import-json?articles=true&names=true&refresh=true&web=false&budget="
+    // Устаревший refresh игнорируется даже при Истина. Используются сохранённые цены.
+    Путь = "/api/v1/specification-pricing/import-json?articles=true&names=true&refresh=false&web=false&budget="
         + ?(ВключатьОриентиры, "true", "false");
     Возврат Новый Структура(
         "Этап,Ключ,Тело,Путь,Задание,Следующий,Предел,Ошибка,Документ",

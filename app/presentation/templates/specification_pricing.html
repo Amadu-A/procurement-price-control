@@ -11,7 +11,7 @@
   <p>Передайте утверждённый JSON из Mapper без изменений. Все позиции сохранят исходный порядок.</p>
   <ol>
     {% for method, path, caption, info in [
-      ('POST', '/import-json?articles=true&names=true&refresh=true&budget=false&web=false', 'Отправьте JSON', 'Передайте X-API-Key сервиса цен и новый Idempotency-Key. Сохраните job_id.'),
+      ('POST', '/import-json?articles=true&names=true&refresh=false&budget=false&web=false', 'Отправьте JSON', 'Устаревший refresh игнорируется даже при true. Расчёт использует сохранённые цены. Передайте X-API-Key сервиса цен и новый Idempotency-Key. Сохраните job_id.'),
       ('GET', '/{job_id}', 'Проверяйте состояние', 'Подставьте job_id. Опрашивайте каждые 3 секунды до готовности или ошибки.'),
       ('GET', '/{job_id}/result.json?version=automatic&view=onec', 'Получите цены и ссылки', 'Данные находятся в items[].pricing. Если цены нет, значение будет null, рядом указана причина.')
     ] %}
@@ -43,7 +43,6 @@
         <span id="spec-count" aria-live="polite">Excel или JSON</span></label>
       <button type="button" class="button button--plain" data-remove hidden aria-label="Убрать выбранный файл" title="Убрать выбранный файл">×</button>
     </div>
-    <label title="Если обычной цены нет, включить в итог подходящий ориентир. Перед заказом потребуется согласование"><input type="checkbox" name="budget"> Включить ценовые ориентиры в бюджет</label>
     {% if web_enabled %}
     <label><input type="checkbox" name="web" aria-controls="spec-online-options"> Поиск предложений в интернете</label>
     <div id="spec-online-options" hidden>
@@ -55,13 +54,7 @@
       <button type="button" class="button" data-online-start hidden>Сравнить в интернете</button>
     </div>
     {% endif %}
-    <details class="spec-advanced">
-      <summary>Дополнительные настройки</summary>
-      <label><input type="checkbox" name="articles" checked> Поиск по артикулу</label>
-      <label><input type="checkbox" name="names" checked> Поиск по наименованию и характеристикам</label>
-      <label title="Запросить цены у подключённых поставщиков для вариантов в меню. Если выключить, используются сохранённые цены."><input type="checkbox" name="refresh" checked> Уточнение цен поставщиков</label>
-      <div id="spec-index-hint" class="muted"></div>
-    </details>
+    <div id="spec-index-hint" class="muted"></div>
     <button type="submit" class="button button--primary" disabled>Заполнить цены</button>
     <output data-message aria-live="polite"></output>
   </form>

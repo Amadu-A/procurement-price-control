@@ -156,6 +156,8 @@ class SupplierConnections:
             "adapter": "generic",
             "auth_required": False,
             "refresh_interval_hours": 0,
+            "refresh_time": "03:00",
+            "refresh_weekday": 0,
             **connection_columns(None),
         }
         editable = defaults.keys() | {"auth_credentials_encrypted"}

@@ -8,6 +8,7 @@ from sqlalchemy import func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.domain.catalog import fingerprint
+from app.domain.source_schedule import next_check, retry_time
 from app.domain.xlsx_profile import KPSR_PROFILE
 from app.infrastructure.database.schema import (
     jobs,
@@ -45,7 +46,8 @@ async def log(connection: AsyncConnection, action: str, actor: str, result: str,
 
 
 class JobRepository:
-    def __init__(self, engine: AsyncEngine, timeout: int, vi_timeout: int | None = None) -> None:
+    def __init__(self, engine: AsyncEngine, timeout: int, vi_timeout: int, timezone: str) -> None:
+        self.timezone = timezone
         self.engine = engine
         self.timeout = timeout
         self.vi_timeout = vi_timeout or timeout
@@ -187,15 +189,6 @@ class JobRepository:
             )
         )
         await conn.execute(insert(outbox).values(job_id=ident))
-        if not filename and not offer_id:
-            await conn.execute(
-                update(sources)
-                .where(sources.c.id == source_id, sources.c.next_refresh_at.is_not(None))
-                .values(
-                    next_refresh_at=func.now()
-                    + sources.c.refresh_interval_hours * timedelta(hours=1)
-                )
-            )
         await log(
             conn,
             "offer_quote" if offer_id else "price_import",
@@ -206,6 +199,7 @@ class JobRepository:
         )
 
     async def schedule_due(self) -> int:
+        moment = now()
         active = (
             select(jobs.c.id)
             .where(jobs.c.source_id == sources.c.id, jobs.c.status.in_(("queued", "running")))
@@ -215,18 +209,19 @@ class JobRepository:
             due = (
                 (
                     await conn.execute(
-                        select(sources.c.id)
-                        .where(sources.c.next_refresh_at <= func.now(), ~active)
+                        select(sources)
+                        .where(sources.c.next_refresh_at <= moment, sources.c.enabled, ~active)
                         .order_by(sources.c.next_refresh_at)
                         .limit(10)
                         .with_for_update(skip_locked=True)
                     )
                 )
-                .scalars()
+                .mappings()
                 .all()
             )
             queued = 0
-            for ident in due:
+            for source in due:
+                ident = source["id"]
                 if await conn.scalar(
                     select(jobs.c.id).where(
                         jobs.c.source_id == ident, jobs.c.status.in_(("queued", "running"))
@@ -234,6 +229,11 @@ class JobRepository:
                 ):
                     continue
                 await self.queue_job(conn, uuid4(), ident, "scheduler")
+                await conn.execute(
+                    update(sources)
+                    .where(sources.c.id == ident)
+                    .values(next_refresh_at=next_check(source, moment, self.timezone))
+                )
                 queued += 1
             return queued
 
@@ -253,9 +253,11 @@ class JobRepository:
                             jobs.c.id == job_id,
                             jobs.c.kind != "catalog_enrich",
                             jobs.c.status == "queued",
+                            jobs.c.retry_at.is_(None) | (jobs.c.retry_at <= func.now()),
                         )
                         .values(
                             status="running",
+                            retry_at=None,
                             attempts=jobs.c.attempts + 1,
                             started_at=func.coalesce(jobs.c.started_at, func.now()),
                             lease_until=now() + timedelta(seconds=timeout + 60),
@@ -353,6 +355,47 @@ class JobRepository:
             .with_for_update()
         )
 
+    async def defer_refresh(self, job: dict, error: str, retry_after: float) -> bool:
+        """Сохраняет то же задание и блокировку источника, освобождая worker до повтора."""
+        deadline = retry_time(job["attempts"], now(), retry_after)
+        if deadline is None:
+            return False
+        async with self.engine.begin() as conn:
+            await self.lock_source(conn, job["source_id"])
+            await self.lock_active(conn, job)
+            await conn.execute(
+                update(jobs)
+                .where(jobs.c.id == job["id"])
+                .values(
+                    status="queued",
+                    retry_at=deadline,
+                    lease_token=None,
+                    lease_until=None,
+                    updated_at=func.now(),
+                    progress={
+                        "stage": f"Ожидание повтора {job['attempts']} из 2",
+                        "retry_at": deadline.isoformat(),
+                        "reason": error,
+                    },
+                )
+            )
+            await conn.execute(
+                update(sources).where(sources.c.id == job["source_id"]).values(last_error=error)
+            )
+            await conn.execute(
+                update(outbox).where(outbox.c.job_id == job["id"]).values(sent_at=None)
+            )
+            await log(
+                conn,
+                "price_import",
+                job["actor"],
+                "retry",
+                job_id=job["id"],
+                source_id=job["source_id"],
+                details={"error": error, "retry_at": deadline.isoformat()},
+            )
+        return True
+
     async def finish(
         self,
         conn: AsyncConnection,
@@ -375,7 +418,7 @@ class JobRepository:
                 error=error,
                 finished_at=func.clock_timestamp(),
                 updated_at=func.clock_timestamp(),
-                progress=summary or {},
+                progress=jobs.c.progress if error else summary or {},
                 lease_token=None,
                 lease_until=None,
             )
@@ -465,22 +508,20 @@ class JobRepository:
     async def dispatch(self, send) -> None:
         async with self.engine.begin() as conn:
             rows = (
-                (
-                    await conn.execute(
-                        select(outbox.c.job_id)
-                        .where(
-                            outbox.c.sent_at.is_(None),
-                        )
-                        .order_by(outbox.c.created_at)
-                        .limit(10)
-                        .with_for_update(skip_locked=True)
+                await conn.execute(
+                    select(outbox.c.job_id, jobs.c.kind)
+                    .join(jobs, jobs.c.id == outbox.c.job_id)
+                    .where(
+                        outbox.c.sent_at.is_(None),
+                        jobs.c.retry_at.is_(None) | (jobs.c.retry_at <= func.now()),
                     )
+                    .order_by(outbox.c.created_at)
+                    .limit(10)
+                    .with_for_update(of=outbox, skip_locked=True)
                 )
-                .scalars()
-                .all()
-            )
-            for job_id in rows:
-                await send(job_id)
+            ).all()
+            for job_id, kind in rows:
+                await send(job_id, kind)
                 await conn.execute(
                     update(outbox).where(outbox.c.job_id == job_id).values(sent_at=func.now())
                 )

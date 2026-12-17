@@ -18,9 +18,20 @@ class SourceFormatError(ValueError):
 class SourceAccessError(ValueError):
     """Получение данных источника не завершилось."""
 
-    def __init__(self, message: str, http_status: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        http_status: int | None = None,
+        *,
+        temporary: bool | None = None,
+        retry_after: float = 0,
+    ) -> None:
         super().__init__(message)
         self.http_status = http_status
+        self.temporary = (
+            http_status in (408, 429, 500, 502, 503, 504) if temporary is None else temporary
+        )
+        self.retry_after = retry_after
 
 
 class BrowserUnavailable(SourceAccessError):

@@ -6,8 +6,9 @@ from binascii import Error as DecodeError
 from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -39,7 +40,6 @@ class Settings(BaseSettings):
     spec_top_k: int = Field(default=50, ge=1, le=100)
     spec_index_batch: int = Field(default=128, ge=1, le=512)
     spec_index_slice_seconds: int = Field(default=60, ge=10, le=300)
-    spec_quote_ttl_hours: int = Field(default=24, ge=1, le=720)
     spec_max_rows: int = Field(default=2000, ge=1, le=10000)
     spec_max_bytes: int = Field(default=8388608, ge=8192, le=33554432)
     spec_retention_hours: int = Field(default=168, ge=1, le=2160)
@@ -101,6 +101,7 @@ class Settings(BaseSettings):
     upload_max_sheets: int = Field(gt=0)
     upload_max_rows: int = Field(gt=0)
     upload_max_cells: int = Field(gt=0)
+    supplier_timezone: str
     http_timeout_seconds: int = Field(gt=0, le=120)
     supplier_browser_url: str
     price_pdf_max_pages: int = Field(ge=1, le=1000)
@@ -108,6 +109,15 @@ class Settings(BaseSettings):
     price_doc_max_text_bytes: int = Field(ge=1024, le=33554432)
     job_timeout_seconds: int = Field(ge=60)
     staging_retention_hours: int = Field(ge=1)
+
+    @field_validator("supplier_timezone")
+    @classmethod
+    def timezone_exists(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError("Укажите часовой пояс IANA для расписания поставщиков") from exc
+        return value
 
     @model_validator(mode="after")
     def secrets_present(self) -> "Settings":

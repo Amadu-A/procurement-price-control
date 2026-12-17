@@ -156,3 +156,17 @@
         animation: none;
     }
 }
+
+.supplier-form [data-calendar][hidden],
+.supplier-form [data-weekday][hidden] { display: none; }
+.supplier-form__schedule {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+    gap: .5rem 1rem;
+    margin: 0;
+    font-size: .9rem;
+    overflow-wrap: anywhere;
+}
+.supplier-form__schedule dt { color: #53647b; }
+.supplier-form__schedule dd { margin: 0; }
+.supplier-form__error { color: #9a2424; }

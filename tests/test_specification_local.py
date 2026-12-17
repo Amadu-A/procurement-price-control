@@ -13,7 +13,7 @@ from openpyxl import load_workbook
 
 from app.application.specification_name_matching import SearchUnavailable, SpecificationNames
 from app.application.specification_pricing import SpecificationPricing
-from app.application.specification_refresh import WITHDRAWN, annotate, channel, update_selected
+from app.application.specification_refresh import annotate, channel
 from app.domain.specification_facts import caption_facts
 from app.domain.specification_prices import best_price
 from app.domain.specification_quantities import PriceUnavailable, order_units
@@ -226,7 +226,7 @@ async def test_legacy_and_conflict_reconfirmation(tmp_path, settings):
     assert not (await docs.registry(job))[0]["choices"]
 
 
-def test_source_scope_withdrawal_and_timeout():
+def test_local_price_version_scope():
     a = seller("x", can_refresh=True, source_kind="openapi", source_id="s", sku="1", region_id="r")
     ctx = CONTEXT | {"quote_errors": {}}
     assert channel(a, ctx) != channel(a, ctx | {"contract_guid": "other"})
@@ -235,12 +235,12 @@ def test_source_scope_withdrawal_and_timeout():
     file = a | dict(source_kind="xlsx")
     assert channel(file, ctx) == channel(file | dict(sku="2"), ctx)
     assert channel(file | dict(can_refresh=False), ctx) is None
-    annotate({"p": [a]}, {}, ctx, {channel(a, ctx): {"error": WITHDRAWN}})
-    assert a["refresh_status"] == "withdrawn" and not ctx["quote_errors"]
+    annotate({"p": [a]}, {}, ctx)
+    assert a["refresh_status"] == "saved" and a["checked_at"] is None
 
 
-async def test_fresh_shortlist_includes_grey_and_deduplicates_before_repricing(tmp_path, settings):
-    """Два повтора строки, три адресных SKU. Самая низкая цена меняется после обращения."""
+async def test_old_refresh_and_checkpoint_use_only_saved_quotes(tmp_path, settings):
+    """Два повтора строки и четыре адресных SKU. Возобновление не запускает проверок."""
     docs = SpecificationDocuments(Storage(tmp_path), settings)
     ident = uuid4()
     source = {"Caption": "Адаптер", "Quantity": 2, "Units": "шт.", "Article": "X"}
@@ -270,16 +270,9 @@ async def test_fresh_shortlist_includes_grey_and_deduplicates_before_repricing(t
     ]
     catalog.commercial.return_value = ({"a": fixture}, {})
     catalog.export_products.return_value = {}
-    calls = []
-
-    async def refresh(job, offer):
-        calls.append(offer["sku"])
-        if offer["sku"] == "0":
-            fixture[0].update(
-                wholesale_price=D(900), observed_wholesale="900", offer_version_id="v2"
-            )
-
-    service = SpecificationPricing(docs, catalog, None, None, AsyncMock(), refresh, settings)
+    jobs = AsyncMock()
+    jobs.enqueue.side_effect = AssertionError("Расчёт запустил задание поставщика")
+    service = SpecificationPricing(docs, catalog, None, None, jobs, settings)
     service.exact = AsyncMock(return_value={str(i): ["a", "article", None] for i in range(2)})
     job = dict(
         id=ident,
@@ -294,57 +287,42 @@ async def test_fresh_shortlist_includes_grey_and_deduplicates_before_repricing(t
             tax_comparison_mode="estimate",
         ),
     )
+    await docs.save_checkpoint(job, {"supplier_checks": {"key": {"error": "old"}}})
     await service.execute(job)
     rows = await docs.registry(job | {"progress": {"result_path": str(job["lease_token"])}})
-    assert calls == ["0", "1", "2", "3"]
-    assert rows[0]["automatic"]["offer_id"] == "1"
-    assert rows[0]["automatic"]["total"] == "1402.00"
+    jobs.enqueue.assert_not_awaited()
+    catalog.commercial.assert_awaited_once()
+    assert all(
+        v.kwargs["total"] == 2 and "Уточнение" not in v.kwargs["stage"]
+        for v in jobs.pulse.await_args_list
+    )
+    assert "quotes_checked" not in jobs.finish.await_args.args[1]
+    assert rows[0]["automatic"]["offer_id"] == "0"
+    assert rows[0]["automatic"]["total"] == "1400.00"
     book = load_workbook(docs.folder(ident) / str(job["lease_token"]) / "result.xlsx")
-    assert book.active["I2"].value == 701 and book.active["L3"].value == 1402
+    assert book.active["I2"].value == 700 and book.active["L3"].value == 1400
     book.close()
 
 
-async def test_selected_recheck_inside_ttl_and_outage(settings):
-    """Ручное обновление в соседнем окне, известная цена после таймаута и отзыв тарифа."""
+def test_selected_recheck_uses_local_version():
+    """В соседнем окне опубликована новая версия тарифа."""
     _, rows, offers = manual_fixture()
     offer = offers[0]
     offer.update(source_kind="xlsx", source_id="file", can_refresh=True)
-    job = dict(parameters={"refresh": True})
     ctx = CONTEXT | {"quote_errors": {}}
-    now = datetime.now(UTC).isoformat()
     group = {"a": [offer]}
-    annotate(group, {}, ctx, {channel(offer, ctx): {"at": now}})
+    annotate(group, {}, ctx)
     checked = rows[0]["choices"][0]
     for k in ("refresh_key", "refresh_status", "checked_at", "technical_key"):
         checked[k] = technical_key(offer) if k == "technical_key" else offer[k]
     state = initial()
     req = dict(action="select", row_id="0", offer_id="0")
-    service = SimpleNamespace(
-        refresh=AsyncMock(side_effect=[TimeoutError(), WITHDRAWN]),
-        settings=settings,
-        catalog=AsyncMock(),
-    )
-    service.catalog.commercial.return_value = (group, {})
-
-    async def verify():
-        draft, _ = propose(rows, state, req)
-        await update_selected(service, job, rows, state, draft, req, group, {}, {"a"}, None, ctx)
-        _, delta = recalculate(rows, state, draft, req, group, {}, ctx)
-        return draft["updates"]["0"]["price"], delta
-
-    await verify()
-    service.refresh.assert_not_awaited()
+    draft, _ = propose(rows, state, req)
     offer.update(offer_version_id="v3")
-    job["parameters"]["refresh"] = False
-    await verify()
-    service.refresh.assert_not_awaited()
-    job["parameters"]["refresh"] = True
-    p, changes = await verify()
-    assert p["total"] == "2000.00" and p["quote_warning"] and not p["order_allowed"]
-    assert "saved_price" in changes[0]["fields"]
-    p, _ = await verify()
-    assert p["total"] is None and not p["raw_price"] and p["refresh_status"] == "withdrawn"
-    assert service.refresh.await_count == 2
+    annotate(group, {}, ctx)
+    assert checked["refresh_key"] != offer["refresh_key"]
+    recalculate(rows, state, draft, req, group, {}, ctx)
+    assert draft["updates"]["0"]["price"]["total"] == "2000.00"
 
 
 def test_catalog_outside_menu_does_not_hide_better_fresh_quote():

@@ -9,7 +9,17 @@ export function initializePrices() {
         const download = form.querySelector("[data-download]");
         const file = form.querySelector("[data-file]");
         const drop = form.querySelector("[data-drop]");
-        const online = () => { download.disabled = source.selectedOptions[0]?.dataset.online !== "yes"; };
+        const online = () => {
+            const option = source.selectedOptions[0];
+            const catalog = option?.dataset.kind === "openapi";
+            download.disabled = option?.dataset.online !== "yes";
+            download.textContent = catalog ? "Обновить каталог" : "Обновить прайс";
+            download.title = catalog ? "Получить каталог без массового запроса индивидуальных цен" :
+                "Скачать и обработать прайс выбранного источника";
+            drop.hidden = catalog;
+            file.disabled = catalog;
+            form.querySelector("[type=submit]").disabled = catalog;
+        };
         supplier.addEventListener("change", () => {
             source.value = "";
             const matches = [...source.options].filter(option => option.dataset.owner);
@@ -58,11 +68,16 @@ export function initializePrices() {
                         location.reload();
                         return;
                     }
+                    const retry = job.progress.retry_at;
                     const counts = job.progress.product_rows;
                     const scanned = job.progress.processed_rows;
                     const total = job.progress.total_rows;
                     card.querySelector("[data-progress]").textContent = [
                         job.progress.stage || "Ожидает обработки",
+                        retry ? new Date(retry).toLocaleString("ru-RU", {
+                            timeZone: card.closest("[data-timezone]").dataset.timezone,
+                        }) : "",
+                        job.progress.reason || "",
                         counts ? counts + " строк" : scanned ? scanned + (total ? " из " + total : "") : "",
                     ].filter(Boolean).join(" · ");
                 }

@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from email.message import Message
 from email.utils import parsedate_to_datetime
 from itertools import chain
@@ -120,6 +121,17 @@ class PinnedTransport(httpx.BaseTransport):
         self.transport.close()
 
 
+def retry_delay(value: str | None) -> float:
+    if not value:
+        return 1.0
+    if value.isascii() and value.isdecimal():
+        return float(value[:10])
+    try:
+        return max(0, (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+
+
 def require_ok(response: httpx.Response) -> None:
     status = response.status_code
     if status != 200:
@@ -129,7 +141,9 @@ def require_ok(response: httpx.Response) -> None:
             if status in reason
             else f"Поставщик вернул HTTP {status}"
         )
-        raise SourceAccessError(message, status)
+        raise SourceAccessError(
+            message, status, retry_after=retry_delay(response.headers.get("Retry-After"))
+        )
 
 
 def limited_chunks(response: httpx.Response, limit: int) -> Iterator[bytes]:
@@ -173,7 +187,7 @@ class DownloadSession:
     def time_left(self) -> float:
         left = self.deadline - monotonic()
         if left <= 0:
-            raise SourceAccessError("Истекло время ожидания ответа поставщика")
+            raise SourceAccessError("Истекло время ожидания ответа поставщика", temporary=True)
         return min(left, self.timeout)
 
     def permitted(self, url: str) -> bool:
@@ -242,7 +256,11 @@ class DownloadSession:
                     yield response, url
                     return
             except httpx.TimeoutException:
-                raise SourceAccessError("Истекло время ожидания ответа поставщика") from None
+                raise SourceAccessError(
+                    "Истекло время ожидания ответа поставщика", temporary=True
+                ) from None
+            except httpx.NetworkError:
+                raise SourceAccessError("Ошибка соединения с поставщиком", temporary=True) from None
             except (httpx.HTTPError, httpx.InvalidURL):
                 raise SourceAccessError("Ошибка соединения с поставщиком") from None
         raise SourceAccessError("Превышено допустимое число перенаправлений")

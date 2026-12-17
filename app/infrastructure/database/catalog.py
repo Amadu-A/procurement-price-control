@@ -2,7 +2,7 @@
 """Чтение каталога и управление поставщиками и источниками."""
 
 import re
-from datetime import date, timedelta
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -25,6 +25,7 @@ from app.domain.kpsr import KV, MATERIAL, characteristic
 from app.domain.kpsr_request import FAMILY, requested_mark
 from app.domain.kpsr_request import filters as valve_filters
 from app.domain.ld_fittings import ld_source_key
+from app.domain.source_schedule import next_check
 from app.domain.specification_quantities import number
 from app.domain.xlsx_profile import KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
 from app.infrastructure.database.catalog_cache import CatalogCache
@@ -342,7 +343,10 @@ def quote(row, prefix: str = "") -> dict:
 
 
 class Catalog:
-    def __init__(self, engine: AsyncEngine, counts_ttl: int, choices_ttl: int) -> None:
+    def __init__(
+        self, engine: AsyncEngine, counts_ttl: int, choices_ttl: int, timezone: str
+    ) -> None:
+        self.timezone = timezone
         self.engine = engine
         self.reader = engine.execution_options(isolation_level="REPEATABLE READ")
         self.cache = CatalogCache(engine)
@@ -522,6 +526,11 @@ class Catalog:
         stmt = select(
             *(column for column in sources.c if column.name != "auth_credentials_encrypted"),
             sources.c.auth_credentials_encrypted.is_not(None).label("password_saved"),
+            select(func.max(price_lists.c.accepted_at))
+            .where(price_lists.c.source_id == sources.c.id, price_lists.c.is_current)
+            .correlate(sources)
+            .scalar_subquery()
+            .label("accepted_at"),
         ).order_by(sources.c.name)
         if supplier_id is not None:
             stmt = stmt.where(sources.c.supplier_id == supplier_id)
@@ -625,8 +634,8 @@ class Catalog:
         previous_policy = robots_policy({})
         if change.source_id is None:
             ident = uuid4()
-            if hours := values.get("refresh_interval_hours"):
-                values["next_refresh_at"] = func.now() + timedelta(hours=hours)
+            if values.get("refresh_interval_hours"):
+                values["next_refresh_at"] = next_check(values, datetime.now(UTC), self.timezone)
             statement = insert(sources).values(
                 id=ident,
                 supplier_id=supplier_id,
@@ -654,9 +663,16 @@ class Catalog:
                 raise Conflict("Настройки источника изменились. Откройте карточку заново")
             previous_policy = robots_policy(row["config"])
             values = {key: value for key, value in values.items() if row[key] != value}
-            if "refresh_interval_hours" in values:
-                hours = values["refresh_interval_hours"]
-                values["next_refresh_at"] = func.now() + timedelta(hours=hours) if hours else None
+            schedule = {**row, **values}
+            hours = schedule["refresh_interval_hours"]
+            if (
+                "refresh_interval_hours" in values
+                or hours in (24, 168)
+                and "refresh_time" in values
+                or hours == 168
+                and "refresh_weekday" in values
+            ):
+                values["next_refresh_at"] = next_check(schedule, datetime.now(UTC), self.timezone)
             if not values:
                 return self.public_source(row)
             if any(not key.startswith("connection_") for key in values):
@@ -749,6 +765,8 @@ class Catalog:
                     config={"region_id": MOSCOW, "quote_skus": quote_skus},
                     refresh_interval_hours=old["refresh_interval_hours"],
                     next_refresh_at=old["next_refresh_at"],
+                    refresh_time=old["refresh_time"],
+                    refresh_weekday=old["refresh_weekday"],
                 )
             )
             await log(
@@ -1428,6 +1446,10 @@ class Catalog:
                 jobs.c.error,
                 jobs.c.progress,
                 jobs.c.created_at,
+                jobs.c.actor,
+                jobs.c.kind,
+                jobs.c.retry_at,
+                sources.c.name.label("source_name"),
                 suppliers.c.name.label("supplier_name"),
             )
             .join(sources, jobs.c.source_id == sources.c.id)

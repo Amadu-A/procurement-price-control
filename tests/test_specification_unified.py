@@ -183,7 +183,7 @@ async def test_unique_input_reuse_search_and_snapshot(tmp_path, settings):
     )
     names = SpecificationNames(models, vectors, catalog, config)
     jobs = AsyncMock()
-    service = SpecificationPricing(docs, catalog, names, vectors, jobs, None, config)
+    service = SpecificationPricing(docs, catalog, names, vectors, jobs, config)
     job = dict(
         id=ident,
         filename="test.json",
