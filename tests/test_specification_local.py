@@ -91,30 +91,29 @@ def test_physical_dimensions_and_prepositions_are_not_cable_or_voltage():
     assert "Размеры" not in {v["name"] for v in caption_facts("Провод ПуГПнг(A)-HF 1х4 мм", [])}
 
 
-async def test_cached_batch_does_not_depend_on_search_profile_or_article():
+async def test_cached_batch_includes_search_profile_and_article():
     model = AsyncMock()
     service = SpecificationNames(model, None, None, SimpleNamespace(spec_vlm_batch=2))
     rows = [
         dict(query(n, code="N"), row_id=i)
         for i, n in enumerate([NAME, NAME, "???", "Кабель 3х1,5"])
     ]
-    model.caption_facts.side_effect = [
+    model.extract.side_effect = [
         dict(
             content=json.dumps({"items": [{"row_id": i, "characteristics": []} for i in [0, 2]]}),
             finish="stop",
         ),
         SearchUnavailable("Сбой"),
     ]
-    state = {}
-    results = await service.describe(rows, state, AsyncMock())
-    assert model.caption_facts.await_args_list[0].args[0] == [
-        dict(row_id=0, name=NAME),
-        dict(row_id=2, name="???"),
-    ]
-    assert results["0"] == results["1"] and results["2"]["status"] == "empty"
-    assert results["3"]["status"] == "error" and results["3"]["characteristics"]
-    assert await service.describe(rows, state, AsyncMock()) == results
-    assert model.caption_facts.await_count == 2
+    cache = {}
+    await service.extract([rows[0], *rows[2:]], cache, AsyncMock())
+    assert model.extract.await_args_list[0].args[0] == [rows[0], rows[2]]
+    assert cache["0"]["profile"]["kind"] == "сборка"
+    assert all(f["value"] != "сборка" for f in cache["0"]["characteristics"])
+    assert cache["2"]["characteristics"][0]["source"] == "Article"
+    assert cache["3"]["status"] == "error" and cache["3"]["characteristics"]
+    await service.extract([rows[0], *rows[2:]], cache, AsyncMock())
+    assert model.extract.await_count == 2
 
 
 def manual_fixture(*, conflict=False, no_price=False):

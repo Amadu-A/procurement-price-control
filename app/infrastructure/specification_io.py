@@ -397,7 +397,7 @@ class SpecificationDocuments:
 
         def load():
             data = read_json(path)
-            if data.pop("facts_version", None) == FACTS_VERSION:
+            if data.pop("facts_version", None) in (3, FACTS_VERSION):
                 return data
             for item in data["items"]:
                 previous = [] if "pricing" in item else item.get("characteristics", [])
@@ -434,7 +434,7 @@ class SpecificationDocuments:
             result = merge_document(read_json(folder / "result.json"), entries, state)
             for entry, item in zip(entries, result["items"], strict=True):
                 caption = item.get("characteristic_extraction", {}).get("caption")
-                if caption and caption.get("facts_version") != FACTS_VERSION:
+                if caption and caption.get("facts_version") not in (3, FACTS_VERSION):
                     facts = caption_facts(entry["name"], caption.get("characteristics", []))
                     caption.update(characteristics=facts, facts_version=FACTS_VERSION)
                     if caption["status"] != "error":

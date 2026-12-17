@@ -1,12 +1,12 @@
 # app/domain/specification_facts.py
-"""Факты для чтения человеком. Ни один результат этого модуля не участвует в подборе."""
+"""Локальные признаки наименования и чтение результатов старых версий."""
 
 import re
 
 from app.domain.specification_evidence import validate_row
 
 # Менять при изменении правил проверки цитат и автоматического разбора наименования.
-FACTS_VERSION = 3
+FACTS_VERSION = 4
 
 # Текстовые обозначения, которых нет в закрытом словаре технического подбора.
 _DIMENSION = re.compile(
@@ -46,8 +46,8 @@ def normalized(value: str) -> str:
     )
 
 
-def caption_facts(name: str, proposals: list) -> list[dict]:
-    """Сверяет значения с исходными фрагментами и грамматиками, отсеивает смысловые домыслы."""
+def literal_facts(name: str) -> list[dict]:
+    """Текстовые признаки, дополняющие технические грамматики."""
     facts = {}
 
     def add(label, value, unit, evidence):
@@ -98,6 +98,26 @@ def caption_facts(name: str, proposals: list) -> list[dict]:
         k = m[2].lower()
         add(_LABELS[k], m[1], _UNITS[k], m[0])
 
+    return list(facts.values())
+
+
+def caption_facts(name: str, proposals: list) -> list[dict]:
+    """Совместимость со старыми файлами, где не сохранялись условия поиска."""
+    facts = {
+        (x["name"], normalized(x["value"]), normalized(x["unit"] or "")): x
+        for x in literal_facts(name)
+    }
+
+    def add(label, value, unit, evidence):
+        if label == "Тип изделия" and any(n == label for n, _, _ in facts):
+            return
+        facts.setdefault(
+            (label, normalized(value), normalized(unit or "")),
+            dict(name=label, value=value, unit=unit, evidence=evidence),
+        )
+
+    cable = re.match(r"^(?:кабель|провод|шнур)\b", name, re.I)
+    dimensions = [] if cable else list(_DIMENSION.finditer(name))
     valid = []
     for f in proposals[:80]:
         if not isinstance(f, dict) or not all(

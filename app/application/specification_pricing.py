@@ -13,8 +13,10 @@ from app.application.timing import timed
 from app.domain.characteristics import dictionary
 from app.domain.kpsr_request import requested_mark
 from app.domain.specification_article_matching import article, exact_match, possible_codes
+from app.domain.specification_facts import FACTS_VERSION
+from app.domain.specification_inputs import prepare
 from app.domain.specification_prices import specification_costs
-from app.domain.specification_profiles import characteristics, clean_row, profile
+from app.domain.specification_profiles import clean_row, profile
 from app.domain.specification_requirements import source_requirements
 from app.domain.specification_review import EMPTY, local_menu
 from app.domain.specification_variants import compare, shortlist
@@ -49,7 +51,10 @@ def offers_for_rows(matched, offers, assessments=None):
 
 
 def unmatched_reason(row, extraction):
-    facts, _, _, problem = source_requirements(row, extraction["verified"])
+    if comparison := extraction.get("comparison"):
+        facts, problem = comparison["wanted"], comparison["problem"]
+    else:
+        facts, _, _, problem = source_requirements(row, extraction["verified"])
     if problem:
         return ("conflict" if problem.startswith("Противоречие") else "insufficient"), problem
     proposals = [(c, o) for c in extraction.get("candidates", []) for o in c["offers"]]
@@ -95,32 +100,39 @@ class SpecificationPricing:
         self.jobs, self.refresh, self.s = jobs, refresh, settings
 
     @timed
-    async def exact(self, rows):
+    async def exact(self, rows, features=None):
+        def inputs(r):
+            return (
+                features[str(r["row_id"])]
+                if features
+                else {"profile": profile(r), "article_options": requested(r)}
+            )
+
         codes = set()
         for r in rows:
-            if r["article"]:
-                codes.add(article(r["article"]))
-            else:
-                codes.update(possible_codes(r["name"]))
+            direct = {article(r["article"])} if r["article"] else possible_codes(r["name"])
+            codes.update(direct)
+            if features:
+                inputs(r)["query"] = {"articles": sorted(direct)}
         hits = await self.catalog.articles(codes)
         ids = {v for group in hits.values() for v in group}
         cards = (
             await self.catalog.cards(ids, structured=True)
-            if any(requested(r) or profile(r) for r in rows)
+            if any(inputs(r)["article_options"] or inputs(r)["profile"] for r in rows)
             else await self.catalog.cards(ids)
         )
         result = {}
         for r in rows:
-            if not (ident := exact_match(r, hits, cards)):
+            if not (ident := exact_match(r, hits, cards, inputs(r) if features else None)):
                 continue
             match = [ident, "article" if r["article"] else "article_in_name", None]
-            if profile(r) and cards[ident].get("offer_facts"):
-                choice, report = evaluate(r, {}, [(ident, None)], cards)
+            if inputs(r)["profile"] and cards[ident].get("offer_facts"):
+                choice, report = evaluate(r, inputs(r), [(ident, None)], cards)
                 if not choice:
                     continue
                 allowed = {v["id"]: v for v in report[0]["offers"] if v["accepted"]}
                 match.extend([list(allowed), [], allowed])
-            elif (options := requested(r)) and cards[ident].get("offer_facts"):
+            elif (options := inputs(r)["article_options"]) and cards[ident].get("offer_facts"):
                 selected = article_options(r, cards[ident], options)
                 if not selected:
                     continue
@@ -133,9 +145,16 @@ class SpecificationPricing:
         doc, indices, rows = await self.documents.load(job)
         rows = [clean_row(r) for r in rows]
         state = await self.documents.checkpoint(job)
-        signature = [CHECKPOINT_VERSION, PROMPT_VERSION, dictionary().version]
+        signature = [CHECKPOINT_VERSION, PROMPT_VERSION, dictionary().version, FACTS_VERSION]
         if state.get("extraction_version") != signature:
-            for field in ("features", "semantic", "collection", "exact"):
+            for field in (
+                "features",
+                "semantic",
+                "collection",
+                "exact",
+                "caption_cache",
+                "caption_calls",
+            ):
                 state.pop(field, None)
             state["extraction_version"] = signature
         options = job["parameters"]
@@ -147,23 +166,45 @@ class SpecificationPricing:
         async def persist():
             await self.documents.save_checkpoint(job, state)
 
-        await stage("Поиск по артикулам")
-        if "exact" not in state:
-            state["exact"] = await self.exact(rows) if options["articles"] else {}
-            await persist()
-        captions = {}
-        if options["names"]:
-            await stage("Факты исходных наименований")
-
-            async def save_facts():
-                await persist()
-                await stage("Факты исходных наименований", len(state["caption_cache"]))
-
-            captions = await self.names.describe(rows, state, save_facts)
-        matched = dict(state["exact"])
-        # Без поиска по артикулу колонка N не ограничивает технический подбор.
         if not options["articles"]:
             rows = [dict(r, article="") for r in rows]
+        groups = defaultdict(list)
+        for row in rows:
+            groups[search_key(row)].append(row)
+        representatives = [group[0] for group in groups.values()]
+        features_by_row = {
+            str(row["row_id"]): str(group[0]["row_id"])
+            for group in groups.values()
+            for row in group
+        }
+        cache = state.setdefault("features", {})
+        if options["names"]:
+
+            async def extracted():
+                await persist()
+                await stage(
+                    "Извлечение характеристик",
+                    sum(rep in cache for rep in features_by_row.values()),
+                )
+
+            await stage("Извлечение характеристик")
+            await self.names.extract(representatives, cache, extracted)
+        else:
+            for row in representatives:
+                k = str(row["row_id"])
+                if k not in cache:
+                    prepared = prepare(row, [], names=False)
+                    cache[k] = dict(
+                        **prepared,
+                        attempts=[],
+                        status="extracted" if prepared["characteristics"] else "not_required",
+                    )
+        features = {k: cache[rep] for k, rep in features_by_row.items()}
+        await stage("Поиск по артикулам")
+        if "exact" not in state:
+            state["exact"] = await self.exact(rows, features) if options["articles"] else {}
+            await persist()
+        matched = dict(state["exact"])
         retry = set()
         if matched and options["names"]:
             pids = {v[0] for v in matched.values()}
@@ -179,9 +220,8 @@ class SpecificationPricing:
                 agreements,
                 context,
             )
-            by_id = {str(r["row_id"]): r for r in rows}
             for k, (price, _) in first.items():
-                if not price or price.get("pack_size") or profile(by_id[k]):
+                if not price or price.get("pack_size") or features[k]["profile"]:
                     retry.add(k)
         reasons = {}
         by_query = defaultdict(list)
@@ -198,7 +238,7 @@ class SpecificationPricing:
             if options["names"]:
                 by_query[search_key(r)].append(r)
         warning = None
-        targets = [group[0] for group in by_query.values()]
+        targets = [groups[key][0] for key in by_query]
         if targets and options["names"]:
             try:
                 collection, complete = await self.vectors.current()
@@ -213,21 +253,6 @@ class SpecificationPricing:
             except (SearchUnavailable, TimeoutError):
                 collection = None
                 warning = "Векторный поиск недоступен. Использован локальный каталог"
-            await stage("Извлечение характеристик", len(matched))
-            cache = state.setdefault("features", {})
-
-            async def extracted():
-                await persist()
-                await stage(
-                    "Извлечение характеристик",
-                    sum(
-                        len(group)
-                        for group in by_query.values()
-                        if str(group[0]["row_id"]) in cache
-                    ),
-                )
-
-            await self.names.extract(targets, cache, extracted)
             await stage("Поиск по наименованиям", len(matched))
             if "semantic" not in state or state.get("collection") != collection:
                 state.update(collection=collection, semantic={})
@@ -244,8 +269,8 @@ class SpecificationPricing:
                     {str(r["row_id"]): choices.get(str(r["row_id"])) for r in part}
                 )
                 await persist()
-            for group in by_query.values():
-                k = str(group[0]["row_id"])
+            for key, group in by_query.items():
+                k = str(groups[key][0]["row_id"])
                 for r in group:
                     if selected := state["semantic"].get(k):
                         rk = str(r["row_id"])
@@ -276,11 +301,6 @@ class SpecificationPricing:
         ids.update(pid for pairs in variants.values() for pid, _ in pairs)
         await stage("Уточнение цен", 0)
         offers, rules = await self.catalog.commercial(ids)
-        features_by_row = {
-            str(row["row_id"]): str(group[0]["row_id"])
-            for group in by_query.values()
-            for row in group
-        }
         assessments = {
             k: {
                 o["id"]: o
@@ -321,7 +341,6 @@ class SpecificationPricing:
                 warning,
                 signature,
                 state,
-                captions,
             )
             targets = {}
             if options["refresh"]:
@@ -387,7 +406,6 @@ class SpecificationPricing:
         warning,
         signature,
         state,
-        captions,
     ):
         """Общий расчёт первоначального меню и его ревизий после уточнения цен."""
         options = context
@@ -400,9 +418,15 @@ class SpecificationPricing:
             preliminary_priced=0,
             unknown_vat_priced=0,
             warning=warning,
-            caption_calls=state.get("caption_calls", 0),
-            caption_unique=len(state.get("caption_cache", {})) if captions else 0,
-            caption_errors=sum(v["status"] == "error" for v in captions.values()),
+            caption_calls=sum(
+                attempt["batch"][0] == int(k)
+                for k, feature in state["features"].items()
+                for attempt in feature["attempts"]
+            ),
+            caption_unique=len(state["features"]) if options["names"] else 0,
+            caption_errors=sum(
+                state["features"][k]["status"] == "error" for k in features_by_row.values()
+            ),
             quotes_checked=len(checks),
             quote_errors=sum(bool(v.get("error")) for v in checks.values()),
         )
@@ -488,7 +512,19 @@ class SpecificationPricing:
                     export_rows.append(price)
             representative = features_by_row.get(k, k)
             extraction = state.get("features", {}).get(representative, {})
-            verified = extraction.get("verified", [])
+            facts = extraction["characteristics"]
+            attempt = (extraction["attempts"] or [{}])[-1]
+            caption = dict(
+                characteristics=facts,
+                status=extraction["status"],
+                facts_version=FACTS_VERSION,
+                dictionary_version=signature[2],
+                prompt_version=signature[1],
+                **{
+                    field: attempt.get(field)
+                    for field in ("batch", "seconds", "finish", "raw", "failure")
+                },
+            )
             item["characteristic_extraction"] = {
                 "article_stage": "disabled"
                 if not options["articles"]
@@ -505,11 +541,14 @@ class SpecificationPricing:
                 "prompt_version": signature[1],
                 "status": extraction.get("status")
                 or ("error" if k in features_by_row and options["names"] else "not_required"),
-                "caption": captions.get(k),
-                "characteristics": captions.get(k, {}).get("characteristics", []),
-                "search_characteristics": characteristics(extraction.get("profile", {}))
-                or [{field: f[field] for field in ("name", "value", "unit")} for f in verified],
-                "evidence": verified,
+                "caption": caption,
+                "characteristics": facts,
+                "search_characteristics": facts,
+                "query": extraction.get("query", {}),
+                "comparison": extraction["comparison"]
+                if not (extraction.get("family") or extraction.get("profile"))
+                else None,
+                "evidence": extraction["verified"],
                 "expanded_groups": extraction.get("expanded_groups", []),
                 "reference_row_id": int(representative),
                 **(

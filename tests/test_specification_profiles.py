@@ -81,7 +81,20 @@ async def test_missed_article(articles, names):
     catalog.articles.return_value = {}
     catalog.commercial.return_value = ({}, {})
     names_service = AsyncMock()
-    names_service.describe.return_value = {}
+
+    async def extract(rows, cache, save):
+        for r in rows:
+            cache[str(r["row_id"])] = dict(
+                profile={},
+                article_options=[],
+                characteristics=[],
+                attempts=[],
+                verified=[],
+                comparison={},
+                status="empty",
+            )
+
+    names_service.extract.side_effect = extract
     names_service.match.return_value = {}
     vectors = AsyncMock()
     vectors.current.return_value = ("current", True)
@@ -98,7 +111,7 @@ async def test_missed_article(articles, names):
     await service.execute(dict(parameters=options, lease_token="unit-test"))
     assert catalog.articles.await_count == int(articles)
     assert names_service.match.await_count == int(names)
-    assert names_service.describe.await_count == int(names)
+    assert names_service.extract.await_count == int(names)
     if names:
         assert names_service.match.await_args.args[0][0]["article"] == (
             "unlisted" if articles else ""

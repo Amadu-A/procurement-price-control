@@ -246,7 +246,7 @@ def legal_name(value):
     return re.search(r"^\s*(?:ооо|зао|ао|оао|пао)\b", value or "", re.I)
 
 
-def validate_row(row, proposals):
+def parsed_fields(row):
     parsed = []
     for k in ("name", "note"):
         parsed.extend(interpreted(row.get(k) or "", row["name"]))
@@ -257,6 +257,12 @@ def validate_row(row, proposals):
     for relation in d.data["normalization"]["brand_relations"]:
         if match := boundary(relation["series"]).search(row["name"]):
             parsed.append((d.fact(d.roles["series"], match[0])[0], match[0]))
+    return parsed
+
+
+def validate_row(row, proposals):
+    parsed = parsed_fields(row)
+    d = dictionary()
     verified = {}
     errors = []
     if not isinstance(proposals, list) or len(proposals) > 80:

@@ -7,7 +7,7 @@ import math
 import httpx
 
 from app.application.specification_name_matching import SearchUnavailable
-from app.application.specification_prompts import CAPTION_PROMPT, SCHEMA, inputs, prompt
+from app.application.specification_prompts import SCHEMA, inputs, prompt
 
 
 async def request(method, url, *, payload=None, timeout=90, limit=32_000_000):
@@ -75,17 +75,8 @@ class SharedModels:
     async def extract(self, rows, mode="selected"):
         return await self._chat(
             inputs(rows),
-            prompt(rows, mode),
-            min(self.s.spec_vlm_tokens, max(768, 420 * len(rows))),
-            self.s.spec_model_timeout,
-        )
-
-    async def caption_facts(self, rows):
-        """Отдельный вход только по полному наименованию, без служебных полей подбора."""
-        return await self._chat(
-            [{"row_id": r["row_id"], "name": r["name"]} for r in rows],
-            CAPTION_PROMPT,
-            min(self.s.spec_vlm_tokens, max(768, 480 * len(rows))),
+            prompt(rows, mode, specification=True),
+            min(self.s.spec_vlm_tokens, max(768, 640 * len(rows))),
             self.s.spec_model_timeout,
         )
 

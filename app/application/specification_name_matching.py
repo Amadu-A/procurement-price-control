@@ -2,23 +2,16 @@
 """Извлечение структурированных параметров и проверка кандидатов по предложениям."""
 
 import json
-import re
 from collections import defaultdict
 from time import monotonic
 
-from app.application.specification_prompts import CAPTION_VERSION
 from app.application.timing import timed
-from app.domain.catalog import fingerprint
-from app.domain.characteristics import dictionary
-from app.domain.energy_request import request as energy_request
-from app.domain.kpsr_request import request as valve_request
 from app.domain.specification_candidates import search_terms
-from app.domain.specification_characteristic_matching import canonical
-from app.domain.specification_evidence import validate_row
-from app.domain.specification_facts import FACTS_VERSION, caption_facts
-from app.domain.specification_profiles import plan, profile
+from app.domain.specification_grounding import grounded, valid_shape
+from app.domain.specification_inputs import prepare
+from app.domain.specification_profiles import plan
 from app.domain.specification_strategies import expansion
-from app.domain.specification_technical import requirements, technical_family, technical_plan
+from app.domain.specification_technical import technical_plan
 from app.domain.structured_matching import evaluate
 
 
@@ -46,13 +39,19 @@ def check_response(content, expected):
             facts, errors = [], ["Пропущен, повторён или некорректен row_id"]
         else:
             props = entries[0]["characteristics"]
-            structural = not isinstance(props, list) or (
-                isinstance(props, list) and any(not isinstance(p, dict) for p in props)
+            structural = (
+                not isinstance(props, list)
+                or len(props) > 80
+                or any(not valid_shape(p) for p in props)
             )
-            facts, errors = validate_row(row, props)
+            facts, errors = grounded(
+                row, props if isinstance(props, list) and len(props) <= 80 else []
+            )
+            if structural and not errors:
+                errors.append("Нарушена структура списка характеристик")
         results[i] = {
             "raw": entries,
-            "verified": facts,
+            "proposals": facts,
             "errors": errors,
             "unexpected_ids": extra,
             "structural": structural,
@@ -64,24 +63,28 @@ def validate_features(content, expected):
     return {i: v for i, v in check_response(content, expected).items() if not v["errors"]}
 
 
-def fully_described(row, facts):
-    """Пропускает VLM, когда грамматики покрыли всю существенную часть исходного текста."""
-    if row.get("article") or row.get("brand") or not facts:
-        return False
-    covered = row["name"]
-    for fact in sorted(facts, key=lambda f: -len(f["evidence"])):
-        covered = covered.replace(fact["evidence"], " ")
-    # Тип установки кабеля сам по себе не меняет явно заданную конструкцию.
-    roles = {dictionary().definitions[f["name"]].get("role") for f in facts}
-    if {"cable_mark", "cores", "section"} <= roles:
-        covered = re.sub(
-            r"\((?:питание|датчики (?:температуры|расхода и давления))\)", " ", covered, flags=re.I
-        )
-    return (
-        len(roles) > 1
-        and not re.search(r"\w", covered)
-        and row.get("note", "").strip().casefold() in {"", "уточнить при монтаже"}
-    )
+def query_text(row: dict, feature: dict) -> str:
+    """Условия без строгой типизации участвуют в текстовом канале."""
+    terms = [row["name"][:4096], (row.get("brand") or "")[:512]]
+    terms.extend(f["original_name"] + " " + f["display_value"] for f in feature["characteristics"])
+    return " ".join(dict.fromkeys(terms)).strip()[:6144]
+
+
+def search_plans(row: dict, feature: dict) -> dict:
+    words = search_terms(row, feature["verified"])
+    # Для свободного текста не нужен отдельный запрос и не требуется расширять выборку.
+    hints = words[1]["hints"]
+    for fact in feature["characteristics"]:
+        if "comparison" not in fact["usage"]:
+            for term in (fact["value"], fact["evidence"]):
+                if 2 <= len(term) <= 128 and term not in hints:
+                    hints.append(term)
+    plans = {"": words}
+    if feature["profile"]:
+        plans = {"": plan(row, feature["profile"]), ":words": words}
+    if kind := feature["family"]:
+        plans[":technical"] = technical_plan(row, kind, feature["requirements"])
+    return plans
 
 
 class SpecificationNames:
@@ -89,111 +92,10 @@ class SpecificationNames:
         self.models, self.index, self.catalog, self.settings = models, index, catalog, settings
 
     @timed
-    async def describe(self, rows: list[dict], state: dict, save) -> dict:
-        """Группирует полные строки C независимо от артикула и поискового профиля."""
-        cache = state.setdefault("caption_cache", {})
-        keys = {
-            str(r["row_id"]): fingerprint(
-                [CAPTION_VERSION, FACTS_VERSION, dictionary().version, r["name"]]
-            )
-            for r in rows
-        }
-        pending = {}
-        for row in rows:
-            key = keys[str(row["row_id"])]
-            if key not in cache:
-                pending.setdefault(key, {"row_id": row["row_id"], "name": row["name"]})
-        batch_size = self.settings.spec_vlm_batch
-        todo = list(pending.values())
-        for start in range(0, len(todo), batch_size):
-            batch = todo[start : start + batch_size]
-            started = monotonic()
-            response = {}
-            entries = defaultdict(list)
-            try:
-                response = await self.models.caption_facts(
-                    [dict(r, name=r["name"][:4096]) for r in batch]
-                )
-                data = json.loads(response["content"]) if response.get("finish") == "stop" else None
-                if isinstance(data, dict) and isinstance(data.get("items"), list):
-                    for entry in data["items"]:
-                        if isinstance(entry, dict) and type(entry.get("row_id")) is int:
-                            entries[entry["row_id"]].append(entry)
-            except (SearchUnavailable, KeyError, ValueError, TypeError, TimeoutError):
-                entries.clear()
-                response = {"finish": "unavailable"}
-            state["caption_calls"] = state.get("caption_calls", 0) + 1
-            for r in batch:
-                matches = entries[r["row_id"]]
-                props = matches[0].get("characteristics") if len(matches) == 1 else None
-                error = (
-                    not isinstance(props, list)
-                    or len(props) > 80
-                    or any(
-                        not isinstance(v, dict)
-                        or not all(isinstance(v.get(k), str) for k in ("name", "value", "evidence"))
-                        for v in props
-                    )
-                )
-                valid = (
-                    [
-                        v
-                        for v in props
-                        if isinstance(v, dict)
-                        and all(isinstance(v.get(k), str) for k in ("name", "value", "evidence"))
-                    ]
-                    if isinstance(props, list) and len(props) <= 80
-                    else []
-                )
-                facts = caption_facts(r["name"], valid)
-                cache[keys[str(r["row_id"])]] = dict(
-                    characteristics=facts,
-                    status="error" if error else "extracted" if facts else "empty",
-                    prompt_version=CAPTION_VERSION,
-                    facts_version=FACTS_VERSION,
-                    dictionary_version=dictionary().version,
-                    batch=[x["row_id"] for x in batch],
-                    seconds=round(monotonic() - started, 3),
-                    finish=response.get("finish"),
-                    raw=matches,
-                    failure=(
-                        "service"
-                        if response.get("finish") == "unavailable"
-                        else "structure"
-                        if response.get("finish") != "stop"
-                        else "row_id"
-                        if len(matches) != 1
-                        else "structure"
-                        if error
-                        else "rejected"
-                        if props and not facts
-                        else None
-                    ),
-                )
-            await save()
-        return {k: cache[ident] for k, ident in keys.items()}
-
-    @timed
     async def extract(self, rows, cache, save):
-        pending = []
-        for row in rows:
-            k = str(row["row_id"])
-            if k in cache:
-                continue
-            if explicit := valve_request(row) or energy_request(row):
-                cache[k] = {"verified": explicit[1], "attempts": [], "status": "extracted"}
-                continue
-            facts, _ = validate_row(row, [])
-            if profile(row) or fully_described(row, facts):
-                cache[k] = {
-                    "verified": facts,
-                    "attempts": [],
-                    "status": "extracted",
-                    "profile": profile(row),
-                }
-            else:
-                pending.append(row)
-        await save()
+        """Вызывается на представителях уникальных входов. В кеше только завершённые строки."""
+        pending = [row for row in rows if str(row["row_id"]) not in cache]
+        partial = {}
 
         async def part(batch, correction=None):
             request_rows = [dict(r, correction=correction) for r in batch] if correction else batch
@@ -216,15 +118,7 @@ class SpecificationNames:
                 result = results[row["row_id"]]
                 structural = result["structural"]
                 unavailable = response.get("finish") == "unavailable"
-                facts = result["verified"]
-                if structural:
-                    fallback, _ = validate_row(row, [])
-                    facts = list(
-                        {(f["name"], f["value"], f["unit"]): f for f in fallback + facts}.values()
-                    )
-                if correction:
-                    combined = cache.get(k, {}).get("verified", []) + facts
-                    facts = list({(f["name"], f["value"], f["unit"]): f for f in combined}.values())
+                facts = result["proposals"]
                 attempt = {
                     "batch": [r["row_id"] for r in batch],
                     "finish": response.get("finish"),
@@ -257,14 +151,23 @@ class SpecificationNames:
                     attempt["error"] = response["message"]
                 elif content is None:
                     attempt["invalid_response"] = str(response.get("content", ""))[:65536]
-                history = cache.get(k, {}).get("attempts", [])
-                cache[k] = {
-                    "verified": facts,
-                    "attempts": [*history, attempt],
-                    "status": "extracted" if facts else "error" if result["errors"] else "empty",
-                }
+                previous, history = partial.pop(k, ([], []))
+                history.append(attempt)
                 if structural and not unavailable and not correction:
+                    partial[k] = (facts, history)
                     failed.append(row)
+                    continue
+                prepared = prepare(row, previous + facts)
+                cache[k] = {
+                    **prepared,
+                    "attempts": history,
+                    "status": "error"
+                    if structural
+                    else "extracted"
+                    if prepared["characteristics"]
+                    else "empty",
+                }
+            await save()
             if failed:
                 # Сохраняем завершённые строки, а причину единственного повтора меняем явно.
                 for i in range(0, len(failed), max(1, len(batch) // 2)):
@@ -272,7 +175,6 @@ class SpecificationNames:
                         failed[i : i + max(1, len(batch) // 2)],
                         "В предыдущем ответе отсутствовала строка, нарушена структура или ответ оборван. Верни все перечисленные row_id и массив объектов characteristics.",
                     )
-            await save()
 
         size = self.settings.spec_vlm_batch
         for i in range(0, len(pending), size):
@@ -286,41 +188,32 @@ class SpecificationNames:
             selected = [r for r in rows[i : i + batch] if str(r["row_id"]) in features]
             if not selected:
                 continue
-            texts = [
-                " ".join(
-                    dict.fromkeys(
-                        [
-                            r["name"][:4096],
-                            r["brand"][:512],
-                            *(f["evidence"] for f in features[str(r["row_id"])]["verified"]),
-                        ]
-                    )
-                ).strip()
-                for r in selected
-            ]
+            plans, texts = {}, []
+            for row in selected:
+                k = str(row["row_id"])
+                feature = features[k]
+                if "characteristics" not in feature:
+                    feature.update(prepare(row, []))
+                text = query_text(row, feature)
+                texts.append(text)
+                branches = search_plans(row, feature)
+                plans.update({k + suffix: branch for suffix, branch in branches.items()})
+                feature["query"] = {
+                    **feature.get("query", {}),
+                    "embedding": text if collection else None,
+                    "branches": {
+                        suffix.lstrip(":") or "primary": {"codes": codes, **params}
+                        for suffix, (codes, params) in branches.items()
+                    },
+                }
             ranked = [[] for _ in selected]
             if collection:
                 try:
-                    vectors = await self.models.embed([t[:6144] for t in texts])
+                    vectors = await self.models.embed(texts)
                     ranked = await self.index.search(collection, vectors, self.settings.spec_top_k)
                 except (SearchUnavailable, TimeoutError):
                     for row in selected:
                         features[str(row["row_id"])]["vector_error"] = True
-            plans = {
-                str(r["row_id"]): plan(r, p)
-                if (p := profile(r))
-                else search_terms(r, features[str(r["row_id"])]["verified"])
-                for r in selected
-            }
-            # Профиль, исходные слова и модель независимо добавляют кандидатов.
-            for row in selected:
-                k = str(row["row_id"])
-                if profile(row):
-                    plans[k + ":words"] = search_terms(row, features[k]["verified"])
-                if kind := technical_family(row):
-                    required = requirements(row, kind)
-                    features[k]["requirements"] = required
-                    plans[k + ":technical"] = technical_plan(row, kind, required)
             found = await self.catalog.additional_candidates(plans)
             additional = {}
             for row, vec in zip(selected, ranked, strict=True):
@@ -368,10 +261,11 @@ class SpecificationNames:
                         results[k] = choice
                     if (
                         not attempt
-                        and not profile(row)
+                        and not features[k]["profile"]
                         and (strategy := expansion(row, features[k]["verified"]))
                     ):
                         retry[k] = ([], strategy)
+                        features[k]["query"]["branches"]["expanded"] = strategy
                         features[k]["expanded_groups"] = strategy["groups"]
                 additional = await self.catalog.additional_candidates(retry) if retry else {}
         return results
@@ -390,4 +284,5 @@ def model_row(row):
 
 
 def search_key(row):
-    return tuple(canonical(row[k]) for k in ("name", "unit", "brand", "article", "note"))
+    # Даже различие знака или исходной цитаты существенно. Количество на извлечение не влияет.
+    return tuple(row.get(k) or "" for k in ("name", "unit", "brand", "article", "note"))

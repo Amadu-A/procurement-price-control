@@ -32,7 +32,7 @@ def possible_codes(name: str) -> set[str]:
     }
 
 
-def exact_match(row: dict, hits: dict, cards: dict) -> str | None:
+def exact_match(row: dict, hits: dict, cards: dict, features: dict | None = None) -> str | None:
     code = article(row["article"])
     name = article(row["name"])
     codes = (
@@ -45,7 +45,7 @@ def exact_match(row: dict, hits: dict, cards: dict) -> str | None:
         }
     )
     selected = set()
-    options = requested(row)
+    options = features["article_options"] if features else requested(row)
     for key in codes:
         for ident in hits.get(key, []):
             card = cards.get(ident)
@@ -59,7 +59,12 @@ def exact_match(row: dict, hits: dict, cards: dict) -> str | None:
                     continue
                 for _, fragment in options:
                     needed.difference_update(essentials(fragment))
-                for f, fragment in interpreted(row["name"], row["name"]):
+                measurements = (
+                    [(f, f["evidence"]) for f in features["verified"] if f.get("evidence")]
+                    if features
+                    else interpreted(row["name"], row["name"])
+                )
+                for f, fragment in measurements:
                     if f["name"] in {"Условный проход", "Номинальное давление"}:
                         if (f["name"], comparable(f)) in values:
                             needed.difference_update(essentials(fragment))

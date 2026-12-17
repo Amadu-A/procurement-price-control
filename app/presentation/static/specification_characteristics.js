@@ -2,6 +2,22 @@
 import {api, element} from "./api.js";
 
 const pageSize = 32;
+const fields = {Caption:"Наименование", Brand:"Бренд", Article:"Артикул", Note:"Примечание"};
+const origins = {profile:"профиль", field:"поле документа", rule:"разбор строки", technical:"технический разбор",
+    literal:"наименование", designation:"обозначение", vlm:"модель"};
+
+function describe(quote, fact) {
+    if (!fact.usage) return;
+    const source = fields[fact.source] || fact.source;
+    const method = (fact.origins || [fact.origin]).map(k => origins[k] || k).join(", ");
+    const use = fact.usage.includes("comparison") ?
+        (fact.usage.includes("search") ? "Поиск и сравнение" : "Сравнение") : "Поиск";
+    quote.append(element("small",source + " · " + method), element("small",use));
+    if (fact.original_name && fact.name !== fact.original_name) {
+        quote.append(element("small","Исходное название — " + fact.original_name));
+    }
+    if (fact.limitation) quote.append(element("small",fact.limitation));
+}
 
 export function characteristicsPanel(panel, navigate) {
     const tabs = Array.from(panel.querySelectorAll("[role=tab]"));
@@ -38,12 +54,13 @@ export function characteristicsPanel(panel, navigate) {
             const table = element("dl");
             for (const fact of item.characteristics) {
                 const value = element("dd");
-                const text = [fact.value, fact.unit].filter(Boolean).join(" ");
+                const text = fact.display_value || [fact.value, fact.unit].filter(Boolean).join(" ");
                 if (fact.evidence) {
                     const quote = element("details");
                     quote.className = "spec-evidence";
                     quote.title = fact.evidence;
                     quote.append(element("summary",text),element("small","«" + fact.evidence + "»"));
+                    describe(quote, fact);
                     value.append(quote);
                 } else value.textContent = text;
                 table.append(element("dt",fact.name),value);

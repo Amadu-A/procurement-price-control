@@ -43,10 +43,7 @@
         <span id="spec-count" aria-live="polite">Excel или JSON</span></label>
       <button type="button" class="button button--plain" data-remove hidden aria-label="Убрать выбранный файл" title="Убрать выбранный файл">×</button>
     </div>
-    <label><input type="checkbox" name="articles" checked> Поиск по артикулу</label>
-    <label><input type="checkbox" name="names" checked> Поиск по наименованию и характеристикам</label>
-    <label title="Запросить цены у подключённых поставщиков для вариантов в меню. Если выключить, используются сохранённые цены."><input type="checkbox" name="refresh" checked> Уточнение цен поставщиков</label>
-    <label title="Разрешает выделенные ориентиры в основной таблице Excel. Для заказа требуется подтверждение."><input type="checkbox" name="budget"> Включить ценовые ориентиры в бюджет</label>
+    <label title="Если обычной цены нет, включить в итог подходящий ориентир. Перед заказом потребуется согласование"><input type="checkbox" name="budget"> Включить ценовые ориентиры в бюджет</label>
     {% if web_enabled %}
     <label><input type="checkbox" name="web" aria-controls="spec-online-options"> Поиск предложений в интернете</label>
     <div id="spec-online-options" hidden>
@@ -58,7 +55,13 @@
       <button type="button" class="button" data-online-start hidden>Сравнить в интернете</button>
     </div>
     {% endif %}
-    <div id="spec-index-hint" class="muted"></div>
+    <details class="spec-advanced">
+      <summary>Дополнительные настройки</summary>
+      <label><input type="checkbox" name="articles" checked> Поиск по артикулу</label>
+      <label><input type="checkbox" name="names" checked> Поиск по наименованию и характеристикам</label>
+      <label title="Запросить цены у подключённых поставщиков для вариантов в меню. Если выключить, используются сохранённые цены."><input type="checkbox" name="refresh" checked> Уточнение цен поставщиков</label>
+      <div id="spec-index-hint" class="muted"></div>
+    </details>
     <button type="submit" class="button button--primary" disabled>Заполнить цены</button>
     <output data-message aria-live="polite"></output>
   </form>

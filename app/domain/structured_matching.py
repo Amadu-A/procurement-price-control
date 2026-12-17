@@ -35,7 +35,7 @@ from app.domain.vzlet_ter import COMPACT
 from app.domain.vzlet_ter import TYPE as METER
 
 
-def required_designations(row, wanted):
+def required_designations(row, wanted, parsed=None):
     """Отмечает исходные обозначения, которые уже будут проверены как структурированные факты."""
     name = row["name"]
     # Составные коды с разделителями проверяются по всем разобранным полям.
@@ -45,10 +45,15 @@ def required_designations(row, wanted):
             name = name[: line.start()]
     residual = essentials(name) | essentials(row.get("note", ""))
     checked = {(fact["name"], comparable(fact)) for fact in wanted}
-    for field in ("name", "note"):
-        for fact, fragment in interpreted(row.get(field, ""), row["name"]):
-            if (fact["name"], comparable(fact)) in checked:
-                residual.difference_update(essentials(fragment))
+    if parsed is None:
+        parsed = [
+            pair
+            for field in ("name", "note")
+            for pair in interpreted(row.get(field, ""), row["name"])
+        ]
+    for fact, fragment in parsed:
+        if (fact["name"], comparable(fact)) in checked:
+            residual.difference_update(essentials(fragment))
     return residual
 
 
@@ -472,15 +477,12 @@ def apply_requested_code(row: dict, offer: dict, assessment: dict) -> None:
     )
 
 
-def evaluate(row, features, ranked, cards):
-    row = clean_row(row)
-    custom = profile(row)
-    technical = technical_family(row)
-    required = features.get("requirements") or (requirements(row, technical) if technical else [])
+def comparison_input(row, verified, parsed=None):
+    """Фиксируем требования один раз, включая обозначения, не покрытые словарём."""
     d = dictionary()
     wanted = [
         f
-        for f in features.get("verified", [])
+        for f in verified
         if not (
             d.definitions.get(f["name"], {}).get("role") in {"brand", "maker", "organization"}
             and canonical(str(f["value"])) in COUNTRIES
@@ -488,13 +490,32 @@ def evaluate(row, features, ranked, cards):
     ]
     specific = any(f["name"] != d.roles["type"] for f in wanted)
     typed = any(f["name"] == d.roles["type"] for f in wanted)
-    residual = required_designations(row, wanted)
+    residual = required_designations(row, wanted, parsed)
     wanted, kind, material, problem = source_requirements(row, wanted)
     if explicit := valve_request(row) or energy_request(row):
         family, wanted = explicit
         kind = key(family)
         typed = specific = True
         residual = set()
+    return dict(
+        wanted=wanted,
+        residual=sorted(residual),
+        kind=kind,
+        material=material,
+        problem=problem,
+        sufficient=typed and specific,
+    )
+
+
+def evaluate(row, features, ranked, cards):
+    row = clean_row(row)
+    custom = features["profile"] if "profile" in features else profile(row)
+    technical = features["family"] if "family" in features else technical_family(row)
+    required = features.get("requirements") or (requirements(row, technical) if technical else [])
+    d = dictionary()
+    inputs = features.get("comparison") or comparison_input(row, features.get("verified", []))
+    wanted, residual, kind = inputs["wanted"], inputs["residual"], inputs["kind"]
+    material, problem = inputs["material"], inputs["problem"]
     diagnostic = []
     accepted = []
     for pid, score in ranked:
@@ -529,7 +550,7 @@ def evaluate(row, features, ranked, cards):
                     material,
                     disputed,
                     source_problem=problem
-                    or (None if typed and specific else "Недостаточно исходных признаков"),
+                    or (None if inputs["sufficient"] else "Недостаточно исходных признаков"),
                 )
             )
             if not custom:

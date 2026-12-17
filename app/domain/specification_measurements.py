@@ -101,6 +101,19 @@ def measurements(text, family):
             "м3/ч": ("расход", "м³/ч", 1),
             "м³/ч": ("расход", "м³/ч", 1),
         }[unit]
+        if role == "размер" and (
+            scope := re.search(
+                r"\b(?:толщин[аы]\s+(?:рам[аы]|стал[ьи])|рама|сталь)\s*[:=]?\s*$",
+                text[: m.start()],
+                re.I,
+            )
+        ):
+            item = numeric(
+                "толщина", m[2], base, text[scope.start() : m.end()], operator(m[1]), scale
+            )
+            item["scope"] = "рама" if "рам" in scope[0].casefold() else "сталь"
+            facts.append(item)
+            continue
         if role == "размер":
             if re.search(r"(?:[øфd]|диаметр\w*)\s*$", segment) or family in {
                 "кнопка",
@@ -185,7 +198,9 @@ def satisfies(req, got):
 def compare_facts(required, offered):
     checks = []
     for req in required:
-        values = [f for f in offered if f["role"] == req["role"]]
+        values = [
+            f for f in offered if f["role"] == req["role"] and f.get("scope") == req.get("scope")
+        ]
         states = {satisfies(req, v) for v in values}
         if req["role"].endswith(" цепи"):
             result = "not_applicable"
