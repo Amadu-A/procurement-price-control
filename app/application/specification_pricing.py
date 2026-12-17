@@ -6,10 +6,15 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
-from app.application.specification_name_matching import SearchUnavailable, search_key
+from app.application.specification_name_matching import (
+    SearchUnavailable,
+    reuse_extraction,
+    search_key,
+)
 from app.application.specification_prompts import CHECKPOINT_VERSION, PROMPT_VERSION
 from app.application.specification_refresh import annotate
 from app.application.timing import timed
+from app.domain.catalog import fingerprint
 from app.domain.characteristics import dictionary
 from app.domain.kpsr_request import requested_mark
 from app.domain.specification_article_codes import requested_codes
@@ -120,6 +125,32 @@ class SpecificationPricing:
                 result[k] = unique[key]
         return result
 
+    async def reuse_captions(self, rows, signature, cache):
+        # Идентичность входа VLM общая для Excel и Mapper. Цены, договоры и выбор всегда новые.
+        key = fingerprint(
+            [
+                signature,
+                self.s.spec_vlm_model,
+                self.s.spec_vlm_tokens,
+                self.s.spec_vlm_batch,
+                [(row["row_id"], search_key(row)) for row in rows],
+            ]
+        )
+        if len(cache) < len(rows):
+            prior = await self.jobs.recent_extraction(key, self.s.spec_retention_hours)
+            if prior:
+                try:
+                    snapshot = await self.documents.checkpoint({"id": prior})
+                except (FileNotFoundError, ValueError):
+                    # Ротация могла завершиться после чтения записи. Извлекаем обычным путём.
+                    snapshot = {}
+                if (
+                    snapshot.get("extraction_version") == signature
+                    and snapshot.get("caption_key") == key
+                ):
+                    reuse_extraction(rows, snapshot.get("features", {}), cache)
+        return key
+
     @timed
     async def execute(self, job):
         doc, indices, rows = await self.documents.load(job)
@@ -175,6 +206,8 @@ class SpecificationPricing:
                 )
 
             await stage("Извлечение характеристик")
+            if job.get("kind") == "spec_pricing":
+                state["caption_key"] = await self.reuse_captions(representatives, signature, cache)
             await self.names.extract(representatives, cache, extracted)
         else:
             for row in representatives:
@@ -327,6 +360,8 @@ class SpecificationPricing:
         await self.documents.results(job, doc, indices)
         if options.get("web") and self.s.spec_web_enabled:
             summary["web_pending"] = True
+        if options["names"] and state.get("caption_key"):
+            summary["caption_key"] = state["caption_key"]
         await self.jobs.finish(job, summary | {"result_path": str(job["lease_token"])})
 
     def calculate(
@@ -357,7 +392,7 @@ class SpecificationPricing:
             unknown_vat_priced=0,
             warning=warning,
             caption_calls=sum(
-                attempt["batch"][0] == int(k)
+                not attempt.get("cached") and attempt["batch"][0] == int(k)
                 for k, feature in state["features"].items()
                 for attempt in feature["attempts"]
             ),

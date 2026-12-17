@@ -23,7 +23,7 @@
   <div class="review-compare">
     <div><h3>Было</h3>
       {% if old %}<p><a href="/?product={{ c.product_id }}">{{ old.name }}</a></p>{{ prices(old) }}
-        <p class="muted">{{ old.price_date or old.observed_at[:10] }}</p>
+        <p class="muted">{{ old.price_date or (old.observed_at[:10] if old.observed_at else 'Дата неизвестна') }}</p>
       {% else %}Прежней привязки нет{% endif %}
     </div>
     <div><h3>Поступило</h3>

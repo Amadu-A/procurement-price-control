@@ -1,5 +1,8 @@
 /* app/presentation/static/price_review.css */
-.review-row {margin-bottom: 16px; overflow-wrap: anywhere}
+.review-row {margin: 16px 0; padding: 18px; overflow-wrap: anywhere}
+.review-row > .muted {margin-bottom: 12px}
+.review-compare h3 {margin: 0 0 8px}
+.review-compare p {margin: 4px 0}
 .review-row h2 {font-size: 17px}
 .review-row h3 {font-size: 15px}
 .review-row .form {margin-top: 16px}

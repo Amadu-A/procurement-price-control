@@ -197,6 +197,22 @@ class SpecificationJobs:
         async with self.engine.begin() as conn:
             await self.jobs.finish(conn, job, summary=summary)
 
+    async def recent_extraction(self, key: str, hours: int) -> UUID | None:
+        """Находим завершённое извлечение до штатной ротации документа."""
+        async with self.engine.connect() as conn:
+            return await conn.scalar(
+                select(jobs.c.id)
+                .where(
+                    jobs.c.kind == "spec_pricing",
+                    jobs.c.status == "succeeded",
+                    jobs.c.finished_at > func.now() - timedelta(hours=hours),
+                    jobs.c.parameters["expired"].astext.is_(None),
+                    jobs.c.progress["caption_key"].astext == key,
+                )
+                .order_by(jobs.c.finished_at.desc())
+                .limit(1)
+            )
+
     async def pending_web(self):
         """Признак в задании позволяет продолжить прерванную проверку без обхода файлов."""
         async with self.engine.connect() as conn:

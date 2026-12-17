@@ -141,7 +141,11 @@ class ConflictReview:
                     .select_from(reviews)
                     .where(reviews.c.price_list_id == price["id"], reviews.c.decision.is_(None))
                 )
-                summary = dict(price["summary"], pending_conflicts=remaining)
+                summary = dict(
+                    price["summary"],
+                    pending_conflicts=remaining,
+                    published_codes=price["summary"]["unique_codes"] - remaining,
+                )
                 await conn.execute(
                     update(price_lists)
                     .where(price_lists.c.id == price["id"])

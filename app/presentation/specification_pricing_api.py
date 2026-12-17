@@ -135,7 +135,9 @@ async def job_view(container, job):
         "retention_hours": hours,
         "expires_at": done + timedelta(hours=hours) if done else None,
         "links": links(job["id"]),
-        "progress": {k: v for k, v in job["progress"].items() if k != "result_path"},
+        "progress": {
+            k: v for k, v in job["progress"].items() if k not in {"result_path", "caption_key"}
+        },
     }
 
 

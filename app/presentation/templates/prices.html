@@ -33,7 +33,9 @@
         {% if job.error %}{{ job.error }}
         {% elif job.retry_at %} · {{ job.retry_at|local_moment(supplier_timezone) }} · {{ job.progress.reason }}
         {% elif job.progress.unchanged_file or job.progress.not_modified %}Проверено без изменений
-        {% elif job.progress.product_rows %}Опубликовано · {{ job.progress.product_rows }} строк
+        {% elif job.status == 'succeeded' and job.progress.published_codes is defined %}Опубликовано кодов · {{ job.progress.published_codes }}
+          <div class="muted">Прочитано строк · {{ job.progress.product_rows }}</div>
+        {% elif job.progress.product_rows %}Прочитано строк · {{ job.progress.product_rows }}
         {% elif job.status == 'succeeded' %}Завершено{% endif %}
         {% if job.pending %}<p><a href="/prices/review?source={{ job.source_id }}" title="Сравнить прежние данные и поступившие строки">На проверке — {{ job.pending }}</a></p>{% endif %}
       </div>

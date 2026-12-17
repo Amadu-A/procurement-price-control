@@ -300,3 +300,62 @@ async def test_old_fingerprint_and_optional_web(flow, monkeypatch):
     assert provider.await_count > 0
     review = (await client.get(BASE + "/" + ident + "/review", headers=header)).json()
     assert review["web"]["status"] == "completed" and review["web"]["processed"] == 1
+
+
+@pytest.mark.skipif(not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Нужна изолированная БД")
+async def test_same_input_reuses_only_model_facts_between_operators_and_onec(flow, monkeypatch):
+    client, c = flow
+    label = "Компенсатор резиновый антивибрационный"
+    row = dict(Caption=label, Units="шт", Quantity=1, Note=str(uuid4()))
+    headers = {"X-API-Key": c.settings.onec_api_key.get_secret_value()}
+
+    async def extract(batch):
+        # Модель может укоротить тип изделия при следующем обращении.
+        value = label if model.await_count == 1 else "Компенсатор резиновый"
+        fact = dict(name="Тип изделия", value=value, evidence=value, unit=None)
+        return dict(
+            finish="stop",
+            content=json.dumps(dict(items=[dict(row_id=0, characteristics=[fact])])),
+        )
+
+    model = AsyncMock(side_effect=extract)
+    monkeypatch.setattr(c.models, "extract", model)
+    monkeypatch.setattr(c.vectors, "current", AsyncMock(return_value=(None, False)))
+    commercial = AsyncMock(wraps=c.spec_catalog.commercial)
+    monkeypatch.setattr(c.spec_catalog, "commercial", commercial)
+
+    async def calculate(item, machine):
+        if machine:
+            reply = await client.post(
+                BASE + "/import-json", headers=headers, json=dict(items=[item])
+            )
+        else:
+            body = json.dumps(dict(items=[item])).encode()
+            reply = await client.post(
+                BASE, files={"file": ("sample.json", body, "application/json")}
+            )
+        assert reply.status_code == 202
+        path = BASE + "/" + reply.json()["job_id"]
+        job, _ = await c.jobs.claim(UUID(reply.json()["job_id"]))
+        await c.spec_pricing.execute(job)
+        auth = headers if machine else {}
+        status = (await client.get(path, headers=auth)).json()
+        assert "caption_key" not in status["progress"]
+        facts = (await client.get(path + "/characteristics.json", headers=auth)).json()
+        return job, status["progress"]["caption_calls"], facts
+
+    first, calls, facts = await calculate(row, False)
+    assert calls == 1
+    second, calls, repeated = await calculate(dict(row, Quantity=2), True)
+    assert calls == 0 and repeated == facts and model.await_count == 1
+    assert commercial.await_count == 2 and second["id"] != first["id"]
+    _, calls, _ = await calculate(dict(row, Note="с фланцем " + row["Note"]), True)
+    assert calls == 1
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(jobs)
+            .where(jobs.c.id.in_([first["id"], second["id"]]))
+            .values(finished_at=datetime.now(UTC) - timedelta(days=120))
+        )
+    _, calls, _ = await calculate(row, True)
+    assert calls == 1

@@ -4065,7 +4065,8 @@ async def test_conflict_review_atomic_bindings(flow, xlsx, monkeypatch):
     result = await active()
     assert not result["001"].is_available_in_source and result["001"].price_with_vat == 100
     assert not result["010"].is_available_in_source and result["011"].is_available_in_source
-    assert "Обработан с замечаниями" in (await client.get("/prices")).text
+    page = (await client.get("/prices")).text
+    assert "Обработан с замечаниями" in page and "Опубликовано кодов · 9" in page
     assert "Это тот же товар" in (await client.get("/prices/review", params={"source": sid})).text
     assert "исключена" in (await client.get(f"/?product={old.product_id}")).text
     assert not (await c.spec_catalog.commercial([str(old.product_id)]))[0].get(str(old.product_id))
@@ -4077,7 +4078,8 @@ async def test_conflict_review_atomic_bindings(flow, xlsx, monkeypatch):
     assert (await publish(book(3, "B1", 110)))["status"] == "succeeded"
     (repeated,) = await pending()
     assert repeated["id"] == case["id"] and (await decide(case, "same")).status_code == 409
-    assert (await publish(book(4, "B1", 120)))["status"] == "succeeded"
+    changed_job = await publish(book(4, "B1", 120))
+    assert changed_job["status"] == "succeeded"
     (changed,) = await pending()
     assert changed["id"] != case["id"] and (await decide(repeated, "same")).status_code == 409
     results = await asyncio.gather(decide(changed, "same"), decide(changed, "same"))
@@ -4090,6 +4092,8 @@ async def test_conflict_review_atomic_bindings(flow, xlsx, monkeypatch):
         and same.is_available_in_source
     )
     assert not await pending()
+    summary = (await c.jobs.get(UUID(str(changed_job["id"]))))["progress"]
+    assert summary["published_codes"] == 10 and summary["pending_conflicts"] == 0
     assert (await publish(book(5, "B1", 130, duplicate=True)))["status"] == "succeeded"
     (last,) = await pending()
     assert (

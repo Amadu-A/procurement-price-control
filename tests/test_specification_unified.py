@@ -8,7 +8,12 @@ from uuid import uuid4
 
 import pytest
 
-from app.application.specification_name_matching import SpecificationNames, query_text, search_plans
+from app.application.specification_name_matching import (
+    SpecificationNames,
+    query_text,
+    reuse_extraction,
+    search_plans,
+)
 from app.application.specification_pricing import SpecificationPricing
 from app.domain.characteristics import dictionary
 from app.domain.specification_grounding import grounded
@@ -216,3 +221,25 @@ async def test_unique_input_reuse_search_and_snapshot(tmp_path, settings):
     assert "сатин" not in plans["0"][1]["hints"]
     await service.execute(job | {"lease_token": uuid4()})
     assert models.extract.await_count == 1 and models.embed.await_count == 1
+
+
+def test_reuse_rechecks_quotes_and_never_copies_commercial_decisions():
+    def previous(fact, status="extracted"):
+        return {
+            "0": dict(
+                candidates=[{"offer_id": "old"}],
+                status=status,
+                attempts=[dict(finish="stop", raw=[dict(row_id=0, characteristics=[fact])])],
+            )
+        }
+
+    row = dict(query("Колпак с отделкой муар"), row_id=0)
+    cache = {}
+    fact = proposed("Покрытие колпака", "муар", row["name"])
+    reuse_extraction([row], previous(fact, status="error"), cache)
+    reuse_extraction([row], previous(dict(fact, value="сатин", evidence="сатин")), cache)
+    assert not cache
+    reuse_extraction([row], previous(fact), cache)
+    assert cache["0"]["attempts"][0]["cached"]
+    assert any(v["value"] == "муар" for v in cache["0"]["characteristics"])
+    assert "candidates" not in cache["0"]

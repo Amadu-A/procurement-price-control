@@ -59,6 +59,41 @@ def check_response(content, expected):
     return results
 
 
+def reuse_extraction(rows: list[dict], previous: dict, cache: dict) -> None:
+    """Повторно проверяем только ответы модели, без кандидатов и решений прежнего задания."""
+    for row in rows:
+        key = str(row["row_id"])
+        saved = previous.get(key, {})
+        attempts = saved.get("attempts", [])
+        if (
+            key in cache
+            or saved.get("status") != "extracted"
+            or len(attempts) != 1
+            or attempts[0].get("finish") != "stop"
+        ):
+            continue
+        result = check_response({"items": attempts[0].get("raw")}, [row])[row["row_id"]]
+        if result["structural"] or result["unexpected_ids"] or not result["proposals"]:
+            continue
+        prepared = prepare(row, result["proposals"])
+        cache[key] = {
+            **prepared,
+            "attempts": [
+                dict(
+                    batch=[row["row_id"]],
+                    finish="stop",
+                    seconds=0,
+                    usage={},
+                    raw=result["raw"],
+                    errors=result["errors"],
+                    category="validation" if result["errors"] else "ok",
+                    cached=True,
+                )
+            ],
+            "status": "extracted" if prepared["characteristics"] else "empty",
+        }
+
+
 def validate_features(content, expected):
     return {i: v for i, v in check_response(content, expected).items() if not v["errors"]}
 
