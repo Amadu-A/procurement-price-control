@@ -6,6 +6,7 @@ import json
 from collections import Counter, defaultdict
 
 from app.domain.characteristics import dictionary
+from app.domain.terms import area_for
 from app.domain.valve_requirements import SUPPLEMENT_VERSION, valve_properties
 
 
@@ -110,32 +111,50 @@ def compose(observations: list, previous: dict):
             )
             records.append((signature, row, params, group, bool(row.get("reference"))))
             seen.add(signature)
-    if previous.get("version") == d.version and [
-        (
-            tuple(s["signature"]),
-            tuple(s.get("group", ())),
-            s.get("reference"),
-            s.get("supplement", False),
-        )
-        for s in previous["sources"]
-    ] == [
-        (signature, group, reference, SUPPLEMENT_VERSION if row.get("supplement") else False)
-        for signature, row, _, group, reference in records
-    ]:
+    if (
+        previous.get("revision") == d.revision
+        and previous.get("version") == d.version
+        and [
+            (
+                tuple(s["signature"]),
+                tuple(s.get("group", ())),
+                s.get("reference"),
+                s.get("supplement", False),
+            )
+            for s in previous["sources"]
+        ]
+        == [
+            (signature, group, reference, SUPPLEMENT_VERSION if row.get("supplement") else False)
+            for signature, row, _, group, reference in records
+        ]
+    ):
         return None
     sources, snapshots, groups = [], [], defaultdict(list)
     versions = defaultdict(set)
     preferred = None
     best = None
     for signature, row, params, group, reference in records:
-        values, issues = set(), []
+        values, issues, bindings = set(), [], []
+        area = area_for(row.get("title", ""))
         for name, value, unit in params:
-            n, v, u, issue = d.normalized(name, value, unit)
+            n, v, u, issue = d.normalized(name, value, unit, area)
+            link = d.describe(name, unit, area)
             if issue:
                 issues.append(
-                    dict(name=name, value=value, unit=unit or None, canonical=n, reason=issue)
+                    dict(
+                        link,
+                        name=name,
+                        value=value,
+                        unit=unit or None,
+                        canonical=n,
+                        reason=issue,
+                        evidence=f"{name} {value} {unit}".strip(),
+                        operator="=",
+                        usage=["search"],
+                    )
                 )
                 continue
+            bindings.append([name, link["definition_id"], link["alias_id"], n])
             values.add((n, v, u or ""))
             versions[n].add((v, u or ""))
         groups[group].append((str(row.get("observed_at") or ""), values))
@@ -154,6 +173,8 @@ def compose(observations: list, previous: dict):
                 group=list(group),
                 reference=reference,
                 issues=issues,
+                bindings=bindings,
+                area=area,
                 **({"supplement": SUPPLEMENT_VERSION} if row.get("supplement") else {}),
             )
         )
@@ -185,6 +206,7 @@ def compose(observations: list, previous: dict):
         "characteristics": objects(primary),
         "characteristic_provenance": {
             "version": d.version,
+            "revision": d.revision,
             "sources": sources,
             "reference_group": list(preferred) if preferred is not None else None,
             "authoritative": bool(best and best[0]),

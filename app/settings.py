@@ -29,6 +29,16 @@ class Settings(BaseSettings):
     spec_embedding_model: str = "shared-embedding"
     spec_qdrant_url: str = "http://procurement-qdrant:6333"
     spec_index_alias: str = "procurement_products_active"
+    characteristic_index_alias: str = Field(
+        "procurement_characteristics_active", pattern=r"^[a-z][a-z0-9_]{2,62}$"
+    )
+    characteristic_low: float = Field(0.75, ge=0, le=1)
+    characteristic_high: float = Field(0.95, ge=0, le=1)
+    characteristic_gap: float = Field(0.05, ge=0, le=1)
+    characteristic_batch: int = Field(48, ge=4, le=128)
+    characteristic_budget: float = Field(2, gt=0, le=10)
+    characteristic_timeout: int = Field(45, ge=5, le=120)
+    characteristic_auto: bool = False
     spec_vlm_batch: int = Field(default=10, ge=1, le=200)
     spec_vlm_tokens: int = Field(default=24576, ge=512, le=32768)
     catalog_vlm_batch: int = Field(default=100, ge=1, le=100)
@@ -121,6 +131,12 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def secrets_present(self) -> "Settings":
+        if (
+            self.characteristic_low >= self.characteristic_high
+            or self.characteristic_index_alias
+            in (self.spec_index_alias, self.spec_index_alias + "_sample")
+        ):
+            raise ValueError("Проверьте пороги и отдельное имя индекса характеристик")
         for name in _SECRET_NAMES:
             self.check_secret(name)
         if key := self.supplier_credentials_key.get_secret_value():

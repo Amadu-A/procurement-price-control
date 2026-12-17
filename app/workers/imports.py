@@ -10,6 +10,7 @@ from app.application.source_ports import SourceAccessError, SourceFormatError
 from app.application.specification_name_matching import SearchUnavailable
 from app.composition.container import Container
 from app.infrastructure.database.jobs import Conflict
+from app.infrastructure.database.term_refresh import advance
 from app.infrastructure.messaging import PRICING_QUEUE, QUEUE_NAME, connect, publish
 from app.settings import Settings
 
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 async def process(container: Container, message) -> None:
     async with message.process(requeue=True):
+        await container.terms.pin()
         try:
             job_id = UUID(message.body.decode("ascii"))
         except (UnicodeError, ValueError):
@@ -133,6 +135,7 @@ async def run() -> None:
     try:
         while True:
             try:
+                await container.terms.pin()
                 connection = await connect(container.settings)
                 async with connection:
                     publisher = await connection.channel()
@@ -143,6 +146,7 @@ async def run() -> None:
                             queue = await consumer.declare_queue(name, durable=True)
                             tasks.create_task(consume(container, queue))
                         tasks.create_task(dispatch(container, publisher))
+                        tasks.create_task(dictionary_jobs(container))
                         tasks.create_task(enrich_catalog(container))
                         tasks.create_task(public_prices(container))
                     raise ConnectionError("Канал обработчика закрылся")
@@ -168,11 +172,34 @@ async def enrich_catalog(container: Container) -> None:
     """Арендует один зарегистрированный пакет, пропуская вперёд пользовательские задания."""
     while True:
         try:
+            await container.terms.pin()
             worked = await container.catalog_enrichment.step()
         except Exception as error:
             logger.error("Ошибка фонового пакета характеристик (%s)", type(error).__name__)
             worked = True
         await asyncio.sleep(container.settings.catalog_vlm_interval if worked else 3)
+
+
+async def dictionary_jobs(container: Container):
+    """Отдельный цикл не задерживает импорт или расчёт. Пустая база не запускает сборку."""
+    sync_at = 0
+    while True:
+        worked = False
+        try:
+            d = await container.terms.pin()
+            worked = await advance(container.engine)
+            now = asyncio.get_running_loop().time()
+            if now >= sync_at:
+                sync_at = now + 30
+                await container.resolve_terms.store.clean()
+                state = await container.terms.status()
+                if state["collection"] and state["indexed"] < d.revision and not state["build"]:
+                    await container.term_index.sync()
+            if not worked:
+                worked = await container.resolve_terms.step()
+        except Exception as exc:
+            logger.warning("Отложена проверка справочника (%s)", type(exc).__name__)
+        await asyncio.sleep(0.2 if worked else 5)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,8 @@ import pytest
 
 from app.application.specification_name_matching import SpecificationNames, query_text, search_plans
 from app.application.specification_pricing import SpecificationPricing
-from app.domain.specification_grounding import grounded, resolve, vocabulary
+from app.domain.characteristics import dictionary
+from app.domain.specification_grounding import grounded
 from app.domain.specification_inputs import prepare
 from app.domain.specification_measurements import compare_facts, fact
 from app.infrastructure.specification_io import SpecificationDocuments, read_json
@@ -23,18 +24,13 @@ def proposed(name, value, evidence, unit=None):
 
 
 def test_dictionary_resolution_is_conservative():
-    idx = vocabulary(
-        {
-            "Рама": {"aliases": ["Конструкция", "Станина", "Корпус"]},
-            "Корпус": {"aliases": ["Конструкция"]},
-        }
-    )
-    assert resolve("Ширина рамы") == ("Ширина рамы", "canonical")
-    assert resolve("Корпус", idx) == ("Корпус", "canonical")
-    assert resolve("Станина", idx) == ("Рама", "alias")
-    assert resolve("Конструкция", idx) == ("Конструкция", "ambiguous")
-    assert resolve("Толщина рамы", idx) == ("Рама", "general")
-    assert resolve("Регулировка наклона рамы", idx) == ("Регулировка наклона рамы", "original")
+    d = dictionary()
+    assert d.find("Ширина рамы").relation == "canonical"
+    frame = d.find("Толщина рамы")
+    assert (frame.name, frame.relation, frame.role) == ("Рама", "general", "толщина")
+    assert d.find("Регулировка наклона рамы") is None
+    assert d.find("Кол-во полюсов").id == d.find("Количество полюсов").id
+    assert d.find("Число полюсов").id != d.find("Количество полюсов").id
 
 
 def test_units_with_context_and_unlabelled_axes():

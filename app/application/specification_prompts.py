@@ -1,9 +1,8 @@
 # app/application/specification_prompts.py
 """Версии промпта и представления одного словаря для shared VLM."""
 
-import json
 import re
-from functools import cache
+from functools import lru_cache
 
 from app.domain.characteristics import dictionary, key
 
@@ -21,7 +20,7 @@ SPEC_PROMPT = """Из name, article, brand, note выпиши все явно з
 кабеля. Если характеристик нет, верни пустой список. Подсказки по именам:
 """
 PROMPT = """Из исходных name, article, brand, note извлеки тип изделия и технические характеристики.
-Используй только канонические названия из словаря. Верни строковые value, unit либо null и точную непрерывную цитату evidence.
+Названия словаря служат подсказкой. Сохрани незнакомый параметр дословно. Верни строковые value, unit либо null и точную непрерывную цитату evidence.
 Для кабеля 4х0,35 означает 4 жилы (шт) сечением 0.35 мм², для болта М20х80 — резьбу М20 и длину 80 мм.
 Ду и Ру — обозначения без единиц. Для материала, исполнения и марки стали запиши отдельные характеристики.
 Не добавляй свойства на основании общих знаний, не смешивай детали с комплектом, не включай объём закупки.
@@ -64,22 +63,14 @@ def inputs(rows):
     ]
 
 
-@cache
-def dictionary_text(mode):
-    d = dictionary()
-    if mode == "full":
-        return json.dumps(d.data, ensure_ascii=False, separators=(",", ":"))
-    return "\n".join(compact(item) for item in d.definitions.values())
-
-
 def compact(item):
     return "|".join((item["name"], item["value_type"], ",".join(item["units"])))
 
 
-@cache
-def vocabulary():
+@lru_cache(maxsize=2)
+def vocabulary(d):
     index = {}
-    for n in dictionary().definitions:
+    for n in d.definitions:
         for token in re.findall(r"[а-яa-z]{4,}", key(n)):
             index.setdefault(token, []).append(n)
     return index
@@ -95,8 +86,6 @@ def prompt(rows, mode="selected", *, specification=False):
         "Не объединяй размер и давление в одно значение.\n"
     )
     base = (SPEC_PROMPT if specification else PROMPT) + guidance
-    if mode in {"full", "compact"}:
-        return base + dictionary_text(mode)
     if mode != "selected":
         raise ValueError("Неизвестный вариант представления словаря")
     names = set(d.roles.values())
@@ -106,7 +95,7 @@ def prompt(rows, mode="selected", *, specification=False):
         )
     )
     for word in sorted(words):
-        related = vocabulary().get(word, ())
+        related = vocabulary(d).get(word, ())
         if len(related) <= 15:
             names.update(related)
     return base + "\n".join(compact(d.definitions[n]) for n in sorted(names))

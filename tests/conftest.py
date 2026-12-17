@@ -7,7 +7,14 @@ import pytest
 from cryptography.fernet import Fernet
 from openpyxl import Workbook
 
+from app.domain.characteristics import Dictionary, install
+from app.domain.term_seed import seed
 from app.settings import Settings
+
+
+def pytest_configure():
+    install(Dictionary.from_snapshot(seed()))
+
 
 TEST_SECRET = "separate-local-test-credential"
 

@@ -30,6 +30,14 @@ x-runtime: &runtime
     SPEC_EMBEDDING_MODEL: ${SPEC_EMBEDDING_MODEL}
     SPEC_QDRANT_URL: ${SPEC_QDRANT_URL}
     SPEC_INDEX_ALIAS: ${SPEC_INDEX_ALIAS}
+    CHARACTERISTIC_INDEX_ALIAS: ${CHARACTERISTIC_INDEX_ALIAS}
+    CHARACTERISTIC_LOW: ${CHARACTERISTIC_LOW}
+    CHARACTERISTIC_HIGH: ${CHARACTERISTIC_HIGH}
+    CHARACTERISTIC_GAP: ${CHARACTERISTIC_GAP}
+    CHARACTERISTIC_BATCH: ${CHARACTERISTIC_BATCH}
+    CHARACTERISTIC_BUDGET: ${CHARACTERISTIC_BUDGET}
+    CHARACTERISTIC_TIMEOUT: ${CHARACTERISTIC_TIMEOUT}
+    CHARACTERISTIC_AUTO: ${CHARACTERISTIC_AUTO}
     SPEC_VLM_BATCH: ${SPEC_VLM_BATCH}
     SPEC_VLM_TOKENS: ${SPEC_VLM_TOKENS}
     CATALOG_VLM_BATCH: ${CATALOG_VLM_BATCH:-100}
@@ -143,7 +151,7 @@ services:
   procurement-api:
     <<: *runtime
     build: .
-    command: ["sh", "-ec", "alembic upgrade head && exec python -m app.main"]
+    command: ["sh", "-ec", "alembic upgrade head && python -m app.cli characteristics init && exec python -m app.main"]
     restart: unless-stopped
     depends_on:
       postgres:

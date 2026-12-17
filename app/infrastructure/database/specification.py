@@ -342,6 +342,8 @@ class SpecificationCatalog:
                         names=[],
                     )
                     # Отсутствующее поле не меняет отпечаток прежнего поискового индекса.
+                    if attrs.get("characteristic_text"):
+                        result[key]["characteristic_text"] = attrs["characteristic_text"]
                     if attrs.get("configuration_key"):
                         result[key]["configuration_key"] = attrs["configuration_key"]
                     if structured:

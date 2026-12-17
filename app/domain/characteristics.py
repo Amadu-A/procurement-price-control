@@ -1,14 +1,14 @@
 # app/domain/characteristics.py
 """Версионируемый словарь характеристик и детерминированное приведение значений."""
 
-import json
 import re
-import unicodedata
+from contextvars import ContextVar
 from decimal import Decimal
-from functools import cache, lru_cache
-from pathlib import Path
+from functools import lru_cache
 
-RESOURCE = Path(__file__).resolve().parents[1] / "resources/product_characteristics.json"
+from app.domain.term_seed import active_data
+from app.domain.terms import ExactIndex, key, stable
+
 NUM = re.compile(r"[+-]?\d+(?:[.,]\d+)?")
 RANGE = re.compile(r"([+-]?\d+(?:[.,]\d+)?)\s*(?:\.{2,3}|…|[–—-])\s*([+-]?\d+(?:[.,]\d+)?)")
 PHYSICAL = {
@@ -29,12 +29,6 @@ PHYSICAL = {
     "surface_mass",
     "section",
 }
-SPACE = re.compile(r"\s+")
-
-
-@lru_cache(maxsize=50000)
-def key(value: str) -> str:
-    return SPACE.sub(" ", unicodedata.normalize("NFC", value).casefold().replace("ё", "е")).strip()
 
 
 def decimal_text(value: Decimal) -> str:
@@ -52,11 +46,19 @@ def designation(text: str) -> str:
 
 
 class Dictionary:
-    def __init__(self, data: dict):
+    @classmethod
+    def from_snapshot(cls, snapshot):
+        return cls(active_data(snapshot), snapshot)
+
+    def __init__(self, data: dict, snapshot=None):
         self.normalized = lru_cache(maxsize=65536)(self._normalized)
         self.data = data
         self.version = data["version"]
-        self.names, self.roles, self.units, self.values = {}, {}, {}, {}
+        self.revision = (
+            snapshot["revision"] if snapshot and "revision" in snapshot else self.version
+        )
+        self.roles, self.units, self.values = {}, {}, {}
+        definitions, links = [], []
         self.definitions = {}
         cfg = data["normalization"]
         for symbol, (family, factor, aliases) in cfg["unit_definitions"].items():
@@ -82,11 +84,24 @@ class Dictionary:
             ):
                 raise ValueError(f"Некорректное определение {name}")
             self.definitions[name] = item
-            for spelling in [name, *item["aliases"]]:
-                if self.names.setdefault(key(spelling), name) != name:
-                    raise ValueError(f"Конфликт алиаса {spelling}")
+            if not snapshot:
+                ident = stable("definition", key(name))
+                definitions.append(dict(name=name, id=ident, spec=item, area="", source="json"))
+                for spelling in set(map(key, item["aliases"])) - {key(name)}:
+                    links.append(
+                        dict(
+                            id=stable("alias", spelling, ident),
+                            name=spelling,
+                            definition_id=ident,
+                            area="",
+                            source="json",
+                            scope="",
+                            role="",
+                            relation="alias",
+                        )
+                    )
             role = item.get("role")
-            if role and self.roles.setdefault(role, name) != name:
+            if role and not item.get("custom_role") and self.roles.setdefault(role, name) != name:
                 raise ValueError(f"Конфликт назначения {role}")
             target = item["canonical_unit"]
             if target:
@@ -101,6 +116,10 @@ class Dictionary:
                         raise ValueError(f"Конфликт значений {name}: {form}")
             if aliases:
                 self.values[name] = aliases
+        if snapshot:
+            definitions = [d for d in snapshot["definitions"] if d["status"] == "active"]
+            links = [a for a in snapshot["aliases"] if a["status"] == "active"]
+        self.index = ExactIndex(definitions, links)
         self.contexts = {k: re.compile(v, re.I) for k, v in cfg["contexts"].items()}
         self.rules = [
             (self.roles[r["role"]], re.compile(r["pattern"], re.I), r.get("unit"), r.get("context"))
@@ -111,11 +130,37 @@ class Dictionary:
         text = str(raw or "").strip()
         return self.units.get(text, (text, "literal:" + text, Decimal(1)))
 
-    def _normalized(self, raw_name: str, raw_value: str, raw_unit: str = ""):
+    def find(self, name, unit="", area=""):
         overrides = self.data["normalization"].get("field_by_unit", {})
-        name = overrides.get(key(raw_name), {}).get(self.unit(raw_unit)[0]) or self.names.get(
-            key(raw_name)
+        label = overrides.get(key(name), {}).get(self.unit(unit)[0]) or name
+        return self.index.find(label, area)
+
+    def describe(self, label, unit="", area=""):
+        t = self.find(label, unit, area)
+        info = dict(
+            name=label,
+            original_name=label,
+            resolution="original",
+            area=area,
+            definition_id=None,
+            alias_id=None,
+            resolution_source="source",
+            dictionary_revision=self.revision,
         )
+        if t:
+            spec = self.definitions[t.name]
+            u = self.unit(unit)[0]
+            info.update(t.metadata(), name=t.name)
+            info["area"] = area
+            if t.relation == "general":
+                info.update(role=t.role, scope=t.scope)
+            elif u and (u not in self.units or u not in spec["units"]):
+                info["unit_issue"] = "Единица не подтверждена для характеристики"
+        return info
+
+    def _normalized(self, raw_name: str, raw_value: str, raw_unit: str = "", area=""):
+        term = self.find(raw_name, raw_unit, area)
+        name = term.name if term and term.relation != "general" else None
         # Несохранённые правила и неоднозначные величины остаются доступными вместе с исходным текстом.
         value = raw_value.strip()
         unit = self.unit(raw_unit)[0] or None
@@ -251,6 +296,13 @@ class Dictionary:
         return {"name": n, "value": v, "unit": u}, issue
 
 
-@cache
+_snapshot: ContextVar[Dictionary] = ContextVar("characteristic_snapshot")
+
+
+def install(snapshot: Dictionary):
+    """Фиксирует ревизию для текущей задачи, включая её дочерние потоки."""
+    return _snapshot.set(snapshot)
+
+
 def dictionary():
-    return Dictionary(json.loads(RESOURCE.read_text(encoding="utf8")))
+    return _snapshot.get()

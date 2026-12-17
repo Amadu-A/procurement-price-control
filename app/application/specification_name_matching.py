@@ -67,6 +67,12 @@ def query_text(row: dict, feature: dict) -> str:
     """Условия без строгой типизации участвуют в текстовом канале."""
     terms = [row["name"][:4096], (row.get("brand") or "")[:512]]
     terms.extend(f["original_name"] + " " + f["display_value"] for f in feature["characteristics"])
+    terms.extend(f["search_hint"] for f in feature["characteristics"] if f.get("search_hint"))
+    terms.extend(
+        f["name"]
+        for f in feature["characteristics"]
+        if f.get("alias_id") and f.get("resolution") != "general"
+    )
     return " ".join(dict.fromkeys(terms)).strip()[:6144]
 
 

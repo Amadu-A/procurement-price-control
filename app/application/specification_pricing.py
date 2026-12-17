@@ -94,7 +94,8 @@ def unmatched_reason(row, extraction):
 
 
 class SpecificationPricing:
-    def __init__(self, documents, catalog, names, vectors, jobs, settings):
+    def __init__(self, documents, catalog, names, vectors, jobs, settings, resolver=None):
+        self.resolver = resolver
         self.documents, self.catalog, self.names, self.vectors = documents, catalog, names, vectors
         self.jobs, self.s = jobs, settings
 
@@ -124,7 +125,13 @@ class SpecificationPricing:
         doc, indices, rows = await self.documents.load(job)
         rows = [clean_row(r) for r in rows]
         state = await self.documents.checkpoint(job)
-        signature = [CHECKPOINT_VERSION, PROMPT_VERSION, dictionary().version, FACTS_VERSION]
+        signature = [
+            CHECKPOINT_VERSION,
+            PROMPT_VERSION,
+            dictionary().version,
+            FACTS_VERSION,
+            dictionary().revision,
+        ]
         if state.get("extraction_version") != signature:
             for field in (
                 "features",
@@ -180,6 +187,8 @@ class SpecificationPricing:
                         status="extracted" if prepared["characteristics"] else "not_required",
                     )
         features = {k: cache[rep] for k, rep in features_by_row.items()}
+        if self.resolver:
+            await self.resolver.document(job, features)
         await stage("Поиск по артикулам")
         if "exact" not in state:
             state["exact"] = await self.exact(rows, features) if options["articles"] else {}

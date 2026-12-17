@@ -405,13 +405,18 @@ class EnrichmentJobs:
                 )
                 partial = item["partial"] or {}
                 facts = {
-                    triplet(f): f
+                    (triplet(f), f.get("original_name"), f.get("role")): f
                     for f in partial.get("facts", [])
                     if actual and partial.get("hash") == actual["hash"]
                 }
                 reason = None
                 if isinstance(payload, dict):
-                    facts.update({triplet(f): f for f in payload["facts"]})
+                    facts.update(
+                        {
+                            (triplet(f), f.get("original_name"), f.get("role")): f
+                            for f in payload["facts"]
+                        }
+                    )
                 if state == "retry":
                     reason = payload if isinstance(payload, str) else "Неполная структура полей"
                     if item["attempts"] + 1 >= 3:
@@ -432,6 +437,7 @@ class EnrichmentJobs:
                         source_id=str(src["source_id"]),
                         supplier_id=str(src["supplier_id"]),
                         dictionary_version=dictionary().version,
+                        dictionary_revision=dictionary().revision,
                         prompt_version=PROMPT_VERSION,
                         validation_version=VALIDATION_VERSION,
                         model=self.s.spec_vlm_model,

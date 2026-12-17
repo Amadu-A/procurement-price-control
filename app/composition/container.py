@@ -13,6 +13,7 @@ from app.application.specification_online import OnlinePricing
 from app.application.specification_pricing import SpecificationPricing
 from app.application.specification_review import SpecificationReview
 from app.application.supplier_connections import SupplierConnections
+from app.application.term_resolution import Resolution
 from app.domain.xlsx_profile import (
     ECON_PROFILE,
     EFI_PROFILES,
@@ -44,6 +45,8 @@ from app.infrastructure.database.procurement import ProcurementRepository
 from app.infrastructure.database.product_identity import ProductIdentityRepository
 from app.infrastructure.database.specification import SpecificationCatalog
 from app.infrastructure.database.specification_jobs import SpecificationJobs
+from app.infrastructure.database.term_observations import Observations
+from app.infrastructure.database.term_registry import Registry
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
 from app.infrastructure.sources.browser import BrowserPublication
@@ -103,6 +106,7 @@ from app.infrastructure.specification_io import SpecificationDocuments
 from app.infrastructure.specification_search import ProductVectors, SharedModels
 from app.infrastructure.specification_web import OnlineClient
 from app.infrastructure.storage import Storage, digest, safe_name
+from app.infrastructure.term_index import TermIndex
 from app.settings import Settings
 
 
@@ -163,6 +167,11 @@ class Container:
         self.spec_catalog = SpecificationCatalog(self.engine, self.agreements)
         self.vectors = ProductVectors(settings)
         self.models = SharedModels(settings)
+        self.terms = Registry(self.engine)
+        self.term_index = TermIndex(self.terms, self.models, settings)
+        self.resolve_terms = Resolution(
+            Observations(self.engine, settings), self.term_index, self.models, settings
+        )
         self.enrichment_jobs = EnrichmentJobs(self.engine, settings)
         self.catalog_enrichment = CatalogEnrichment(self.enrichment_jobs, self.models, settings)
         self.indexing = ProductIndexing(
@@ -190,6 +199,7 @@ class Container:
             self.vectors,
             self.spec_jobs,
             settings,
+            self.resolve_terms,
         )
         websites = SupplierHTTP(
             settings.http_timeout_seconds,

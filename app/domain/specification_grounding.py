@@ -2,56 +2,14 @@
 """Проверка цитат в спецификации без требования второй грамматики для каждого свойства."""
 
 import re
-from collections import defaultdict
-from functools import cache
 
 from app.domain.characteristics import dictionary, key
 from app.domain.specification_measurements import NUMBER, OP, operator
+from app.domain.terms import area_for
 
 SOURCES = {"name": "Caption", "article": "Article", "brand": "Brand", "note": "Note"}
-# Только целые смысловые сочетания. Пересечение наборов слов не доказывает тождество.
-GENERAL = {
-    "толщина рамы": "Рама",
-    "ширина рамы": "Рама",
-    "высота рамы": "Рама",
-    "толщина стенки рамы": "Рама",
-    "толщина листа стали": "Толщина стали",
-    "монтажная высота цоколя": "Высота цоколя",
-    "высота корпуса шкафа": "Высота корпуса",
-    "ширина корпуса шкафа": "Ширина корпуса",
-    "глубина корпуса шкафа": "Глубина корпуса",
-}
 MEASURE_PREFIX = re.compile(rf"({OP})(?:{NUMBER}×)*$", re.I)
 LIMIT = re.compile(rf"^({OP})\s*(?=\d)", re.I)
-
-
-def vocabulary(definitions: dict) -> tuple[dict, dict]:
-    names, aliases = defaultdict(set), defaultdict(set)
-    for name, spec in definitions.items():
-        names[key(name)].add(name)
-        for alias in spec.get("aliases", ()):
-            aliases[key(alias)].add(name)
-    return dict(names), dict(aliases)
-
-
-@cache
-def current_vocabulary() -> tuple[dict, dict]:
-    return vocabulary(dictionary().definitions)
-
-
-def resolve(label: str, index: tuple[dict, dict] | None = None) -> tuple[str, str]:
-    names, aliases = index or current_vocabulary()
-    normalized = key(label)
-    for fields, how in ((names, "canonical"), (aliases, "alias")):
-        options = fields.get(normalized)
-        if options:
-            if len(options) == 1:
-                return next(iter(options)), how
-            return label, "ambiguous"
-    parent = GENERAL.get(normalized)
-    if parent and names.get(key(parent)) == {parent}:
-        return parent, "general"
-    return label, "original"
 
 
 def source_field(row: dict, fragment: str, label: str = "") -> str | None:
@@ -118,8 +76,9 @@ def grounded(row: dict, proposals: list) -> tuple[list, list]:
             )
             continue
         label = item["name"].strip()
-        name, resolution = resolve(label)
         value, unit, quote = item["value"].strip(), (item["unit"] or "").strip(), item["evidence"]
+        resolved = dictionary().describe(label, unit, area_for(row["name"]))
+        name = resolved["name"]
         field = source_field(row, quote, name)
         if unit and value.endswith(unit) and value[: -len(unit)].strip():
             value = value[: -len(unit)].strip()
@@ -200,9 +159,7 @@ def grounded(row: dict, proposals: list) -> tuple[list, list]:
             value = "IP" + value
         facts.append(
             dict(
-                name=name,
-                original_name=label,
-                resolution=resolution,
+                **resolved,
                 value=value,
                 unit=unit or None,
                 operator=op,

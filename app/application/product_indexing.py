@@ -21,6 +21,7 @@ def index_text(card):
         card.get("variant"),
         card.get("execution"),
         card.get("kit"),
+        card.get("characteristic_text"),
         *card.get("articles", []),
         *card.get("names", []),
     ]

@@ -10,6 +10,8 @@ from app.domain.catalog_characteristics import objects, triplet
 from app.domain.catalog_text import belongs_to_item, literal_facts, literal_proposal
 from app.domain.characteristics import dictionary, key
 from app.domain.specification_evidence import validate_row
+from app.domain.specification_grounding import grounded as quoted
+from app.domain.terms import area_for
 
 PROMPT_VERSION = 1
 VALIDATION_VERSION = 4
@@ -93,7 +95,7 @@ def validate_catalog_row(row, proposals):
             grounded[triplet(literal)] = dict(**literal, origin="vlm", evidence=evidence)
             continue
         # Проверка подписанного значения по всему фрагменту, включая единицу измерения.
-        labels = [n, *d.definitions[n]["aliases"]]
+        labels = [n, *d.definitions[fact["name"]]["aliases"]]
         label = "(?:" + "|".join(re.escape(s) for s in labels) + ")"
         unit = r"\s*" + re.escape(u) if u else ""
         pattern = (
@@ -106,7 +108,47 @@ def validate_catalog_row(row, proposals):
             grounded[k] = dict(**fact, origin="vlm", evidence=evidence)
         else:
             unresolved.append(issue)
-    return [f for f in grounded.values() if belongs_to_item(row, f)], unresolved
+    retained = [tag(f, area_for(row["name"])) for f in grounded.values() if belongs_to_item(row, f)]
+    return retained + unclassified(row, unresolved), unresolved
+
+
+def tag(f, area):
+    """Пересмотр имени по сохранённому исходнику, без повторного запроса к модели."""
+    name = f.get("original_name") or f["name"]
+    d = dictionary()
+    unit = f.get("unit")
+    result = {k: v for k, v in f.items() if k not in ("unit_issue", "usage", "role", "scope")}
+    result.update(d.describe(name, unit, area))
+    if (
+        result["resolution"] in ("original", "general")
+        or result.get("unit_issue")
+        or f.get("operator", "=") != "="
+    ):
+        result["usage"] = ["search"]
+    elif f.get("usage") == ["search"]:
+        canonical, value, symbol, error = d.normalized(name, f["value"], unit or "", area)
+        if error:
+            result["usage"] = ["search"]
+        else:
+            result.update(name=canonical, value=value, unit=symbol)
+    return result
+
+
+def unclassified(row, issues):
+    proposals = [
+        i["proposal"]
+        for i in issues
+        if isinstance(i, dict)
+        and i.get("proposal")
+        and i.get("category") in {"unsupported_rule", "unsupported_interpretation"}
+    ]
+    facts, _ = quoted(row, proposals)
+    return [
+        dict(f, usage=["search"])
+        for f in facts
+        if (f["resolution"] in ("original", "general") or f.get("unit_issue"))
+        and belongs_to_item(row, f)
+    ]
 
 
 def read_answer(content):
@@ -154,6 +196,8 @@ def merge_text_sources(base, provenance, extractions):
     levels = defaultdict(lambda: defaultdict(set))
     for src in extractions:
         for fact in src["facts"]:
+            if fact.get("usage") == ["search"]:
+                continue
             levels[fact["name"]][fact["origin"]].add(triplet(fact))
     additions = set()
     disputed = set(meta.get("current_conflicts", []))

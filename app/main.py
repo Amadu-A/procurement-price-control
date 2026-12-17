@@ -17,10 +17,11 @@ from starlette.middleware.sessions import SessionMiddleware
 from app.application.source_ports import SourceAccessError
 from app.application.supplier_connections import ConnectionSettingsError
 from app.composition.container import Container
+from app.domain.characteristics import dictionary
 from app.infrastructure.database.connection import ping
 from app.infrastructure.database.jobs import Conflict, NotFound
 from app.infrastructure.messaging import check
-from app.presentation import business_api, catalog_api, specification_pricing_api, web
+from app.presentation import business_api, catalog_api, specification_pricing_api, term_api, web
 from app.presentation.onec_contract import GUIDE, TAG, install_schema
 from app.presentation.security import actor
 from app.settings import Settings
@@ -34,6 +35,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        try:
+            dictionary()
+        except LookupError:
+            await container.terms.pin()
         yield
         await container.engine.dispose()
 
@@ -55,6 +60,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.mount("/static", StaticFiles(directory=web.WEB / "static"), name="static")
     app.include_router(catalog_api.router)
+    app.include_router(term_api.router)
     app.include_router(business_api.router)
     app.include_router(specification_pricing_api.router)
     app.include_router(web.router)
@@ -99,6 +105,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if content_length.isdigit() and int(content_length) > settings.upload_max_bytes + 1_048_576:
             return failure(request, 413, "too_large", "Превышен допустимый размер запроса")
         try:
+            if container.terms.cached and not request.url.path.startswith(("/static/", "/health/")):
+                await container.terms.pin()
             response = await call_next(request)
         except Exception as exc:
             if not pricing(request):

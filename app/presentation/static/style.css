@@ -1,6 +1,7 @@
 /* app/presentation/static/style.css */
 @import url("./layout.css");
 @import url("./components.css");
+@import url("./terms.css");
 @import url("./supplier-form.css");
 @import url("./specification.css");
 @import url("./onec/help.css");

@@ -2,14 +2,14 @@
 """Однозначные обозначения из исходных названий товаров и проверка цитат модели."""
 
 import re
-from functools import cache
+from functools import lru_cache
 
 from app.domain.characteristics import dictionary, key
 
 
 def belongs_to_item(row, fact):
     """Отличает само изделие от покрытия, упаковки и перечисленных комплектующих."""
-    role = dictionary().definitions[fact["name"]].get("role")
+    role = dictionary().definitions.get(fact["name"], {}).get("role")
     if fact["name"] == "Единица измерения" or role == "organization":
         return False
     field = {"brand": "brand", "maker": "manufacturer", "article": "article", "mpn": "mpn"}.get(
@@ -76,9 +76,9 @@ def belongs_to_item(row, fact):
     return True
 
 
-@cache
-def patterns():
-    rules = dictionary().data["normalization"]["catalog_text"]
+@lru_cache(maxsize=2)
+def patterns(d):
+    rules = d.data["normalization"]["catalog_text"]
     labels = [
         (x["name"], re.compile(x["pattern"], re.I), x.get("unit"), x.get("context"))
         for x in rules["labels"]
@@ -96,7 +96,7 @@ def patterns():
 def literal_facts(name):
     """Не приписывает материал ручки, манжеты или диска всему изделию."""
     d = dictionary()
-    labels, materials, colors = patterns()
+    labels, materials, colors = patterns(d)
 
     def fact(label, value, unit, match):
         normalized, issue = d.fact(label, value, unit)

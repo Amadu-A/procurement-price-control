@@ -1,0 +1,116 @@
+# tests/test_term_registry.py
+"""Настоящая PostgreSQL. Миграция, публикация ревизии, дедупликация и отмена."""
+
+import asyncio
+import os
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import text
+
+from app.domain.catalog_characteristics import compose
+from app.domain.catalog_enrichment import validate_catalog_row
+from app.domain.specification_grounding import grounded
+from app.domain.specification_inputs import prepare
+from app.infrastructure.database.jobs import Conflict
+from app.infrastructure.database.term_edits import browse, decide
+from app.infrastructure.database.term_observations import record
+from app.infrastructure.database.term_refresh import advance, schedule
+from app.infrastructure.database.term_registry import Registry
+from app.main import create_app
+from app.presentation.term_api import Change
+
+pytestmark = pytest.mark.skipif(
+    not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Нужна procurement_quality"
+)
+
+
+async def test_registry(settings):
+    settings.postgres_port = int(os.environ["PPC_TEST_POSTGRES_PORT"])
+    if test_db := os.getenv("PPC_TEST_POSTGRES_DB"):
+        assert test_db.startswith("procurement_quality_")
+        settings.postgres_db = test_db
+    c = create_app(settings).state.container
+    engine = c.engine
+    r = c.terms
+    try:
+        preview = await r.import_file()
+        await r.initialize()
+        assert preview["conflicts"] == 0 and (await r.import_file(False))["aliases"] == 0
+        data = await r.pin()
+        assert len(data.index.points) == 14675
+        assert (await browse(engine, "review", "", "alias", 0))["rows"]
+        links = await browse(engine, "definitions", "Количество полюсов", "", 0)
+        assert any(p["name"] == "Количество полюсов" for p in links["duplicates"])
+        code = data.find("Цвет корпуса").id
+        label = "Расцветка шкафа"
+        alias = dict(action="bind", name=label, target=code, area="шкаф")
+
+        async def change(**args):
+            return await decide(
+                engine, Change(revision=(await r.pin()).revision, **args), "operator"
+            )
+
+        assert (await change(**alias, preview=True))["count"] == 1
+        command = Change(revision=data.revision, **alias)
+        concurrent = await asyncio.gather(
+            *(decide(engine, command, "operator") for _ in range(2)), return_exceptions=True
+        )
+        for error in concurrent:
+            if isinstance(error, Exception) and not isinstance(error, Conflict):
+                raise error
+        assert sum(isinstance(e, Conflict) for e in concurrent) == 1
+        fresh = await Registry(engine).pin()
+        assert not data.find(label, area="шкаф")
+        link = fresh.find(label, area="шкаф")
+        assert link.id == code and not fresh.find(label, area="лампа")
+        row = dict(name="Шкаф. Расцветка шкафа: синяя", note="", brand="", article="", row_id=1)
+        proposal = dict(name=label, value="синяя", unit=None, evidence="Расцветка шкафа: синяя")
+        assert any(
+            f.get("definition_id") == code
+            for f in prepare(row, grounded(row, [proposal])[0])["characteristics"]
+        )
+        facts, _ = validate_catalog_row(row, [proposal])
+        assert any(f.get("definition_id") == code for f in facts)
+        src = dict(
+            title=row["name"],
+            offer_id="1",
+            source_id="2",
+            origin="file",
+            raw=dict(param=[proposal]),
+        )
+        result = compose([src], {})
+        assert result["characteristic_provenance"]["sources"][0]["bindings"][0][1] == code
+        await change(action="disable", id=link.alias_id)
+        assert not (await r.pin()).find(label, area="шкаф")
+        assert not (await r.import_file(False))["aliases"]
+        old = data.find("Число полюсов").id
+        main = data.find("Количество полюсов").id
+        res = await change(action="merge", id=old, target=main)
+        assert (await r.pin()).find("Число полюсов").id == main
+        await change(action="undo", undo_of=res["revision"])
+        assert (await r.pin()).find("Число полюсов").id == old
+        events = [
+            ("file", "42", dict(name=label, value="синяя", resolution="original", area="шкаф"))
+        ]
+        async with engine.begin() as conn:
+            await record(conn, events)
+            refs = await record(conn, events)
+            assert (
+                await conn.scalar(
+                    text("SELECT hits FROM characteristic_observations WHERE id=:id"),
+                    dict(id=next(iter(refs))),
+                )
+                == 1
+            )
+        batch = await c.resolve_terms.store.take(10)
+        await c.resolve_terms.store.complete(
+            batch, [dict(decision="no_match", reason="Нет близкого имени") for _ in batch]
+        )
+        assert (await browse(engine, "review", label, "definition", 0))["rows"]
+        assert not await c.resolve_terms.store.take(10)
+        await schedule(engine, dict(source=uuid4(), batch=4), True)
+        await advance(engine)
+        assert (await r.export())["registry"]["history"]
+    finally:
+        await engine.dispose()

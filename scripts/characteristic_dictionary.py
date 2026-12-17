@@ -6,7 +6,8 @@ import json
 from collections import defaultdict
 from pathlib import Path
 
-from app.domain.characteristics import RESOURCE, Dictionary, key
+from app.domain.characteristics import Dictionary, key
+from app.domain.term_seed import RESOURCE
 
 
 def extend(data, observations):
@@ -15,7 +16,8 @@ def extend(data, observations):
     for row in observations:
         raw = row["name"]
         if raw and raw.strip():
-            groups[key(vocabulary.names.get(key(raw), raw))].append(row)
+            term = vocabulary.find(raw, row.get("unit"))
+            groups[key(term.name if term else raw)].append(row)
     result = {key(d["name"]): d for d in data["characteristics"]}
     for k, rows in sorted(groups.items()):
         names = sorted({r["name"].strip() for r in rows})

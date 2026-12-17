@@ -16,6 +16,14 @@ function describe(quote, fact) {
     if (fact.original_name && fact.name !== fact.original_name) {
         quote.append(element("small","Исходное название — " + fact.original_name));
     }
+    if (fact.resolution_source) {
+        const methods = {general:"Группировка", canonical:"Точное имя", alias:"Алиас", redirect:"Перенаправление", original:"Исходное поле"};
+        const sources = {operator:"оператор", source:"источник", general:"правило роли", abbreviation:"сокращение"};
+        quote.append(element("small", [methods[fact.resolution], sources[fact.resolution_source] || fact.resolution_source,
+            fact.scope, fact.role, fact.dictionary_revision && "рев. " + fact.dictionary_revision].filter(Boolean).join(" · ")));
+    }
+    if (fact.review === "deferred") quote.append(element("small","Уточнение имени отложено"));
+    if (fact.suggestion) quote.append(element("small",(fact.search_hint ? "Подсказка поиска — " : "На проверке — ") + fact.suggestion));
     if (fact.compared_value) quote.append(element("small","Для сравнения — " + fact.compared_value));
     if (fact.limitation) quote.append(element("small",fact.limitation));
 }

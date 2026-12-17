@@ -10,11 +10,13 @@ from time import monotonic
 from sqlalchemy import text
 
 from app.domain.catalog_characteristics import compose, raw_parameters
-from app.domain.catalog_enrichment import merge_text_sources
+from app.domain.catalog_enrichment import merge_text_sources, tag, unclassified
 from app.domain.characteristics import NUM, dictionary
+from app.domain.terms import area_for
 from app.domain.valve_requirements import SUPPLEMENT_VERSION
 from app.domain.xlsx_profile import EQUIPMENT_PROFILES, KFLEX_PROFILE, KPSR_PROFILE
 from app.infrastructure.database.rashwork_offers import CATALOG
+from app.infrastructure.database.term_observations import record
 
 
 def file_fields():
@@ -29,7 +31,7 @@ def projection(column):
 
 
 _LOAD = """
-    SELECT o.product_id, o.id AS offer_id, o.source_id, o.supplier_id, o.sku,
+    SELECT o.product_id, o.id AS offer_id, o.source_id, o.supplier_id, o.sku, o.original_name AS title,
            EXISTS (SELECT 1 FROM supplier_sources vi WHERE vi.supplier_id=o.supplier_id
                    AND vi.adapter='vi_openapi') AS reference,
            snap.origin, snap.observation_id, snap.observed_at, snap.raw, snap.supplement
@@ -113,27 +115,53 @@ async def refresh_products(conn, ids):
         previous = (
             await conn.execute(
                 text("""
-            SELECT id,attributes->'characteristic_provenance' AS meta,
-                CASE WHEN attributes->'characteristic_provenance' ? 'text_sources'
-                     THEN attributes->'characteristics' END AS old_facts FROM products
+            SELECT id,attributes->'characteristic_provenance' AS meta,attributes ? 'characteristic_text',
+                attributes->'characteristics' AS old_facts FROM products
             WHERE id=ANY(CAST(:ids AS uuid[])) AND archived_at IS NULL"""),
                 args,
             )
         ).all()
         extracted = defaultdict(list)
-        for pid, source in await conn.execute(
+        retagged = []
+        events = []
+        for pid, title, source in await conn.execute(
             text("""
-            SELECT o.product_id,o.characteristic_extraction - 'input' - 'issues'
+            SELECT o.product_id,o.original_name,o.characteristic_extraction
             FROM supplier_offers o JOIN suppliers s ON s.id=o.supplier_id
             WHERE o.product_id=ANY(CAST(:ids AS uuid[])) AND o.is_available_in_source
               AND s.archived_at IS NULL AND o.characteristic_extraction IS NOT NULL
               AND NOT (o.characteristic_extraction ? 'stale') ORDER BY o.id"""),
             args,
         ):
+            raw = source.pop("input", {}) or {}
+            issues = source.pop("issues", []) or []
+            if source.get("dictionary_revision") != dictionary().revision:
+                area = area_for(raw.get("name") or title)
+                existing = source["facts"]
+                if not source.get("dictionary_revision") and issues and raw.get("name"):
+                    existing += unclassified(dict(raw, note=raw.get("description", "")), issues)
+                source.update(
+                    facts=[tag(f, area) for f in existing],
+                    dictionary_revision=dictionary().revision,
+                )
+                retagged.append(
+                    dict(
+                        id=source["offer_id"],
+                        patch=dict(
+                            facts=source["facts"], dictionary_revision=dictionary().revision
+                        ),
+                    )
+                )
             extracted[pid].append(source)
+        if retagged:
+            await conn.execute(
+                text("""UPDATE supplier_offers o SET characteristic_extraction=o.characteristic_extraction||r.patch
+                FROM jsonb_to_recordset(CAST(:data AS jsonb)) r(id uuid,patch jsonb) WHERE o.id=r.id"""),
+                {"data": json.dumps(retagged)},
+            )
         groups = await read_sources(conn, args)
         updates = []
-        for pid, metadata, old_facts in previous:
+        for pid, metadata, old_text, old_facts in previous:
             metrics["processed"] += 1
             metadata = metadata or {}
             if extracted[pid] or metadata.get("text_sources"):
@@ -149,8 +177,47 @@ async def refresh_products(conn, ids):
             else:
                 patch = compose(groups[pid], metadata)
             if patch is not None:
+                old = {(f["name"], f["value"], f.get("unit")) for f in (old_facts or ())}
+                new = {(f["name"], f["value"], f.get("unit")) for f in patch["characteristics"]}
+                metrics["added"] += len(new - old)
+                metrics["removed"] += len(old - new)
+                metrics["bindings"] += sum(
+                    len(s["bindings"]) for s in patch["characteristic_provenance"]["sources"]
+                )
                 updates.append({"id": str(pid), "patch": patch})
                 metadata = patch["characteristic_provenance"]
+                terms = []
+                for src in metadata["sources"]:
+                    for original, _, variant, target in src["bindings"]:
+                        if variant:
+                            terms.extend((original, target))
+                    for f in src["issues"]:
+                        terms.append(f["evidence"])
+                        events.append(
+                            (
+                                src["signature"][2],
+                                str(src.get("observation_id") or src["signature"][0]),
+                                f,
+                            )
+                        )
+                for src in extracted[pid]:
+                    for f in src["facts"]:
+                        if f.get("usage") == ["search"] or f.get("alias_id"):
+                            terms.append(
+                                " ".join(
+                                    filter(
+                                        None,
+                                        [f["original_name"], f["name"], f["value"], f.get("unit")],
+                                    )
+                                )
+                            )
+                            events.append(("enrichment", src["offer_id"], f))
+                if terms:
+                    metrics["text_cards"] += 1
+                if terms or old_text:
+                    patch["characteristic_text"] = " ".join(dict.fromkeys(terms))[:3500]
+                if not metadata["sources"] and not extracted[pid]:
+                    metrics["missing_source"] += 1
             if metadata["sources"] or any(src["facts"] for src in metadata.get("text_sources", ())):
                 metrics["with_characteristics"] += 1
             else:
@@ -158,6 +225,7 @@ async def refresh_products(conn, ids):
             metrics["conflicts"] += len(metadata["conflicts"])
             metrics["unresolved"] += sum(len(x["issues"]) for x in metadata["sources"])
         if updates:
+            await record(conn, events)
             await conn.execute(_WRITE, {"payload": json.dumps(updates, ensure_ascii=False)})
             metrics["updated"] += len(updates)
     return metrics

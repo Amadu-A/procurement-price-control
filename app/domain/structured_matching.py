@@ -423,7 +423,8 @@ def offer_contexts(card):
                 own.extend(
                     f
                     for f in extraction["facts"]
-                    if f["name"] not in meta.get("text_conflicts", ())
+                    if f.get("usage") != ["search"]
+                    and f["name"] not in meta.get("text_conflicts", ())
                 )
         yield (
             offer,

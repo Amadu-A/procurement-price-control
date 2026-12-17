@@ -6,6 +6,7 @@ from functools import lru_cache
 
 from app.domain.catalog_characteristics import triplet
 from app.domain.characteristics import dictionary, key
+from app.domain.terms import area_for
 from app.domain.valve_requirements import FLANGE
 from app.domain.valve_requirements import requirements as valve_requirements
 from app.domain.vzlet_ter import requirements as meter_requirements
@@ -94,10 +95,13 @@ def designation_parts(value, kind):
     return []
 
 
-@lru_cache(maxsize=4096)
 def interpreted(text: str, context: str):
+    return _interpret(dictionary(), text, context)
+
+
+@lru_cache(maxsize=4096)
+def _interpret(d, text: str, context: str):
     """Известные грамматики дают и значение, и конкретное место его происхождения."""
-    d = dictionary()
     result = list(valve_requirements(text, context))
     flange_ranges = [m.span() for m in FLANGE.finditer(text)] if result else []
     for parts, fragment in meter_requirements(text, context):
@@ -191,12 +195,15 @@ def supported(row, proposal, parsed):
         and not isinstance(u, str)
     ):
         return None, "Неверный тип значения"
-    if n not in d.definitions:
+    link = d.describe(n, u, area_for(row.get("name", "")))
+    n = link["name"]
+    if not link["definition_id"] or link["resolution"] == "general":
         return None, "Название отсутствует среди канонических"
     inputs = [row.get(k) or "" for k in FIELDS]
     if not any(e in field for field in inputs):
         return None, "Фрагмент отсутствует в исходной строке"
-    fact, issue = d.fact(n, v, u)
+    name, val, symbol, issue = d.normalized(n, v, u or "", link["area"])
+    fact = dict(link, name=name, value=val, unit=symbol)
     if issue:
         return None, issue
 
@@ -233,10 +240,11 @@ def supported(row, proposal, parsed):
     ):
         if boundary(v).search(e) and not any(v in fragment for _, fragment in parsed):
             return fact, None
-    for label in [n, *d.definitions[n]["aliases"]]:
+    for label in [link["original_name"], n, *d.definitions[n]["aliases"]]:
         match = re.search(re.escape(label) + r"\s*[:=]\s*(.+)$", e, re.I)
         if match:
-            explicit, err = d.fact(n, match[1])
+            label, value, unit, err = d.normalized(n, match[1], "", link["area"])
+            explicit = dict(name=label, value=value, unit=unit)
             if not err and same(fact, explicit):
                 return fact, None
     return None, "Значение или его назначение не подтверждено фрагментом"

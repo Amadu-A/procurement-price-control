@@ -3,6 +3,7 @@
 
 import re
 from collections.abc import Iterable
+from contextvars import ContextVar
 
 from app.domain.characteristics import dictionary, key
 from app.domain.energy_request import request as energy_request
@@ -10,12 +11,15 @@ from app.domain.kpsr_request import request as valve_request
 from app.domain.specification_characteristic_matching import essentials, product_type
 from app.domain.specification_evidence import comparable, parsed_fields
 from app.domain.specification_facts import literal_facts
-from app.domain.specification_grounding import SOURCES, literal, resolve, source_field
+from app.domain.specification_grounding import SOURCES, literal, source_field
 from app.domain.specification_measurements import measurements
 from app.domain.specification_profiles import KINDS, LABELS, UNITS, profile
 from app.domain.specification_technical import FAMILIES, requirements, technical_family
 from app.domain.structured_matching import comparison_input
+from app.domain.terms import area_for
 from app.domain.valve_requirements import requested
+
+_area = ContextVar("term_area", default="")
 
 PROJECT_RULE = re.compile(
     r"без замен\w*|без аналог\w*|по чертеж\w*|по проект\w*|только данн\w*|не допуска\w*|"
@@ -65,11 +69,16 @@ def characteristic(
     scope: str = "",
     compare: bool = False,
     limitation: str = "",
+    resolved: dict | None = None,
 ) -> dict:
-    name, resolution = resolve(label)
+    link = resolved or dictionary().describe(label, unit, _area.get())
+    name, resolution = link["name"], link["resolution"]
+    if link.get("unit_issue") and origin == "vlm":
+        compare = False
+        limitation = link["unit_issue"]
     spec = dictionary().definitions.get(name, {})
-    if not scope and name == "Рама" and resolution == "general":
-        scope = "рама"
+    scope = scope or link.get("scope", "")
+    role = role or link.get("role", "")
     if not scope and name == "Толщина стали":
         scope = "сталь"
     if not role:
@@ -82,6 +91,16 @@ def characteristic(
         name=name,
         original_name=label,
         resolution=resolution,
+        **{
+            k: link.get(k)
+            for k in (
+                "definition_id",
+                "alias_id",
+                "resolution_source",
+                "area",
+                "dictionary_revision",
+            )
+        },
         role=role,
         scope=scope,
         value=str(value),
@@ -213,11 +232,21 @@ def merge(facts: list, item: dict) -> None:
 
 def model_constraint(row: dict, item: dict) -> dict | None:
     """Только однозначные обозначения и типы могут сами становиться строгим словарным условием."""
-    if item["resolution"] not in {"canonical", "alias"} or item["operator"] != "=" or item["unit"]:
+    if (
+        item["resolution"] not in {"canonical", "alias"}
+        or item["operator"] != "="
+        or item.get("unit_issue")
+    ):
         return None
     d = dictionary()
     n, v = item["name"], item["value"]
     role = d.definitions[n].get("role")
+    if d.definitions[n].get("custom_role") or (item["resolution"] == "alias" and not role):
+        label, value, unit, issue = d.normalized(n, v, item["unit"] or "", item.get("area", ""))
+        typed = dict(name=label, value=value, unit=unit)
+        return None if issue else dict(**typed, evidence=item["evidence"], origin="vlm")
+    if item["unit"]:
+        return None
     if role == "type":
         if not key(row["name"].lstrip(" -–—")).startswith(key(v)) or re.search(r"\d", v):
             return None
@@ -302,6 +331,7 @@ def model_facts(
             unit=item["unit"],
             operator=item["operator"],
             source=item["source"],
+            resolved=item,
             origin="vlm",
         )
         if ordinary and (typed := model_constraint(row, item)):
@@ -351,6 +381,14 @@ def describe_constraints(
 
 def prepare(row: dict, proposals: list, *, names: bool = True) -> dict:
     """Объединение до запроса к каталогу. Проекции хранятся вместе в контрольной точке."""
+    token = _area.set(area_for(row["name"]))
+    try:
+        return _prepare(row, proposals, names)
+    finally:
+        _area.reset(token)
+
+
+def _prepare(row, proposals, names):
     custom = profile(row)
     family = technical_family(row)
     technical = requirements(row, family) if family else []

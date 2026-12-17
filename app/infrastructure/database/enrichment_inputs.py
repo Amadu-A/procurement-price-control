@@ -5,7 +5,7 @@ from sqlalchemy import text
 
 from app.domain.catalog_characteristics import raw_parameters
 from app.domain.catalog_enrichment import input_hash
-from app.domain.characteristics import dictionary, key
+from app.domain.characteristics import key
 
 OTHER = """s.archived_at IS NULL AND NOT EXISTS
     (SELECT 1 FROM supplier_sources vi WHERE vi.supplier_id=o.supplier_id AND vi.adapter='vi_openapi')
@@ -93,12 +93,10 @@ async def inputs(conn, ids, supplier=None, *, offer_ids=None, selective_only=Fal
                 "catalog_name",
             )
         }
-        d = dictionary()
         fields["structured"] = sorted(
             (n, v, u)
             for n, v, u in raw_parameters({"param": row["params"]})
-            if key(n) in d.names
-            and not any(w in key(n) for w in ("цен", "налич", "скидк", "остаток"))
+            if not any(w in key(n) for w in ("цен", "налич", "скидк", "остаток"))
         )
         # Имя объединённой карточки даёт контекст, доказательством служит текст конкретного SKU.
         signature = input_hash({k: v for k, v in fields.items() if k != "catalog_name"})

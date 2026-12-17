@@ -9,6 +9,32 @@
   <div><dt>Налоговая база, курс, доставка</dt><dd><a href="/procurement">Параметры расчёта закупки</a></dd></div>
 </dl>
 {% if operator %}
+<section class="panel terms" id="terms" aria-labelledby="terms-heading">
+  <header><h2 id="terms-heading">Справочник характеристик</h2><small id="terms-version"></small></header>
+  <div class="term-tools" role="group" aria-label="Разделы справочника">
+    <button type="button" data-tab="definitions" aria-pressed="true">Характеристики</button>
+    <button type="button" data-tab="review" aria-pressed="false">На проверке</button>
+    <button type="button" data-tab="history" aria-pressed="false">Журнал изменений</button>
+  </div>
+  <form class="term-tools" id="term-search" role="search">
+    <input type="search" aria-label="Имя или алиас" placeholder="Название или алиас" maxlength="250">
+    <select aria-label="Предложение" hidden>
+      <option value="">Все предложения</option><option value="alias">Новый алиас</option>
+      <option value="definition">Новая характеристика</option><option value="ambiguous">Неоднозначно</option>
+    </select>
+    <button class="button">Найти</button>
+    <button type="button" id="term-batch" hidden disabled>Проверить группу</button>
+  </form>
+  <output aria-live="polite"></output>
+  <div id="term-duplicates"></div>
+  <div id="term-rows"></div>
+  <div class="term-tools" id="term-pages"></div>
+  <dialog aria-labelledby="term-caption"><form class="form"><h2 id="term-caption"></h2>
+    <div id="term-inputs"></div><output aria-live="polite"></output>
+    <div class="term-tools"><button type="button" data-close>Отмена</button><button class="button" type="submit">Подтвердить</button></div>
+  </form></dialog>
+</section>
+<script type="module" src="/static/terms.js"></script>
 <form class="panel form settings" id="product-index">
   <h2>Поиск товаров</h2>
   <dl><dt>Состояние Qdrant</dt><dd data-index="state">Загрузка…</dd>

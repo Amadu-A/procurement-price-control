@@ -11,6 +11,7 @@ from time import monotonic
 from urllib.request import urlopen
 from uuid import UUID, uuid4
 
+from app import term_cli
 from app.application.vi_openapi import BASE, profile
 from app.composition.container import Container
 from app.infrastructure.database.characteristics import backfill, inventory
@@ -58,6 +59,10 @@ async def execute(args) -> int:
         return 0
     container = Container(settings)
     try:
+        if args.command == "characteristics":
+            output(await term_cli.execute(container, args))
+            return 0
+        await container.terms.pin()
         if args.command == "connect-vi-openapi":
             config = profile(BASE, {"quote_skus": args.quote_sku})
             output(
@@ -146,6 +151,7 @@ async def execute(args) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="command", required=True)
+    term_cli.configure(modes)
     for name in ("health", "broker", "bootstrap", "refresh-santech", "report"):
         modes.add_parser(name)
     modes.add_parser("merge-products", help="Диагностика консолидации каталога").add_argument(
