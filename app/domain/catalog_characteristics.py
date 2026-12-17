@@ -167,7 +167,7 @@ def compose(observations: list, previous: dict):
             preferred, best = group, rank
         sources.append(
             dict(
-                signature=signature,
+                signature=list(signature),
                 observation_id=row.get("observation_id"),
                 observed_at=str(row.get("observed_at") or ""),
                 group=list(group),

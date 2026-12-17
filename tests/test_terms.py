@@ -41,6 +41,7 @@ def test_unknown_from_import_and_model():
     patch = compose([src], {})
     meta = patch["characteristic_provenance"]
     assert meta["sources"][0]["issues"][0]["evidence"] == f["evidence"]
+    assert json.loads(json.dumps(meta)) == meta
     assert compose([src], meta) is None
     assert compose([src], dict(meta, revision=-1))
 
