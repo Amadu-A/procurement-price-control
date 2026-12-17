@@ -15,6 +15,7 @@ from app.domain.catalog import fingerprint
 from app.domain.ld_fittings import ld_source_key
 from app.domain.specification_article_codes import DASHES, article, spellings, title_key
 from app.domain.specification_candidates import index_spellings, token_pattern
+from app.domain.xlsx_profile import ZENON_SKU
 from app.infrastructure.database.catalog import (
     current_source,
     ld_fitting_products,
@@ -193,6 +194,23 @@ class SpecificationCatalog:
 
     async def articles(self, codes: set[str]) -> dict:
         found = await self._article_fields(codes)
+        # Код заказа сравниваем целиком по индексу серии, вне индекса MPN.
+        skus = sorted(k for k in codes if ZENON_SKU.fullmatch(k))
+        if skus:
+            async with self.engine.connect() as conn:
+                for start in range(0, len(skus), 512):
+                    query = (
+                        select(offers.c.sku, offers.c.product_id)
+                        .join_from(offers, sources, sources.c.id == offers.c.source_id)
+                        .where(
+                            sources.c.config["parser"].astext == "zenon_xlsx",
+                            offers.c.source_item_key.in_(skus[start : start + 512]),
+                            offers.c.source_item_key == offers.c.sku,
+                            offers.c.is_available_in_source,
+                        )
+                    )
+                    for sku, pid in await conn.execute(query):
+                        found[sku].add(str(pid))
         for key, ids in (await self.article_titles(codes)).items():
             found[key].update(ids)
         return found
@@ -364,7 +382,15 @@ class SpecificationCatalog:
                             offers.c.supplier_id,
                             offers.c.original_brand,
                             offers.c.original_manufacturer,
+                            case(
+                                (
+                                    sources.c.config["parser"].astext == "zenon_xlsx",
+                                    suppliers.c.name,
+                                )
+                            ).label("sku_owner"),
                         )
+                        .join_from(offers, sources, sources.c.id == offers.c.source_id)
+                        .join_from(offers, suppliers, suppliers.c.id == offers.c.supplier_id)
                         .where(offers.c.product_id.in_(batch), offers.c.is_available_in_source)
                         .order_by(offers.c.id)
                     )
@@ -377,6 +403,7 @@ class SpecificationCatalog:
                                     "id": str(row["id"]),
                                     "name": row["original_name"],
                                     "sku": row["sku"],
+                                    "sku_owner": row["sku_owner"],
                                     "supplier_id": str(row["supplier_id"]),
                                     "mpn": row["mpn_raw"],
                                     "article": row["supplier_article"],

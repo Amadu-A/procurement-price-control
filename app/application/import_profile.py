@@ -1,6 +1,10 @@
 # app/application/import_profile.py
 """Отпечатки эффективного профиля и правил ключа позиции."""
 
+import re
+from datetime import date
+
+from app.application.source_ports import SourceFormatError
 from app.domain.catalog import fingerprint
 from app.domain.xlsx_profile import KEY_FIELDS, header_key
 
@@ -18,7 +22,19 @@ _LAYOUT = (
     "parser",
     "kit_price_role",
     "kpsr_discounts",
+    "recipient_organization_guid",
 )
+
+
+def lotar_date(filename: str) -> date:
+    """Дата действует только для профиля с подтверждённым суффиксом ДДММГГ."""
+    match = re.search(r"(?<!\d)(\d\d)(\d\d)(\d\d)\.xlsx$", filename, re.I)
+    if match:
+        try:
+            return date(2000 + int(match[3]), int(match[2]), int(match[1]))
+        except ValueError:
+            pass
+    raise SourceFormatError("Лотар. Проверьте дату в конце имени файла, нужен формат ДДММГГ.xlsx")
 
 
 def import_hashes(source: dict, algorithm: str) -> dict[str, str]:

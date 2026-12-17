@@ -1,0 +1,177 @@
+# tests/test_lotar_zenon_postgres.py
+"""Публикация двух независимых серий на отдельной тестовой PostgreSQL."""
+
+import os
+from decimal import Decimal
+from uuid import UUID, uuid4
+
+import pytest
+from sqlalchemy import select
+
+from app.domain.specification_inputs import prepare
+from app.infrastructure.database.schema import offers, price_lists, versions
+from tests.test_lotar_zenon import FIRST, PANEL, SECOND, book
+from tests.test_postgres import consume, ok
+from tests.test_postgres import flow as flow
+from tests.test_specification_commercial import line, priced
+
+pytestmark = pytest.mark.skipif(
+    not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Нужна отдельная PostgreSQL"
+)
+
+
+@pytest.mark.asyncio
+async def test_two_books_keep_identity_and_restrict_costs(flow):
+    client, c = flow
+    buyer = uuid4()
+
+    async def create(key):
+        owner = ok(
+            await client.post(
+                "/api/v1/suppliers",
+                json=dict(name=f"{key} {uuid4().hex[:6]}", create_default_source=False),
+            ),
+            201,
+        )
+        config = dict(parser=key + "_xlsx")
+        if key == "lotar":
+            config["recipient_organization_guid"] = str(buyer)
+        return ok(
+            await client.post(
+                f"/api/v1/suppliers/{owner['id']}/sources",
+                json=dict(name=key, code=key, kind="xlsx", full_catalog=True, config=config),
+            ),
+            201,
+        )["id"]
+
+    lotar, zenon = await create("lotar"), await create("zenon")
+
+    async def send(sid, content, *, failure=False, name="другой_091226.xlsx"):
+        response = ok(
+            await client.post(
+                "/api/v1/price-lists/upload",
+                data=dict(source_id=sid),
+                files=dict(file=(name, content)),
+            ),
+            202,
+        )
+        job = await consume(c, response["id"])
+        assert job["status"] == ("failed" if failure else "succeeded"), job["error"]
+        return job["progress"]
+
+    async def state(sid):
+        async with c.engine.connect() as conn:
+            return {
+                r.source_item_key: r
+                for r in await conn.execute(
+                    select(
+                        offers.c.source_item_key,
+                        offers.c.id,
+                        offers.c.product_id,
+                        offers.c.current_version_id,
+                        offers.c.is_available_in_source,
+                        versions.c.listed_price,
+                        versions.c.organization_guid,
+                    )
+                    .join_from(offers, versions, versions.c.id == offers.c.current_version_id)
+                    .where(offers.c.source_id == UUID(sid))
+                )
+            }
+
+    # Достаточно строк для штатной проверки полноты при пропадании одной цены.
+    rest = [(f"TEST-{i:03d}/4", f"Деталь TEST-{i:03d}/4", 100) for i in range(10)]
+    first = book(True, [FIRST, SECOND, *rest])
+    assert (await send(lotar, first))["new_products"] == 12
+    before = await state(lotar)
+    target = before[FIRST[0]]
+    assert target.organization_guid == buyer and target.listed_price == 230
+    assert target.product_id != before[SECOND[0]].product_id
+    assert (await send(lotar, first))["unchanged_file"]
+    assert before == await state(lotar)
+    await send(lotar, first, failure=True, name="без-даты.xlsx")
+
+    fillers = [(f"00-{i:08d}", f"Лист ПВХ {i} мм", 10.05) for i in range(1, 11)]
+    sheet = book(False, [PANEL, *fillers, PANEL])
+    assert (await send(zenon, sheet))["new_products"] == 11
+    current = await state(zenon)
+    assert (await send(zenon, sheet))["unchanged_file"]
+    assert len(current) == 11 and current[PANEL[0]].listed_price == 16879
+    await send(zenon, first, failure=True)
+    await send(zenon, book(False, [PANEL], bad=True), failure=True)
+    assert current == await state(zenon)
+
+    assert str(buyer) in (await client.get("/specification-pricing")).text
+
+    async def verify_lotar(expected):
+        by_item, _ = await c.spec_catalog.commercial([target.product_id])
+        (offer,) = by_item[str(target.product_id)]
+        assert not priced(line(), offer)
+        assert not priced(line(), offer, context=dict(organization_guid=uuid4()))
+        selected = priced(line(), offer, context=dict(organization_guid=buyer))
+        assert (Decimal(selected["total"]) if selected else None) == expected
+
+    await verify_lotar(230)
+    panel = current[PANEL[0]]
+    by_item, _ = await c.spec_catalog.commercial([panel.product_id])
+    reasons = []
+    assert not priced(line(unit="м"), *by_item[str(panel.product_id)], reasons=reasons)
+    assert "единица цены" in reasons[0]
+    detail = await c.catalog.product_detail(panel.product_id)
+    assert detail["summary"]["price_from"] is None
+    assert detail["selected"][0]["quote"]["label"] == "Розничная цена"
+
+    for q in (FIRST[0], PANEL[0], PANEL[1]):
+        results = ok(await client.get("/api/v1/products", params={"q": q}))
+        assert results["total"] >= 1
+    for item in [FIRST, SECOND, PANEL, fillers[0]]:
+        row = dict(
+            row_id=1,
+            name=f"{item[1]} {item[0]}" if item in (PANEL, fillers[0]) else item[1],
+            brand="",
+            note="",
+            article="",
+            unit="шт.",
+            quantity="1",
+        )
+
+        features = {"1": prepare(row, [])}
+        exact = await c.spec_pricing.exact([row], features)
+        if item in (FIRST, SECOND):
+            assert exact["1"][0] == str(before[item[0]].product_id), features["1"].get(
+                "article_decision"
+            )
+        else:
+            assert not exact
+            assert features["1"]["candidates"][0]["product_id"] == str(current[item[0]].product_id)
+            assert features["1"]["article_decision"]["kind"] == "insufficient"
+    for price in (None, 241):
+        await send(lotar, book(True, [*reversed(rest), SECOND, (*FIRST[:2], price)]))
+        updated = await state(lotar)
+        assert current == await state(zenon)
+        item = updated[FIRST[0]]
+        assert item.product_id == target.product_id and item.id == target.id
+        assert item.listed_price == price and item.is_available_in_source
+        assert len(updated) == len(before)
+        await verify_lotar(price)
+    async with c.engine.connect() as conn:
+        assert (
+            len(
+                list(
+                    await conn.scalars(
+                        select(price_lists.c.id).where(
+                            price_lists.c.source_id == UUID(lotar), price_lists.c.path.is_not(None)
+                        )
+                    )
+                )
+            )
+            == 2
+        )
+        old = await conn.scalar(
+            select(versions.c.listed_price).where(versions.c.id == target.current_version_id)
+        )
+        assert old == 230
+    bad = book(False, [PANEL, *fillers, (*PANEL[:2], 1)])
+    report = await send(zenon, bad)
+    assert report["conflicts"] == 1 and report["published_codes"] == 10
+    assert not (await state(zenon))[PANEL[0]].is_available_in_source
+    assert await state(lotar) == updated

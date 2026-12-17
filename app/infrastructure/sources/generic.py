@@ -212,6 +212,23 @@ def product_row(
     }
 
 
+def mark_duplicate(item: dict, signatures: dict[str, str]) -> None:
+    """Разделы не меняют коммерческое предложение. Расхождения разбирает общий импорт."""
+    key = item["source_key"]
+    values = item["values"]
+    signature = fingerprint(
+        {
+            k: (normalize_text(v) if k in {"name", "brand"} else v)
+            for k, v in values.items()
+            if k != "category_path"
+        }
+    )
+    if key in signatures and signatures[key] != signature:
+        item["duplicate_conflict"] = True
+    item["primary"] = key not in signatures
+    signatures[key] = signature
+
+
 class GenericParser(SantechParser):
     def parse_configured(
         self,
@@ -374,19 +391,7 @@ class GenericParser(SantechParser):
                 variant_grid,
                 sections,
             ):
-                key = item["source_key"]
-                values = item["values"]
-                signature = fingerprint(
-                    {
-                        k: (normalize_text(v) if k in {"name", "brand"} else v)
-                        for k, v in values.items()
-                        if k != "category_path"
-                    }
-                )
-                if key in signatures and signatures[key] != signature:
-                    item["duplicate_conflict"] = True
-                item["primary"] = key not in signatures
-                signatures[key] = signature
+                mark_duplicate(item, signatures)
                 rows.append(item)
             completed += shape.rows - head.last
             checkpoint(completed, row_total)

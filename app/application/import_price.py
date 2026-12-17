@@ -10,7 +10,7 @@ from time import monotonic
 from typing import Protocol
 from urllib.parse import unquote, urlsplit
 
-from app.application.import_profile import import_hashes
+from app.application.import_profile import import_hashes, lotar_date
 from app.application.source_ports import (
     SourceAccessError,
     SourceConnectionResult,
@@ -125,6 +125,12 @@ class ImportPrice:
         sha256 = await asyncio.to_thread(self.digest, path)
         if job["request_sha256"] and sha256 != job["request_sha256"]:
             raise SourceFormatError("Контрольная сумма временного файла изменилась")
+        if source["config"].get("parser") == "lotar_xlsx":
+            day = lotar_date(filename or "")
+            if previous and previous["sha256"] == sha256 and day != previous["price_date"]:
+                raise SourceFormatError(
+                    "Дата в имени отличается от даты уже принятого файла Лотара"
+                )
         if same_profile and previous and previous["sha256"] == sha256:
             await self.store.unchanged(job, source, previous, download, "unchanged_file")
             path.unlink(missing_ok=True)

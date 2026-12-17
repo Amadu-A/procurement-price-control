@@ -50,6 +50,7 @@ from app.infrastructure.database.schema import (
 
 _QUOTE_COLUMNS = (
     "price_status",
+    "source_terms",
     "price_without_vat",
     "retail_price",
     "wholesale_price",
@@ -366,6 +367,21 @@ class Catalog:
             ),
         )
 
+    async def personal_buyers(self) -> list[dict]:
+        """Показываем операторам только настроенные идентификаторы покупателей."""
+        guid = sources.c.config["recipient_organization_guid"].astext
+        return await self.rows(
+            select(guid.label("guid"))
+            .join_from(sources, suppliers, sources.c.supplier_id == suppliers.c.id)
+            .where(
+                suppliers.c.archived_at.is_(None),
+                sources.c.config["parser"].astext == "lotar_xlsx",
+                guid.is_not(None),
+            )
+            .distinct()
+            .order_by(guid)
+        )
+
     async def source_choices(self):
         return await self.cache.get(
             "sources",
@@ -375,6 +391,7 @@ class Catalog:
                     sources.c.id,
                     sources.c.name,
                     sources.c.kind,
+                    sources.c.config["parser"].astext.label("parser"),
                     sources.c.supplier_id,
                     (sources.c.url.is_not(None) & sources.c.enabled).label("online"),
                 )

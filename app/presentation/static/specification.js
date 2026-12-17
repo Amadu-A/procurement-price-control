@@ -46,7 +46,7 @@ if (form) {
     let ready = false, busy = false, job = null, generation = 0;
     function lock(value) {
         busy = value;
-        for (const input of form.querySelectorAll("input")) input.disabled = value;
+        for (const input of form.querySelectorAll("input, select")) input.disabled = value;
         start.disabled = value || !ready;
         remove.disabled = value;
     }
@@ -101,6 +101,8 @@ if (form) {
         if (busy || !ready) return;
         const body = new FormData(); body.set("file",file.files[0]);
         const params = new URLSearchParams();
+        const buyer = form.elements.organization_guid?.value;
+        if (buyer) params.set("organization_guid", buyer);
         if (form.elements.web?.checked) {
             params.set("web","true");
             params.set("web_mode",form.elements.web_mode.value);

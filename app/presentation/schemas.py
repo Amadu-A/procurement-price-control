@@ -260,10 +260,13 @@ class SourceConfig(Input):
             "newinex_xlsx",
             "veda_xls",
             "elcom_xlsx",
+            "lotar_xlsx",
+            "zenon_xlsx",
             "grandfar_xlsx",
         ]
         | None
     ) = None
+    recipient_organization_guid: UUID | None = None
     kpsr_discounts: KpsrDiscounts | None = None
     kit_price_role: Literal["unconfirmed", "purchase", "internal_sale"] | None = None
     structured_only: bool = False
@@ -303,6 +306,10 @@ class SourceConfig(Input):
 
     @model_validator(mode="after")
     def workbook_layout(self):
+        if self.recipient_organization_guid is not None and (
+            self.parser != "lotar_xlsx" or not self.recipient_organization_guid.int
+        ):
+            raise ValueError("Укажите действующий идентификатор покупателя для прайса Лотара")
         if (self.parser == KPSR_PROFILE) != bool(self.kpsr_discounts):
             raise ValueError("Для прайса КПСР задайте обе скидки и основание условий")
         if self.kit_price_role and self.parser != "vzlet_armatura_xlsx":
@@ -319,6 +326,8 @@ class SourceConfig(Input):
             "gazovik_xlsx",
             "efi_standard",
             "efi_special",
+            "lotar_xlsx",
+            "zenon_xlsx",
         }:
             self.structured_only = True
         if self.header_end_row is not None and (

@@ -44,6 +44,14 @@
         <span id="spec-count" aria-live="polite">Excel или JSON</span></label>
       <button type="button" class="button button--plain" data-remove hidden aria-label="Убрать выбранный файл" title="Убрать выбранный файл">×</button>
     </div>
+    {% if buyers %}
+    <label>Организация-покупатель
+      <select name="organization_guid" title="Персональные цены действуют только для выбранного покупателя">
+        <option value="">Без персональных цен</option>
+        {% for buyer in buyers %}<option value="{{ buyer.guid }}">ВЗЛЕТ-МСК{% if buyers|length > 1 %} · {{ buyer.guid }}{% endif %}</option>{% endfor %}
+      </select>
+    </label>
+    {% endif %}
     {% if web_enabled %}
     <label><input type="checkbox" name="web" aria-controls="spec-online-options"> Поиск предложений в интернете</label>
     <div id="spec-online-options" hidden>

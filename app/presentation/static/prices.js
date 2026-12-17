@@ -12,7 +12,18 @@ export function initializePrices() {
         const download = form.querySelector("[data-download]");
         const file = form.querySelector("[data-file]");
         const drop = form.querySelector("[data-drop]");
+        const hint = form.querySelector("[data-file-date]");
+        function fileDate() {
+            hint.hidden = source.selectedOptions[0]?.dataset.parser !== "lotar_xlsx";
+            if (hint.hidden) return;
+            const stamp = file.files[0]?.name.match(/(?:^|\D)(\d\d)(\d\d)(\d\d)\.xlsx$/i);
+            hint.textContent = stamp
+                ? 'Проверьте дату прайса Лотара в имени файла — ' + stamp[1] + '.' + stamp[2] + '.20' + stamp[3]
+                : "В конце имени прайса Лотара должна быть дата в формате ДДММГГ.xlsx.";
+        }
+        file.addEventListener("change", fileDate);
         const online = () => {
+            fileDate();
             const option = source.selectedOptions[0];
             const catalog = option?.dataset.kind === "openapi";
             download.disabled = option?.dataset.online !== "yes";
@@ -45,6 +56,7 @@ export function initializePrices() {
         });
         drop.addEventListener("drop", event => {
             if (event.dataTransfer.files.length === 1) file.files = event.dataTransfer.files;
+            fileDate();
         });
         form.addEventListener("submit", event => {
             event.preventDefault();

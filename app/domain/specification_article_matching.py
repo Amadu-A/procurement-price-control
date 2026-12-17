@@ -31,7 +31,7 @@ from app.domain.structured_matching import assess, offer_contexts
 
 _LABEL = {"Article": "Артикул (N)", "Caption": "Наименование (C)", "Brand": "Бренд"}
 _EXTRA_TYPES = re.compile(
-    r"\b(?:затвор|задвижка|фильтр|муфта|отвод|амперметр|датчик|реле|манометр|регулятор|вентиль|фитинг|редуктор|расходомер|двигатель)\b"
+    r"\b(?:затвор|задвижка|фильтр|муфта|отвод|амперметр|датчик|реле|манометр|регулятор|вентиль|фитинг|американка|редуктор|расходомер|двигатель)\b"
 )
 
 
@@ -405,6 +405,19 @@ def decide(
         ):
             continue
         by_code[code].add(pid)
+    scoped = [(r, seller) for r in records for seller in r["suppliers"] if seller.get("sku_owner")]
+    # Предложение по внутреннему коду можно проверить, но нельзя выбирать как MPN.
+    # Чужая серия с тем же номером не должна получить приоритет по одному номеру.
+    scoped_only = {}
+    for r, seller in scoped:
+        code = r["code"]
+        named = whole(article(seller["sku_owner"]), row["name"])
+        if named or not by_code:
+            scoped_only[seller["offer_id"]] = (code, r["product_id"], seller["sku_owner"])
+    if scoped_only:
+        by_code.clear()
+        for code, pid, _ in scoped_only.values():
+            by_code[code].add(pid)
     if not by_code:
         _explain(
             decision,
@@ -438,7 +451,18 @@ def decide(
         for pid in sorted(ids):
             if pid not in groups:
                 groups[pid] = _assess_card(row, features, cards[pid], code, brands)
-    if mismatch:
+    if scoped_only:
+        names = ", ".join(sorted({name for _, _, name in scoped_only.values()}))
+        chosen, kind, reason = (
+            [],
+            "insufficient",
+            f"Код заказа поставщика {names}. MPN не подтверждён",
+        )
+        for pid, checks in groups.items():
+            groups[pid] = [o for o in checks if o.get("id") in scoped_only]
+            for o in groups[pid]:
+                o["article_evidence"] = "supplier_sku"
+    elif mismatch:
         chosen, kind, reason = [], "conflict", "Указаны разные исполнения артикула"
     elif len(by_code) > 1:
         # Даже одна карточка может содержать разные MPN в предложениях продавцов.

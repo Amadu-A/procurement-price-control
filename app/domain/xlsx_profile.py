@@ -21,6 +21,7 @@ LD_PRIDE_PROFILE = "ld_pride_xls"
 VZLET_ARMATURA_PROFILE = "vzlet_armatura_xlsx"
 VZLET_TER_PROFILE = "vzlet_ter"
 KPSR_PROFILE = "kpsr_price"
+ZENON_SKU = re.compile(r"[0-9]{11}|[0-9]{2}-[0-9]{8}")
 EQUIPMENT_PROFILES = frozenset(
     [
         "teplosila_xls",
@@ -33,6 +34,8 @@ EQUIPMENT_PROFILES = frozenset(
         "newinex_xlsx",
         "veda_xls",
         "elcom_xlsx",
+        "lotar_xlsx",
+        "zenon_xlsx",
     ]
 )
 

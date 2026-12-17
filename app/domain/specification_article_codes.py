@@ -11,6 +11,7 @@ from app.domain.specification_characteristic_matching import (
     contains,
     organization,
 )
+from app.domain.xlsx_profile import ZENON_SKU
 
 DASHES = "-‐‑‒–—−"
 _TRANSLATION = str.maketrans(dict.fromkeys(DASHES, "-"))
@@ -101,7 +102,11 @@ def possible_codes(name: str) -> set[str]:
                 )
             ):
                 continue
-            if not marked and re.fullmatch(r"\d+-\d+|\d{3,4}[kк]", code):
+            if (
+                not marked
+                and re.fullmatch(r"\d+-\d+|\d{3,4}[kк]", code)
+                and not ZENON_SKU.fullmatch(code)
+            ):
                 continue
             if marked or any(c.isdigit() for c in code):
                 result.add(code)
@@ -182,7 +187,15 @@ def evidence(code: str, card: dict) -> dict:
     for offer in offers:
         if article(offer.get("mpn")) == code:
             sources.append("supplier_offers.mpn_raw")
-        if article(offer.get("article")) == code:
+        if offer.get("sku_owner") and article(offer.get("sku")) == code:
+            sellers.append(
+                dict(
+                    supplier_id=offer.get("supplier_id"),
+                    offer_id=offer["id"],
+                    sku_owner=offer["sku_owner"],
+                )
+            )
+        elif article(offer.get("article")) == code:
             sellers.append(dict(supplier_id=offer.get("supplier_id"), offer_id=offer["id"]))
     # Старые клиенты exact_match передают готовый индекс MPN и краткие карточки.
     if "mpn" not in card and "offer_facts" not in card and not card.get("articles"):

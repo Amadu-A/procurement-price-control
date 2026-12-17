@@ -51,6 +51,7 @@ from app.infrastructure.database.term_registry import Registry
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
 from app.infrastructure.sources.browser import BrowserPublication
+from app.infrastructure.sources.coded_xlsx import LotarParser, ZenonParser
 from app.infrastructure.sources.econ import VERSION as ECON_VERSION
 from app.infrastructure.sources.econ import parse_econ
 from app.infrastructure.sources.efi import VERSION as EFI_VERSION
@@ -234,6 +235,8 @@ class Container:
             "newinex_xlsx": NewinexParser,
             "veda_xls": VedaParser,
             "elcom_xlsx": ElcomParser,
+            "lotar_xlsx": LotarParser,
+            "zenon_xlsx": ZenonParser,
         }
 
         def parse(path, source, checkpoint):
