@@ -18,7 +18,7 @@ from app.domain.specification_seller import check_product, quote
 
 # При изменении промпта или схемы не используем старые результаты.
 FORMAT = "responses-v1"
-PROMPT = "procurement-1"
+PROMPT = "procurement-2"
 PAUSE = {"quota", "auth", "model", "not_configured", "rate", "timeout", "network", "invalid"}
 
 

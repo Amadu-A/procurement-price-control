@@ -37,7 +37,8 @@ PROMPT = """Ты ищешь предложения российских пост
 
 Верни только объект JSON с массивом offers. Без Markdown и пояснений вне JSON. Если подходящих предложений нет, верни {"offers":[]}.
 Поля элемента — supplier, product_name, url, article, brand, relation, differences, price, currency, unit, pack_quantity, pack_unit, price_kind, min_quantity, vat, availability, region, evidence, reason.
-relation принимает exact, analogue или uncertain. differences — массив строк. price, pack_quantity и min_quantity — десятичные строки с точкой или null. currency — код валюты или null. Остальные неизвестные скалярные поля — null."""
+relation принимает exact, analogue или uncertain. differences — массив строк. price, pack_quantity и min_quantity — десятичные строки с точкой или null. currency — код валюты или null. Остальные неизвестные скалярные поля — null.
+Сервер уже выполняет web_search и передаёт найденные страницы. Сразу дай итоговый JSON по этим источникам. Не вызывай инструменты в тексте. Используй краткие названия, короткие цитаты и только существенные отличия. В первую очередь верни до трёх прямых карточек с ценой."""
 
 _PRIVATE = re.compile(
     r"(?i)(?:\b(?:authorization|bearer|basic\s+[a-z0-9+/]{12,}|private[ _-]?key)\b"
@@ -104,6 +105,31 @@ class _Offer(BaseModel):
         if value is not None and Decimal(value) <= 0:
             raise ValueError("Ожидается положительное число или null")
         return value
+
+
+def output_format() -> dict:
+    """Для Responses указываем схему финального сообщения отдельно от схемы проверки данных."""
+    properties = {}
+    for key in _Offer.model_fields:
+        if key == "differences":
+            spec = {"type": "array", "items": {"type": "string"}}
+        elif key == "relation":
+            spec = {"type": "string", "enum": ["exact", "analogue", "uncertain"]}
+        elif key in ("url", "product_name"):
+            spec = {"type": "string"}
+        else:
+            spec = {"type": ["string", "null"]}
+        properties[key] = spec
+    item = dict(
+        type="object", properties=properties, additionalProperties=False, required=list(properties)
+    )
+    schema = dict(
+        type="object",
+        properties={"offers": {"type": "array", "items": item}},
+        required=["offers"],
+        additionalProperties=False,
+    )
+    return dict(format=dict(type="json_schema", name="offers", strict=True, schema=schema))
 
 
 def _object(value) -> dict:
@@ -182,6 +208,12 @@ def _parse_search(data: dict) -> dict:
         for p in content
         if p.get("type") == "output_text" and isinstance(p.get("text"), str)
     )
+    if not text.strip():
+        raise KimiError(
+            "no_message",
+            "Поиск Kimi выполнен, но итоговый ответ с предложениями отсутствует",
+            metrics=metrics,
+        )
     try:
         document = json.loads(text)
     except (ValueError, RecursionError):
@@ -476,6 +508,8 @@ class KimiClient:
             )
         body = dict(
             model=self.settings.kimi_model,
+            text=output_format(),
+            reasoning={"effort": "low"},
             tools=[dict(type="web_search")],
             include=["web_search_call.action.sources"],
             stream=False,

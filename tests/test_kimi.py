@@ -100,8 +100,13 @@ async def test_contract_single_post_and_source():
         assert KEY.encode() not in request.content
         body = json.loads(request.content)
         assert json.loads(body.pop("input")) == ITEM
+        fmt = body.pop("text")["format"]
+        assert fmt["type"] == "json_schema" and fmt["strict"]
+        offer = fmt["schema"]["properties"]["offers"]["items"]
+        assert {"url", "product_name", "price", "unit", "evidence"} <= set(offer["required"])
         assert body == dict(
             model="kimi-k3.1-pro",
+            reasoning={"effort": "low"},
             stream=False,
             max_output_tokens=4096,
             tools=[dict(type="web_search")],
@@ -181,6 +186,7 @@ def test_no_domain_only_matching_or_unsafe_link(link):
         ("no_sources", "no_sources"),
         ("failed", "search_failed"),
         ("malformed", "json"),
+        ("missing_message", "no_message"),
         ("partial", "truncated"),
         ("refusal", "refused"),
         ("invalid", "invalid"),
@@ -197,6 +203,8 @@ def test_diagnostics(variant, code):
         call["action"]["sources"] = []
     if variant == "failed":
         call["status"] = "failed"
+    if variant == "missing_message":
+        data["output"].pop(1)
     if variant == "malformed":
         message["text"] = "..."
     if variant == "partial":
