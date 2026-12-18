@@ -302,7 +302,14 @@ async def test_review_revisions_and_publication(flow, monkeypatch):
     assert sorted(r.status_code for r in edits) == [200, 409]
     state = next(r.json()["review"] for r in edits if r.status_code == 409)
     assert state["revision"] == 1 and state["summary"]["budget_total"] == "2002.00"
-    assert (await client.get(url + "/result.xlsx")).status_code == 409
+    assert (await client.get(url + "/result.xlsx")).status_code == 200
+    draft_excel = await client.get(url + "/result.xlsx?revision=1")
+    assert draft_excel.content == (await client.get(url + "/result.xlsx?revision=1")).content
+    assert (await client.get(url + "/result.xlsx?revision=0")).status_code == 409
+    assert (
+        sum(c.value or 0 for c in load_workbook(BytesIO(draft_excel.content)).active["L"][1:])
+        == 2002
+    )
     drafted = await verify_snapshot("current")
     assert (
         drafted["items"][1]["pricing"]["offer_id"] == automatic["items"][1]["pricing"]["offer_id"]
@@ -335,7 +342,7 @@ async def test_review_revisions_and_publication(flow, monkeypatch):
     monkeypatch.setattr(c.spec_documents, "results", interrupted)
     with pytest.raises(OSError):
         await c.spec_review.change(jid, "operator", dict(confirm, action="approve"))
-    assert (await client.get(url + "/result.xlsx")).status_code == 409
+    assert (await client.get(url + "/result.xlsx")).status_code == 200
     monkeypatch.setattr(c.spec_documents, "results", original)
     for _ in range(2):
         approved = ok(await client.post(url + "/approve", json=confirm))

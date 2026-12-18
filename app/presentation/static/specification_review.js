@@ -29,6 +29,7 @@ export function reviewPanel(form,result) {
     const filters=panel.querySelectorAll("[data-filter]");
     const approve=panel.querySelector("[data-approve]");
     const json=panel.querySelector("[data-json]");
+    const excel=panel.querySelector("[data-excel]");
     const notice=panel.querySelector("[data-notice]");
     const differences=panel.querySelector("[data-changes]");
     const menu=offerMenu(document.querySelector("#spec-menu"),request => change(request));
@@ -52,11 +53,11 @@ export function reviewPanel(form,result) {
         options();
     }
     const start=form.querySelector("[data-online-start]");
+    const submit=form.querySelector("[type=submit]");
     const hint=form.querySelector("#spec-web-hint");
     let timer, online=null, polling=false, dual=false, blocked="", uploading=false;
     const balance=kimiBalance(form,reason=>{
         blocked=reason;
-        if (blocked) enable.checked=false;
         options();
         for (const button of panel.querySelectorAll(".spec-web-link")) {
             button.disabled=Boolean(blocked) || button.dataset.running==="true";
@@ -70,17 +71,24 @@ export function reviewPanel(form,result) {
     collapse.addEventListener("click",()=>fold(!sidebar.classList.contains("is-folded")));
     function options() {
         enable.disabled=Boolean(blocked || busy || uploading);
-        if (!enable.checked) empty.checked=false;
         empty.disabled=enable.disabled || !enable.checked;
-        start.textContent=empty.checked ? "Сравнить позиции без предложений" : "Сравнить все позиции в интернете";
-        start.title=empty.checked ? "Запустить платный поиск только для строк без местных предложений" : "Запустить платный поиск для всех позиций текущей спецификации";
+        const onlyEmpty=searchMode()==="no_local_offers";
+        start.textContent=onlyEmpty ? "Сравнить позиции без предложений" : "Сравнить все позиции в интернете";
+        start.title=onlyEmpty ? "Запустить платный поиск только для строк без местных предложений" : "Запустить платный поиск для всех позиций текущей спецификации";
+        submit.textContent=!enable.checked || blocked ? "Заполнить цены" :
+            onlyEmpty ? "Заполнить цены · интернет для позиций без предложений" : "Заполнить цены · интернет для всех позиций";
+        submit.title=!enable.checked || blocked ? "Использовать только местные предложения" : start.title;
         hint.hidden=!enable.checked;
         start.hidden=!enable.checked || !status || ["running","paused"].includes(online?.status) || status==="approved";
         start.disabled=enable.disabled;
         resume.disabled=enable.disabled;
     }
     function lockSearch(value) { uploading=value; options(); }
-    enable.addEventListener("change",options);
+    // Только явное включение задаёт исходный режим. Опрос и перерисовка его не меняют.
+    enable.addEventListener("change",()=>{
+        empty.checked=enable.checked;
+        options();
+    });
     empty.addEventListener("change",options);
     resetSearch();
     start.addEventListener("click",()=>internet("start"));
@@ -215,6 +223,8 @@ export function reviewPanel(form,result) {
         estimates.hidden=false;
         estimates.textContent="Предварительных — "+s.preliminary_priced+" · НДС не подтверждён — "+s.unknown_vat_priced;
         for (const output of panel.querySelectorAll("[data-total]")) output.textContent=money(s[output.dataset.total],s.currency);
+        panel.querySelector("[data-unconfirmed]").hidden=s.unconfirmed==null;
+        panel.querySelector("[data-unpriced-count]").textContent=s.unconfirmed_unpriced_count ?? "—";
         const note=panel.querySelector("[data-budget-note]");
         const notes=[];
         if (s.reference_count>s.included_reference_count) notes.push("Не включено ориентиров — "+(s.reference_count-s.included_reference_count)+".");
@@ -250,10 +260,18 @@ export function reviewPanel(form,result) {
         stats(data.summary,progress);
         setFilter(filter,true);
 
-        json.href=path+"/result.json?revision="+revision;
+        downloads();
+        excel.hidden=status==="approved";
         json.title={approved:"Утверждённый результат",draft:"Текущий расчёт до утверждения",automatic:"Автоматический результат"}[status];
         approve.textContent=status==="approved" ? "Скачать утверждённый Excel" : "Утвердить и скачать Excel";
         json.textContent=status==="draft" ? "Скачать JSON черновика" : "Скачать JSON";
+    }
+    // Оба файла должны соответствовать одной видимой ревизии, без утверждения при скачивании.
+    function downloads() {
+        for (const [link,ext] of [[json,"json"],[excel,"xlsx"]]) {
+            if (busy) link.removeAttribute("href");
+            else link.href=path+"/result."+ext+"?revision="+revision;
+        }
     }
     function lock(value,key) {
         busy=value;
@@ -267,8 +285,7 @@ export function reviewPanel(form,result) {
         options();
         nodes.get(key)?.classList.toggle("is-pending",value);
         list.inert=value;
-        if (value) json.removeAttribute("href");
-        else json.href=path+"/result.json?revision="+revision;
+        downloads();
     }
     function showChanges(payload, data) {
         pending={...payload,confirmation:data.confirmation};
@@ -368,7 +385,7 @@ export function reviewPanel(form,result) {
             throw e;
         }
         if (generation!==epoch) return;
-        enable.checked=Boolean(data.web && !data.web.single && !blocked);
+        enable.checked=Boolean(data.web && !data.web.single);
         empty.checked=enable.checked && data.web.mode==="no_local_offers";
         options();
         update(data,progress);

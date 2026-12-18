@@ -1,4 +1,5 @@
 // app/presentation/static/specification.js
+// При отправке формы используем тот же режим поиска, что и при запуске из готового расчёта.
 import { api, message } from "./api.js";
 import { reviewPanel } from "./specification_review.js";
 
@@ -54,7 +55,9 @@ if (form) {
     }
     file.addEventListener("change", async () => {
         const seq = ++generation;
-        review.clear(); review.resetSearch(); sessionStorage.removeItem("spec-pricing-job");
+        // Можно задать режим до выбора файла. При удалении или замене начинаем без сети.
+        if (!remove.hidden || !file.files.length) review.resetSearch();
+        review.clear(); sessionStorage.removeItem("spec-pricing-job");
         job = null; ready = false; start.disabled = true; result.hidden = true; message(form, ""); count.textContent = "";
         remove.hidden = !file.files.length;
         filename.textContent = file.files[0]?.name || "Выберите спецификацию";

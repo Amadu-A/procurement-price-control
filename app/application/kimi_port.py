@@ -5,8 +5,8 @@ import re
 import unicodedata
 
 
-def query(payload: dict, *, lite: bool = False) -> str:
-    """Публичная строка запроса, без количества и данных учёта."""
+def query(payload: dict, *, lite: bool = False, legacy: bool = False) -> str:
+    """Полное исходное наименование без заметок и реквизитов учёта."""
 
     def clean(value):
         return " ".join(unicodedata.normalize("NFC", value or "").split())
@@ -16,10 +16,22 @@ def query(payload: dict, *, lite: bool = False) -> str:
         value = clean(payload.get(field))
         if value and not re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", name, re.I):
             name += " " + value
-    target = f"Купить {name} {clean(payload.get('region'))}".rstrip()
-    if lite and (u := clean(payload.get("unit"))):
-        target += f" · Единица измерения — {u}"
-    return target
+    region = clean(payload.get("region"))
+    unit = clean(payload.get("unit"))
+    target = f"Купить {name} {region}".rstrip()
+    if legacy:
+        return target + (f" · Единица измерения — {unit}" if lite and unit else "")
+    quantity = clean(payload.get("quantity"))
+    if lite:
+        amount = (
+            f"Нужно {quantity} {unit}".rstrip()
+            if quantity
+            else (f"Единица измерения — {unit}" if unit else "")
+        )
+        return f"Товар — {name}. Регион — {region}." + (
+            " " + amount.rstrip(".") + "." if amount else ""
+        )
+    return " ".join(filter(None, (target, quantity, unit)))
 
 
 class KimiError(Exception):

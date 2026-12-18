@@ -1,4 +1,5 @@
 /* app/presentation/static/specification_review.css */
+/* Таблица выбора и итоги расчёта. Отдельная строка содержит справочную оценку. */
 .spec-work__sidebar { display: flex; flex-direction: column; gap: .8rem; min-width: 0; }
 .workspace:has(.spec-work.is-reviewed) { max-width: none; }
 .spec-work.is-reviewed {
@@ -94,10 +95,21 @@
 .spec-review__footer [data-changes] { color:#733e10; font-size:.85rem; }
 .spec-review__footer [data-differences] { max-height:6rem; overflow:auto; margin-bottom:.5rem; overflow-wrap:anywhere; }
 .spec-totals { margin:0; display:grid; grid-template-columns: repeat(3,minmax(0,1fr)); }
-.spec-totals div + div { padding-left:1rem; border-left:1px solid var(--border); }
 .spec-totals dt { color:var(--muted); font-size:.9rem; }
 .spec-totals dd { margin:.2rem 0 0; font-size:1.2rem; color:var(--heading); overflow-wrap:anywhere; }
 .spec-totals div:last-child :is(dd,dt) { font-weight:700; color:var(--heading); }
+.spec-totals--estimate {
+    background:var(--bg); padding:.4rem 0; border-radius:.4rem; overflow-wrap:anywhere;
+}
+.spec-totals--estimate div:first-child { padding-left:.55rem; }
+.spec-totals--estimate dt { font-size:.8rem; }
+.spec-totals--estimate dd { font-size:1rem; }
+@media (min-width:42.01rem) {
+    .spec-totals div + div { padding-left:1rem; border-left:1px solid var(--border); }
+    .spec-actions:has([data-excel]:not([hidden])) {
+        grid-template-columns:minmax(0,1.5fr) repeat(2,minmax(0,1fr)); gap:.55rem;
+    }
+}
 .spec-actions .button { padding:.65rem .5rem; font-size:1rem; }
 .spec-actions [data-approve] { background:#4d805d; color:white; font-weight:600; border-color:transparent; }
 .spec-actions [data-approve]:hover { background:#396c49; }
@@ -142,8 +154,16 @@
 @media (max-width: 42rem) {
     .spec-table { min-width: 38rem; }
     .spec-review { padding:.65rem; }
-    .spec-totals div + div { padding-left:.4rem; }
-    .spec-totals dd { font-size:1rem; }
-    .spec-review .spec-actions { grid-template-columns:minmax(0,1fr); gap:.4rem; }
+    .spec-totals { grid-template-columns:minmax(0,1fr); gap:.18rem; padding:.25rem .4rem; }
+    .spec-totals div, .spec-totals--estimate div:first-child {
+        display:flex; align-items:baseline; gap:.3rem; justify-content:space-between;
+        padding:0; border:0;
+    }
+    .spec-totals dt { font-size:.8rem; }
+    .spec-totals dd { font-size:.9rem; margin:0; text-align:right; }
+    .spec-review .spec-actions { gap:.4rem; }
+    .spec-review .spec-actions .button { font-size:.9rem; padding-inline:.25rem; }
+    .spec-review [data-approve] { grid-column:1 / -1; }
+    .spec-review .spec-actions:has([data-excel][hidden]) [data-json] { grid-column:1 / -1; }
     .spec-review__filters .button { font-size:.8rem; padding:.25rem .55rem; }
 }

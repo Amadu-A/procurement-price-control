@@ -249,6 +249,7 @@ class SpecificationReview:
                 publication = uuid4()
                 draft.update(
                     status="approved",
+                    display_version=1,
                     approved_at=datetime.now(UTC).isoformat(),
                     approved_from=state["revision"],
                     publication=str(publication),

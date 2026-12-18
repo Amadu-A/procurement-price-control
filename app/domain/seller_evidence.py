@@ -4,7 +4,11 @@
 import re
 from decimal import Decimal, InvalidOperation
 
-from app.domain.specification_quantities import unit
+from app.domain.catalog import fingerprint
+from app.domain.specification_quantities import number, unit
+
+ANALYSIS_VERSION = 3
+AMBIGUOUS = "Значения цены расходятся"
 
 MONEY = re.compile(
     r"(?<![\d.,])(\d+(?:[ \u00a0]\d{3})*(?:[.,]\d{1,6})?)\s*(₽|руб\.?|RUB|р\.)(?!\w)", re.I
@@ -16,6 +20,33 @@ CONDITION = re.compile(
     r"доставк|итого|сумма|остаток|наличие\s*[:—-]|бонус|скидк|\bот\s*\d|кешбэк|рассрочк|заказ от|выгод|опт|акци|по карт|вместо|выкуп",
     re.I,
 )
+
+
+def tariff_notes(card: dict) -> list[str]:
+    """Пояснения для деталей предложения, комментария Excel и кандидатов 1С."""
+    decision = card.get("tariff_decision") or {}
+    notes = []
+    if decision.get("reason") and decision.get("status") != "resolved":
+        notes.append(decision["reason"])
+    options = card.get("tariff_options") or card.get("tariffs", [])
+    for t in options:
+        if not t.get("amount") or (len(options) == 1 and not t.get("restriction")):
+            continue
+        basis = t.get("basis")
+        u = t.get("unit") or "единица не подтверждена"
+        if basis and basis != "1":
+            u = f"{basis} {u}"
+        details = [
+            t.get("label") or "Тариф",
+            f"{t['amount']} {t.get('currency') or '?'} / {u}",
+            t.get("variant"),
+            t.get("seller"),
+            t.get("region"),
+            t.get("quote", "")[:240],
+            t.get("restriction"),
+        ]
+        notes.append(" · ".join(dict.fromkeys(x for x in details if x)))
+    return list(dict.fromkeys(notes))
 
 
 def verified_values(item: dict, blocks: dict) -> list[dict]:
@@ -87,21 +118,31 @@ def _rates(item, blocks):
             yield amount, unit(basis[2]), count, ref
 
 
-def _surcharges(items, blocks):
-    """Условие оплаты не меняет базовую цену и не даёт ставку для общего пересчёта."""
-    for item in items:
-        for fact in item["facts"]:
-            if fact["field"] not in {"vat", "conditions"}:
-                continue
-            text = blocks[fact["id"]]
-            match = re.search(
-                r"(?:прибавляется|добавляется|дополнительно|плюс|\+)\s*\+?\s*(\d{1,2})\s*%\s*НДС\b",
-                text,
-                re.I,
-            )
-            if match and match[1] in fact["quote"]:
-                basis = " при безналичном расчёте" if re.search(r"безналичн", text, re.I) else ""
-                yield f"По условиям продавца{basis} добавляется {match[1]}% НДС. Сумма указана до доплаты."
+def payment_terms(blocks: dict) -> dict:
+    """Доплата при безналичном расчёте не задаёт налоговую ставку для всех покупателей."""
+    warnings = []
+    rates = set()
+    for text in blocks.values():
+        match = re.search(
+            r"(?:прибавляется|добавляется|дополнительно|доплата|плюс|\+)\s*\+?\s*(\d{1,2})\s*%\s*(НДС\b)?",
+            text,
+            re.I,
+        )
+        cashless = re.search(r"безналичн|по безналу", text, re.I)
+        if match and (cashless or match[2]):
+            basis = " при безналичном расчёте" if cashless else ""
+            tax = " НДС" if match[2] else ""
+            warnings.append(f"По условиям продавца{basis} добавляется {match[1]}%{tax}.")
+            if cashless:
+                rates.add(match[1])
+        elif cashless and re.search(r"доплат|наценк|уточн", text, re.I):
+            warnings.append("Условия доплаты при безналичном расчёте не подтверждены")
+    if not warnings:
+        return {}
+    return dict(
+        surcharges=list(dict.fromkeys(warnings)),
+        cashless_rate=next(iter(rates)) if len(rates) == 1 else None,
+    )
 
 
 def _standalone(card, items, ref, amount):
@@ -157,8 +198,7 @@ def enrich_card(card: dict, items: list[dict]) -> dict:
                 changes.setdefault(field, set()).add(f["value"])
     original = options[0] if options else {}
     result = dict(card)
-    if conditions := list(dict.fromkeys(_surcharges(items, blocks))):
-        result["surcharges"] = conditions
+    result.update(payment_terms(blocks))
     for field, values in changes.items():
         if len(values) == 1 and (
             not card.get(field) or field == "seller" and card[field] == card.get("domain")
@@ -210,3 +250,150 @@ def enrich_card(card: dict, items: list[dict]) -> dict:
         method="shared-vlm+parser",
     )
     return dict(result, tariffs=[tariff])
+
+
+def _decision(status: str, tariffs: list, reason: str, selected=None) -> dict:
+    return dict(
+        status=status,
+        tariff_id=selected["id"] if selected else None,
+        evidence_ids=selected["evidence_ids"] if selected else [],
+        alternatives=[t["id"] for t in tariffs if t is not selected],
+        reason=reason,
+    )
+
+
+def bind_tariffs(card: dict) -> dict:
+    """Известная подпись специального тарифа отделяет его от общедоступной цены."""
+    options = card["tariffs"]
+    if len(options) < 2:
+        return card
+    card["tariff_options"] = options
+    card["tariff_proof"] = {
+        t["id"]: fingerprint([t, [card["blocks"][k] for k in t["evidence_ids"]]]) for t in options
+    }
+    active = [t for t in options if not t.get("restriction")]
+    active_unit = card["blocks"].get("active_unit")
+    if active_unit and all(t.get("unit") for t in options):
+        active = [t for t in active if t["unit"] == active_unit]
+    if (
+        len(active) == 1
+        and not card["conflicts"]
+        and all(
+            t is active[0]
+            or t.get("special")
+            or (active_unit and t.get("unit") and t["unit"] != active_unit)
+            for t in options
+        )
+    ):
+        card["tariffs"] = active
+        card["tariff_decision"] = _decision(
+            "resolved", options, "Действующая цена без специальных условий", active[0]
+        )
+    else:
+        card["conflicts"].append(AMBIGUOUS)
+        card["tariff_decision"] = _decision(
+            "ambiguous", options, "Несколько тарифов, требуется уточнение условий"
+        )
+    return card
+
+
+def _distinct_target(tariff: dict, row: dict, card: dict) -> bool:
+    """Вывод модели принимаем только при независимо проверяемой связи с исполнением."""
+    if (
+        tariff.get("restriction")
+        or not number(tariff.get("amount"))
+        or not number(tariff.get("basis"))
+    ):
+        return False
+    if tariff.get("currency") != "RUB" or not tariff.get("unit"):
+        return False
+    if unit(tariff["unit"]) != unit(row.get("unit")):
+        return False
+    if card.get("sku") and tariff.get("sku") != card["sku"]:
+        return False
+    target = row["name"].casefold()
+
+    def contains(label):
+        return re.search(r"(?<!\w)" + re.escape(label.casefold()) + r"(?!\w)", target)
+
+    if (
+        tariff.get("variant")
+        and tariff["variant"] != card.get("variant")
+        and not contains(tariff["variant"])
+    ):
+        return False
+    for option in card["tariff_options"]:
+        if option is tariff or option.get("special"):
+            continue
+        if option.get("region") and tariff.get("region"):
+            regions = (row.get("search_region") or "").casefold().split(" и ")
+            if (
+                tariff["region"].casefold() in regions
+                and option["region"].casefold() not in regions
+            ):
+                continue
+        if option.get("variant") and tariff.get("variant"):
+            if contains(tariff["variant"]) and not contains(option["variant"]):
+                continue
+        if option.get("unit") and option["unit"] != tariff["unit"] and not option.get("pack"):
+            continue
+        if number(option.get("tier")) and number(option["tier"]) > (
+            number(row.get("quantity")) or 0
+        ):
+            continue
+        return False
+    return True
+
+
+def resolve_tariff(row: dict, card: dict, blocks: dict, choice: dict | None) -> dict:
+    """Модель только указывает на уже извлечённый тариф. Новых сумм и условий не принимает."""
+    options = card["tariff_options"]
+
+    def fallback(reason):
+        return dict(card, tariff_decision=dict(card["tariff_decision"], reason=reason))
+
+    if not choice:
+        return fallback("Нет ответа локальной модели, тариф не определён")
+    by_id = {t["id"]: t for t in options}
+    ids, alternatives = choice.get("evidence_ids"), choice.get("alternatives")
+    if (
+        set(choice) != set(card["tariff_decision"])
+        or not isinstance(choice.get("reason"), str)
+        or not all(
+            isinstance(a, list) and all(isinstance(k, str) and k in allowed for k in a)
+            for a, allowed in ((ids, blocks), (alternatives, by_id))
+        )
+    ):
+        return fallback("Локальная модель указала неподтверждённые фрагменты или тарифы")
+    if choice["status"] in ("ambiguous", "unknown") and choice["tariff_id"] is None:
+        return dict(
+            card,
+            tariff_decision=dict(choice, reason=choice["reason"][:280] or "Тариф не установлен"),
+        )
+    key = choice["tariff_id"]
+    if (
+        choice["status"] != "resolved"
+        or not isinstance(key, str)
+        or key not in by_id
+        or key in alternatives
+    ):
+        return fallback("Не подтверждён ID тарифа")
+    t = by_id[key]
+    required = t["evidence_ids"]
+    if (
+        not required
+        or set(required) != set(ids)
+        or any(card["blocks"].get(k) != blocks[k] for k in required)
+        or fingerprint([t, [blocks[k] for k in required]]) != card["tariff_proof"].get(key)
+        or card["conflicts"] != [AMBIGUOUS]
+        or not _distinct_target(t, row, card)
+    ):
+        return fallback("Привязка тарифа к исполнению и условиям не подтверждена")
+    return dict(
+        card,
+        tariffs=[t],
+        conflicts=[],
+        variant=t.get("variant") or card.get("variant"),
+        sku=t.get("sku") or card.get("sku"),
+        tariff_decision=dict(choice, reason=choice["reason"][:280]),
+    )

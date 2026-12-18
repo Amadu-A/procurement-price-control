@@ -113,6 +113,18 @@ def test_check_seller_not_model_claim(name, status):
     assert not v["selectable"] and not v["total"] and v["match_status"] == status
 
 
+def test_technical_uncertainty_allows_batch_only_for_display():
+    from app.domain.specification_review import initial, present
+    from tests.test_web_export import line
+
+    option = check([page(name="Болт М20х80 DIN 933 8.8")])[0][0]
+    state = initial() | {"online": {"0": {"choices": [option]}}}
+    row = present(line(0) | dict(quantity="10"), state)
+    assert row["unconfirmed"] and not row["selected_offer_id"]
+    assert row["display_offer"]["total"] == "2230.00"
+    assert not row["web_choices"][0]["total"] and not row["web_choices"][0]["verified"]
+
+
 def test_table_coatings_and_limit():
     rows = []
     offers = []
@@ -135,12 +147,11 @@ def test_table_coatings_and_limit():
 def test_limited_checks_and_failed_pages():
     hits = [dict(HIT, url=f"{URL}?v={n}") for n in range(6)]
     result, report, calls = check([SourceAccessError("Доступ запрещён", 403)] * 6, hits)
-    assert calls == 6 and len(report["errors"]) == 6 and len(result) == 3
-    assert not result[0]["supplier_name"] and result[0]["seller_domain"] == "shop.example"
-    assert any("В выдаче указан Магазин" in w for w in result[0]["warnings"])
-    assert all(v["raw_price"] == "223" and "403" in v["reason"] and not v["total"] for v in result)
-    result, _, _ = check([page(url=URL + "?v=2")], hits[:1])
-    assert not result[0]["verified"] and not result[0]["total"]
+    assert calls == 6 and len(report["errors"]) == 6 and not result
+    assert [p["url"] for p in report["pages"]] == [h["url"] for h in hits]
+    assert all(p["unavailable"] and "403" in p["reason"] for p in report["pages"])
+    result, report, _ = check([page(url=URL + "?v=2")], hits[:1])
+    assert not result and "Перенаправление" in report["pages"][0]["reason"]
     assert check([SourceAccessError("Адрес назначения не является публичным")])[0] == []
 
 
@@ -351,3 +362,57 @@ def test_different_tariffs_keep_both_units_and_search_basis():
     assert v["raw_tariff"]["unit"] == "кг"
     assert any("223 RUB / кг" in w for w in v["warnings"])
     assert any("290" in w for w in v["warnings"])
+
+
+@pytest.mark.parametrize("suffix", [".PDF?part=2#page=1", "%2epDf", ".docx", ".XLSX?q=1"])
+def test_document_excluded_before_fetch_even_in_cached_hits(suffix):
+    results, report, calls = check([], [dict(HIT, url=URL + suffix)])
+    assert not calls and not results
+    (entry,) = report["pages"]
+    assert entry["decision"] == "excluded" and entry["row_id"] == ROW["row_id"]
+    assert "Документ" in entry["reason"] and entry["url"] == URL + suffix
+
+
+@pytest.mark.parametrize("kind", ["redirect", "mime", "signature"])
+def test_non_html_after_allowed_redirects(kind, monkeypatch):
+    paths = []
+
+    def handler(request):
+        paths.append(request.url.path)
+        if request.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if kind == "redirect":
+            return httpx.Response(302, headers={"Location": "/guide.PdF?id=2#page=1"})
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/pdf" if kind == "mime" else "text/html"},
+            content=b"   %PDF-1.6\n<main><h1>Product</h1></main>",
+        )
+
+    monkeypatch.setattr(
+        "app.infrastructure.specification_web.PinnedTransport", lambda: httpx.MockTransport(handler)
+    )
+    config = SimpleNamespace(spec_web_timeout=2, spec_web_max_bytes=2048)
+    with pytest.raises(SourceAccessError, match="Документ|не является HTML"):
+        load_page(URL, config)
+    assert paths == ["/robots.txt", "/bolt"]
+
+
+def test_catalog_path_and_menu_limit_after_all_exclusions():
+    links = [f"{URL}/catalog/{i}" for i in range(8)]
+    cards = [
+        page("12 ₽/шт.", name="Инструкция по эксплуатации", url=links[0]),
+        page("40 ₽/шт.", name="Настольная лампа", url=links[1]),
+        dict(page(url=links[2]), listing=True),
+        dict(page(url=links[3]), non_product="Сайт требует дополнительной проверки"),
+        *[
+            page(f"{price} ₽/шт.", url=link)
+            for price, link in zip((250, 210, 220, 140), links[4:], strict=True)
+        ],
+    ]
+    results, report, calls = check(cards, [dict(url=u) for u in links])
+    assert calls == 8 and len(report["pages"]) == 8
+    assert [v["total"] for v in results] == ["1400.00", "2100.00", "2200.00"]
+    assert all(p["decision"] == "excluded" for p in report["pages"][:4])
+    assert report["pages"][4]["decision"] == "rank_limit"
+    assert [p["menu_rank"] for p in report["pages"][-3:]] == [2, 3, 1]

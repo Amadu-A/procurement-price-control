@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+from hashlib import sha256
 from types import SimpleNamespace
 
 import httpx
@@ -20,6 +21,7 @@ ITEM = {
     "article": None,
     "brand": None,
     "unit": "шт",
+    "quantity": "10",
     "region": "Москва и Московская область",
 }
 URL = "https://арматура.рф/product/3?variant=1"
@@ -93,9 +95,10 @@ async def test_contract_single_post_and_source():
         body = json.loads(request.content)
         assert (
             body.pop("input")
-            == "Купить " + BOLT + " " + ITEM["region"] + " · Единица измерения — шт"
+            == "Товар — " + BOLT + ". Регион — " + ITEM["region"] + ". Нужно 10 шт."
         )
         assert "самых дешёвых" in body["instructions"]
+        assert "Исключи PDF" in body["instructions"] and BOLT not in body["instructions"]
         assert body == dict(
             model="kimi-k3.1-pro",
             reasoning={"effort": "low"},
@@ -409,7 +412,9 @@ def test_only_completed_search_sources_recovered(partial):
             url=str(httpx.URL(URL)),
             supplier=None,
             price=None,
-            origins=[dict(rank=1, mode="responses_lite")],
+            origins=[
+                dict(rank=1, mode="responses_lite", url_hash=sha256(URL.encode()).hexdigest())
+            ],
         )
     ]
     data["output"][-1]["status"] = "failed"
@@ -472,9 +477,26 @@ async def test_basic_never_calls_model(case):
             assert result["errors"]
     assert seen == [
         dict(
-            text_query="Купить " + BOLT + " A-11 Тест " + ITEM["region"],
+            text_query="Купить " + BOLT + " A-11 Тест " + ITEM["region"] + " 10 шт",
             limit=5,
             timeout_seconds=10,
             include_content=True,
         )
     ]
+
+
+def test_all_sources_survive_bad_json_and_tracking_without_losing_variants():
+    data = response()
+    data["output"][1]["content"][-1]["text"] = "{"
+    links = [
+        URL + "#details",
+        URL + "&ysclid=z",
+        URL.replace("variant=1", "variant=2"),
+        URL.split("?")[0] + ".PDF?x=3#page",
+    ]
+    data["output"][-1]["action"]["sources"] = [dict(url=u) for u in links]
+    result = _parse_search(data)
+    assert result["generation_error"] == "truncated" and result["metrics"]["sources"] == 4
+    first, second, document = result["offers"]
+    assert first["url"] == str(httpx.URL(URL)) and len(first["origins"]) == 2
+    assert second["url"].endswith("variant=2") and document["non_product"]

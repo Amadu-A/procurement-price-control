@@ -180,10 +180,11 @@ def test_separate_meter_and_query_keys(settings):
     item = inputs(
         source(name="ABC M-122", article="M-12", brand="abc", note="только внутри"), REGION
     )
-    assert query(item) == "Купить ABC M-122 M-12 Москва"
+    assert query(item) == "Купить ABC M-122 M-12 Москва 48 шт."
     a, b = "responses_lite", "search_basic"
     assert cache_key("x", "m", item, a) != cache_key("x", "m", item, b)
-    assert cache_key("x", "m", item, b) == cache_key("x", "n", dict(item, unit="кг"), b)
+    assert cache_key("x", "m", item, b) == cache_key("x", "n", item, b)
+    assert cache_key("x", "m", item, b) != cache_key("x", "n", dict(item, unit="кг"), b)
     assert cache_key("x", "m", item, a) != cache_key("x", "n", item, a)
     metrics = dict(
         basic_search=1,
@@ -225,3 +226,33 @@ async def test_unfinished_legacy_search_needs_explicit_confirmation(queue):
     await q.online.step()
     assert q.state["web"]["status"] == "paused"
     q.kimi.search.assert_not_awaited()
+
+
+async def test_saved_paid_cache_survives_parser_change_and_pdf_is_not_loaded(queue):
+    from app.application.specification_online import cache_key, inputs
+
+    q = queue
+    q.state = initial()
+    schedule(q.rows, q.state, "all", REGION, "0")
+    key = cache_key(
+        q.job["actor"],
+        q.online.s.kimi_model,
+        inputs(q.rows[0], REGION),
+        q.online.s.kimi_search_mode,
+        legacy=True,
+    )
+    prior = q.online.client.path("kimi", key)
+    q.online.client.put(
+        prior, dict(offers=[dict(url="https://shop.example/manual.pdf?r=2")], errors=[]), 48
+    )
+    q.online.client.page = AsyncMock()
+    await q.online.step()
+    q.kimi.search.assert_not_awaited()
+    q.online.client.page.assert_not_awaited()
+    assert q.state["kimi_usage"]["attempts"] == 0 and q.state["web"]["metrics"]["cache_hits"] == 1
+    assert not q.state["online"]["0"]["choices"] and q.state["online"]["0"]["status"] == "empty"
+    assert q.state["online"]["0"]["reason"].startswith("Подходящих предложений нет")
+    report = q.observation.await_args.args[-1]
+    assert report["source_hash"] == key and report["execution"] == "cache"
+    assert report["source_count"] == 1 and report["pages"][0]["decision"] == "excluded"
+    assert q.online.client.get(prior)["offers"]

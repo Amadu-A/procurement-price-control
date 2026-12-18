@@ -13,35 +13,45 @@ from app.application.kimi_meter import amounts, free, reservation
 from app.application.kimi_port import KimiError, query
 from app.application.seller_analysis import AnalysisSession, SellerAnalysis
 from app.domain.catalog import fingerprint
-from app.domain.specification_online import cancel, now, record
-from app.domain.specification_quantities import PriceUnavailable
+from app.domain.specification_online import (
+    SEARCH_RULES,
+    cancel,
+    document_link,
+    now,
+    pinned_choices,
+    record,
+)
+from app.domain.specification_quantities import PriceUnavailable, display, number
 from app.domain.specification_review import InvalidSelection
 from app.domain.specification_seller import check_product, quote
 
-# При изменении промпта или схемы не используем старые результаты.
-FORMAT = "seller-search-4"
+# Версия исходных ссылок не зависит от версии фильтра и разбора страницы.
+FORMAT = "seller-search-5"
 PAUSE = {"quota", "auth", "model", "not_configured", "rate", "timeout", "network", "invalid"}
 
 
 def inputs(row, region):
-    """Только публичные исходные поля. Не передаём заметки, количество или данные Mapper."""
+    """Передаём только публичные поля и числовое количество. Заметки и Mapper остаются внутри."""
+    amount = number(row.get("quantity"))
     return dict(
         name=row["name"],
         article=row.get("article") or None,
         brand=row.get("brand") or None,
         unit=row.get("unit") or None,
+        quantity=display(amount) if amount and amount.as_tuple().exponent >= -16 else None,
         region=region,
     )
 
 
-def cache_key(owner, model, payload, mode="responses_lite"):
+def cache_key(owner, model, payload, mode="responses_lite", *, legacy=False):
+    """Страницы и тарифы проверяются отдельно для каждого количества той же потребности."""
     return fingerprint(
         [
-            FORMAT,
+            "seller-search-4" if legacy else FORMAT,
             owner,
             mode,
             model if mode == "responses_lite" else None,
-            query(payload, lite=mode == "responses_lite"),
+            query(dict(payload, quantity=None), lite=mode == "responses_lite", legacy=legacy),
             payload["region"],
         ]
     )
@@ -87,8 +97,14 @@ class OnlinePricing:
         for key, task in web["todo"].items():
             data = inputs(rows[int(key)], task["region"])
             digest = cache_key(job["actor"], self.s.kimi_model, data, self.s.kimi_search_mode)
-            group = groups.setdefault(digest, dict(payload=data, items=[], digest=digest))
+            group = groups.setdefault(
+                digest, dict(payload=data, items=[], digest=digest, quantities={})
+            )
             group["items"].append((key, task))
+            if data["quantity"]:
+                group["quantities"][data["quantity"]] = None
+        for group in groups.values():
+            group["payload"]["quantity"] = " или ".join(group.pop("quantities")) or None
         return list(groups.values())
 
     async def plan(self, job, rows, state):
@@ -115,6 +131,15 @@ class OnlinePricing:
             key = self.client.path("kimi", group["digest"])
             group["path"] = key
             group["cached"] = await asyncio.to_thread(self.client.get, key)
+            if group["cached"] is None:
+                # Сохраняем оплаченный кеш прежнего запроса даже после смены промпта.
+                prior = cache_key(
+                    job["actor"], self.s.kimi_model, group["payload"], mode, legacy=True
+                )
+                legacy_key = self.client.path("kimi", prior)
+                group["cached"] = await asyncio.to_thread(self.client.get, legacy_key)
+                if group["cached"] is not None:
+                    group["cached_digest"] = prior
             group["unsafe"] = not self.kimi.safe_input(group["payload"])
             group["paid"] = not group["unsafe"] and group["cached"] is None
             if group["paid"]:
@@ -190,7 +215,22 @@ class OnlinePricing:
                 report = dict(
                     metrics=Counter(),
                     errors=list(result["errors"]),
-                    pages=list(result.get("excluded", [])),
+                    pages=[
+                        dict(p, row_id=key, excluded=True, verified=False)
+                        for p in result.get("excluded", [])
+                    ],
+                    row_id=key,
+                    excel_row=rows[int(key)].get("excel_row"),
+                    rules=SEARCH_RULES,
+                    execution="unsafe"
+                    if group["unsafe"]
+                    else "shared"
+                    if index
+                    else ("cache" if group["cached"] is not None else "search"),
+                    cache_hit=group["cached"] is not None,
+                    source_hash=group.get("cached_digest", group["digest"]),
+                    source_count=len(result.get("excluded", []))
+                    + sum(len(hit.get("origins") or [hit]) for hit in result["offers"]),
                     generation_error=result.get("generation_error"),
                     provider="kimi",
                     search_mode=self.s.kimi_search_mode,
@@ -221,13 +261,19 @@ class OnlinePricing:
                 report["metrics"]["verified"] += verified
                 if report["errors"]:
                     report["metrics"]["errors"] += 1
-                reason = " · ".join(dict.fromkeys(report["errors"])) or (
-                    "Цена и единица проверены на сайте"
-                    if verified
-                    else "Только для просмотра. " + choices[0]["reason"]
-                    if choices
-                    else "Подходящих предложений не найдено"
-                )
+                reason = " · ".join(dict.fromkeys(report["errors"]))[:360]
+                if not choices:
+                    reason = "Подходящих предложений нет. " + (
+                        reason
+                        or next((p["reason"] for p in report["pages"] if p.get("reason")), None)
+                        or "Поиск не вернул ссылок"
+                    )
+                elif not reason:
+                    reason = (
+                        "Цена и единица проверены на сайте"
+                        if verified
+                        else "Только для просмотра. " + choices[0]["reason"]
+                    )
                 status = (
                     ("partial" if choices else "error")
                     if report["errors"]
@@ -287,6 +333,15 @@ class OnlinePricing:
             else:
                 for key, task in group["items"]:
                     report = reports[key]
+                    # Отделяем результат выдачи от фактического меню с закреплённым выбором.
+                    displayed = pinned_choices(state, key, report["choices"])
+                    report["displayed"] = [
+                        dict(offer_id=v["offer_id"], offer_version_id=v["offer_version_id"])
+                        for v in displayed
+                    ]
+                    ranks = {v["offer_id"]: i for i, v in enumerate(displayed, 1)}
+                    for page in report["pages"]:
+                        page["display_rank"] = ranks.get(page.get("offer_id"))
                     filename = await self.documents.observation(job, key, task, report)
                     record(state, key, task, report, filename)
             await self.documents.save_review(job, state)
@@ -363,6 +418,8 @@ class OnlinePricing:
         region = previous["search_region"]
         client = CheckedPages(self.client, {} if pages is None else pages)
         try:
+            if document_link(previous.get("source_url")):
+                raise PriceUnavailable("Документ вместо карточки продавца")
             if hit := previous.get("_kimi"):
                 report = dict(metrics=Counter(), errors=[], pages=[])
                 values = await verify(
@@ -378,6 +435,8 @@ class OnlinePricing:
             else:
                 # Архивные документы содержат исходный URL и технический отпечаток.
                 page = await client.page(previous["source_url"], region, Counter(), fresh=True)
+                if page.get("non_product") or page.get("listing") or document_link(page["url"]):
+                    raise PriceUnavailable("Не найдена карточка товара")
                 values = []
                 for tariff in page["tariffs"]:
                     try:

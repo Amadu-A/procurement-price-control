@@ -10,7 +10,7 @@ from app.domain.catalog import fingerprint
 from app.domain.characteristics import dictionary
 from app.domain.specification_characteristic_matching import brand_agrees
 from app.domain.specification_evidence import validate_row
-from app.domain.specification_prices import price_offer
+from app.domain.specification_prices import money, price_offer
 from app.domain.specification_profiles import assess_profile, clean_row, norm, profile
 from app.domain.specification_quantities import PriceUnavailable, number, unit
 from app.domain.specification_review import EMPTY
@@ -50,8 +50,11 @@ def can_replace(row: dict) -> bool:
 def check_product(row: dict, card: dict) -> dict:
     """Один и тот же технический допуск для базы и страницы. SKU не заменяет MPN."""
     src = clean_row(row)
+    name = card["name"]
+    if card.get("variant") and norm(card["variant"]) not in norm(name):
+        name += " " + card["variant"]
     offer = dict(
-        name=card["name"],
+        name=name,
         sku=card.get("sku"),
         mpn=card.get("mpn"),
         brand=card.get("brand"),
@@ -122,7 +125,10 @@ def check_product(row: dict, card: dict) -> dict:
 
 
 def validate_tariff(card: dict, tariff: dict, region: str) -> None:
-    if card.get("conflicts"):
+    if card.get("conflicts") or (card.get("tariff_decision") or {}).get("status") in {
+        "unknown",
+        "ambiguous",
+    }:
         raise PriceUnavailable("Противоречат данные страницы")
     if tariff.get("restriction"):
         raise PriceUnavailable(tariff["restriction"])
@@ -136,19 +142,16 @@ def validate_tariff(card: dict, tariff: dict, region: str) -> None:
         raise PriceUnavailable("Не подтверждён размер тарифа или упаковки")
     if not tariff.get("unit"):
         raise PriceUnavailable("Не подтверждена единица тарифа")
-    if (
-        card.get("region")
-        and norm(card["region"]) not in norm(region).split(" и ")
-        and norm(region) not in norm(card["region"])
-    ):
+    area = tariff.get("region") or card.get("region")
+    if area and set(norm(area).split(" и ")).isdisjoint(norm(region).split(" и ")):
         raise PriceUnavailable("Подтверждена цена другого региона")
 
 
-def quote(job: dict, row: dict, card: dict, tariff: dict, region: str, check: dict) -> dict:
-    """Проверка количества и НДС выполняется тем же расчётом, что и для местного тарифа."""
-    if not check.get("accepted") and check["pricing_eligibility"] != "reference_only":
-        raise PriceUnavailable(" · ".join(check["reasons"][:3]) or "Не подтверждено исполнение")
+def _batch(job: dict, row: dict, card: dict, tariff: dict, region: str, check: dict) -> tuple:
+    """Сопоставимость стоимости независима от решения о техническом соответствии."""
     validate_tariff(card, tariff, region)
+    if tariff.get("region"):
+        card = dict(card, region=tariff["region"])
     identity = [
         row["row_id"],
         card["url"],
@@ -214,14 +217,68 @@ def quote(job: dict, row: dict, card: dict, tariff: dict, region: str, check: di
             tax_comparison_mode=options.get("tax_comparison_mode", "estimate"),
         ),
     )
+    if rate := number(card.get("cashless_rate")):
+        # Условие продавца показываем отдельно. НДС уже мог быть приведён к базе сравнения.
+        subtotal = Decimal(value["total"])
+        if value["source_vat_mode"] == "excluded" and value["vat_basis"] == "with_vat":
+            if number(value["vat_rate"]) == rate:
+                value["conditional_total"] = value["total"]
+                value["warnings"].append(
+                    "Доплата при безналичном расчёте уже учтена в сумме с НДС."
+                )
+        elif value["source_vat_mode"] != "included":
+            value["conditional_total"] = str(money(subtotal * (1 + rate / 100)))
+            value["warnings"].append(
+                f"До доплаты {subtotal} {value['currency']}. При применимости условия безналичной оплаты {value['conditional_total']} {value['currency']}."
+            )
+    if tariff.get("tier") and (value["unit_changed"] or unit(row["unit"]) != price_unit):
+        raise PriceUnavailable("Не подтверждена единица порога")
+    return value, key, version, seller, card, offer
+
+
+def indicative_batch(
+    job: dict, row: dict, card: dict, tariff: dict, region: str, check: dict
+) -> dict:
+    """Для закрытого списка и Excel, без изменения допуска к заказу или выбранной цены."""
+    value, *_ = _batch(job, row, card, tariff, region, check)
+    return {
+        k: value[k]
+        for k in (
+            "purchase_price",
+            "currency",
+            "total",
+            "supplier_quantity",
+            "supplier_unit",
+            "actual_quantity",
+            "pack_size",
+            "quantity_note",
+            "excess_quantity",
+            "price_date",
+            "contract_price",
+            "discount_percent",
+            "retail_price",
+            "unit_changed",
+            "vat_basis",
+            "vat_rate",
+            "conditional_total",
+            "warnings",
+        )
+        if k in value
+    }
+
+
+def quote(job: dict, row: dict, card: dict, tariff: dict, region: str, check: dict) -> dict:
+    """Проверка количества и НДС выполняется тем же расчётом, что и для местного тарифа."""
+    if not check.get("accepted") and check["pricing_eligibility"] != "reference_only":
+        raise PriceUnavailable(" · ".join(check["reasons"][:3]) or "Не подтверждено исполнение")
+    value, key, version, seller, card, offer = _batch(job, row, card, tariff, region, check)
     ref = (
         not seller
         or check["pricing_eligibility"] == "reference_only"
         or not card.get("region")
         or not tariff.get("availability")
+        or card.get("surcharges")
     )
-    if tariff.get("tier") and (value["unit_changed"] or unit(row["unit"]) != price_unit):
-        raise PriceUnavailable("Не подтверждена единица порога")
     warnings = [
         (seller or card["domain"]) + " · " + card["checked_at"],
         "Аналог" if check.get("relation") == "analogue" else "То же изделие",
@@ -259,7 +316,7 @@ def quote(job: dict, row: dict, card: dict, tariff: dict, region: str, check: di
             seller_domain=card["domain"],
             region=card.get("region"),
             region_mismatch=not card.get("region") and bool(region),
-            conditional=not tariff.get("availability"),
+            conditional=not tariff.get("availability") or bool(card.get("surcharges")),
             search_region=region,
             availability=tariff.get("availability"),
             status="reference" if ref else "matched",

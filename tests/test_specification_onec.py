@@ -293,6 +293,17 @@ async def test_old_fingerprint_and_optional_web(flow, monkeypatch):
         (c.refresh_offer_quote, "execute"),
     ):
         monkeypatch.setattr(service, method, forbidden)
+    # При ошибке извлечения поиск приостанавливается до первого платного запроса.
+    monkeypatch.setattr(
+        c.models,
+        "extract",
+        AsyncMock(
+            return_value=dict(
+                finish="stop", content=json.dumps(dict(items=[dict(row_id=0, characteristics=[])]))
+            )
+        ),
+    )
+    monkeypatch.setattr(c.vectors, "current", AsyncMock(return_value=(None, False)))
     provider = AsyncMock(return_value={"offers": [], "errors": [], "metrics": {"requests": 1}})
     monkeypatch.setattr(c.kimi, "search", provider)
     await c.spec_pricing.execute(job)

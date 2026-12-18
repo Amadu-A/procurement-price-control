@@ -3017,7 +3017,7 @@ async def test_specification_job_api_and_product_changes(flow):
     book = load_workbook(BytesIO((await client.get(uri + "/result.xlsx")).content))
     sheet = book.active
     assert (sheet["Z2"].value, sheet["AA2"].value, sheet["AC2"].hyperlink.target) == (
-        chosen["product_name"],
+        chosen["offers"][0]["product_name"],
         "0007-П / " + code,
         chosen["product_card_url"],
     )

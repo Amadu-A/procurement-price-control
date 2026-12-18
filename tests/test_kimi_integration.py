@@ -87,7 +87,15 @@ async def test_kimi_worker_mapper_approval_and_excel(flow, monkeypatch):
     assert await c.online.step()
     search.assert_awaited_once()
     query = search.await_args.args[0]
-    assert query["name"] == NAME and set(query) == {"name", "article", "brand", "unit", "region"}
+    assert query["name"] == NAME and set(query) == {
+        "name",
+        "article",
+        "brand",
+        "unit",
+        "region",
+        "quantity",
+    }
+    assert query["quantity"] == "10 или 7"
     status = await get()
     assert status["web_complete"] and status["web"]["processed"] == 2
     review = await get("/review")

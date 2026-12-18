@@ -93,9 +93,11 @@ def test_queries():
     data = source(name="Кабель ППГнг(A)-HF 5х1,5 Россия", article="MP-12", brand="Россия")
     payload = inputs(data, REGION)
     assert payload == dict(
-        name=data["name"], article="MP-12", brand="Россия", unit="шт.", region=REGION
+        name=data["name"], article="MP-12", brand="Россия", unit="шт.", quantity="48", region=REGION
     )
-    assert inputs(source(**dict(data, quantity="1", note="закрытые сведения")), REGION) == payload
+    assert inputs(source(**dict(data, quantity="1", note="закрытые сведения")), REGION) == dict(
+        payload, quantity="1"
+    )
     assert cache_key("1c", "test", payload) != cache_key("operator", "test", payload)
     assert cache_key("1c", "test", payload) != cache_key(
         "1c", "test", dict(payload, name=payload["name"] + "-1")
@@ -164,6 +166,7 @@ async def test_worker(settings, tmp_path):
     schedule(rows, state, "all", REGION)
     groups = online.groups(dict(JOB, actor="1c"), rows, state["web"])
     assert len(groups) == 1
+    assert groups[0]["payload"]["quantity"] == "48 или 2"
     group = dict(groups[0], cached=None, path=client.path("kimi", "example"), unsafe=False)
     reports, metrics, failure = await online.process(JOB, rows, group)
     assert failure is None and metrics["requests"] == 1 and provider.search.await_count == 1
@@ -226,3 +229,35 @@ async def test_page_limits(settings, tmp_path, monkeypatch):
         with pytest.raises(SourceAccessError):
             await client.page(URL + "/failed", REGION, metrics)
     assert metrics["sites"] == len(urls) + 2
+
+
+def test_legacy_pdf_filtered_on_read_without_changing_approved_history():
+    from app.domain.specification_online import websites
+
+    row = source()
+    v = value("85 ₽/шт.", None)
+    pdf = dict(v, source_url=URL + ".pdf?id=1", web_offer_url=URL + ".pdf?id=1")
+    other = dict(v, product_name="Карточка продавца")
+    state = dict(initial(), online={"0": {"choices": [pdf, other, v]}})
+    assert websites(row, state) == [v] and len(present(row, state)["web_choices"]) == 1
+    state["status"] = "approved"
+    assert websites(row, state) == [pdf, other, v]
+    state["display_version"] = 1
+    assert websites(row, state) == [v] and len(state["online"]["0"]["choices"]) == 3
+
+
+def test_no_local_excludes_concrete_nearest_but_not_empty_or_withdrawn():
+    rows = [source(row_id=str(i)) for i in range(4)]
+    rows[0]["nearest"] = dict(product_id="P")
+    rows[1]["choices"] = [dict(product_name="Без цены", offer_id="stub")]
+    rows[2]["choices"] = [dict(product_name=NAME, refresh_status="withdrawn")]
+    rows[3]["choices"] = [dict(product_name=NAME, selectable=False, manual_only=True)]
+    state = initial()
+    schedule(rows, state, "no_local_offers", REGION)
+    assert state["web"]["row_ids"] == ["1", "2"]
+    assert state["web"]["reasons"]["0"] == "local_offer"
+    rows[2]["local_error"] = True
+    schedule(rows, state, "all", REGION)
+    assert state["web"]["status"] == "paused"
+    schedule(rows, state, "no_local_offers", REGION, "2")
+    assert state["web"]["status"] == "running" and state["web"]["row_ids"] == ["2"]

@@ -1,4 +1,5 @@
 <!-- app/presentation/templates/specification_pricing.html -->
+<!-- Форма оператора. Сервер возвращает итоги и варианты отображаемой ревизии. -->
 {% extends "base.html" %}
 {% block action %}
 <button class="button onec-open" type="button" aria-haspopup="dialog" aria-controls="onec-help" title="Открыть инструкцию по передаче спецификации из 1С">API для 1С</button>
@@ -56,7 +57,7 @@
     {% endif %}
     <div class="spec-online-options">
       <div class="spec-web-filters">
-        <label title="По вашему запросу Kimi получит название товара, артикул, бренд, регион и единицу измерения">
+        <label title="По вашему запросу Kimi получит название товара, артикул, бренд, регион, количество и единицу измерения">
           <input type="checkbox" name="web" aria-describedby="spec-web-hint"> Поиск предложений в интернете
         </label>
         <label title="Если из нашей базы найден хотя бы один вариант, даже серый или оранжевый, интернет-поиск по этой строке пропускается">
@@ -73,7 +74,7 @@
         <button type="button" data-balance-refresh title="Обновить баланс аккаунта Kimi" aria-label="Обновить баланс Kimi">↻</button>
       </div>
       <small data-balance-error hidden></small>
-      <small id="spec-web-hint" class="muted" hidden>Платный поиск отправит в Kimi полные наименования отобранных позиций, артикулы, бренды, регион и единицы измерения.</small>
+      <small id="spec-web-hint" class="muted" hidden>Платный поиск отправит в Kimi полные наименования отобранных позиций, артикулы, бренды, регион, количество и единицы измерения.</small>
       <button type="button" class="button" data-online-start hidden title="Запустить платный поиск для всех позиций текущей спецификации">Сравнить все позиции в интернете</button>
     </div>
     <div id="spec-index-hint" class="muted"></div>
@@ -149,9 +150,15 @@
         <div><dt>Ориентиры</dt><dd data-total="included_reference_total"></dd></div>
         <div><dt>Итого</dt><dd data-total="budget_total"></dd></div>
       </dl>
+      <dl class="spec-totals spec-totals--estimate" data-unconfirmed hidden aria-live="polite">
+        <div><dt>Без подтверждения</dt><dd data-total="unconfirmed"></dd></div>
+        <div><dt>Строк без подтверждения и суммы</dt><dd data-unpriced-count></dd></div>
+        <div><dt>С учётом неподтверждённых</dt><dd data-total="including_unconfirmed"></dd></div>
+      </dl>
       <p class="muted" data-budget-note hidden></p>
       <div class="spec-actions">
-        <button type="button" data-approve class="button" title="Зафиксировать расчёт и скачать Excel. Заказ не создаётся.">Утвердить и скачать Excel</button>
+        <button type="button" data-approve class="button" title="Зафиксировать расчёт и скачать Excel. Серые предложения останутся вне итога. Заказ не создаётся.">Утвердить и скачать Excel</button>
+        <a class="button" data-excel download title="Скачать текущий расчёт без утверждения. Серые предложения показаны отдельно от итога.">Скачать Excel</a>
         <a class="button" data-json download>Скачать JSON</a>
       </div>
     </footer>

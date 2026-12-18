@@ -17,6 +17,8 @@ from app.domain.specification_review import local_menu
 
 DIAGNOSTICS = {
     "variants",
+    "display_offer",
+    "unconfirmed",
     "automatic_pricing",
     "web_variants",
     "comparison",

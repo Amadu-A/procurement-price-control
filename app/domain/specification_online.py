@@ -1,9 +1,89 @@
 # app/domain/specification_online.py
 """Очередь наблюдений, независимый выбор и сравнение стоимости запрошенной партии."""
 
+import re
 from datetime import UTC, datetime
 from decimal import Decimal
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
+
+from app.domain.specification_offers import safe_url
+
+SEARCH_RULES = "seller-menu-5"
+_DOCUMENT = re.compile(
+    r"\.(?:pdf|docx?|xlsx?|xlsm|pptx?|od[stp]|rtf|djvu|epub|zip|rar|7z|csv|xml|jpe?g|png|webp|svg)(?:$|[/;])",
+    re.I,
+)
+_EMPTY = {
+    "",
+    "цена не найдена",
+    "без цены",
+    "нет предложений",
+    "не проверялось",
+    "карточка продавца",
+    "подходящих предложений нет",
+    "—",
+    "-",
+}
+
+
+def document_link(url: str | None) -> bool:
+    """Расширение файла в пути, без GET-параметров и якоря."""
+    try:
+        path = urlsplit(url or "").path
+    except ValueError:
+        return False
+    for _ in range(4):
+        decoded = unquote(path)
+        if decoded == path:
+            break
+        path = decoded
+    return bool(_DOCUMENT.search(path.rstrip()))
+
+
+def visible_local_offer(offer: dict | None) -> bool:
+    """Ближайшая карточка без цены тоже видна. Один ID тарифа ещё не доказывает наличие товара."""
+    return bool(
+        offer
+        and offer.get("source_type") != "web"
+        and not offer.get("web_offer_url")
+        and offer.get("refresh_status") != "withdrawn"
+        and (
+            offer.get("product_id")
+            or (offer.get("product_name") or "").strip().casefold() not in _EMPTY
+        )
+    )
+
+
+def visible_web_offer(offer: dict | None) -> bool:
+    """Включая сохранённые меню до введения фильтра страниц и ошибок доступа."""
+    if not offer or offer.get("refresh_status") == "withdrawn":
+        return False
+    url = safe_url(offer.get("web_offer_url") or offer.get("source_url"))
+    name = (offer.get("product_name") or "").strip().casefold()
+    if not url or document_link(url) or name in _EMPTY:
+        return False
+    if re.match(
+        r"^(?:инструкция|руководство по|документация|каталог товаров|captcha|доступ ограничен)\b",
+        name,
+    ):
+        return False
+    reason = offer.get("calculation_error") or offer.get("reason") or ""
+    return not reason.startswith(
+        (
+            "Карточка недоступна",
+            "Путь закрыт правилами",
+            "Сайт требует дополнительной проверки",
+            "Превышено ограничение размера",
+            "Сайт ограничил частоту",
+            "Не удалось загрузить",
+            "Перенаправление на другую",
+            "Ссылка не ведёт",
+            "Страница списка",
+            "Не удалось определить конкретное исполнение",
+            "Не найдена однозначная строка таблицы",
+        )
+    )
 
 
 def now():
@@ -13,17 +93,12 @@ def now():
 def has_local_offer(row: dict, state: dict) -> bool:
     """Учитываем только текущий выбор и товары из видимой части реестра."""
     selected = state.get("updates", {}).get(row["row_id"], {}).get("price", row["automatic"])
-    for item in (selected, *row.get("choices", []), row.get("nearest")):
-        if not item or item.get("source_type") == "web" or item.get("web_offer_url"):
-            continue
-        name = (item.get("product_name") or "").strip().casefold()
-        if (
-            item.get("product_id")
-            or item.get("offer_id")
-            or name not in ("", "цена не найдена", "без цены", "—")
-        ):
-            return True
-    return False
+    quotes = state.get("quotes", {}).get(row["row_id"], {})
+    return any(
+        visible_local_offer(item | quotes.get(item.get("offer_id"), {}))
+        for item in (selected, *row.get("choices", []), row.get("nearest"))
+        if item
+    )
 
 
 def schedule(rows, state, mode, region, key=None):
@@ -31,6 +106,7 @@ def schedule(rows, state, mode, region, key=None):
     todo = {}
     run = str(uuid4())
     failed = False
+    reasons = {}
     for row in rows:
         k = row["row_id"]
         if key is not None:
@@ -48,9 +124,13 @@ def schedule(rows, state, mode, region, key=None):
             )
         if include:
             todo[k] = dict(run=run, region=region)
-            # В режиме «все» (в том числе 1С) выборка не зависит от результата извлечения.
-            # При аварии самого расчёта schedule не вызывается вообще.
-            failed |= mode == "no_local_offers" and bool(row.get("local_error")) and key is None
+            failed |= bool(row.get("local_error")) and key is None
+        if key is not None:
+            reasons[k] = "single" if include else "other_row"
+        elif include:
+            reasons[k] = "local_error" if row.get("local_error") else mode
+        else:
+            reasons[k] = "local_offer" if mode == "no_local_offers" else "skipped"
     state["web"] = dict(
         provider="kimi",
         pipeline=2,
@@ -60,6 +140,7 @@ def schedule(rows, state, mode, region, key=None):
         region=region,
         todo=todo,
         row_ids=list(todo),
+        reasons=reasons,
         started_at=now(),
         total=len(todo),
         skipped=0 if key is not None else len(rows) - len(todo),
@@ -84,11 +165,18 @@ def cancel(state):
 def display_job(state):
     if not (job := state.get("web")):
         return None
-    return {k: v for k, v in job.items() if k not in ("todo", "inflight", "row_ids")}
+    return {k: v for k, v in job.items() if k not in ("todo", "inflight", "row_ids", "reasons")}
+
+
+def _archived(state):
+    return state.get("status") == "approved" and not state.get("display_version")
 
 
 def websites(row, state):
-    return state.get("online", {}).get(row["row_id"], {}).get("choices", [])
+    choices = state.get("online", {}).get(row["row_id"], {}).get("choices", [])
+    if _archived(state):
+        return choices
+    return [v for v in choices if visible_web_offer(v)][:3]
 
 
 def suggested(row, state):
@@ -184,6 +272,17 @@ def sides(row, state, entry, local):
 
     a = ordered(local, "local")
     b = ordered(websites(row, state), "web")
+    status = result.get("status")
+    reason = result.get("reason")
+    nearest = result.get("nearest")
+    if not _archived(state):
+        if not visible_web_offer(nearest):
+            nearest = None
+        if not b and result.get("choices"):
+            status = "empty"
+            reason = (
+                "Подходящих предложений нет. В сохранённой выдаче нет доступных карточек товара"
+            )
     return dict(
         choices=a,
         web_choices=b,
@@ -195,10 +294,25 @@ def sides(row, state, entry, local):
             and state["status"] != "approved"
         ),
         comparison=comparison(a[0] if a else None, b[0] if b else None),
-        web_status="running" if k in state.get("web", {}).get("todo", {}) else result.get("status"),
-        web_reason=result.get("reason"),
-        web_nearest=result.get("nearest"),
+        web_status="running" if k in state.get("web", {}).get("todo", {}) else status,
+        web_reason=reason,
+        web_nearest=nearest,
     )
+
+
+def pinned_choices(state, key, choices):
+    """Ручной выбор остаётся первым, даже если его нет в новой тройке."""
+    previous = state["online"].get(key, {})
+    active = state["updates"].get(key, {}).get("price", {})
+    if active.get("source_type") != "web":
+        remembered = state.get("sides", {}).get(key, {}).get("web")
+        active = next((v for v in previous.get("choices", []) if v["offer_id"] == remembered), {})
+        if active:
+            active = next((v for v in choices if v["offer_id"] == remembered), active)
+    if active and (not active.get("web_offer_url") or visible_web_offer(active)):
+        others = [v for v in choices if v["offer_id"] != active["offer_id"]]
+        return [active, *others[:2]]
+    return choices
 
 
 def record(state, key, task, report, filename):
@@ -207,17 +321,9 @@ def record(state, key, task, report, filename):
     if job["todo"].get(key) != task or state["status"] == "approved":
         return False
     previous = state["online"].get(key, {})
-    choices = report["choices"]
-    active = state["updates"].get(key, {}).get("price", {})
-    if active.get("source_type") != "web":
-        remembered = state.get("sides", {}).get(key, {}).get("web")
-        active = next((v for v in previous.get("choices", []) if v["offer_id"] == remembered), {})
-        if active:
-            active = next((v for v in choices if v["offer_id"] == remembered), active)
-    if active:
-        others = [v for v in choices if v["offer_id"] != active["offer_id"]]
-        choices = [active, *others[:2]]
+    choices = pinned_choices(state, key, report["choices"])
     state["online"][key] = dict(
+        rules=SEARCH_RULES,
         status=report["status"],
         reason=report["reason"],
         choices=choices,

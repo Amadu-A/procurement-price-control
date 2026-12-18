@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from app.application.specification_review import ReviewError, validate_job
 from app.domain.catalog import fingerprint
 from app.domain.specification_online import display_job
-from app.domain.specification_review import InvalidSelection
+from app.domain.specification_review import InvalidSelection, initial
 from app.infrastructure.storage import safe_name
 from app.presentation.catalog_api import c
 from app.presentation.onec_contract import ERRORS, TAG, Accepted, Job, PricedDocument, Review
@@ -376,7 +376,7 @@ async def approve(request: Request, job_id: UUID, who: Owner, payload: FinalAppr
 async def result(
     request, job_id, who, ext, stem="result", *, revision=None, version="current", view="full"
 ):
-    """Автоматический снимок сохраняется. Изменённый Excel публикуется только после утверждения."""
+    """Утверждённый архив неизменен. Черновики собираются из зафиксированной ревизии."""
     container = c(request)
     job = await container.spec_jobs.get(job_id, who)
     docs = container.spec_documents
@@ -386,6 +386,7 @@ async def result(
         return problem(error)
     state = await docs.review_state(job)
     folder = docs.auto_folder(job)
+    preview = None
     if version == "approved":
         if state["status"] != "approved":
             return problem(ReviewError("Документ ещё не утверждён", "not_approved"))
@@ -396,10 +397,8 @@ async def result(
         if state["status"] == "approved":
             folder = docs.folder(job_id) / state["publication"]
         elif (
-            state["status"] == "draft" or (state.get("web") and ext == "json")
-        ) and stem == "result":
-            if ext == "xlsx":
-                raise HTTPException(409, "Сначала утвердите текущую версию документа")
+            ext == "json" and stem == "result" and (state["status"] == "draft" or state.get("web"))
+        ):
             try:
                 doc = await docs.snapshot(job, await docs.registry(job), state)
                 if view == "onec":
@@ -413,7 +412,14 @@ async def result(
                     "Content-Disposition": 'attachment; filename="draft.json"',
                 },
             )
-    path = folder / (stem + "." + ext)
+    if ext == "xlsx" and state["status"] != "approved":
+        try:
+            preview = await docs.preview(
+                job, initial() if version == "automatic" else state, version
+            )
+        except FileNotFoundError:
+            raise HTTPException(410, "Срок хранения результата истёк") from None
+    path = preview or folder / (stem + "." + ext)
     if not path.is_file() and stem == "characteristics" and path.with_name("result.json").is_file():
         raise HTTPException(404, "Для этого задания извлечённые характеристики не сохранялись")
     if not path.is_file():

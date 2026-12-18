@@ -8,6 +8,7 @@ from copy import copy
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile, ZipFile
 
@@ -28,6 +29,7 @@ from app.domain.specification_review import (
     local_menu,
     make_registry,
     merge_document,
+    unconfirmed_amount,
 )
 
 VARIANTS = "Варианты подбора"
@@ -67,6 +69,11 @@ OUTPUT_COLUMNS = {
 LEGACY_COLUMNS = {"Z": "AB", "AA": "AD", "AB": "AE"}
 PACK_MARK = 'N("procurement-price-control:pack")=0'
 ESTIMATE_MARK = 'N("procurement-price-control:preliminary")=0'
+PENDING_MARK = 'N("procurement-price-control:unconfirmed")=0'
+PENDING_HEADER = "Сумма без подтверждения"
+SERVICE = "procurement-price-control:export:"
+UNCONFIRMED = "Не подтверждено пользователем. В итог не включено"
+EXPORT_VERSION = 2
 AUTHOR = "Контроль закупочных цен"
 MONEY_FORMAT = "#,##0.00##########"
 TEMPLATE = Path(__file__).resolve().parents[1] / "resources/specification_v1.xlsx"
@@ -251,6 +258,7 @@ def inspect_file(
         raise ValueError("Повреждённая книга XLSX") from exc
     try:
         sheet = spec_sheet(book)
+        service = service_columns(sheet)
         previous_export = any(sheet[k + "1"].value is not None for k in OUTPUT_COLUMNS)
         indexes = []
         items = []
@@ -262,6 +270,7 @@ def inspect_file(
                 get_column_letter(c): json_scalar(sheet.cell(index, c).value)
                 for c in range(1, sheet.max_column + 1)
                 if sheet.cell(index, c).value is not None
+                and c not in service.values()
                 and not (previous_export and (6 <= c <= 12 or 26 <= c <= 31))
             }
             code = sheet.cell(index, 14)
@@ -447,6 +456,18 @@ class SpecificationDocuments:
 
         return await asyncio.to_thread(combine)
 
+    async def preview(self, job: dict, state: dict, version: str) -> Path:
+        """Книга ревизии без повторного поиска. Утверждённая публикация хранится отдельно."""
+        folder = self.auto_folder(job)
+        target = folder / f"export-v{EXPORT_VERSION}-{version}-{state['revision']}.xlsx"
+        if target.is_file():
+            return target
+        entries = await self.registry(job)
+        doc = await self.snapshot(job, entries, state)
+        path = self.folder(job["id"]) / ("input" + Path(job["filename"]).suffix.lower())
+        await asyncio.to_thread(export, path, doc, [row["excel_row"] for row in entries], target)
+        return target
+
     async def observation(self, job, key, task, report):
         name = f"web-{key}-{task['run']}.json"
         public = dict(
@@ -498,6 +519,7 @@ class SpecificationDocuments:
                 ],
             }
             await asyncio.to_thread(write_json, target / "characteristics.json", summary)
+        doc["review"]["export_version"] = EXPORT_VERSION
         await asyncio.to_thread(enrich, doc)
         await asyncio.to_thread(write_json, target / "result.json", doc)
         await asyncio.to_thread(export, path, doc, indices, target / "result.xlsx")
@@ -578,7 +600,7 @@ def remove_service_sheet(book, sheet) -> None:
     book.remove(old)
 
 
-def price_highlights(sheet, packs, preliminary, references=()):
+def price_highlights(sheet, packs, preliminary, references=(), pending=(), amount=None):
     # Отдельное правило сохраняет исходные заливки и удаляется при повторной обработке.
     formatting = sheet.conditional_formatting
     for existing in list(formatting):
@@ -586,7 +608,7 @@ def price_highlights(sheet, packs, preliminary, references=()):
         other = [
             rule
             for rule in rules
-            if rule.formula not in ([PACK_MARK], [ESTIMATE_MARK], [REFERENCE_MARK])
+            if rule.formula not in ([PACK_MARK], [ESTIMATE_MARK], [REFERENCE_MARK], [PENDING_MARK])
         ]
         if len(other) != len(rules):
             del formatting[str(existing.sqref)]
@@ -596,6 +618,9 @@ def price_highlights(sheet, packs, preliminary, references=()):
         (packs, "A", "AE", PACK_MARK, "FFFFF2CC"),
         (preliminary, "I", "I", ESTIMATE_MARK, "FFFFF4C6"),
         (references, "F", "L", REFERENCE_MARK, "FFFFD7B5"),
+        (pending, "F", "K", PENDING_MARK, "FFE8EBEE"),
+        (pending, "Z", "AE", PENDING_MARK, "FFE8EBEE"),
+        (pending, amount, amount, PENDING_MARK, "FFE8EBEE"),
     ):
         if not rows:
             continue
@@ -625,6 +650,92 @@ def annotate(cell, note):
         cell.comment = None
 
 
+def service_columns(sheet) -> dict:
+    """Распознаём собственные служебные поля даже у строки без числовой цены."""
+    result = {}
+    for cell in sheet[1][31:]:
+        note = cell.comment
+        if note and note.author == AUTHOR and note.text.startswith(SERVICE):
+            key = note.text.removeprefix(SERVICE)
+            if key in ("amount", "label", "value"):
+                result[key] = cell.column
+    return result
+
+
+def estimate_columns(sheet, summary: dict) -> int:
+    """Ищем свободные столбцы, не сдвигая формулы, Mapper или пользовательские данные."""
+    positions = service_columns(sheet)
+
+    def free(c):
+        return all(
+            x.value is None and not x.comment and not x.hyperlink
+            for (x,) in sheet.iter_rows(min_col=c, max_col=c)
+        ) and not any(area.min_col <= c <= area.max_col for area in sheet.merged_cells.ranges)
+
+    if "amount" not in positions:
+        positions["amount"] = next((c for c in range(32, 257) if free(c)), None)
+    amount = positions["amount"]
+    if not amount:
+        raise ValueError("Нет свободного столбца для суммы без подтверждения")
+    if "label" not in positions or "value" not in positions:
+        label = next((c for c in range(amount + 1, 256) if free(c) and free(c + 1)), None)
+        if not label:
+            raise ValueError("Нет места для блока итогов")
+        positions.update(label=label, value=label + 1)
+    for role, header, width in (
+        ("amount", PENDING_HEADER, 32),
+        ("label", "Оценка стоимости", 42),
+        ("value", summary["currency"], 22),
+    ):
+        cell = sheet.cell(1, positions[role])
+        cell._style = copy(sheet["S1"]._style)
+        literal(cell, header)
+        annotate(cell, SERVICE + role)
+        sheet.column_dimensions[cell.column_letter].width = width
+    for i, (label, key) in enumerate(
+        (
+            ("В расчёте", "budget_total"),
+            ("Без подтверждения", "unconfirmed"),
+            ("С учётом неподтверждённых", "including_unconfirmed"),
+            ("Без стоимости партии, строк", "unconfirmed_unpriced_count"),
+        ),
+        2,
+    ):
+        caption = sheet.cell(i, positions["label"])
+        literal(caption, label)
+        cell = sheet.cell(i, positions["value"])
+        cell.value = Decimal(summary[key])
+        cell.number_format = "#,##0.00" if i < 5 else "0"
+        for x in (cell, caption):
+            x.fill = PatternFill("solid", fgColor="FFE8EBEE" if i != 4 else "FFE1F0E7")
+    return amount
+
+
+def _tariffs(value: dict) -> str:
+    lines = []
+    for t in value.get("tariff_options") or []:
+        rate = (
+            f"{t.get('amount')} {t.get('currency') or ''} / {t.get('unit') or 'единица не указана'}"
+        )
+        lines.append(
+            " · ".join(
+                dict.fromkeys(
+                    str(x)
+                    for x in (
+                        rate,
+                        t.get("label"),
+                        t.get("basis"),
+                        t.get("restriction"),
+                        t.get("variant"),
+                        t.get("sku"),
+                    )
+                    if x
+                )
+            )
+        )
+    return "\n".join(lines)[:3500]
+
+
 def _web_notes(price: dict) -> str:
     """Условия вариантов храним в примечании источника, не меняя сумму и структуру шаблона."""
     notes = []
@@ -643,10 +754,54 @@ def _web_notes(price: dict) -> str:
             rate += " · в расчёт не включено"
         reasons = [value.get("reason"), *(value.get("warnings") or [])]
         details = " · ".join(dict.fromkeys(filter(None, reasons)))
-        notes.append(f"{name[:500]}\n{link[:3000]}\n{rate[:400]}\n{details[:2000]}")
+        notes.append(
+            f"{name[:500]}\n{link[:3000]}\n{rate[:400]}\n{_tariffs(value)}\n{details[:2000]}"
+        )
     if not notes:
         return ""
     return "Интернет-предложения для сверки. Суммы не складываются.\n" + "\n\n".join(notes)
+
+
+def _preview_price(price: dict, currency: str) -> tuple[dict, Decimal | None, str]:
+    """Данные закрытого списка не записываются в исходное решение или задание 1С."""
+    v = price["display_offer"]
+    amount = unconfirmed_amount(v, currency)
+    raw = v.get("raw_price") or v.get("purchase_price")
+    raw_unit = v.get("raw_unit") or v.get("supplier_unit")
+    original = (
+        f"Исходная цена продавца {raw} {v.get('currency') or ''} / {raw_unit or 'единица не указана'}"
+        if raw
+        else _tariffs(v) or "Цена продавца не подтверждена"
+    )
+    reasons = [
+        v.get("calculation_error"),
+        v.get("reason"),
+        *(v.get("conflicts") or []),
+        *(v.get("differences") or []),
+        *(v.get("reasons") or []),
+        price.get("reason"),
+    ]
+    reasons = list(dict.fromkeys(filter(None, reasons)))
+    if not reasons:
+        reasons = ["Требуется выбор предложения пользователем"]
+    note = "\n".join([UNCONFIRMED, *reasons, original, *(v.get("warnings") or [])])
+    web = v.get("source_type") == "web" or v.get("web_offer_url")
+    return (
+        dict(
+            v,
+            source_url=v.get("web_offer_url") or v.get("source_url"),
+            source_description=v.get("source_description") or v.get("supplier_name"),
+            product_card_url=None if web else v.get("product_card_url"),
+            purchase_price=(v.get("source_unit_price") or v.get("purchase_price"))
+            if amount
+            else None,
+            supplier_quantity=v.get("supplier_quantity") if amount else None,
+            supplier_unit=v.get("supplier_unit") or v.get("raw_unit"),
+            total=None,
+        ),
+        amount,
+        note,
+    )
 
 
 def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
@@ -660,6 +815,11 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 sheet.move_range(f"{old}1:{old}{sheet.max_row}", cols=shift)
                 if old in sheet.column_dimensions:
                     sheet.column_dimensions[new].width = sheet.column_dimensions[old].width
+        summary = doc.get("pricing_summary", {})
+        amount_col = estimate_columns(sheet, summary) if "unconfirmed" in summary else None
+        if amount_col:
+            for i in range(2, sheet.max_row + 1):
+                sheet.cell(i, amount_col).value = None
         # Удалённая номенклатурная строка может ещё содержать результаты предыдущего запуска.
         active_rows = set(indexes)
         for i in range(2, sheet.max_row + 1):
@@ -678,9 +838,24 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 title.value = header
                 title._style = copy(sheet["S1"]._style)
                 sheet.column_dimensions[letter].width = width
-        highlighted, preliminary, references = [], [], []
+        highlighted, preliminary, references, pending = [], [], [], []
         for i, item in zip(indexes, doc["items"], strict=True):
             price = item["pricing"]
+            alternatives = _web_notes(price)
+            displayed = price.get("display_offer")
+            if displayed and not price.get("unconfirmed"):
+                price = price | {
+                    key: displayed[key]
+                    for key in ("product_name", "product_article", "product_mpn")
+                    if displayed.get(key)
+                }
+            gray = price.get("unconfirmed") and price.get("display_offer")
+            if gray:
+                price, amount, notice = _preview_price(price, summary["currency"])
+                pending.append(i)
+                subtotal = sheet.cell(i, amount_col)
+                subtotal.value = amount
+                subtotal.number_format = "#,##0.00"
             for col, key in enumerate(PRICES, 6):
                 cell = sheet.cell(i, col)
                 cell.hyperlink = None
@@ -728,7 +903,7 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 else "0.########"
             )
             note = price.get("quantity_note")
-            if note:
+            if note and not gray:
                 highlighted.append(i)
                 origin = source(item).get("Units") or ""
                 note += f" Фактически {price['actual_quantity']} {origin}. Излишек {price['excess_quantity']} {origin}."
@@ -739,7 +914,16 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 literal(
                     ref, " · ".join(filter(None, [price.get("supplier_name"), MANUAL_REFERENCE]))
                 )
-            alternatives = _web_notes(price)
+            if gray:
+                annotate(name, notice)
+                annotate(sheet.cell(i, 9), notice)
+                annotate(
+                    ref,
+                    "\n".join(
+                        filter(None, [price.get("supplier_name"), notice, note, alternatives])
+                    )[:32000],
+                )
+                continue
             if price.get("purchase_price") is None:
                 if alternatives:
                     annotate(ref, alternatives)
@@ -787,9 +971,20 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 sheet.cell(i, 11),
                 "Розничная цена, " + tax_labels[retail_tax] + "." if retail_tax else None,
             )
-        price_highlights(sheet, highlighted, preliminary, references)
-        temp = target.with_suffix(".part")
-        book.save(temp)
-        temp.replace(target)
+        price_highlights(
+            sheet,
+            highlighted,
+            preliminary,
+            references,
+            pending,
+            get_column_letter(amount_col) if amount_col else None,
+        )
+        temp = target.with_name(uuid4().hex + ".part")
+        try:
+            book.save(temp)
+            if not (target.name.startswith("export-v") and target.exists()):
+                temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
     finally:
         book.close()

@@ -4,8 +4,16 @@
 from decimal import Decimal
 
 from app.domain.specification_offers import candidate as public_offer
-from app.domain.specification_offers import links
-from app.domain.specification_online import display_job, sides, suggested, websites
+from app.domain.specification_offers import links, quantities
+from app.domain.specification_online import (
+    display_job,
+    sides,
+    suggested,
+    visible_local_offer,
+    visible_web_offer,
+    websites,
+)
+from app.domain.specification_quantities import number, unit
 from app.domain.specification_variants import menu_order
 
 EMPTY = dict.fromkeys(
@@ -53,6 +61,13 @@ MANUAL = "Предложение выбрано вручную для расчё
 CLEARED = "Пользователь оставил позицию без цены."
 MANUAL_REFERENCE = "Выбрано вручную · ориентир"
 MENU_FIELDS = (
+    "contract_price",
+    "retail_price",
+    "discount_percent",
+    "retail_vat_basis",
+    "tariff_options",
+    "tariff_decision",
+    "conditional_total",
     "manual_only",
     "original_status",
     "original_eligibility",
@@ -203,7 +218,7 @@ def local_menu(variants: list[dict], selected: str | None) -> list[dict]:
 
 def hint(v: dict | None, choices: list[dict]) -> dict | None:
     """Указатель на похожую карточку без доступной для выбора версии тарифа."""
-    if not v or not (v.get("product_name") or v.get("product_id")):
+    if not visible_local_offer(v):
         return None
     if v.get("offer_id") and any(x["offer_id"] == v["offer_id"] for x in choices):
         return None
@@ -321,9 +336,62 @@ def cleared(row: dict) -> dict:
     }
 
 
+def display_choice(online: dict, entry: dict, near: dict | None) -> dict:
+    """Закрытые списки и книга используют одну пару вариантов из данной ревизии."""
+    price = entry["price"]
+    local = next(iter(online["choices"]), near)
+    if not local and price.get("status") == "no_price" and visible_local_offer(price):
+        local = {k: price.get(k) for k in MENU_FIELDS} | dict(
+            reason=price.get("reason"), selectable=False
+        )
+    web = next(iter(online["web_choices"]), None)
+    if not web and visible_web_offer(online.get("web_nearest")):
+        web = online["web_nearest"]
+    if entry["source"] == "cleared":
+        local = web = None
+    selected = online["selected_source"]
+    active = entry["source"] != "automatic" or bool(price.get("total") or price.get("offer_id"))
+    if active and selected != "cleared":
+        side = selected or ("web" if price.get("source_type") == "web" else "local")
+        shown = web if side == "web" else local
+        if not shown or any(shown.get(k) != price.get(k) for k in ("offer_id", "offer_version_id")):
+            visible = visible_web_offer if side == "web" else visible_local_offer
+            shown = {k: price.get(k) for k in MENU_FIELDS} if visible(price) else None
+        if side == "web":
+            web = shown
+        else:
+            local = shown
+        offer = shown
+    else:
+        offer = local or web
+    return dict(
+        display_by_source=dict(local=local, web=web),
+        display_offer=offer,
+        unconfirmed=bool(offer and not active),
+    )
+
+
+def unconfirmed_amount(offer: dict, currency: str) -> Decimal | None:
+    """Только готовый расчёт партии в единицах строки. Сырой тариф никогда не умножаем."""
+    decision = offer.get("tariff_decision") or {}
+    if decision.get("status") in ("unknown", "ambiguous") or offer.get("currency") != currency:
+        return None
+    if not number(offer.get("purchase_price")) or not number(offer.get("supplier_quantity")):
+        return None
+    requested, supplied = unit(offer.get("source_unit")), unit(offer.get("supplier_unit"))
+    if not requested or not supplied:
+        return None
+    if supplied != requested and not (
+        number(offer.get("pack_size")) and number(offer.get("actual_quantity"))
+    ):
+        return None
+    return number(offer.get("total"))
+
+
 def totals(rows: list[dict], state: dict, baseline: dict) -> dict:
     """Суммирует выбранные партии. Разделяет доступные и включённые ориентиры."""
-    main = extra = available = Decimal("0.00")
+    main = extra = available = pending = Decimal("0.00")
+    pending_count = unavailable = 0
     priced = included = references = modified = clarify = preliminary = unknown = 0
     for row in rows:
         item = current(row, state)
@@ -345,6 +413,14 @@ def totals(rows: list[dict], state: dict, baseline: dict) -> dict:
             available += Decimal((p if reference and p["total"] else option)["total"])
         clarify += reference or bool(not p["total"] and option)
         if p["total"] is None:
+            view = present(row, state)
+            if view["unconfirmed"]:
+                amount = unconfirmed_amount(view["display_offer"], baseline["currency"])
+                if amount is None:
+                    unavailable += 1
+                else:
+                    pending += amount
+                    pending_count += 1
             continue
         if p["currency"] != baseline["currency"]:
             raise InvalidSelection("Валюта цены отличается от валюты документа")
@@ -372,6 +448,10 @@ def totals(rows: list[dict], state: dict, baseline: dict) -> dict:
         included_reference_total=str(extra),
         main_total=str(main),
         budget_total=str(main + extra),
+        unconfirmed=str(pending),
+        including_unconfirmed=str(main + extra + pending),
+        unconfirmed_priced_count=pending_count,
+        unconfirmed_unpriced_count=unavailable,
     )
 
 
@@ -385,6 +465,8 @@ def present(row: dict, state: dict) -> dict:
     for v in row["choices"]:
         selected = p["offer_id"] == v["offer_id"]
         values = v | state.get("quotes", {}).get(row["row_id"], {}).get(v["offer_id"], {})
+        if not visible_local_offer(values) and not (frozen and not state.get("display_version")):
+            continue
         if selected:
             values = (
                 values
@@ -407,6 +489,7 @@ def present(row: dict, state: dict) -> dict:
         and not online["web_choices"]
     ):
         online["needs_source"] = False
+    primary = next(iter(online["web_choices"]), {})
     online["web_choices"] = [
         {
             k: v.get(k)
@@ -424,6 +507,9 @@ def present(row: dict, state: dict) -> dict:
         | public_offer(v, src, frozen=frozen)
         for v in online["web_choices"]
     ]
+    for offer in online["web_choices"]:
+        if (offer.get("tariff_decision") or {}).get("status") in {"ambiguous", "unknown"}:
+            offer.update(raw_price=None, raw_unit=None)
     clarify = p["status"] == "reference" or (
         not p["total"]
         and any(
@@ -433,6 +519,20 @@ def present(row: dict, state: dict) -> dict:
             for v in options + online["web_choices"]
         )
     )
+    nearest = hint(row.get("nearest"), online["choices"])
+    display = display_choice(online, item, nearest)
+    web = display["display_by_source"]["web"]
+    if (
+        web
+        and not web.get("verified")
+        and primary.get("display_quote")
+        and primary["offer_version_id"] == web.get("offer_version_id")
+    ):
+        estimate = web | primary["display_quote"]
+        estimate.update(quantities(estimate, src))
+        display["display_by_source"]["web"] = estimate
+        if display["display_offer"] is web:
+            display["display_offer"] = estimate
     return {k: row[k] for k in ("row_id", "excel_row", "name", "quantity", "unit")} | dict(
         article_note=row.get("article_note"),
         automatic_offer_id=row["automatic"]["offer_id"],
@@ -442,7 +542,8 @@ def present(row: dict, state: dict) -> dict:
         selection_source=item["source"],
         reason=p["reason"],
         warnings=p["warnings"],
-        nearest=hint(row.get("nearest"), online["choices"]),
+        nearest=nearest,
+        **display,
         manual_reference=bool(p.get("manual_reference")),
         legacy_hint=row.get("legacy_hint"),
         **online,
@@ -485,6 +586,8 @@ def merge_document(doc: dict, rows: list[dict], state: dict) -> dict:
         view = present(row, state)
         item["pricing"] = dict(
             {k: v for k, v in p.items() if k != "_kimi"},
+            display_offer=view["display_offer"],
+            unconfirmed=view["unconfirmed"],
             offers=view["choices"],
             web_offers=view["web_choices"],
             nearest=view["nearest"],

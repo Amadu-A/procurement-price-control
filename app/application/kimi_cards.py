@@ -7,18 +7,18 @@ from uuid import UUID, uuid5
 
 from app.application.source_ports import SourceAccessError
 from app.domain.catalog import fingerprint
+from app.domain.seller_evidence import tariff_notes
 from app.domain.specification_article_codes import (
     article,
     extended_code,
     other_execution,
     requested_codes,
 )
-from app.domain.specification_online import now
+from app.domain.specification_online import document_link, now, visible_web_offer
 from app.domain.specification_profiles import norm
 from app.domain.specification_quantities import PriceUnavailable, number, unit
 from app.domain.specification_review import EMPTY
-from app.domain.specification_seller import can_replace, check_product, quote
-from app.domain.specification_variants import menu_order
+from app.domain.specification_seller import can_replace, check_product, indicative_batch, quote
 
 
 def _target(url: str) -> tuple:
@@ -36,11 +36,13 @@ def _product(hit: dict, card: dict, row: dict) -> dict:
         rows = [r for r in card["rows"] if norm(r["name"]) == norm(row["name"])]
         if not rows and hit.get("product_name"):
             rows = [r for r in card["rows"] if norm(r["name"]) == norm(hit["product_name"])]
-        if len(rows) == 1:
+        if rows:
+            options = [r["tariff"] for r in rows]
             return dict(
                 url=hit["url"],
                 name=rows[0]["name"],
-                tariffs=[rows[0]["tariff"]],
+                tariffs=options,
+                conflicts=["Значения цены расходятся"] if len(rows) > 1 else [],
                 seller=card["seller"],
                 domain=domain,
                 region=card.get("region"),
@@ -48,7 +50,10 @@ def _product(hit: dict, card: dict, row: dict) -> dict:
             )
         raise PriceUnavailable("Не найдена однозначная строка таблицы")
     # Противоречащие тарифы одной карточки показываем для сверки, не выбирая цену.
-    if any(c != "Значения цены расходятся" for c in card.get("conflicts", [])):
+    if any(
+        not c.startswith(("Значения цены", "Единицы цены", "Количество в базе цены"))
+        for c in card.get("conflicts", [])
+    ):
         raise PriceUnavailable(" · ".join(card["conflicts"][:2]))
     if not card.get("name") or card.get("listing"):
         raise PriceUnavailable("Не удалось определить конкретное исполнение")
@@ -67,6 +72,9 @@ def _tariff(hit: dict, card: dict, fresh: bool) -> dict:
     """Само совпадение цены не разрешает выбирать между несколькими тарифами."""
     if card.get("conflicts"):
         raise PriceUnavailable(" · ".join(card["conflicts"][:2]))
+    decision = card.get("tariff_decision") or {}
+    if decision.get("status") in {"ambiguous", "unknown"}:
+        raise PriceUnavailable(decision.get("reason") or "Тариф не подтверждён")
     options = card.get("tariffs", [])
     if not options:
         raise PriceUnavailable("Нет подтверждённого тарифа на странице")
@@ -221,13 +229,16 @@ async def _read(client, url: str, region: str, report: dict, fresh: bool) -> dic
     except SourceAccessError as exc:
         checked_at = getattr(exc, "checked_at", None) or checked_at
         detail = str(exc)
-        if any(
+        if detail in {"Ответ не является HTML", "Документ вместо карточки товара"}:
+            return dict(error=detail, checked_at=checked_at, excluded=True)
+        if detail in {"Нет записи страницы", "missing_snapshot"}:
+            message = "missing_snapshot"
+        elif any(
             term in detail
             for term in ("не является публичным", "не разрешён", "Неподходящий адрес")
         ):
-            report["errors"].append("Недопустимый адрес карточки")
-            return None
-        if exc.http_status and exc.http_status >= 400:
+            message = "Недопустимый адрес карточки"
+        elif exc.http_status and exc.http_status >= 400:
             message = f"Карточка недоступна · HTTP {exc.http_status}"
         elif "robots.txt" in detail:
             message = "Путь закрыт правилами robots.txt"
@@ -242,7 +253,7 @@ async def _read(client, url: str, region: str, report: dict, fresh: bool) -> dic
     except Exception:
         message = "Не удалось загрузить или разобрать карточку"
     report["errors"].append(message)
-    return dict(error=message, checked_at=checked_at)
+    return dict(error=message, checked_at=checked_at, unavailable=True)
 
 
 def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh: bool) -> dict:
@@ -257,11 +268,16 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
         wanted = requested_codes(row)
         codes = wanted["Article"] | wanted["Caption"]
         actual = article(card.get("mpn"))
-        if any(
-            extended_code(code, card["name"]) or (actual and other_execution(code, actual))
-            for code in codes
-        ) or (actual and wanted["Article"] and actual not in wanted["Article"]):
+        if check.get("relation") != "analogue" and (
+            any(
+                extended_code(code, card["name"]) or (actual and other_execution(code, actual))
+                for code in codes
+            )
+            or (actual and wanted["Article"] and actual not in wanted["Article"])
+        ):
             raise PriceUnavailable("Исполнение или артикул производителя отличается от запроса")
+        if check.get("relation") == "analogue" and not can_replace(row):
+            raise PriceUnavailable("Замена аналогом запрещена")
         t = _tariff(hit, card, fresh)
         card = dict(
             card,
@@ -282,19 +298,22 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
             check.get("reasons", []) or ["Цена и единица подтверждены страницей продавца"]
         )
     except PriceUnavailable as exc:
-        details = dict(hit, supplier=None)
-        if card:
-            details.update(
-                product_name=card["name"],
-                article=card.get("mpn") or card.get("sku") or hit.get("article"),
-                supplier=card.get("seller") if card.get("seller") != card.get("domain") else None,
-            )
+        if not card:
+            raise
+        details = dict(
+            hit,
+            product_name=card["name"],
+            article=card.get("mpn") or card.get("sku") or hit.get("article"),
+            supplier=card.get("seller") if card.get("seller") != card.get("domain") else None,
+        )
         options = card.get("tariffs", [])
-        observed = t or (options[0] if len(options) == 1 else None)
+        observed = t or (options[0] if options else None)
         if (
             observed
             and observed.get("amount")
+            and len(options) == 1
             and not card.get("conflicts")
+            and (card.get("tariff_decision") or {}).get("status") not in {"unknown", "ambiguous"}
             and (
                 not hit.get("price")
                 or (not hit.get("unit") and number(hit["price"]) == number(observed["amount"]))
@@ -307,10 +326,19 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
                 currency=observed.get("currency"),
             )
         v = _advice(job, row, details, region, data["checked_at"], str(exc), check)
+        if t and not check.get("accepted") and check.get("pricing_eligibility") != "reference_only":
+            try:
+                projected = indicative_batch(job, row, card, t, region, check)
+            except PriceUnavailable as error:
+                v["warnings"].append(str(error))
+            else:
+                v["warnings"].extend(projected.pop("warnings", []))
+                v["display_quote"] = projected
         if not v["supplier_name"] and hit.get("supplier"):
             v["warnings"].append(f"Продавец не подтверждён. В выдаче указан {hit['supplier']}")
         if observed:
-            v["raw_tariff"] = observed
+            # Первое наблюдение для чтения старым клиентом не является выбранным тарифом.
+            v["raw_tariff"] = (card.get("tariff_options") or [observed])[0]
             basis = _raw_unit(observed.get("unit"), observed.get("basis"))
             if observed.get("amount") and (
                 basis != v["raw_unit"] or number(observed["amount"]) != number(v["raw_price"])
@@ -324,6 +352,11 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
                     v["warnings"].append(
                         "Суммы на странице без выбора тарифа — " + ", ".join(prices)
                     )
+    v.update(
+        tariff_options=card.get("tariff_options") or card.get("tariffs", []),
+        tariff_decision=card.get("tariff_decision"),
+    )
+    v["warnings"].extend(tariff_notes(card))
     if surcharges := card.get("surcharges"):
         v["warnings"].extend(surcharges)
         if v["verified"]:
@@ -342,12 +375,11 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
     return v
 
 
-def _variants(data, row):
+def _variants(data):
     """Разделяем только самостоятельные тарифы, с доказанной базой цены по каждому."""
     options = data.get("tariffs", [])
-    rows = [r for r in data.get("rows", []) if norm(r["name"]) == norm(row["name"])]
-    if len(rows) > 1:
-        return [dict(data, rows=[r]) for r in rows]
+    if (data.get("tariff_decision") or {}).get("status") in {"ambiguous", "unknown"}:
+        return [data]
     if len(options) < 2 or data.get("rows") or data.get("conflicts"):
         return [data]
     keys = {
@@ -378,8 +410,46 @@ def _order(values):
         groups.setdefault(key, []).append(v)
     out = []
     for key in sorted(groups, key=lambda k: k[:3]):
-        out.extend(menu_order(groups[key], None))
+        out.extend(sorted(groups[key], key=lambda v: number(v["total"])))
     return out + [v for v in values if not v["verified"]]
+
+
+def _reason(data: dict) -> str | None:
+    if data.get("error"):
+        return data["error"]
+    if document_link(data.get("url")):
+        return "Документ вместо карточки товара"
+    if data.get("non_product") and not (
+        data.get("rows") and data["non_product"] == "Страница списка без однозначного исполнения"
+    ):
+        return data["non_product"]
+    if data.get("listing") and not data.get("rows"):
+        return "Страница списка без однозначного исполнения"
+    return None
+
+
+def _related(row: dict, v: dict) -> bool:
+    """Сохраняем близкое исполнение для сверки, но не посторонний тип товара."""
+    if v.get("verified"):
+        return True
+    if any(re.match(r"Тип изделия\b", c, re.I) for c in v.get("conflicting_characteristics", [])):
+        return False
+
+    def terms(value):
+        return {
+            t[:5]
+            for t in re.findall(r"[а-яa-z]{3,}", norm(value))
+            if t not in {"гост", "din", "для", "или", "под", "при", "без"}
+        }
+
+    expected = terms(row["name"])
+    actual = terms(v["product_name"])
+    return (
+        not expected
+        or not actual
+        or bool(expected & actual)
+        or bool(row.get("article") and norm(row["article"]) == norm(v.get("product_article")))
+    )
 
 
 async def verify(
@@ -397,6 +467,7 @@ async def verify(
     cards = {}
     results = {}
     labels = [None] * len(offers)
+    row = dict(row, search_region=region)
     if analysis and not fresh:
         labels = await analysis.classify(row, offers, report["metrics"])
     for rank, (hit, label) in enumerate(zip(offers, labels, strict=True), 1):
@@ -405,30 +476,63 @@ async def verify(
         origin = dict(
             url=url,
             row_id=row["row_id"],
-            origins=[dict(rank=s["rank"], mode=s["mode"]) for s in sources],
+            origins=[
+                dict(rank=s["rank"], mode=s["mode"], url_hash=s.get("url_hash"), duplicate=i > 0)
+                for i, s in enumerate(sources)
+            ],
             screening=label,
             recommendation=hit.get("recommendation"),
         )
-        if not fresh and (hit.get("non_product") or label and label["kind"] == "irrelevant"):
+        if document_link(url) or hit.get("non_product") or label and label["kind"] == "irrelevant":
             reason = (
-                "Ссылка не ведёт на конкретный товар" if hit.get("non_product") else label["reason"]
+                "Документ вместо карточки товара"
+                if document_link(url)
+                else "Ссылка не ведёт на конкретный товар"
+                if hit.get("non_product")
+                else label["reason"]
             )
             report["pages"].append(dict(origin, verified=False, reason=reason, excluded=True))
             continue
         if url not in cards:
             card = await _read(client, url, region, report, fresh)
-            if analysis and card and not card.get("error"):
+            if analysis and card and not _reason(card):
                 card = await analysis.extract(row, card, report["metrics"])
             cards[url] = card
         if not (data := cards[url]):
             report["pages"].append(dict(origin, verified=False, reason=report["errors"][-1]))
             continue
-        for variant in _variants(data, row):
-            v = _observation(job, row, region, hit, variant, fresh)
+        origin.update(checked_at=data.get("checked_at"), final_url=data.get("url"))
+        if reason := _reason(data):
             report["pages"].append(
                 dict(
                     origin,
-                    checked_at=v["checked_at"],
+                    verified=False,
+                    reason=reason,
+                    excluded=True,
+                    unavailable=bool(data.get("unavailable")),
+                )
+            )
+            continue
+        for variant in _variants(data):
+            try:
+                v = _observation(job, row, region, hit, variant, fresh)
+            except PriceUnavailable as exc:
+                report["pages"].append(dict(origin, verified=False, reason=str(exc), excluded=True))
+                continue
+            if not visible_web_offer(v) or not _related(row, v):
+                report["pages"].append(
+                    dict(
+                        origin,
+                        verified=False,
+                        reason="Нет связанного с запросом товара",
+                        excluded=True,
+                        product_name=v.get("product_name"),
+                    )
+                )
+                continue
+            report["pages"].append(
+                dict(
+                    origin,
                     verified=v["verified"],
                     reason=v["reason"],
                     relation=v["relation"],
@@ -444,8 +548,17 @@ async def verify(
                     analysis=data.get("analysis"),
                     offer_id=v["offer_id"],
                     raw_tariff=v["raw_tariff"],
+                    tariff_options=v["tariff_options"],
+                    tariff_decision=v["tariff_decision"],
                 )
             )
             results.setdefault(v["offer_id"], v)
     ordered = _order(list(results.values()))
-    return ordered if fresh else ordered[:3]
+    choices = ordered if fresh else ordered[:3]
+    ids = {v["offer_id"]: i for i, v in enumerate(choices, 1)}
+    for page in report["pages"]:
+        page["menu_rank"] = ids.get(page.get("offer_id"))
+        page["decision"] = (
+            "excluded" if page.get("excluded") else "shown" if page["menu_rank"] else "rank_limit"
+        )
+    return choices

@@ -20,12 +20,19 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.application.kimi_port import KimiError, query
 from app.application.source_ports import SourceAccessError
+from app.domain.specification_online import document_link
 from app.infrastructure.seller_pages import search_price
 from app.infrastructure.sources.http import retry_delay
 from app.infrastructure.specification_web import public_link
 
 _API = "https://api.moonshot.ai/v1/"
-PROMPT = """Найди до 5 самых дешёвых подходящих предложений российских продавцов по полному запросу. Сначала точное изделие, затем технически подходящие аналоги. Предпочитай прямые карточки. Сравнимые предложения отсортируй по цене за одинаковую единицу. Верни только JSON {"offers":[{"supplier":"…","url":"…","price":"…"}]}. Укажи цену с валютой и единицей как у продавца либо null. Не выдумывай цены и ссылки. Если ничего нет, верни {"offers":[]}."""
+PROMPT = """Найди до 5 самых дешёвых подходящих предложений российских продавцов.
+Сначала точный товар, затем технически подходящие аналоги. Артикул аналога может отличаться.
+Дай прямые карточки конкретных товаров с ценой и единицей продажи.
+Исключи PDF, инструкции, документацию, статьи, категории, поиск и общие каталоги.
+Сравни цены за одинаковую единицу. Не выдумывай данные.
+Верни только JSON {"offers":[{"supplier":"…","url":"…","price":"…"}]}.
+Если ничего нет, верни {"offers":[]}."""
 
 _PRIVATE = re.compile(
     r"(?i)(?:\b(?:authorization|bearer|basic\s+[a-z0-9+/]{12,}|private[ _-]?key)\b"
@@ -36,7 +43,7 @@ _PRIVATE = re.compile(
     r"|://|\\\\|(?:^|\s)//|\blocalhost\b|\.(?:local|internal|lan|intranet)\b"
     r"|\b(?:\d{1,3}\.){3}\d{1,3}\b|[\w.+-]{1,128}@[\w.-]{1,255}\.[\w-]+)"
 )
-_FIELDS = {"name", "brand", "article", "unit", "region"}
+_FIELDS = {"name", "brand", "article", "unit", "quantity", "region"}
 
 
 def safe_input(payload: dict) -> bool:
@@ -46,6 +53,15 @@ def safe_input(payload: dict) -> bool:
         and set(payload) <= _FIELDS
         and isinstance(payload.get("name"), str)
         and bool(payload["name"].strip())
+        and (
+            payload.get("quantity") is None
+            or (
+                isinstance(payload["quantity"], str)
+                and re.fullmatch(
+                    r"[0-9]+(?:[.,][0-9]+)?(?: или [0-9]+(?:[.,][0-9]+)?)*", payload["quantity"]
+                )
+            )
+        )
         and all(
             value is None
             or (isinstance(value, str) and len(value) <= 32000 and not _PRIVATE.search(value))
@@ -118,14 +134,18 @@ def _sources(items, mode):
     sources = {}
     rejected = []
     for rank, item in enumerate(items, 1):
+        digest = sha256(str(item.get("url") or "").encode("utf-8", "replace")).hexdigest()
         try:
             url = public_link(item.get("url"))
         except (ValueError, SourceAccessError):
-            rejected.append(dict(rank=rank, mode=mode, reason="Недопустимый адрес источника"))
+            rejected.append(
+                dict(rank=rank, mode=mode, url_hash=digest, reason="Недопустимый адрес источника")
+            )
             continue
         origin = dict(
             rank=rank,
             mode=mode,
+            url_hash=digest,
             **{
                 k: item[k][:limit]
                 for k, limit in (
@@ -150,7 +170,9 @@ def _sources(items, mode):
                 date=origin.get("date", ""),
                 **hint,
             )
-        if not _url(url):
+        if document_link(url):
+            hit["non_product"] = "Документ вместо карточки товара"
+        elif not _url(url):
             hit["non_product"] = True
     return sources, rejected
 
@@ -173,6 +195,14 @@ def _parse_search(data: dict) -> dict:
     sources, rejected = _sources(items, "responses_lite")
     metrics["sources"] = len(items)
     if not sources:
+        if rejected:
+            return dict(
+                offers=[],
+                excluded=rejected,
+                errors=["Все адреса источников отклонены"],
+                generation_error="no_sources",
+                metrics=metrics,
+            )
         raise KimiError(
             "no_sources", "Kimi не вернул допустимых источников поиска", metrics=metrics
         )

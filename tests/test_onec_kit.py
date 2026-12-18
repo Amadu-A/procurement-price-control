@@ -264,8 +264,12 @@ def test_nearest_with_or_without_valid_tariff(settings):
         row = make_registry(dict(items=[item]), [2])[0]
         view = present(row, initial())
         if reason:
-            assert not view["choices"] and not view["nearest"]["selectable"]
-            assert "offer_id" not in view["nearest"]
+            assert not view["choices"]
+            if reason.get("refresh_status") == "withdrawn":
+                assert view["nearest"] is None and view["display_offer"] is None
+            else:
+                assert not view["nearest"]["selectable"]
+                assert "offer_id" not in view["nearest"]
             with pytest.raises(InvalidSelection):
                 choice(row, v["offer_id"])
         else:

@@ -17,8 +17,8 @@ import httpx
 from app.application.source_ports import SourceAccessError
 from app.application.supplier_enrichment import supplier_url
 from app.domain.catalog import fingerprint
-from app.domain.specification_online import now
-from app.infrastructure.seller_pages import parse
+from app.domain.specification_online import document_link, now
+from app.infrastructure.seller_pages import parse, reparse_cached
 from app.infrastructure.sources.http import DownloadSession, PinnedTransport, require_ok
 
 
@@ -45,7 +45,7 @@ def public_link(url: str) -> str:
     Перед соединением PinnedTransport дополнительно проверяет все DNS-ответы.
     """
     error = "Неподходящий адрес результата"
-    if not isinstance(url, str) or len(url) > 3000 or not supplier_url(url) or "\x7f" in url:
+    if not isinstance(url, str) or len(url) > 3000 or "\x7f" in url:
         raise SourceAccessError(error)
     decoded = url
     for _ in range(4):
@@ -56,6 +56,9 @@ def public_link(url: str) -> str:
             break
         decoded = normalized
     else:
+        raise SourceAccessError(error)
+    url = url.partition("#")[0]
+    if not supplier_url(url):
         raise SourceAccessError(error)
     parts = urlsplit(url)
     try:
@@ -89,7 +92,12 @@ def public_link(url: str) -> str:
     query = "&".join(
         x
         for x in parts.query.split("&")
-        if not unquote(x).lower().startswith(("srsltid=", "utm_", "gclid=", "yclid=", "fbclid="))
+        if x
+        and not unquote(x)
+        .lower()
+        .startswith(
+            ("srsltid=", "utm_", "gclid=", "yclid=", "fbclid=", "msclkid=", "ysclid=", "_openstat=")
+        )
     )
     return parts._replace(netloc=host, query=query).geturl()
 
@@ -114,7 +122,14 @@ class Limited(SourceAccessError):
 def guarded_request(request):
     for key in ("cookie", "authorization", "proxy-authorization", "x-api-key"):
         request.headers.pop(key, None)
-    public_link(str(request.url))
+    _card_url(str(request.url))
+
+
+def _card_url(url):
+    link = public_link(url)
+    if document_link(link):
+        raise SourceAccessError("Документ вместо карточки товара")
+    return link
 
 
 def rate_limit(response):
@@ -125,6 +140,7 @@ def rate_limit(response):
 
 
 def load_page(url, settings, allow_render=False):
+    url = _card_url(url)
     host = urlsplit(url).hostname
     domains = {host, "www." + host.removeprefix("www."), host.removeprefix("www.")}
     timeout = settings.spec_web_timeout
@@ -140,12 +156,18 @@ def load_page(url, settings, allow_render=False):
         )
         with session.response(url) as (r, final):
             require_ok(r)
-            if r.headers.get("content-type", "").split(";")[0].lower() not in (
+            final = _card_url(final)
+            if r.headers.get("content-type", "").split(";")[0].strip().lower() not in (
                 "text/html",
                 "application/xhtml+xml",
             ):
                 raise SourceAccessError("Ответ не является HTML")
             raw = b"".join(session.chunks(r, limit))
+            header = raw[:1024].lstrip(b"\xef\xbb\xbf\0 \t\r\n")
+            if b"%PDF-" in header.upper() or header.startswith(
+                (b"PK\x03\x04", b"\xd0\xcf\x11\xe0", b"{\\rtf")
+            ):
+                raise SourceAccessError("Документ вместо карточки товара")
             charset = r.charset_encoding or (
                 "cp1251" if b"windows-1251" in raw[:2048].lower() else "utf-8"
             )
@@ -159,7 +181,7 @@ def load_page(url, settings, allow_render=False):
             re.I,
         ):
             raise SourceAccessError("Требуется проверка сайта")
-        return dict(body=body, final=public_link(final))
+        return dict(body=body, final=final)
 
 
 class OnlineClient:
@@ -206,12 +228,13 @@ class OnlineClient:
                 path.unlink(missing_ok=True)
 
     async def page(self, link, region, metrics, *, fresh=False, allow_render=False):
-        url = public_link(link)
+        url = _card_url(link)
         key = self.path("page", "v4", region, url)
         async with self.locks[key]:
             if not fresh and (cached := self.get(key)):
+                _card_url(cached["url"])
                 metrics["page_hits"] += 1
-                return cached
+                return reparse_cached(cached)
             host = urlsplit(url).hostname.removeprefix("www.")
             async with self.domains[host], self.page_limit:
                 if self.until[host] > time.monotonic():
