@@ -16,7 +16,7 @@ else
     docker run --rm --user "$(id -u):$(id -g)" \
         -e UV_CACHE_DIR=/app/.tmp/uv -e UV_PROJECT_ENVIRONMENT=/app/.tmp/venv-312-docker \
         -e RUFF_CACHE_DIR=/app/.tmp/ruff_cache -e UV_PYTHON_INSTALL_DIR=/app/.tmp/python \
-        -v "$PWD/tests:/app/tests:ro" -v "$PWD/.tmp:/app/.tmp" \
+        -v "$PWD/tests:/app/tests:ro" -v "$PWD/scripts:/app/scripts:ro" -v "$PWD/.tmp:/app/.tmp" \
         procurement-price-control:quality sh -ec '
             uv sync --locked --no-install-project --python 3.12
             uv run --no-sync ruff check app migrations tests
