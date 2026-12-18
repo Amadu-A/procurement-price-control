@@ -282,7 +282,24 @@ async def test_review_revisions_and_publication(flow, monkeypatch):
                 assert pricing["offers"][0]["total"] == pricing["total"]
         return result
 
+    assert "unconfirmed" in (await verify_snapshot("automatic"))["pricing_summary"]
+    # Старые расчёты хранят только исходное меню и JSON без справочных полей.
+    old_folder = c.spec_documents.auto_folder(await c.spec_jobs.get(jid, "operator"))
+    old_state = old_folder / "review.json"
+    assert old_state.is_file()
+    old_state.unlink()
+    from app.infrastructure.specification_io import read_json, write_json
+
+    legacy = read_json(old_folder / "result.json")
+    legacy["pricing_summary"].pop("unconfirmed")
+    write_json(old_folder / "result.json", legacy)
     automatic = await verify_snapshot("automatic")
+    assert "unconfirmed" not in automatic["pricing_summary"]
+    recovered = await verify_snapshot("current")
+    assert recovered["pricing_summary"]["unconfirmed"] == review["summary"]["unconfirmed"]
+    assert (
+        recovered["pricing_summary"]["exact_priced"] == automatic["pricing_summary"]["exact_priced"]
+    )
     payload = dict(row_id="0", offer_id=str(ids[1]), action="select", revision=0)
     assert (await client.patch(url + "/selection", json=dict(payload, total=1))).status_code == 422
     assert (

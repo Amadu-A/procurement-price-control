@@ -434,7 +434,9 @@ class SpecificationDocuments:
         """Публикует изменения одной заменой файла под блокировкой задания."""
         await asyncio.to_thread(write_json, self.auto_folder(job) / "review.json", state)
 
-    async def snapshot(self, job: dict, entries: list[dict], state: dict) -> dict:
+    async def snapshot(
+        self, job: dict, entries: list[dict], state: dict, *, public: bool = False
+    ) -> dict:
         """Собирает диагностику при выгрузке, вне пути обычного изменения."""
 
         def combine() -> dict:
@@ -452,9 +454,15 @@ class SpecificationDocuments:
                     item["web_observations"] = [
                         read_json(folder / name) for name in online["files"]
                     ]
-            return result
+            result["review"]["export_version"] = EXPORT_VERSION
+            return enrich(result) if public else result
 
         return await asyncio.to_thread(combine)
+
+    @staticmethod
+    def original_export(state: dict) -> bool:
+        """Совпадает ли автоматическая выгрузка с версией правил приложения."""
+        return state.get("export_version") == EXPORT_VERSION
 
     async def preview(self, job: dict, state: dict, version: str) -> Path:
         """Книга ревизии без повторного поиска. Утверждённая публикация хранится отдельно."""
@@ -488,7 +496,7 @@ class SpecificationDocuments:
         if not approved:
             entries = await asyncio.to_thread(make_registry, doc, indices)
             await asyncio.to_thread(write_json, target / "choices.json", entries)
-            state = initial()
+            state = initial() | dict(export_version=EXPORT_VERSION)
             opts = job.get("parameters", {})
             if opts.get("web") and opts.get("web_provider") == "kimi":
                 state["budget"] = bool(opts.get("budget"))
@@ -498,7 +506,7 @@ class SpecificationDocuments:
                     opts.get("web_mode", "all"),
                     opts.get("web_region") or self.s.spec_web_region,
                 )
-                await asyncio.to_thread(write_json, target / "review.json", state)
+            await asyncio.to_thread(write_json, target / "review.json", state)
             await asyncio.to_thread(merge_document, doc, entries, state)
         if all("characteristic_extraction" in item for item in doc["items"]):
             summary = {

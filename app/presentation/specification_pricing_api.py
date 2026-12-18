@@ -387,6 +387,7 @@ async def result(
     state = await docs.review_state(job)
     folder = docs.auto_folder(job)
     preview = None
+    automatic = docs.original_export(state)
     if version == "approved":
         if state["status"] != "approved":
             return problem(ReviewError("Документ ещё не утверждён", "not_approved"))
@@ -397,10 +398,14 @@ async def result(
         if state["status"] == "approved":
             folder = docs.folder(job_id) / state["publication"]
         elif (
-            ext == "json" and stem == "result" and (state["status"] == "draft" or state.get("web"))
+            ext == "json"
+            and stem == "result"
+            and (not automatic or state["status"] == "draft" or state.get("web"))
         ):
             try:
-                doc = await docs.snapshot(job, await docs.registry(job), state)
+                doc = await docs.snapshot(
+                    job, await docs.registry(job), state, public=view == "full"
+                )
                 if view == "onec":
                     doc = await docs.onec_view(draft=doc)
             except FileNotFoundError:
@@ -412,7 +417,14 @@ async def result(
                     "Content-Disposition": 'attachment; filename="draft.json"',
                 },
             )
-    if ext == "xlsx" and state["status"] != "approved":
+    if (
+        ext == "xlsx"
+        and state["status"] != "approved"
+        and not (
+            automatic
+            and (version == "automatic" or state["revision"] == 0 and not state.get("web"))
+        )
+    ):
         try:
             preview = await docs.preview(
                 job, initial() if version == "automatic" else state, version
