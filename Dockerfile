@@ -17,5 +17,8 @@ RUN groupadd --gid 11001 procurement \
     && chmod a+r /app/.env.example /app/alembic.ini /app/pyproject.toml /app/uv.lock \
     && mkdir -p /app/data /app/.tmp/temp /app/.tmp/incoming \
     && chown -R procurement:procurement /app/data /app/.tmp
+COPY --chown=11001:11001 docs/ONEC_PRICING.md ./docs/
+ARG PPC_BUILD_SHA=unversioned
+RUN printf '%s\n' "$PPC_BUILD_SHA" > /app/BUILD_SHA
 USER procurement
 CMD ["python", "-m", "app.main"]

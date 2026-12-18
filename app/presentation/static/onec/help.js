@@ -6,7 +6,7 @@ document.querySelector(".onec-open").addEventListener("click", () => {
     help.showModal();
 });
 for (const node of help.querySelectorAll("[data-path]")) {
-    const url = location.origin + node.dataset.path;
+    const url = (help.dataset.origin || location.origin) + node.dataset.path;
     node.textContent = url;
     node.nextElementSibling.addEventListener("click", async () => {
         try {

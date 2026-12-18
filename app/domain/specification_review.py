@@ -3,6 +3,8 @@
 
 from decimal import Decimal
 
+from app.domain.specification_offers import candidate as public_offer
+from app.domain.specification_offers import links
 from app.domain.specification_online import display_job, sides, suggested, websites
 from app.domain.specification_variants import menu_order
 
@@ -84,6 +86,12 @@ MENU_FIELDS = (
     "product_id",
     "product_name",
     "product_article",
+    "product_mpn",
+    "product_model",
+    "supplier_id",
+    "source_type",
+    "vat_rate",
+    "price_type",
     "supplier_name",
     "supplier_sku",
     "purchase_price",
@@ -112,6 +120,13 @@ class InvalidSelection(ValueError):
 
 def local_menu(variants: list[dict], selected: str | None) -> list[dict]:
     """Дополняет коммерческий отбор только уже проверенными кандидатами в порядке релевантности."""
+    variants = [
+        v
+        for v in variants
+        if v.get("refresh_status") != "withdrawn"
+        and v.get("offer_id")
+        and v.get("offer_version_id")
+    ]
     ranked = menu_order(variants, selected)
     result = []
     seen = set()
@@ -133,12 +148,13 @@ def local_menu(variants: list[dict], selected: str | None) -> list[dict]:
             if k not in ("confirmed_characteristics", "evidence", "evidence_sources")
         }
         if not v.get("selectable"):
+            v["reasons"] = v.get("reasons") or []
             conflicts, missing = [], []
             for reason in dict.fromkeys(
                 [
-                    *v.get("conflicting_characteristics", []),
-                    *v.get("source_conflicts", []),
-                    *v.get("differences", []),
+                    *(v.get("conflicting_characteristics") or []),
+                    *(v.get("source_conflicts") or []),
+                    *(v.get("differences") or []),
                 ]
             ):
                 if any(
@@ -156,7 +172,7 @@ def local_menu(variants: list[dict], selected: str | None) -> list[dict]:
                 else:
                     conflicts.append(reason)
             if v.get("match_status") == "conflict" and not conflicts and not missing:
-                conflicts = v.get("reasons", [])[:1] or ["Характеристики не совпадают"]
+                conflicts = (v.get("reasons") or [])[:1] or ["Характеристики не совпадают"]
             v.update(
                 manual_only=True,
                 original_status=v["match_status"],
@@ -170,13 +186,13 @@ def local_menu(variants: list[dict], selected: str | None) -> list[dict]:
             if not v.get("total"):
                 v.update(
                     raw_price=v.get("raw_price") or v.get("purchase_price"),
-                    raw_unit=v.get("supplier_unit"),
+                    raw_unit=v.get("raw_unit") or v.get("supplier_unit"),
                     purchase_price=None,
                     discount_rule_ids=[],
                 )
                 v["calculation_error"] = (
                     v.get("calculation_error")
-                    or " · ".join(v.get("reasons", []))
+                    or " · ".join(v.get("reasons") or [])
                     or "Нет подтверждённой цены партии"
                 )
         result.append(v)
@@ -185,13 +201,56 @@ def local_menu(variants: list[dict], selected: str | None) -> list[dict]:
     return result
 
 
+def hint(v: dict | None, choices: list[dict]) -> dict | None:
+    """Указатель на похожую карточку без доступной для выбора версии тарифа."""
+    if not v or not (v.get("product_name") or v.get("product_id")):
+        return None
+    if v.get("offer_id") and any(x["offer_id"] == v["offer_id"] for x in choices):
+        return None
+    return dict(
+        product_name=v.get("product_name"),
+        product_id=v.get("product_id"),
+        product_card_url=links(v)["product_card_url"],
+        selectable=False,
+        reason=v.get("calculation_error")
+        or v.get("reason")
+        or " · ".join(v.get("reasons") or [])
+        or "Нет доступной версии тарифа",
+    )
+
+
 def make_registry(doc: dict, indices: list[int]) -> list[dict]:
     """Фиксирует разрешённые пары товара и тарифа отдельно от тяжёлой диагностики поиска."""
     entries = []
     for i, (item, index) in enumerate(zip(doc["items"], indices, strict=True)):
         src = item.get("source", item)
         price = item["pricing"]
-        menu = local_menu(price["variants"], price["offer_id"])
+        variants = price["variants"]
+        near = price.get("nearest")
+        if near and not any(v.get("offer_id") == near.get("offer_id") for v in variants):
+            variants = [*variants, near]
+        menu = local_menu(variants, price["offer_id"])
+        if near is None:
+            near = next(
+                (
+                    v
+                    for v in variants
+                    if not v.get("selectable")
+                    and (
+                        v.get("refresh_status") == "withdrawn"
+                        or not all(
+                            v.get(k)
+                            for k in (
+                                "technical_key",
+                                "offer_id",
+                                "offer_version_id",
+                                "supplier_id",
+                            )
+                        )
+                    )
+                ),
+                None,
+            )
         if price["total"] and (not menu or menu[0]["offer_id"] != price["offer_id"]):
             raise InvalidSelection("Автоматическое предложение отсутствует в проверенной выдаче")
         entries.append(
@@ -205,14 +264,7 @@ def make_registry(doc: dict, indices: list[int]) -> list[dict]:
                 note=str(src.get("Note") or ""),
                 brand=str(src.get("Brand") or ""),
                 article=str(src.get("Article") or ""),
-                nearest=next(
-                    (
-                        {k: v.get(k) for k in MENU_FIELDS}
-                        for v in price["variants"]
-                        if not v["selectable"]
-                    ),
-                    None,
-                ),
+                nearest=hint(near, menu),
                 article_note=(
                     item.get("characteristic_extraction", {}).get("article_decision") or {}
                 ).get("summary"),
@@ -225,7 +277,7 @@ def make_registry(doc: dict, indices: list[int]) -> list[dict]:
 
 
 def initial() -> dict:
-    """Неизменённый автоматический результат не требует утверждения интеграцией."""
+    """Первый снимок доступен для проверки до утверждения цен."""
     return {"revision": 0, "status": "automatic", "updates": {}}
 
 
@@ -240,7 +292,8 @@ def choice(row: dict, offer_id: str) -> dict:
     """Внешний идентификатор допускается только в пределах меню конкретной строки."""
     for candidate in row["choices"]:
         if candidate["offer_id"] == offer_id and (
-            candidate["selectable"] or candidate.get("manual_only")
+            candidate.get("refresh_status") != "withdrawn"
+            and (candidate.get("selectable") or candidate.get("manual_only"))
         ):
             return candidate
     raise InvalidSelection("Предложение отсутствует в допустимых вариантах этой строки")
@@ -326,6 +379,8 @@ def present(row: dict, state: dict) -> dict:
     item = current(row, state)
     p = item["price"]
     options = []
+    src = {"Quantity": row["quantity"], "Units": row["unit"] or None}
+    frozen = state["status"] == "approved"
     for v in row["choices"]:
         selected = p["offer_id"] == v["offer_id"]
         values = v | state.get("quotes", {}).get(row["row_id"], {}).get(v["offer_id"], {})
@@ -335,7 +390,12 @@ def present(row: dict, state: dict) -> dict:
                 | p
                 | {"product_name": v["product_name"], "product_article": v["product_article"]}
             )
-        options.append({k: values.get(k) for k in MENU_FIELDS})
+        for k in ("source_url", "product_card_url", "product_mpn", "supplier_sku"):
+            if not values.get(k) and v.get(k):
+                values[k] = v[k]
+        options.append(
+            {k: values.get(k) for k in MENU_FIELDS} | public_offer(values, src, frozen=frozen)
+        )
     options.sort(key=lambda v: v["offer_id"] != p["offer_id"])
     online = sides(row, state, item, options)
     if p.get("manual_reference") and p.get("offer_id"):
@@ -358,8 +418,14 @@ def present(row: dict, state: dict) -> dict:
                 "web_version",
             )
         }
+        | public_offer(v, src, frozen=frozen)
         for v in online["web_choices"]
     ]
+    # При сравнении двух источников сохраняем совместимую веб-колонку.
+    # В общем списке выбранное предложение всегда первое, даже когда оно с сайта.
+    combined = online["choices"] + online["web_choices"]
+    by_id = {v["offer_id"]: v for v in combined}
+    online["choices"] = sorted(by_id.values(), key=lambda v: v["offer_id"] != p["offer_id"])[:3]
     clarify = p["status"] == "reference" or (
         not p["total"]
         and any(
@@ -378,7 +444,7 @@ def present(row: dict, state: dict) -> dict:
         selection_source=item["source"],
         reason=p["reason"],
         warnings=p["warnings"],
-        nearest=row.get("nearest"),
+        nearest=hint(row.get("nearest"), online["choices"]),
         manual_reference=bool(p.get("manual_reference")),
         legacy_hint=row.get("legacy_hint"),
         **online,
@@ -421,9 +487,13 @@ def merge_document(doc: dict, rows: list[dict], state: dict) -> dict:
         view = present(row, state)
         item["pricing"] = dict(
             p,
+            offers=view["choices"],
+            nearest=view["nearest"],
             selected_source=view["selected_source"],
             suggested_offer_id=suggested(row, state)["offer_id"],
-            local_offer_id=next((v["offer_id"] for v in view["choices"]), None),
+            local_offer_id=next(
+                (v["offer_id"] for v in view["choices"] if v.get("source_type") != "web"), None
+            ),
             web_offer_id=next((v["offer_id"] for v in view["web_choices"]), None),
             web_variants=websites(row, state),
             comparison=view["comparison"],

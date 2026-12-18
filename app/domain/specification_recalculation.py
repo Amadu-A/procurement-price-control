@@ -20,6 +20,8 @@ from app.domain.specification_variants import _REFERENCE, _tariff, technical_key
 TERMS = (
     "offer_version_id",
     "purchase_price",
+    "raw_price",
+    "raw_unit",
     "currency",
     "total",
     "discount_percent",
@@ -110,7 +112,12 @@ def targets(
 
 def validate(row: dict, checked: dict, offer: dict | None) -> None:
     """Новый тариф можно согласовать для того же товара, изменение изделия требует нового поиска."""
-    if not offer or str(offer["product_id"]) != checked["product_id"]:
+    if (
+        not offer
+        or offer.get("refresh_status") == "withdrawn"
+        or str(offer["product_id"]) != checked["product_id"]
+        or str(offer["supplier_id"]) != checked["supplier_id"]
+    ):
         error = "товар больше не доступен. Выберите другой вариант или оставьте без цены"
     elif technical_key(offer) != checked["technical_key"]:
         error = "изменились сведения о товаре. Повторите подбор или снимите цену"
@@ -256,8 +263,12 @@ def recalculate(
     deltas = []
     for k, (row, checked, offer) in selected.items():
         result, reason = costs[k]
-        if not result:
-            tariff = _tariff(offer, context)
+        tariff = _tariff(offer, context)
+        if result:
+            result = dict(
+                result, raw_price=tariff.get("purchase_price"), raw_unit=tariff.get("supplier_unit")
+            )
+        else:
             result = dict(
                 offer_id=checked["offer_id"],
                 supplier_id=checked["supplier_id"],
@@ -336,6 +347,25 @@ def recalculate(
             )
         ):
             continue
+        # После согласования новой версии её тариф остаётся в меню и после clear.
+        quote = {
+            field: new.get(field)
+            for field in (
+                *TERMS,
+                "quantity_note",
+                "calculation_error",
+                "warnings",
+                "source_url",
+                "source_description",
+                "refresh_status",
+                "checked_at",
+                "quote_warning",
+                "unit_changed",
+                "order_allowed",
+                "requires_confirmation",
+            )
+        }
+        draft["quotes"][k] = {**draft["quotes"].get(k, {}), checked["offer_id"]: quote}
         draft["updates"][k] = dict(price=new, source=source)
         changed.add(k)
     if thresholds and not approval:
@@ -379,7 +409,8 @@ def reprice_options(
                 extras={g: bases[g] - contributions.get((key, g), Decimal(0))},
             )
             if value:
-                quote = {k: value[k] for k in TERMS if k in value}
+                quote = {k: value[k] for k in (*TERMS, "quantity_note", "warnings") if k in value}
+                quote.update(raw_price=v.get("raw_price"), raw_unit=v.get("raw_unit"))
                 if differences(v | updates.get(v["offer_id"], {}), quote):
                     updates[v["offer_id"]] = quote
                     changed.add(key)

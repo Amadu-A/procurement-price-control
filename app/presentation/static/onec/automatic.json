@@ -147,7 +147,21 @@
             "source_unit_price": "50.00",
             "effective_unit_price": "83.333333333333",
             "status": "exact",
-            "reason": null
+            "reason": null,
+            "product_mpn": null,
+            "supplier_sku": null,
+            "source_type": null,
+            "raw_price": "5000.00",
+            "raw_unit": "бухта",
+            "quantity_note": null,
+            "order_allowed": false,
+            "is_estimated": true,
+            "warnings": [
+              "Налоговые условия выбранной цены неизвестны."
+            ],
+            "differences": [],
+            "calculation_error": null,
+            "selectable": true
           }
         ]
       }

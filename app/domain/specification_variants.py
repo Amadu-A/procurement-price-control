@@ -219,7 +219,8 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
         value = choose_price(
             row, [offer | {"technical_match": check}], rules, context, reasons=reasons
         )
-    tariff = value or _tariff(offer, context)
+    raw = _tariff(offer, context)
+    tariff = value or raw
     source = {"agreement": "Соглашение", "openapi_products": "API"}.get(
         tariff.get("source_type"), "Прайс"
     )
@@ -248,6 +249,9 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
         product_name=unescape(offer.get("original_name") or ""),
         product_article=offer.get("supplier_article") or offer.get("mpn_raw"),
         product_model=offer.get("card_model"),
+        product_mpn=offer.get("mpn_raw") or offer.get("card_mpn"),
+        raw_price=raw.get("purchase_price"),
+        raw_unit=raw.get("supplier_unit"),
         supplier_sku=offer.get("sku"),
         product_card_url=f"{origin}/?product={pid}",
         supplier_name=offer["supplier_name"],

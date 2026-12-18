@@ -459,5 +459,5 @@ async def json_result(
     version: Literal["current", "automatic", "approved"] = "current",
     view: Literal["full", "onec"] = "full",
 ):
-    """Для импорта в 1С укажите view=onec и версию automatic или approved. current включает черновики."""
+    """Для записи из 1С укажите view=onec и version=approved. automatic служит для сверки, current включает черновики."""
     return await result(request, job_id, who, "json", revision=revision, version=version, view=view)

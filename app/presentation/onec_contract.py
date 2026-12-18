@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 TAG = "1С · Заполнение цен"
 GUIDE = """Передайте байты утверждённого документа Mapper с X-API-Key сервиса цен. Для новой операции используйте новый UUID Idempotency-Key. При обрыве повторите те же байты и параметры с прежним ключом. Сохраните job_id. Опрос каждые 3 секунды с конечным сроком ожидания.
@@ -22,7 +22,7 @@ GUIDE = """Передайте байты утверждённого докуме
 | draft | selection → draft, approve → approved |
 | approved | неизменяемый снимок владельца |
 
-При stale заново запросите review. При terms проверьте changes и только после согласования повторите запрос с confirmation. Версия current может быть черновиком. Для переноса используйте automatic или approved и view=onec. Стоимость партии берите из total. Цену за исходную единицу берите из source_unit_price. Поиск по артикулу и названию включён. При отсутствии обычной цены допустимый ориентир включается в бюджет один раз и требует согласования. Расчёт использует опубликованные цены, сохранённые котировки и соглашения. Единственный переключатель web=true добавляет интернет-поиск. По умолчанию он выключен. Обновление поставщиков выполняется отдельно."""
+При stale заново запросите review. При terms проверьте changes и только после согласования повторите запрос с confirmation. Версия current может быть черновиком. Для записи после согласования дождитесь approval_status=approved в состоянии задания цен и получите version=approved&view=onec. Не используйте status или job_id исходника Mapper для подтверждения расчёта. Номера row_id — строки с нуля, независимо от index Mapper. Получите все choices одним GET review. При выборе передайте только revision, row_id, action и offer_id. После clear список сохраняется. PATCH возвращает все затронутые строки и общие итоги. raw_price без пересчёта не является стоимостью партии. Стоимость партии берите из total. Цену за исходную единицу берите из source_unit_price. Поиск по артикулу и названию включён. При отсутствии обычной цены допустимый ориентир включается в бюджет один раз и требует согласования. Расчёт использует опубликованные цены, сохранённые котировки и соглашения. Единственный переключатель web=true добавляет интернет-поиск. По умолчанию он выключен. Обновление поставщиков выполняется отдельно."""
 EXAMPLES = Path(__file__).parent / "static" / "onec"
 
 
@@ -69,6 +69,7 @@ class Job(Extensible):
     progress: dict
     ready: bool
     approval_status: str | None
+    revision: int | None
     available_versions: list[str]
     expires_at: datetime | None
     error: str | None
@@ -76,7 +77,7 @@ class Job(Extensible):
     links: dict[str, str]
 
 
-class Offer(Extensible):
+class Tariff(Extensible):
     product_id: str | None
     offer_id: str | None
     supplier_id: str | None
@@ -104,7 +105,57 @@ class Offer(Extensible):
     reason: str | None
 
 
-class Pricing(Offer):
+class Offer(Tariff):
+    """Тариф одного поставщика. Выбор возможен только по offer_id в этой строке."""
+
+    product_name: str | None
+    product_article: str | None
+    product_mpn: str | None
+    supplier_name: str | None
+    supplier_sku: str | None
+    price_type: str | None
+    source_type: str | None
+    raw_price: str | None
+    raw_unit: str | None
+    quantity_note: str | None
+    pricing_eligibility: str
+    manual_only: bool
+    selectable: bool
+    requires_confirmation: bool
+    is_estimated: bool
+    order_allowed: bool
+    warnings: list[str]
+    differences: list[str]
+    calculation_error: str | None
+
+
+class Nearest(Extensible):
+    """Только просмотр, без идентификатора для выбора."""
+
+    product_id: str | None
+    product_name: str | None
+    product_card_url: str | None
+    reason: str
+    selectable: Literal[False]
+
+
+class Pricing(Tariff):
+    row_id: str
+    revision: int
+    approval_status: Literal["automatic", "draft", "approved"]
+    product_name: str | None
+    product_article: str | None
+    product_mpn: str | None
+    supplier_name: str | None
+    supplier_sku: str | None = None
+    price_type: str | None
+    source_type: str | None
+    raw_price: str | None = None
+    raw_unit: str | None = None
+    calculation_error: str | None = None
+    quantity_note: str | None
+    pricing_eligibility: str
+    nearest: Nearest | None = None
     contract_price: str | None
     retail_price: str | None
     discount_percent: str | None
@@ -116,7 +167,7 @@ class Pricing(Offer):
     order_allowed: bool
     selection_source: str
     warnings: list[str]
-    offers: list[Offer]
+    offers: list[Offer] = Field(max_length=3)
 
 
 class ResultItem(MapperRow):
@@ -143,16 +194,36 @@ class PricedDocument(Extensible):
     pricing_summary: Summary
 
 
+class ReviewRow(Extensible):
+    row_id: str
+    name: str
+    unit: str
+    quantity: str
+    selected_offer_id: str | None
+    selected_product_id: str | None
+    selected_offer_version_id: str | None
+    selection_source: str
+    reason: str | None
+    warnings: list[str]
+    nearest: Nearest | None
+    choices: list[Offer] = Field(max_length=3)
+
+
 class Review(Extensible):
+    job_id: UUID
     revision: int
-    status: str
-    rows: list[dict]
+    status: Literal["automatic", "draft", "approved"]
+    rows: list[ReviewRow]
     summary: dict
 
 
 class Problem(Extensible):
     code: str
     detail: str | list
+    changes: list[dict] | None = None
+    confirmation: str | None = None
+    summary: dict | None = None
+    review: Review | None = None
 
 
 ERRORS = {
@@ -189,6 +260,12 @@ def install_schema(app):
         components["schemas"]["MapperDocument"] = request
         root = "/api/v1/specification-pricing"
         post = data["paths"][root + "/import-json"]["post"]
+        post["description"] += (
+            "\n\nКоммерческие реквизиты задаются сервером 1С через query без изменения байтов Mapper. "
+            "Допустимы organization_guid, contract_guid (UUID), project_code (до 120 символов), "
+            "comparison_currency (по умолчанию RUB) и tax_comparison_mode (estimate, with_vat или without_vat). "
+            "Для повтора используйте неизменные реквизиты, тело и Idempotency-Key."
+        )
         post["requestBody"] = {
             "required": True,
             "content": {
@@ -198,11 +275,36 @@ def install_schema(app):
                 }
             },
         }
-        get = data["paths"][root + "/{job_id}/result.json"]["get"]
+        # Те же примеры используются при проверке модулей в учебной базе и в ZIP.
+        from app.presentation.onec_examples import demonstration
+
+        demo = demonstration()
+        endpoints = data["paths"]
+        for suffix, method, result, requests in (
+            ("review", "get", "04-review", ()),
+            (
+                "selection",
+                "patch",
+                "06-switch-response",
+                ("06-switch-request", "07-clear-request", "08-reset-request", "09-raw-request"),
+            ),
+            ("approve", "post", "13-approved-review", ("12-approve", "terms-confirm")),
+        ):
+            op = endpoints[root + "/{job_id}/" + suffix][method]
+            op["responses"]["200"]["content"]["application/json"]["example"] = demo[result]
+            if requests:
+                op["requestBody"]["content"]["application/json"]["examples"] = {
+                    name: dict(value=demo[name]) for name in requests
+                }
+                op["responses"]["409"]["content"]["application/json"]["examples"] = {
+                    name: dict(value=demo[name]) for name in ("terms-409", "stale-409")
+                }
+        get = endpoints[root + "/{job_id}/result.json"]["get"]
         body = get["responses"]["200"].setdefault("content", {}).setdefault("application/json", {})
         body.update(
             schema={"$ref": "#/components/schemas/PricedDocument"},
-            examples={key: {"value": example(key)} for key in ("automatic", "unpriced")},
+            examples={key: {"value": example(key)} for key in ("automatic", "unpriced")}
+            | {"approved": {"value": demo["14-approved"]}},
         )
         return data
 

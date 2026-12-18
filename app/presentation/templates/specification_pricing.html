@@ -4,17 +4,19 @@
 <button class="button onec-open" type="button" aria-haspopup="dialog" aria-controls="onec-help" title="Открыть инструкцию по передаче спецификации из 1С">API для 1С</button>
 {% endblock %}
 {% block content %}
-<dialog class="onec-help" id="onec-help" aria-labelledby="onec-title">
+<dialog class="onec-help" id="onec-help" data-origin="{{ public_origin }}" aria-labelledby="onec-title">
   <header><h2 id="onec-title">Заполнение цен из 1С</h2>
     <form method="dialog"><button class="onec-close" aria-label="Закрыть инструкцию" title="Закрыть" autofocus>×</button></form>
   </header>
-  <p>Передайте утверждённый JSON из Mapper без изменений. Все позиции сохранят исходный порядок.</p>
-  <p>Поиск по артикулу и названию включён. При отсутствии обычной цены подходящий ориентир входит в бюджет и требует согласования. Поставщики обновляются отдельно.</p>
+  <p>После подтверждения номенклатуры можно записать документ без цен или начать расчёт. Для заказа нужна отдельная проверка.</p>
   <ol>
     {% for method, path, caption, info in [
-      ('POST', '/import-json', 'Отправьте JSON', 'Передайте X-API-Key сервиса цен и новый Idempotency-Key. Сохраните job_id. Для поиска в интернете добавьте ?web=true. По умолчанию поиск идёт в локальной базе.'),
-      ('GET', '/{job_id}', 'Проверяйте состояние', 'Подставьте job_id. Опрашивайте каждые 3 секунды до готовности или ошибки.'),
-      ('GET', '/{job_id}/result.json?version=automatic&view=onec', 'Получите цены и ссылки', 'Данные находятся в items[].pricing. Если цены нет, значение будет null, рядом указана причина.')
+      ('POST', '/import-json', 'Отправьте утверждённый JSON Mapper', 'Передайте исходные байты, X-API-Key и Idempotency-Key. Сохраните отдельный job_id расчёта. Для поиска в интернете добавьте ?web=true.'),
+      ('GET', '/{job_id}', 'Дождитесь готовности', 'Проверяйте ready каждые 3 секунды в фоне. При ошибке покажите причину.'),
+      ('GET', '/{job_id}/review', 'Сравните предложения', 'Один запрос возвращает revision и до трёх вариантов для каждой строки. Сверяйте поставщика, единицу цены и сумму партии.'),
+      ('PATCH', '/{job_id}/selection', 'Измените выбор при необходимости', 'Передайте revision, row_id, action и для select — offer_id. Обновите все полученные строки и итоги.'),
+      ('POST', '/{job_id}/approve', 'Утвердите расчёт', 'По решению пользователя передайте актуальную revision, даже если правок не было. Изменения условий согласуйте отдельно.'),
+      ('GET', '/{job_id}/result.json?version=approved&view=onec', 'Сохраните утверждённые цены', 'Проверьте approval_status задания цен. В items[].pricing цена за исходную единицу — source_unit_price, сумма закупки — total.')
     ] %}
     <li><strong>{{ caption }}</strong><p>{{ info }}</p>
       <div class="onec-endpoint"><b>{{ method }}</b><code data-path="/api/v1/specification-pricing{{ path }}">{{ path }}</code>
@@ -23,12 +25,10 @@
     </li>
     {% endfor %}
   </ol>
-  <p class="muted">Передавайте ключ в каждом запросе по HTTPS. Для утверждённой версии укажите <code>version=approved</code>. При повторе после обрыва сохраните прежние ключ операции, тело и параметры.</p>
-  <nav aria-label="Примеры интеграции">
+  <p class="muted">Передавайте ключ только по HTTPS. При обрыве запуска сохраните прежние ключ операции, тело и параметры. После обрыва правки или утверждения перечитайте состояние.</p>
+  <nav aria-label="Интеграция с 1С">
+    <a class="button" href="/onec/pricing.zip" download title="Скачать BSL, инструкцию, схему API и согласованные примеры JSON">Скачать комплект для 1С</a>
     <a class="button" href="/docs" target="_blank" rel="noopener">Swagger</a>
-    <a class="button" href="/static/onec/request.json" target="_blank" rel="noopener">Пример запроса</a>
-    <a class="button" href="/static/onec/automatic.json" target="_blank" rel="noopener">Пример ответа</a>
-    <a class="button" href="/static/onec/pricing.bsl" download>Код 1С</a>
   </nav>
   <div class="muted" role="status"></div>
 </dialog>

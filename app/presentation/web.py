@@ -10,7 +10,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Form, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BeforeValidator
 
@@ -18,6 +18,7 @@ from app.domain.catalog import normalized
 from app.domain.characteristics import NUM, RANGE
 from app.domain.specification_prices import money as rounded_money
 from app.presentation.catalog_api import c
+from app.presentation.onec_kit import build_sha, package
 from app.presentation.security import login
 
 WEB = Path(__file__).parent
@@ -115,12 +116,27 @@ def page(request: Request, template: str, title: str, **context):
     )
 
 
+@router.get("/onec/pricing.zip")
+def onec_download(request: Request):
+    """Скачать модули 1С, документацию и контракт этого экземпляра сервиса."""
+    data = package(request.app.openapi(), c(request).settings.catalog_origin)
+    return Response(
+        data,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="procurement-1c-{build_sha()[:12]}.zip"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @router.get("/specification-pricing")
 async def pricing_specification(request: Request):
     return page(
         request,
         "specification_pricing",
         "Заполнение цен",
+        public_origin=c(request).settings.app_public_origin,
         buyers=await c(request).catalog.personal_buyers()
         if request.session.get("operator")
         else [],

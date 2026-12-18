@@ -52,7 +52,7 @@ function lot(v, withTotal = true) {
 
 function ourTariff(v, row) {
     if (v.total==null || !Number(v.actual_quantity || row.quantity)) return tariff(v);
-    return money(Number(v.total)/Number(v.actual_quantity || row.quantity),v.currency) + " / " + (row.unit || "ед.");
+    return money(v.source_unit_price ?? Number(v.total)/Number(v.actual_quantity || row.quantity),v.currency) + " / " + (row.unit || "ед.");
 }
 
 function freshness(v) {
@@ -123,10 +123,10 @@ export function reviewRow(row, navigate, open, controls) {
         const product = element("td"), price = element("td");
         const web=side==="web";
         const selected=row.selected_source===side;
-        const values=web ? row.web_choices : row.choices;
+        const values=web ? row.web_choices : row.choices.filter(item => item.source_type!=="web");
         const v=dual || row.selected_offer_id || (!web && row.selection_source==="automatic") ? values[0] : null;
         const suggested=!web && !selected && v && (!dual || v.manual_only);
-        const near=web ? row.web_nearest : null;
+        const near=web ? row.web_nearest : row.nearest;
         const manual=row.selection_source!=="automatic";
         const wrapper = element("div");
         wrapper.className = "spec-choice";
@@ -136,7 +136,7 @@ export function reviewRow(row, navigate, open, controls) {
         const text = v?.product_name || (!manual && (near?.product_name || near?.name)) ||
             (web && row.web_status==="running" ? "Ищем предложения…" : web && !row.web_status ? "Не проверялось" : !web && !values.length ? "Нет предложений" : available ? "Без цены" : "Цена не найдена");
         const detail = v ? [v.supplier_name, v.product_article || v.supplier_sku].filter(Boolean).join(" · ") :
-            (web ? near?.reason || row.web_reason : row.legacy_hint || row.reason) || "";
+            (web ? near?.reason || row.web_reason : near?.reason || row.legacy_hint || row.reason) || "";
         desc.append(element(v ? "strong" : "span", text),element("small",detail));
         trigger.dataset.quality=flag(v);
         trigger.title=[text, v ? label(v) : detail, manual && selected ? "Изменено вручную" : ""].filter(Boolean).join(". ");
@@ -253,6 +253,7 @@ export function offerMenu(box, commit) {
             const selected = row.selected_offer_id === v.offer_id;
             group.classList.toggle("is-current",selected);
             const pick = option("", "select", v.offer_id);
+            pick.disabled = v.selectable === false;
             pick.setAttribute("aria-pressed",String(selected));
             pick.title = label(v);
             const prefix = !selected && flag(v)==="reference" ? "В бюджет +" : "";

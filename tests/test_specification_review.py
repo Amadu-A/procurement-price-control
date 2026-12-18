@@ -263,6 +263,26 @@ async def test_review_revisions_and_publication(flow, monkeypatch):
     monkeypatch.setattr(c.spec_catalog, "articles", unexpected)
     review = ok(await client.get(url + "/review"))
     assert review["summary"]["priced"] == 2 and review["revision"] == 0
+
+    async def verify_snapshot(version):
+        from app.presentation.onec_contract import PricedDocument, Review
+
+        latest = ok(await client.get(url + "/review"))
+        Review.model_validate(latest)
+        result = ok(await client.get(url + f"/result.json?version={version}&view=onec"))
+        PricedDocument.model_validate(result)
+        for i, row in enumerate(latest["rows"]):
+            pricing = result["items"][i]["pricing"]
+            assert row["row_id"] == pricing["row_id"] == str(i)
+            assert latest["revision"] == pricing["revision"]
+            assert row["choices"] == pricing["offers"]
+            assert row["selected_offer_id"] == pricing["offer_id"]
+            if pricing["offer_id"]:
+                assert pricing["offers"][0]["offer_id"] == pricing["offer_id"]
+                assert pricing["offers"][0]["total"] == pricing["total"]
+        return result
+
+    automatic = await verify_snapshot("automatic")
     payload = dict(row_id="0", offer_id=str(ids[1]), action="select", revision=0)
     assert (await client.patch(url + "/selection", json=dict(payload, total=1))).status_code == 422
     assert (
@@ -283,6 +303,10 @@ async def test_review_revisions_and_publication(flow, monkeypatch):
     state = next(r.json()["review"] for r in edits if r.status_code == 409)
     assert state["revision"] == 1 and state["summary"]["budget_total"] == "2002.00"
     assert (await client.get(url + "/result.xlsx")).status_code == 409
+    drafted = await verify_snapshot("current")
+    assert (
+        drafted["items"][1]["pricing"]["offer_id"] == automatic["items"][1]["pricing"]["offer_id"]
+    )
     assert (await client.get(url + "/result.xlsx?version=automatic")).status_code == 200
     assert ok(await client.get(url + "/result.json"))["review"]["status"] == "draft"
     for rev, action, n in [(1, "clear", 1), (2, "reset", 2), (3, "clear", 1)]:
@@ -292,6 +316,7 @@ async def test_review_revisions_and_publication(flow, monkeypatch):
             )
         )
         assert state["summary"]["priced"] == n
+        await verify_snapshot("current")
     async with c.engine.begin() as conn:
         await conn.execute(
             update(versions).where(versions.c.offer_id == ids[1]).values(listed_price=D(610))
@@ -319,6 +344,8 @@ async def test_review_revisions_and_publication(flow, monkeypatch):
     doc = ok(await client.get(url + "/result.json?revision=5"))
     book = load_workbook(BytesIO((await client.get(url + "/result.xlsx?revision=5")).content))
     assert len(book.sheetnames) == 1
+    fixed = await verify_snapshot("approved")
+    assert all(not o["selectable"] for item in fixed["items"] for o in item["pricing"]["offers"])
     assert doc["pricing_summary"]["budget_total"] == "1220.00"
     p = doc["items"][0]["pricing"]
     assert p["selection_source"] == "manual" and p["offer_id"] == str(ids[1])
@@ -331,6 +358,8 @@ async def test_review_revisions_and_publication(flow, monkeypatch):
         await conn.execute(
             update(offers).where(offers.c.id == ids[1]).values(is_available_in_source=False)
         )
+    assert fixed == await verify_snapshot("approved")
+    assert ok(await client.get(url + "/result.json?version=automatic&view=onec")) == automatic
     assert (
         await client.patch(url + "/selection", json=dict(payload, revision=5))
     ).status_code == 422
