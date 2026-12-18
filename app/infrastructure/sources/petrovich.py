@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import re
+import shutil
 import socket
+import tempfile
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -539,14 +541,32 @@ class Network:
                 await route.abort()
 
 
+_OWNER = re.compile(r"petrovich:([a-f0-9]{32}):([a-f0-9]{32})")
+
+
+def artifact_path(owner):
+    if not _OWNER.fullmatch(owner):
+        raise SourceFormatError("Неверная метка сеанса каталога")
+    return Path(tempfile.gettempdir()) / owner.replace(":", "-")
+
+
+def remove_artifacts(path):
+    if path and path.is_dir() and not path.is_symlink():
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            logger.warning("Отложена очистка каталога Playwright (%s)", type(exc).__name__)
+
+
 @asynccontextmanager
 async def tabs(grid, network):
     """Используем существующий изолированный Grid. CDP сам не продлевает сессию WebDriver."""
     url = grid.rstrip("/")
     caps = {"browserName": "chrome", "goog:chromeOptions": {"args": _FLAGS}}
+    artifacts = artifact_path(network.owner) if network.owner else None
     if network.owner:
         caps["se:name"] = network.owner
-        caps["goog:chromeOptions"]["binary"] = "/opt/selenium/listing-chromium.sh"
+        caps["goog:chromeOptions"]["args"] = [*_FLAGS, "--ppc-listing"]
     async with httpx.AsyncClient(base_url=url, timeout=network.timeout, trust_env=False) as client:
         response = await client.post("/session", json={"capabilities": {"alwaysMatch": caps}})
         response.raise_for_status()
@@ -567,6 +587,7 @@ async def tabs(grid, network):
                 browser = await pw.chromium.connect_over_cdp(
                     url.replace("http", "ws", 1) + f"/session/{ident}/se/cdp",
                     timeout=network.timeout * 1000,
+                    artifacts_dir=artifacts,
                 )
                 context = await browser.new_context(
                     service_workers="block", accept_downloads=False, locale="ru-RU"
@@ -575,10 +596,12 @@ async def tabs(grid, network):
                     await context.route("**/*", network.route)
                     yield [await context.new_page()]
                 finally:
-                    with suppress(BrowserError):
-                        await context.close()
-                    with suppress(BrowserError):
-                        await browser.close()
+                    for resource in (context, browser):
+                        try:
+                            async with asyncio.timeout(5):
+                                await resource.close()
+                        except (TimeoutError, BrowserError):
+                            logger.warning("Завершение вкладки передано Grid")
         finally:
             pulse.cancel()
             with suppress(asyncio.CancelledError):
@@ -587,6 +610,8 @@ async def tabs(grid, network):
                 await close_session(client, ident)
             except httpx.HTTPError:
                 logger.warning("Grid не подтвердил закрытие каталога. Очистка будет повторена")
+            finally:
+                remove_artifacts(artifacts)
 
 
 async def close_session(client, ident):
@@ -914,6 +939,14 @@ class Petrovich:
 
     async def cleanup(self):
         """Удаляем только сеансы этого источника после отзыва их конкретной аренды."""
+        for path in Path(tempfile.gettempdir()).glob("petrovich-*-*"):
+            owner = _OWNER.fullmatch(path.name.replace("-", ":"))
+            if (
+                owner
+                and path == artifact_path(owner[0])
+                and await self.store.orphaned(UUID(owner[1]), UUID(owner[2]))
+            ):
+                remove_artifacts(path)
         async with httpx.AsyncClient(
             base_url=self.grid.rstrip("/"), timeout=5, trust_env=False
         ) as client:
@@ -923,7 +956,7 @@ class Petrovich:
                 for slot in node["slots"]:
                     session = slot.get("session") or {}
                     name = session.get("capabilities", {}).get("se:name", "")
-                    owner = re.fullmatch(r"petrovich:([a-f0-9]{32}):([a-f0-9]{32})", str(name))
+                    owner = _OWNER.fullmatch(str(name))
                     if owner and await self.store.orphaned(UUID(owner[1]), UUID(owner[2])):
                         await close_session(client, session["sessionId"])
 

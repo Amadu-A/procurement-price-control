@@ -129,6 +129,8 @@ services:
     cpus: 2
     environment:
       SE_NODE_GRID_URL: ${SUPPLIER_BROWSER_URL}
+      # Selenium задаёт исполняемый файл на узле и перекрывает поле binary клиента.
+      SE_NODE_STEREOTYPE_EXTRA: '{"goog:chromeOptions":{"binary":"/opt/selenium/listing-chromium.sh"}}'
       SE_NODE_MAX_SESSIONS: "1"
       SE_SESSION_REQUEST_TIMEOUT: "12"
       SE_NODE_SESSION_TIMEOUT: "55"

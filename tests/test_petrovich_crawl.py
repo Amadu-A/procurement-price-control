@@ -356,3 +356,26 @@ async def test_grid_cleanup_checks_owner_and_retries(monkeypatch):
     refused = False
     await adapter.cleanup()
     assert paths == ["/session/ours", "/session/ours"]
+
+
+async def test_artifacts_belong_to_expired_lease(tmp_path, monkeypatch):
+    from uuid import uuid4
+
+    job, token = uuid4(), uuid4()
+    monkeypatch.setattr(p.tempfile, "gettempdir", lambda: str(tmp_path))
+    owned = p.artifact_path(f"petrovich:{job.hex}:{token.hex}")
+    owned.mkdir()
+    (owned / "test.txt").write_text("ok", encoding="utf-8")
+    foreign = tmp_path / "petrovich-other-test"
+    foreign.mkdir()
+
+    client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"value": {"nodes": []}}))
+    monkeypatch.setattr(p.httpx, "AsyncClient", lambda **kw: client(**kw, transport=transport))
+    store = SimpleNamespace(orphaned=AsyncMock(side_effect=[False, True]))
+    adapter = p.Petrovich(store, "http://grid.example", 10, "Москва", "")
+    await adapter.cleanup()
+    assert owned.is_dir()
+    store.orphaned.assert_awaited_once_with(job, token)
+    await adapter.cleanup()
+    assert not owned.exists() and foreign.is_dir()
