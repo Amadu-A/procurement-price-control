@@ -177,7 +177,7 @@ async def home(
             standalone=True,
             favicon=CATALOG_ICON,
             detail_filters=urlencode({**filters, "p": p} if p != 1 else filters),
-            **drawer_context(await catalog.product_detail(product)),
+            **drawer_context(await catalog.product_detail(product, multi_supplier=multi_supplier)),
         )
     totals = await catalog.totals()
     result = await catalog.search(
@@ -242,14 +242,14 @@ async def product_drawer(
     multi_supplier: bool = False,
 ):
     """Возвращает только боковую карточку, без повторного поиска товаров."""
-    selection = await c(request).catalog.product_detail(product_id)
+    selection = await c(request).catalog.product_detail(product_id, multi_supplier=multi_supplier)
     visible = (
         (not multi_supplier or selection["summary"]["supplier_count"] >= 2)
         and (not maker or selection["detail"]["manufacturer_id"] == maker)
         and (
             not (supplier or source)
             or any(
-                o["is_available_in_source"]
+                (o["is_available_in_source"] or o["reference_only"])
                 and (not supplier or o["supplier_id"] == supplier)
                 and (not source or o["source_id"] == source)
                 for o in selection["selected"]

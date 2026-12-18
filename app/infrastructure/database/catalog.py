@@ -6,7 +6,22 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from sqlalchemy import Numeric, Text, and_, case, func, insert, or_, select, true, union_all, update
+from sqlalchemy import (
+    ARRAY,
+    Numeric,
+    Text,
+    Uuid,
+    and_,
+    any_,
+    case,
+    func,
+    insert,
+    or_,
+    select,
+    true,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.postgresql import aggregate_order_by, array_agg
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -958,13 +973,13 @@ class Catalog:
             .where(offers.c.is_available_in_source.is_(True), offers.c.supplier_id.not_in(archived))
             .group_by(offers.c.product_id)
             .having(func.count(offers.c.supplier_id.distinct()) >= 2)
-            .subquery()
+            .scalar_subquery()
         )
         ordered = array_agg(aggregate_order_by(products.c.id, products.c.name, products.c.id))
         return (
             select(func.count(), ordered[offset + 1 : offset + size])
-            .select_from(products.join(shared, shared.c.product_id == products.c.id))
-            .where(*filters)
+            # PostgreSQL выполняет группировку один раз и читает карточки по первичному ключу.
+            .where(*filters, products.c.id == any_(func.array(shared, type_=ARRAY(Uuid))))
         )
 
     async def search(
@@ -1061,6 +1076,7 @@ class Catalog:
                         offers.c.supplier_id,
                         offers.c.supplier_article,
                         suppliers.c.name.label("supplier_name"),
+                        current_source().is_(False).label("reference_only"),
                         sources.c.kind.label("source_kind"),
                         sources.c.config["region_id"].astext.label("region_id"),
                         listed.c.price_date,
@@ -1076,7 +1092,7 @@ class Catalog:
                     .join(sources, sources.c.id == offers.c.source_id)
                     .outerjoin(listed, true())
                     .outerjoin(api, true())
-                    .where(*current_offers, current_source())
+                    .where(*current_offers, true() if multi_supplier else current_source())
                     .order_by(suppliers.c.name, offers.c.id)
                 )
             ).mappings()
@@ -1091,13 +1107,22 @@ class Catalog:
                 "size": size,
             }
             if selected_product is not None:
-                result["selection"] = await self._selection(conn, selected_product)
+                result["selection"] = await self._selection(conn, selected_product, multi_supplier)
             return result
 
     @staticmethod
     def display_price(product: dict, current: list) -> dict:
         """Сравнивает цены только на единой известной коммерческой базе."""
+        # Действие в исходной серии и пригодность тарифа для закупки — разные признаки.
+        # Прежняя серия показывается только при отсутствии текущего предложения того же продавца.
+        live = {r["supplier_id"] for r in current if not r.get("reference_only")}
+        current = [
+            r for r in current if not r.get("reference_only") or r["supplier_id"] not in live
+        ]
         quotes = [{**quote(row), "supplier_name": row["supplier_name"]} for row in current]
+        for row, price in zip(current, quotes, strict=True):
+            if row.get("reference_only"):
+                price["label"] = "Справочно · прежний XLSX"
         common = {
             (
                 r["currency"],
@@ -1131,7 +1156,13 @@ class Catalog:
             for r in current
         }
         tariffs = {q.get("field") for q in quotes} & {"wholesale_price", "retail_price"}
-        if current and len(conditions) == 1 and len(common) == 1 and all(next(iter(common))):
+        if (
+            current
+            and not any(r.get("reference_only") for r in current)
+            and len(conditions) == 1
+            and len(common) == 1
+            and all(next(iter(common)))
+        ):
             comparables = [
                 ("price_with_vat", "С НДС"),
                 ("price_without_vat", "Без НДС"),
@@ -1198,19 +1229,24 @@ class Catalog:
         async with self.reader.connect() as conn:
             return await self._offers(conn, await canonical_id(conn, product_id))
 
-    async def product_detail(self, ident: UUID) -> dict:
+    async def product_detail(self, ident: UUID, *, multi_supplier: bool = False) -> dict:
         """Возвращает карточку и её предложения в одном снимке PostgreSQL."""
         async with self.reader.connect() as conn:
-            return await self._selection(conn, ident)
+            return await self._selection(conn, ident, multi_supplier)
 
-    async def _selection(self, conn: AsyncConnection, ident: UUID) -> dict:
+    async def _selection(
+        self, conn: AsyncConnection, ident: UUID, multi_supplier: bool = False
+    ) -> dict:
         canonical = await canonical_id(conn, ident)
         detail = await self._product(conn, canonical)
         selected = await self._offers(conn, canonical)
+        if not multi_supplier:
+            for offer in selected:
+                offer["reference_only"] = False
         current = [
             {**offer, **{key: offer["terms_" + key] for key in _QUOTE_COLUMNS}}
             for offer in selected
-            if offer["is_available_in_source"]
+            if offer["is_available_in_source"] or offer["reference_only"]
         ]
         summary = self.display_price(
             {**detail, "brand": detail["attributes"].get("brand")}, current
@@ -1309,6 +1345,11 @@ class Catalog:
                     and_(current_source(), suppliers.c.archived_at.is_(None)).label(
                         "current_source"
                     ),
+                    and_(
+                        offers.c.is_available_in_source,
+                        suppliers.c.archived_at.is_(None),
+                        current_source().is_(False),
+                    ).label("reference_only"),
                     sources.c.enabled.label("source_enabled"),
                     sources.c.config["region_id"].astext.label("region_id"),
                     last_list.c.catalog_seen,

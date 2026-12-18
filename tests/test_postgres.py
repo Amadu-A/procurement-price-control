@@ -4084,7 +4084,7 @@ async def test_automatic_source_updates(flow, xlsx, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_shared_product_and_search(flow, xlsx):
+async def test_shared_product_and_search(flow, xlsx, monkeypatch):
     """Два источника одного продавца, три разных продавца и смена размера на общей карточке."""
     from app.infrastructure.database.schema import suppliers
 
@@ -4160,6 +4160,18 @@ async def test_shared_product_and_search(flow, xlsx):
     assert original.product_id == other.product_id and original.id != other.id
     assert original.manufacturer_id
     await count(2, source=one["id"], supplier=a["id"], maker=original.manufacturer_id)
+    # На сайте прежняя серия не участвует в выборе минимума, но учитывается как продавец.
+    with monkeypatch.context() as patch:
+        from app.infrastructure.database import catalog
+
+        patch.setattr(catalog, "current_source", lambda: sources.c.id != UUID(two["id"]))
+        data = ok(await client.get("/api/v1/products", params={"q": tag, "multi_supplier": 1}))
+        assert all(i["supplier_count"] == 2 and i["price_from"] is None for i in data["items"])
+        view = await client.get(
+            f"/catalog/products/{original.product_id}/drawer",
+            params={"multi_supplier": 1, "source": two["id"]},
+        )
+        assert "Справочно · прежний XLSX" in view.text and "Поставщиков 2" in view.text
     changed = await send(one, title="оцинкованный", price=30)
     assert changed.product_id == original.product_id
     updated = await send(one, length=100, price=100)
