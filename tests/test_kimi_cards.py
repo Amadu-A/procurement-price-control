@@ -51,6 +51,15 @@ def check(cards, offers=None, *, row=ROW, fresh=False):
     return result, report, client.page.await_count
 
 
+def test_missing_unit_is_not_a_different_unit():
+    value = check([page("223 ₽")])[0][0]
+    assert "не подтверждена единица" in value["reason"]
+    assert value["raw_price"] == "223" and value["total"] is None
+    assert not value["verified"] and not value["selectable"]
+    other = check([page("223 ₽/кг")])[0][0]
+    assert "не совпала" in other["reason"]
+
+
 def test_unit_and_fresh_version():
     card = page()
     first = check([card])[0][0]

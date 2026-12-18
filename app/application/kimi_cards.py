@@ -77,6 +77,8 @@ def _tariff(hit: dict, card: dict, fresh: bool) -> dict:
         raise PriceUnavailable(
             f"Цены расходятся. На странице {t['amount']} {t.get('currency') or ''}"
         )
+    if not t.get("unit"):
+        raise PriceUnavailable("На странице продавца не подтверждена единица цены")
     if hit.get("unit") and unit(hit["unit"]) != unit(t.get("unit")):
         raise PriceUnavailable("Единица из выдачи не совпала с карточкой")
     currency = (hit.get("currency") or "").upper()
