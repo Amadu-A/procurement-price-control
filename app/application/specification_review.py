@@ -85,19 +85,34 @@ class SpecificationReview:
                 raise InvalidSelection("Утверждённая версия зафиксирована")
             if payload["action"] == "cancel":
                 cancel(state)
+            elif payload["action"] == "resume":
+                web = state.get("web", {})
+                if (
+                    web.get("status") != "paused"
+                    or web.get("provider") != "kimi"
+                    or not web.get("todo")
+                ):
+                    raise InvalidSelection("Нет приостановленного поиска Kimi")
+                if web.get("inflight"):
+                    raise InvalidSelection("Дождитесь завершения уже отправленных запросов")
+                if web.get("retry_at") and datetime.fromisoformat(web["retry_at"]) > datetime.now(
+                    UTC
+                ):
+                    raise InvalidSelection("Дождитесь окончания паузы Kimi")
+                web.update(status="running", paused=None, inflight=[], retry_at=None)
             else:
-                if not self.settings.spec_web_enabled:
-                    raise InvalidSelection("Поиск отключён")
                 key = payload.get("row_id")
+                if key is None and not (payload.get("web") or job["parameters"].get("web")):
+                    raise InvalidSelection("Включите поиск в интернете или укажите одну строку")
                 if key is not None and not any(r["row_id"] == key for r in rows):
                     raise InvalidSelection("Нет такой строки")
-                if key is None and state.get("web", {}).get("todo"):
+                if state.get("web", {}).get("todo"):
                     raise InvalidSelection("Поиск уже выполняется")
                 state["budget"] = bool(job["parameters"].get("budget"))
                 schedule(
                     rows,
                     state,
-                    payload["mode"],
+                    "all",
                     payload.get("region") or self.settings.spec_web_region,
                     key,
                 )
@@ -108,12 +123,13 @@ class SpecificationReview:
 
     async def check_pages(self, job, rows, state, draft):
         changes = []
+        pages = {}
 
         async def verify(row):
             key = row["row_id"]
             old = current(row, state)
             p = old["price"]
-            new = await self.online.recheck(job, row, p)
+            new = await self.online.recheck(job, row, p, pages)
             delta = differences(p, new)
             delta.pop("offer_version_id", None)
             for field in (
@@ -136,10 +152,6 @@ class SpecificationReview:
         selected = [r for r in rows if current(r, state)["price"].get("source_type") == "web"]
         if not selected:
             return []
-        if not self.settings.spec_web_enabled:
-            raise InvalidSelection(
-                "Проверка сайта отключена. Выберите местный тариф или снимите цену"
-            )
         try:
             async with asyncio.timeout(65):
                 await asyncio.gather(*(verify(row) for row in selected))

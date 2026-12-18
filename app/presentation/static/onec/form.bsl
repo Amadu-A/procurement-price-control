@@ -87,6 +87,8 @@
             ЦеныСервер.Снять(О,ИДСтроки);
         ИначеЕсли Действие = "reset" Тогда
             ЦеныСервер.Сбросить(О,ИДСтроки);
+        ИначеЕсли Действие = "web_start" Или Действие = "web_resume" Или Действие = "web_cancel" Тогда
+            ЦеныСервер.ПоискВИнтернете(О,Сред(Действие,5),ИДСтроки);
         ИначеЕсли Действие = "approve" Тогда
             ЦеныСервер.Утвердить(О,ОставитьПредложенные,ЗавершитьПоиск);
         ИначеЕсли Действие = "confirm" Тогда
@@ -165,7 +167,7 @@
             + "purchase_price,supplier_unit,supplier_quantity,price_date,price_type,source_type,raw_price,raw_unit,source_unit,"
             + "source_unit_price,effective_unit_price,actual_quantity,excess_quantity,pack_size,quantity_note,total,currency,vat_basis,vat_rate,"
             + "product_card_url,offer_url,source_url,web_offer_url,manual_only,selectable,is_estimated,requires_confirmation,order_allowed,"
-            + "match_status,pricing_eligibility,status,reason,calculation_error,warnings,differences";
+            + "match_status,pricing_eligibility,status,reason,calculation_error,warnings,differences,verified,checked_at,evidence";
         Для Каждого Имя Из СтрРазделить(Поля,",") Цикл
             В.Вставить(Имя,ЦеныСервер.Поле(К,Имя));
         КонецЦикла;
@@ -286,6 +288,7 @@
     Модель = Новый Структура("Этап,Ревизия,Прогресс,Ошибка,Итоги,Условия,Срок,МожноРедактировать,МожноОтменить,Строки",
         О.Этап, О.Ревизия, О.Прогресс, О.Ошибка, О.Итоги, О.Условия, О.Срок,
         О.Этап = "Выбор" И Версия = О.ВерсияДокумента, О.Этап = "Опрос", Новый Массив);
+    Модель.Вставить("Интернет",ЦеныСервер.Поле(О,"Интернет"));
     Если Версия <> О.ВерсияДокумента Тогда
         Модель.Ошибка = "Исходный документ изменён. Требуется отдельный расчёт";
     ИначеЕсли О.Строки.Количество() = О.Исходные.Количество() Тогда

@@ -259,7 +259,6 @@ async def test_old_fingerprint_and_optional_web(flow, monkeypatch):
     assert (await send("?project_code=renamed")).status_code == 409
     header["Idempotency-Key"] = str(uuid4())
     org, contract = str(uuid4()), str(uuid4())
-    c.settings.spec_web_mode = "all"
     c.settings.spec_web_region = "Омск"
     response = await send(
         f"?web=true&web_mode=missing&web_region=ignored&organization_guid={org}&contract_guid={contract}&project_code=shop&comparison_currency=RUB&tax_comparison_mode=with_vat&refresh=true"
@@ -276,6 +275,7 @@ async def test_old_fingerprint_and_optional_web(flow, monkeypatch):
         web=True,
         web_region="Омск",
         web_mode="all",
+        web_provider="kimi",
         organization_guid=org,
         contract_guid=contract,
         project_code="shop",
@@ -293,8 +293,8 @@ async def test_old_fingerprint_and_optional_web(flow, monkeypatch):
         (c.refresh_offer_quote, "execute"),
     ):
         monkeypatch.setattr(service, method, forbidden)
-    provider = AsyncMock(return_value={"results": [], "errors": []})
-    monkeypatch.setattr(c.online.client, "search", provider)
+    provider = AsyncMock(return_value={"offers": [], "errors": [], "metrics": {"requests": 1}})
+    monkeypatch.setattr(c.kimi, "search", provider)
     await c.spec_pricing.execute(job)
     assert await c.online.step()
     assert provider.await_count > 0

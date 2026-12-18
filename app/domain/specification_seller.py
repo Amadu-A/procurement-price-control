@@ -7,6 +7,8 @@ from decimal import Decimal
 from uuid import UUID, uuid5
 
 from app.domain.catalog import fingerprint
+from app.domain.characteristics import dictionary
+from app.domain.specification_characteristic_matching import brand_agrees
 from app.domain.specification_evidence import validate_row
 from app.domain.specification_prices import price_offer
 from app.domain.specification_profiles import assess_profile, clean_row, norm, profile
@@ -15,47 +17,37 @@ from app.domain.specification_review import EMPTY
 from app.domain.structured_matching import evaluate
 
 
-def private_caption(text):
-    """Отправлять наружу разрешено только публичную номенклатуру."""
-    return len(text) > 520 or bool(
-        re.search(
-            r"[@\r\n]|https?://|(?:\+7|8)[\s(-]*\d{3}[\s)-]*\d{3}[- ]?\d{2}[- ]?\d{2}|\b[0-9a-f]{8}-[0-9a-f-]{27}\b|"
-            r"\b(?:заказчик|объект\w*|конфиденц\w*|проект\w* №|адрес|секрет\w*|пароль|телефон|инн|кпп|договор\w*|шифр|для служебного|дсп|ул\.|улица|корпус №)\b",
-            text,
-            re.I,
-        )
+def _bolt_facts(name: str) -> list[dict]:
+    """Свободная маркировка болта в заголовке карточки, в ролях общего справочника."""
+    if not re.search(r"\bболт[аы]?\b", name, re.I):
+        return []
+    d = dictionary()
+    result = []
+    for role, pattern in (
+        (
+            "strength",
+            r"(?<![\w.,])(?:4[.,][68]|5[.,][68]|6[.,][68]|8[.,]8|9[.,]8|10[.,]9|12[.,]9)(?!\w|[.,]\d|\s*(?:кг|мм|см|г|м)\b)",
+        ),
+        (
+            "coating",
+            r"\b(?:без покрытия|оцинкованный|(?:белый |ж[её]лтый |горячий )?цинк|горячее цинкование)\b",
+        ),
+    ):
+        for match in re.finditer(pattern, name, re.I):
+            fact, issue = d.fact(d.roles[role], match[0].replace(",", "."), None)
+            if not issue:
+                result.append(fact)
+    return result
+
+
+def can_replace(row: dict) -> bool:
+    return not re.search(
+        r"только данн|замена запрещена|без замен|аналог\w* не допуска",
+        norm(row["name"] + " " + (row.get("note") or "")),
     )
 
 
-def queries(row):
-    """Первый запрос без нормализации, второй по обозначению, третий без бренда и кода."""
-    name = row["name"]
-    if private_caption(name):
-        return []
-    first = "купить " + name
-    p = profile(row)
-    code = str(row.get("article") or p.get("model") or p.get("cable_mark") or "")
-    original = None
-    if code and len(code) <= 80 and not private_caption(code):
-        key = code.replace("(", "").replace(")", "")
-        if "cores" in p and "section" in p:
-            key += " " + p["cores"] + "x" + p["section"]
-        original = "купить " + key
-    alternative = norm(name)
-    for token in [row.get("brand"), row.get("article"), p.get("model"), p.get("series"), "Россия"]:
-        if token:
-            alternative = re.sub(r"(?<!\w)" + re.escape(norm(token)) + r"(?!\w)", " ", alternative)
-    alternative = " ".join(alternative.replace("ответвитесь", "ответвитель").split())
-    if not alternative:
-        return [first]
-    if norm(first) == "купить " + alternative and p:
-        alternative = re.sub(r"(?<=\d)x(?=\d)", "×", alternative).replace("(а)", "а")
-        if alternative == norm(name):
-            alternative += " цена"
-    return list(dict.fromkeys(x for x in (first, original, "купить " + alternative) if x))
-
-
-def check_product(row, card):
+def check_product(row: dict, card: dict) -> dict:
     """Один и тот же технический допуск для базы и страницы. SKU не заменяет MPN."""
     src = clean_row(row)
     offer = dict(
@@ -66,26 +58,70 @@ def check_product(row, card):
         manufacturer=card.get("manufacturer"),
         id="external",
     )
-    if p := profile(src):
-        return assess_profile(src, p, offer, card.get("properties", []))
+    own = [*card.get("properties", []), *_bolt_facts(offer["name"])]
+    required = _bolt_facts(src["name"])
+    if not required and (p := profile(src)):
+        return assess_profile(src, p, offer, own)
+    facts = src.get("facts") or validate_row(src, [])[0]
+    if required:
+        known = {f["name"] for f in facts}
+        facts = [*facts, *(f for f in required if f["name"] not in known)]
     candidate = dict(
         name=offer["name"],
         common=[],
-        provenance={
-            "text_sources": [{"offer_id": offer["id"], "facts": card.get("properties", [])}]
-        },
+        provenance={"text_sources": [{"offer_id": offer["id"], "facts": own}]},
         offer_facts=[offer],
     )
-    _, reports = evaluate(
-        src,
-        {"verified": src.get("facts") or validate_row(src, [])[0]},
-        [("single", None)],
-        {"single": candidate},
-    )
-    return reports[0]["offers"][0]
+
+    def compare(request: dict, required_facts: list[dict]) -> dict:
+        _, reports = evaluate(
+            request,
+            {"verified": required_facts, "profile": {}},
+            [("single", None)],
+            {"single": candidate},
+        )
+        return reports[0]["offers"][0]
+
+    result = compare(src, facts)
+    # Допускается только ориентир при тех же параметрах и другом изготовителе.
+    brand = src.get("brand")
+    if (
+        brand
+        and (offer["brand"] or offer["manufacturer"])
+        and not brand_agrees(brand, offer)
+        and can_replace(src)
+    ):
+        definitions = dictionary().definitions
+        technical = [
+            f
+            for f in facts
+            if not (
+                definitions.get(f["name"], {}).get("role") in {"brand", "maker", "organization"}
+                and norm(f["value"]) == norm(brand)
+            )
+        ]
+        alternative = compare(dict(src, brand=""), technical)
+        if (
+            alternative["accepted"]
+            or alternative.get("relation") == "analogue"
+            and alternative["pricing_eligibility"] == "reference_only"
+        ):
+            reason = f"Другой производитель. Требуется {brand}, у продавца {offer['brand'] or offer['manufacturer']}"
+            return dict(
+                alternative,
+                accepted=False,
+                relation="analogue",
+                pricing_eligibility="reference_only",
+                requires_confirmation=True,
+                order_allowed=False,
+                match_status="preliminary",
+                reasons=[reason, *alternative.get("reasons", [])],
+                differences=[reason, *alternative.get("differences", [])],
+            )
+    return result
 
 
-def validate_tariff(card, tariff, region):
+def validate_tariff(card: dict, tariff: dict, region: str) -> None:
     if card.get("conflicts"):
         raise PriceUnavailable("Противоречат данные страницы")
     if tariff.get("restriction"):
@@ -94,6 +130,10 @@ def validate_tariff(card, tariff, region):
         raise PriceUnavailable("Товар недоступен")
     if not number(tariff.get("amount")):
         raise PriceUnavailable("На странице нет действующей цены")
+    if not number(tariff.get("basis", "1")) or (
+        tariff.get("pack") and not number(tariff["pack"].get("quantity"))
+    ):
+        raise PriceUnavailable("Не подтверждён размер тарифа или упаковки")
     if not tariff.get("unit"):
         raise PriceUnavailable("Не подтверждена единица тарифа")
     if (
@@ -104,7 +144,7 @@ def validate_tariff(card, tariff, region):
         raise PriceUnavailable("Подтверждена цена другого региона")
 
 
-def quote(job, row, card, tariff, region, check):
+def quote(job: dict, row: dict, card: dict, tariff: dict, region: str, check: dict) -> dict:
     """Проверка количества и НДС выполняется тем же расчётом, что и для местного тарифа."""
     if not check.get("accepted") and check["pricing_eligibility"] != "reference_only":
         raise PriceUnavailable(" · ".join(check["reasons"][:3]) or "Не подтверждено исполнение")
@@ -120,6 +160,8 @@ def quote(job, row, card, tariff, region, check):
         tariff.get("tier"),
         region,
     ]
+    if tariff.get("seller"):
+        identity.append(tariff["seller"])
     key = str(uuid5(UUID(str(job["id"])), fingerprint(identity)))
     version = str(uuid5(UUID(key), fingerprint([card["checked_at"], tariff])))
     observed = datetime.fromisoformat(card["checked_at"])
@@ -226,31 +268,13 @@ def quote(job, row, card, tariff, region, check):
             reasons=check.get("reasons", []),
             source_url=card["url"],
             raw_tariff=tariff,
+            raw_price=tariff["amount"],
+            raw_unit=(
+                f"{tariff['basis']} {tariff['unit']}"
+                if offer["price_quantity"] != 1
+                else tariff["unit"]
+            ),
+            web_offer_url=card["url"],
+            verified=True,
         )
     )
-
-
-def unique(values, local):
-    known = {
-        (v.get("source_url"), v.get("supplier_sku"), v["purchase_price"], v["supplier_unit"])
-        for v in local
-        if v.get("source_url")
-    }
-    seen = set()
-    for v in values:
-        if (v["source_url"], v["supplier_sku"], v["purchase_price"], v["supplier_unit"]) in known:
-            continue
-        key = (
-            v["seller_domain"],
-            v.get("supplier_sku") or v["product_article"] or norm(v["product_name"]),
-            v["purchase_price"],
-            v["supplier_unit"],
-            v["supplier_quantity"],
-            v["vat_basis"],
-            v["currency"],
-            v["pack_size"],
-            v["raw_tariff"].get("minimum"),
-        )
-        if key not in seen:
-            seen.add(key)
-            yield v

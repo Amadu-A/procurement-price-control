@@ -85,7 +85,9 @@ def enrich(doc):
                 for v in local_menu(p.get("variants", []), p.get("offer_id"))
             ]
         p["offers"] = offers
-        selected = next((v for v in offers if v["offer_id"] == p.get("offer_id")), {})
+        selected = next(
+            (v for v in offers + p.get("web_offers", []) if v["offer_id"] == p.get("offer_id")), {}
+        )
         first = selected or (offers[0] if offers else {})
         if p.get("total") and p.get("currency") != summary["currency"]:
             raise ValueError("Разные валюты в сумме документа")

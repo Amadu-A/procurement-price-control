@@ -48,6 +48,7 @@ from app.infrastructure.database.specification import SpecificationCatalog
 from app.infrastructure.database.specification_jobs import SpecificationJobs
 from app.infrastructure.database.term_observations import Observations
 from app.infrastructure.database.term_registry import Registry
+from app.infrastructure.kimi import KimiClient
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
 from app.infrastructure.sources.browser import BrowserPublication
@@ -188,11 +189,12 @@ class Container:
             self.spec_catalog, self.spec_jobs, self.models, self.vectors, settings
         )
         self.spec_names = SpecificationNames(self.models, self.vectors, self.spec_catalog, settings)
+        self.kimi = KimiClient(settings, storage=self.storage)
         self.online = OnlinePricing(
             self.spec_jobs,
             self.spec_documents,
             OnlineClient(settings, self.storage),
-            self.models,
+            self.kimi,
             settings,
         )
         self.spec_review = SpecificationReview(

@@ -5,18 +5,19 @@ import asyncio
 import threading
 import time
 from collections import Counter
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 
 from app.application.source_ports import SourceAccessError
-from app.application.specification_online import OnlinePricing
+from app.application.specification_online import OnlinePricing, cache_key, inputs
 from app.domain.specification_online import cancel, comparison, now, record, schedule
 from app.domain.specification_quantities import PriceUnavailable
 from app.domain.specification_recalculation import propose, targets
 from app.domain.specification_review import EMPTY, InvalidSelection, current, initial, present
-from app.domain.specification_seller import check_product, queries, quote
+from app.domain.specification_seller import check_product, quote
 from app.infrastructure.seller_pages import parse
 from app.infrastructure.specification_web import OnlineClient, public_link
 from app.infrastructure.storage import Storage
@@ -90,15 +91,21 @@ def test_basis():
 
 def test_queries():
     data = source(name="Кабель ППГнг(A)-HF 5х1,5 Россия", article="MP-12", brand="Россия")
-    q = queries(data)
-    assert q[0] == "купить " + data["name"] and "MP-12" in q[1]
-    assert "Россия" not in q[-1] and "MP-12" not in q[-1]
-    assert not queries(source(name="Объект Лаборатория, адрес ул. Ленина"))
+    payload = inputs(data, REGION)
+    assert payload == dict(
+        name=data["name"], article="MP-12", brand="Россия", unit="шт.", region=REGION
+    )
+    assert inputs(source(**dict(data, quantity="1", note="закрытые сведения")), REGION) == payload
+    assert cache_key("1c", "test", payload) != cache_key("operator", "test", payload)
+    assert cache_key("1c", "test", payload) != cache_key(
+        "1c", "test", dict(payload, name=payload["name"] + "-1")
+    )
     with pytest.raises(SourceAccessError):
         public_link("https://user:test@store.example/p")
     with pytest.raises(SourceAccessError):
         public_link(URL + "?token=abc")
-    assert public_link("http:///go/v1/test", "brave") == "https://search.brave.com/go/v1/test"
+    with pytest.raises(SourceAccessError):
+        public_link("http:///go/v1/test")
 
 
 def test_revisions():
@@ -130,23 +137,45 @@ def test_revisions():
 
 async def test_worker(settings, tmp_path):
     client = OnlineClient(settings, Storage(tmp_path))
-    online = OnlinePricing(None, None, client, None, settings)
-    client.search = AsyncMock(side_effect=SourceAccessError("Сбой"))
-    assert (await online.process(JOB, source(), REGION))["status"] == "error"
-    client.search = AsyncMock(return_value=dict(results=[dict(url=URL)], errors=[]))
     card = page("85 ₽/шт")
     client.page = AsyncMock(return_value=card)
-    result = await online.process(JOB, source(), REGION)
-    assert (
-        result["choices"][0]["total"] == "4080.00"
-        and client.page.await_count == 1
-        and client.search.await_count == 2
+    provider = SimpleNamespace(
+        search=AsyncMock(
+            return_value=dict(
+                offers=[
+                    dict(
+                        url=URL,
+                        price="85",
+                        product_name=NAME,
+                        supplier="Продавец",
+                        unit="шт",
+                        currency="RUB",
+                        differences=[],
+                    )
+                ],
+                metrics={"requests": 1},
+                errors=[],
+            )
+        )
     )
+    online = OnlinePricing(None, None, client, provider, settings)
+    rows = [source(), source(row_id="1", quantity="2")]
+    state = initial()
+    schedule(rows, state, "all", REGION)
+    groups = online.groups(dict(JOB, actor="1c"), rows, state["web"])
+    assert len(groups) == 1
+    group = dict(groups[0], cached=None, path=client.path("kimi", "example"), unsafe=False)
+    reports, metrics, failure = await online.process(JOB, rows, group)
+    assert failure is None and metrics["requests"] == 1 and provider.search.await_count == 1
+    assert reports["0"]["choices"][0]["total"] == "4080.00"
+    assert reports["1"]["choices"][0]["total"] == "170.00"
+    assert reports["1"]["metrics"]["shared_queries"] == 1
+    assert client.get(group["path"])["offers"]
     assert not card["conflicts"]
     cache = client.path("page", REGION, URL)
     client.put(cache, card, 24)
     assert client.get(cache)["name"] == NAME and not client.get(client.path("page", "Омск", URL))
-    assert Counter(result["metrics"])["vlm"] == 0
+    assert "vlm" not in metrics
 
 
 def test_product_scope():
@@ -165,22 +194,6 @@ def test_main_offer_ignores_adjacent_price_and_expired_special():
         and c["tariffs"][0]["amount"] == "134.07"
     )
     assert public_link(URL + "?color=white&srsltid=z") == URL + "?color=white"
-
-
-async def test_batch_isolated_quantities_and_failures(settings, tmp_path):
-    client = OnlineClient(settings, Storage(tmp_path))
-    online = OnlinePricing(None, None, client, None, settings)
-    client.search = AsyncMock(return_value=dict(results=[dict(url=URL)], errors=[]))
-    client.page = AsyncMock(return_value=page("85 ₽/шт"))
-    rows = (source(), source(row_id="1", quantity="2"))
-    a, b = await asyncio.gather(*(online.process(JOB, row, REGION, "run") for row in rows))
-    assert a["choices"][0]["total"] == "4080.00"
-    assert b["choices"][0]["total"] == "170.00"
-    assert client.search.await_count == 2
-    assert a["metrics"]["shared_queries"] + b["metrics"]["shared_queries"] == 2
-    client.search = AsyncMock(side_effect=SourceAccessError("Недоступен"))
-    assert (await online.process(JOB, source(), REGION, "retry"))["status"] == "error"
-    assert client.search.await_count == 1
 
 
 async def test_page_limits(settings, tmp_path, monkeypatch):

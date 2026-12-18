@@ -3,6 +3,7 @@
 import {api, element} from "./api.js";
 import {characteristicsPanel} from "./specification_characteristics.js";
 import {money, offerMenu, reviewRow} from "./specification_menu.js";
+import {kimiBalance} from "./specification_balance.js";
 
 const labels = {
     budget_conflict:"Расхождение", saved_price:"Сохранённый тариф",
@@ -38,13 +39,22 @@ export function reviewPanel(form,result) {
     const stage=panel.querySelector(".spec-online-status");
     const running=stage.querySelector("progress");
     const stop=stage.querySelector("[data-online-cancel]");
+    const resume=stage.querySelector("[data-online-resume]");
     const confirmSources=panel.querySelector("[data-source-confirm]");
     const sidebar=panel.closest(".spec-work");
     const collapse=panel.querySelector("[data-collapse]");
     const enable=form.elements.web;
     const start=form.querySelector("[data-online-start]");
-    const settings=form.querySelector("#spec-online-options");
-    let timer, online=null, polling=false, dual=false;
+    const hint=form.querySelector("#spec-web-hint");
+    let timer, online=null, polling=false, dual=false, blocked="", uploading=false;
+    const balance=kimiBalance(form,reason=>{
+        blocked=reason;
+        if (blocked) enable.checked=false;
+        options();
+        for (const button of panel.querySelectorAll(".spec-web-link")) {
+            button.disabled=Boolean(blocked) || button.dataset.running==="true";
+        }
+    });
     function fold(hidden) {
         sidebar.classList.toggle("is-folded",hidden);
         collapse.textContent=hidden ? "Показать панель" : "Свернуть панель";
@@ -52,24 +62,26 @@ export function reviewPanel(form,result) {
     }
     collapse.addEventListener("click",()=>fold(!sidebar.classList.contains("is-folded")));
     function options() {
-        if (!enable) return;
-        settings.hidden=!enable.checked;
-        start.hidden=!status || online?.status==="running" || status==="approved";
+        enable.disabled=Boolean(blocked || busy || uploading);
+        hint.hidden=!enable.checked;
+        start.hidden=!enable.checked || !status || ["running","paused"].includes(online?.status) || status==="approved";
+        start.disabled=enable.disabled;
+        resume.disabled=enable.disabled;
     }
-    enable?.addEventListener("change",options);
-    start?.addEventListener("click",()=>internet("start"));
+    function lockSearch(value) { uploading=value; options(); }
+    enable.addEventListener("change",options);
+    start.addEventListener("click",()=>internet("start"));
     stop.addEventListener("click",()=>internet("cancel"));
+    resume.addEventListener("click",()=>internet("resume"));
     async function internet(action,row_id) {
-        if (busy || !enable || status==="approved") return;
+        if (busy || status==="approved" || (blocked && action!=="cancel")) return;
         const generation=epoch;
         lock(true,row_id);
         try {
-            const data=await api(path+"/internet","POST",{action,row_id,revision,mode:form.elements.web_mode.value,
-                region:form.elements.web_region.value.trim() || form.elements.web_region.defaultValue});
+            const data=await api(path+"/internet","POST",{action,row_id,revision,web:action==="start" && enable.checked});
             if (generation!==epoch) return;
-            enable.checked=true;
             notice.classList.remove("message--error");
-            notice.textContent=action==="start" ? "Проверка запущена" : "Поиск остановлен. Полученные предложения сохранены.";
+            notice.textContent=action==="cancel" ? "Поиск остановлен. Полученные предложения сохранены." : "";
             update(data);
         } catch(e) {
             if (generation!==epoch) return;
@@ -98,13 +110,8 @@ export function reviewPanel(form,result) {
     }
     function onlineStatus(data) {
         online=data.web;
-        dual=Boolean(online && enable);
-        if (online && enable && !status) {
-            enable.checked=true;
-            form.elements.web_mode.value=online.mode;
-            form.elements.web_region.value=online.region;
-        }
-        options();
+        dual=Boolean(online);
+        balance.progress(online);
         sidebar.classList.toggle("is-comparing",dual);
         panel.querySelector("[data-local-heading]").textContent=dual ? "Из нашей базы" : "Найденный товар";
         panel.querySelector("[data-cost-heading]").textContent=dual ? "Цена из базы" : "Цена";
@@ -112,21 +119,34 @@ export function reviewPanel(form,result) {
         stage.hidden=!dual;
         if (!dual) return;
         const working=online.status==="running";
-        stop.hidden=!working;
+        const paused=online.status==="paused";
+        stop.hidden=!working && !paused;
+        resume.hidden=!paused;
         running.hidden=!working;
         running.max=online.total || 1;
-        running.value=online.processed;
-        stage.querySelector("[data-web-progress]").textContent=(working ? "Интернет" : online.status==="cancelled" ? "Остановлено" : "Проверено в интернете")+
-            " · "+online.processed+" из "+online.total+(online.errors ? " · с ограничениями "+online.errors : "");
+        running.value=online.processed || 0;
+        const title=working ? "Поиск в интернете" : paused ? "Пауза" :
+            online.status==="cancelled" ? "Остановлено" : "Проверено в интернете";
+        const info=stage.querySelector("[data-web-progress]");
+        const metrics=online.metrics || {};
+        info.textContent=[title,(online.processed || 0)+" из "+online.total,
+            metrics.verified!=null && "подтверждено цен "+metrics.verified,
+            online.errors && "с ограничениями "+online.errors,online.paused].filter(Boolean).join(" · ");
+        info.title=[metrics.unique_queries!=null && "Уникальных позиций "+metrics.unique_queries,
+            metrics.attempts!=null && "обращений к Kimi "+metrics.attempts,
+            metrics.cache_hits!=null && "из кеша "+metrics.cache_hits,
+            metrics.web_search_call!=null && "вызовов поиска "+metrics.web_search_call,
+            metrics.found!=null && "найдено "+metrics.found].filter(Boolean).join(" · ");
         poll();
     }
 
     function clear() {
         clearTimeout(timer);
+        balance.progress(null);
         confirmSources.hidden=true;
         online=null; dual=false; fold(false);
         sidebar.classList.remove("is-comparing");
-        if (start) start.hidden=true;
+        start.hidden=true;
         epoch++; busy=false; pending=null; active=null; status=null; filter="total";
         menu.close(); facts.clear(); rows.clear(); nodes.clear(); body.replaceChildren();
         differences.hidden=true; result.hidden=true; panel.hidden=true;
@@ -186,15 +206,17 @@ export function reviewPanel(form,result) {
         note.textContent=notes.join(" "); note.hidden=!notes.length;
     }
     function update(data,progress) {
-        const was=status, full=dual!==Boolean(data.web && enable) || data.status==="approved" && status!=="approved";
+        const was=status, paused=data.web?.status==="paused";
+        const full=dual!==Boolean(data.web) || paused!==(online?.status==="paused") ||
+            data.status==="approved" && status!=="approved";
         onlineStatus(data);
         revision=data.revision; status=data.status;
         options();
         if (full || !was) {
             for (const row of data.rows) rows.set(row.row_id,row);
         }
-        const controls={dual, frozen:status==="approved", choose:change,
-            search:enable && status!=="approved" ? key=>internet("start",key) : null};
+        const controls={dual, frozen:status==="approved", choose:change, blocked, paused,
+            search:status!=="approved" ? key=>internet("start",key) : null};
         const fragment=document.createDocumentFragment();
         for (const row of full ? rows.values() : data.rows) {
             const key=row.row_id;
@@ -223,9 +245,10 @@ export function reviewPanel(form,result) {
         panel.setAttribute("aria-busy",String(value));
         approve.disabled=value || Boolean(pending);
         differences.querySelector("[data-confirm]").disabled=value;
-        for (const control of form.querySelectorAll("input,button")) {
+        for (const control of form.querySelectorAll("input[type=file],select,[data-remove],[type=submit]")) {
             control.disabled=value || (control.type==="submit" && !form.elements.file.files.length);
         }
+        options();
         nodes.get(key)?.classList.toggle("is-pending",value);
         list.inert=value;
         if (value) json.removeAttribute("href");
@@ -281,7 +304,7 @@ export function reviewPanel(form,result) {
         }
     }
     confirmSources.querySelector("[data-keep]").addEventListener("click",()=>{
-        change({keep_suggested:true,finish_web:online?.status==="running"});
+        change({keep_suggested:true,finish_web:["running","paused"].includes(online?.status)});
     });
     confirmSources.querySelector("[data-decide]").addEventListener("click",()=>{
         confirmSources.hidden=true;
@@ -290,18 +313,19 @@ export function reviewPanel(form,result) {
     });
     approve.addEventListener("click",()=>{
         const unresolved=[...rows.values()].filter(row=>row.needs_source);
-        const waiting=online?.status==="running";
+        const waiting=["running","paused"].includes(online?.status);
         if (status==="approved" || (!unresolved.length && !waiting)) { change({}); return; }
         confirmSources.hidden=false;
         confirmSources.querySelector("[data-source-hint]").textContent=[
-            waiting ? "Идёт поиск. Можно дождаться завершения или утвердить текущий результат." : "",
-            unresolved.length ? "Два источника у "+unresolved.length+" позиций. Предложен вариант из базы." : ""
+            online?.status==="paused" ? "Поиск на паузе. Можно продолжить его или утвердить текущий результат." :
+                waiting ? "Идёт поиск. Можно дождаться завершения или утвердить текущий результат." : "",
+            unresolved.length ? "Нужно подтвердить источник для "+unresolved.length+" позиций. Проверьте предложенные варианты." : ""
         ].join(" ");
         const keep=confirmSources.querySelector("[data-keep]");
         keep.textContent=unresolved.length ? "Оставить предложенные варианты ("+unresolved.length+")" : "Завершить с текущими результатами";
         if (unresolved.length && waiting) keep.textContent+=" и остановить поиск";
         const decide=confirmSources.querySelector("[data-decide]");
-        decide.textContent=unresolved.length ? "Перейти к выбору" : "Дождаться";
+        decide.textContent=unresolved.length ? "Перейти к выбору" : "Вернуться к расчёту";
         decide.focus();
     });
     panel.querySelector("[data-confirm]").addEventListener("click",()=>{ if (pending) change(pending); });
@@ -334,5 +358,5 @@ export function reviewPanel(form,result) {
         if (status==="approved") notice.textContent="Расчёт утверждён. Версия "+revision+".";
         facts.load(path+"/characteristics.json");
     }
-    return {clear,load};
+    return {clear,load,lockSearch};
 }

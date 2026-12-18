@@ -46,7 +46,9 @@ if (form) {
     let ready = false, busy = false, job = null, generation = 0;
     function lock(value) {
         busy = value;
-        for (const input of form.querySelectorAll("input, select")) input.disabled = value;
+        file.disabled = value;
+        if (form.elements.organization_guid) form.elements.organization_guid.disabled = value;
+        review.lockSearch(value);
         start.disabled = value || !ready;
         remove.disabled = value;
     }
@@ -103,11 +105,7 @@ if (form) {
         const params = new URLSearchParams();
         const buyer = form.elements.organization_guid?.value;
         if (buyer) params.set("organization_guid", buyer);
-        if (form.elements.web?.checked) {
-            params.set("web","true");
-            params.set("web_mode",form.elements.web_mode.value);
-            params.set("web_region",form.elements.web_region.value.trim() || form.elements.web_region.defaultValue);
-        }
+        if (form.elements.web.checked && !form.elements.web.disabled) params.set("web","true");
         review.clear(); sessionStorage.removeItem("spec-pricing-job");
         lock(true); message(form,""); result.hidden = true;
         try {

@@ -13,6 +13,8 @@ def now():
 def schedule(rows, state, mode, region, key=None):
     """Каждый запуск получает свою метку. Результат отменённой попытки не применяется."""
     previous = state.get("web", {})
+    if previous.get("provider") != "kimi":
+        previous = {}
     todo = previous.get("todo", {}).copy() if key is not None else {}
     run = str(uuid4())
     for row in rows:
@@ -30,6 +32,7 @@ def schedule(rows, state, mode, region, key=None):
         ):
             todo[k] = dict(run=run, region=region)
     state["web"] = dict(
+        provider="kimi",
         status="running" if todo else "completed",
         mode=mode,
         region=region,
@@ -47,13 +50,13 @@ def schedule(rows, state, mode, region, key=None):
 def cancel(state):
     job = state.get("web")
     if job and job["todo"]:
-        job.update(status="cancelled", finished_at=now(), todo={})
+        job.update(status="cancelled", finished_at=now(), todo={}, paused=None, inflight=[])
 
 
 def display_job(state):
     if not (job := state.get("web")):
         return None
-    return {k: v for k, v in job.items() if k != "todo"}
+    return {k: v for k, v in job.items() if k not in ("todo", "inflight")}
 
 
 def websites(row, state):
@@ -65,14 +68,27 @@ def suggested(row, state):
     if local["total"]:
         return local
     return next(
-        (v for v in websites(row, state) if v["status"] != "reference" or state.get("budget")),
+        (
+            v
+            for v in websites(row, state)
+            if v.get("total")
+            and v.get("verified", True)
+            and (v["status"] != "reference" or state.get("budget"))
+        ),
         local,
     )
 
 
 def comparison(a, b):
     """Сравниваем суммы, а не тарифы. Неизвестный НДС не даёт оснований выбрать победителя."""
-    if not a or not b or not a.get("total") or not b.get("total"):
+    if (
+        not a
+        or not b
+        or not a.get("total")
+        or not b.get("total")
+        or a.get("verified") is False
+        or b.get("verified") is False
+    ):
         return dict(status="single", winner=None, reason="Недостаточно двух применимых цен")
     reason = None
     if a["currency"] != b["currency"]:
@@ -144,8 +160,7 @@ def sides(row, state, entry, local):
         web_choices=b,
         selected_source=selection,
         needs_source=bool(
-            a
-            and b
+            (selection == "web" or (a and any(v.get("selectable") and v.get("total") for v in b)))
             and p["total"]
             and entry["source"] == "automatic"
             and state["status"] != "approved"

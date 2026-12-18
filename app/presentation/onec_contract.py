@@ -22,7 +22,7 @@ GUIDE = """Передайте байты утверждённого докуме
 | draft | selection → draft, approve → approved |
 | approved | неизменяемый снимок владельца |
 
-При stale заново запросите review. При terms проверьте changes и только после согласования повторите запрос с confirmation. Версия current может быть черновиком. Для записи после согласования дождитесь approval_status=approved в состоянии задания цен и получите version=approved&view=onec. Не используйте status или job_id исходника Mapper для подтверждения расчёта. Номера row_id — строки с нуля, независимо от index Mapper. Получите все choices одним GET review. При выборе передайте только revision, row_id, action и offer_id. После clear список сохраняется. PATCH возвращает все затронутые строки и общие итоги. raw_price без пересчёта не является стоимостью партии. Стоимость партии берите из total. Цену за исходную единицу берите из source_unit_price. Поиск по артикулу и названию включён. При отсутствии обычной цены допустимый ориентир включается в бюджет один раз и требует согласования. Расчёт использует опубликованные цены, сохранённые котировки и соглашения. Единственный переключатель web=true добавляет интернет-поиск. По умолчанию он выключен. Обновление поставщиков выполняется отдельно."""
+При stale заново запросите review. При terms проверьте changes и только после согласования повторите запрос с confirmation. Версия current может быть черновиком. Для записи после согласования дождитесь approval_status=approved в состоянии задания цен и получите version=approved&view=onec. Не используйте status или job_id исходника Mapper для подтверждения расчёта. Номера row_id — строки с нуля, независимо от index Mapper. Получите все choices одним GET review. При выборе передайте только revision, row_id, action и offer_id. После clear список сохраняется. PATCH возвращает все затронутые строки и общие итоги. raw_price без пересчёта не является стоимостью партии. Стоимость партии берите из total. Цену за исходную единицу берите из source_unit_price. Поиск по артикулу и названию включён. При отсутствии обычной цены допустимый ориентир включается в бюджет один раз и требует согласования. Расчёт использует опубликованные цены, сохранённые котировки и соглашения. Единственный переключатель web=true запускает платный поиск Kimi по всем строкам. При ready=true доступны локальные choices. До завершения проверяйте web.status и web_complete, прочитайте web_choices через review. В результате им соответствует pricing.web_offers. При paused запросите явное продолжение или отмену через /internet. По умолчанию он выключен. Обновление поставщиков выполняется отдельно."""
 EXAMPLES = Path(__file__).parent / "static" / "onec"
 
 
@@ -68,6 +68,8 @@ class Job(Extensible):
     status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
     progress: dict
     ready: bool
+    web_complete: bool = True
+    web: dict | None = None
     approval_status: str | None
     revision: int | None
     available_versions: list[str]
@@ -119,6 +121,9 @@ class Offer(Tariff):
     raw_unit: str | None
     quantity_note: str | None
     pricing_eligibility: str
+    verified: bool | None = None
+    checked_at: str | None = None
+    evidence: str | None = None
     manual_only: bool
     selectable: bool
     requires_confirmation: bool
@@ -168,6 +173,7 @@ class Pricing(Tariff):
     selection_source: str
     warnings: list[str]
     offers: list[Offer] = Field(max_length=3)
+    web_offers: list[Offer] = Field(default_factory=list, max_length=3)
 
 
 class ResultItem(MapperRow):
@@ -207,12 +213,14 @@ class ReviewRow(Extensible):
     warnings: list[str]
     nearest: Nearest | None
     choices: list[Offer] = Field(max_length=3)
+    web_choices: list[Offer] = Field(default_factory=list, max_length=3)
 
 
 class Review(Extensible):
     job_id: UUID
     revision: int
     status: Literal["automatic", "draft", "approved"]
+    web: dict | None = None
     rows: list[ReviewRow]
     summary: dict
 

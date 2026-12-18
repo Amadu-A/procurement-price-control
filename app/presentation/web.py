@@ -140,8 +140,6 @@ async def pricing_specification(request: Request):
         buyers=await c(request).catalog.personal_buyers()
         if request.session.get("operator")
         else [],
-        web_enabled=c(request).settings.spec_web_enabled,
-        web_region=c(request).settings.spec_web_region,
     )
 
 

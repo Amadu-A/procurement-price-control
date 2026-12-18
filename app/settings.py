@@ -5,7 +5,6 @@ from base64 import b64decode
 from binascii import Error as DecodeError
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -55,25 +54,25 @@ class Settings(BaseSettings):
     spec_max_bytes: int = Field(default=8388608, ge=8192, le=33554432)
     spec_retention_hours: int = Field(default=168, ge=1, le=2160)
     spec_search_concurrency: int = Field(default=1, ge=1, le=4)
-    spec_web_enabled: bool = True
-    spec_web_url: str = "http://searxng:8080/search"
-    spec_web_mode: Literal["missing", "unconfirmed", "all"]
-    spec_web_region: str = "Москва и Московская область"
-    spec_web_concurrency: int = Field(default=2, ge=1, le=4)
-    spec_web_pages: int = Field(default=8, ge=1, le=12)
-    spec_web_per_domain: int = Field(default=1, ge=1, le=2)
-    spec_web_results: int = Field(default=20, ge=1, le=20)
-    spec_web_first: int = Field(default=5, ge=1, le=10)
-    spec_web_max_pages: int = Field(default=10, ge=1, le=10)
-    spec_web_queries: int = Field(default=3, ge=1, le=3)
-    spec_web_search_hours: int = Field(default=24, ge=1, le=168)
-    spec_web_price_hours: int = Field(default=24, ge=1, le=168)
-    spec_web_facts_days: int = Field(default=30, ge=1, le=90)
-    spec_web_empty_hours: int = Field(default=6, ge=1, le=72)
-    spec_web_timeout: int = Field(default=12, ge=3, le=45)
-    spec_web_max_bytes: int = Field(default=3200000, ge=50000, le=8388608)
-    spec_web_interval: float = Field(default=2, ge=0.3, le=30)
-    spec_web_render: bool = True
+    moonshot_api_key: SecretStr = SecretStr("")
+    kimi_model: str = Field(min_length=1, max_length=100)
+    kimi_concurrency: int = Field(ge=1, le=4)
+    kimi_timeout_seconds: int = Field(ge=3, le=180)
+    kimi_max_output_tokens: int = Field(ge=256, le=16384)
+    kimi_balance_ttl_seconds: int = Field(ge=60, le=3600)
+    kimi_search_cache_hours: int = Field(ge=1, le=168)
+    kimi_max_attempts: int = Field(ge=1, le=2000)
+    kimi_max_cost_usd: float = Field(gt=0, le=1000)
+    kimi_input_usd: float = Field(gt=0, le=1000)
+    kimi_cached_usd: float = Field(gt=0, le=1000)
+    kimi_output_usd: float = Field(gt=0, le=1000)
+    kimi_search_usd: float = Field(gt=0, le=10)
+    spec_web_region: str
+    spec_web_pages: int = Field(ge=1, le=12)
+    spec_web_per_domain: int = Field(ge=1, le=2)
+    spec_web_price_hours: int = Field(ge=1, le=168)
+    spec_web_timeout: int = Field(ge=3, le=45)
+    spec_web_max_bytes: int = Field(ge=50000, le=8388608)
     spec_extracting_key: SecretStr = SecretStr("")
     spec_mapper_key: SecretStr = SecretStr("")
     app_env: str

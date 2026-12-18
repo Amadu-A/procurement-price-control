@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from app.application.specification_review import ReviewError, validate_job
 from app.domain.catalog import fingerprint
+from app.domain.specification_online import display_job
 from app.domain.specification_review import InvalidSelection
 from app.infrastructure.storage import safe_name
 from app.presentation.catalog_api import c
@@ -38,7 +39,7 @@ class Commercial(BaseModel):
 
 class Options(Commercial):
     web: bool = False
-    web_mode: Literal["missing", "unconfirmed", "all"] = "missing"
+    web_mode: Literal["missing", "unconfirmed", "all"] = "all"
     web_region: str | None = Field(default=None, max_length=100, pattern=r"^[\w .,-]+$")
 
     def effective(self, settings, *, machine: bool) -> dict:
@@ -46,7 +47,8 @@ class Options(Commercial):
         data.update(articles=True, names=True, budget=True, refresh=False)
         if self.web:
             data.update(
-                web_mode=settings.spec_web_mode if machine else self.web_mode,
+                web_mode="all",
+                web_provider="kimi",
                 web_region=settings.spec_web_region
                 if machine
                 else self.web_region or settings.spec_web_region,
@@ -96,6 +98,14 @@ Key = Annotated[str | None, Header(alias="Idempotency-Key", min_length=1, max_le
 Upload = Annotated[UploadFile, File()]
 
 
+@router.get("/kimi/balance", summary="Проверить баланс Kimi в сеансе оператора")
+async def kimi_balance(request: Request):
+    actor(request)
+    return JSONResponse(
+        await c(request).kimi.balance(), headers={"Cache-Control": "private, no-store"}
+    )
+
+
 def links(ident):
     path = f"/api/v1/specification-pricing/{ident}"
     return dict(
@@ -129,6 +139,9 @@ async def job_view(container, job):
         else job["error"],
         "error_code": job["status"] if job["status"] in ("failed", "cancelled") else None,
         "ready": bool(versions),
+        "web": display_job(state),
+        "web_complete": not bool(state.get("web", {}).get("todo"))
+        and (bool(versions) or not job["parameters"].get("web")),
         "approval_status": state.get("status"),
         "revision": state.get("revision"),
         "available_versions": versions,
@@ -154,8 +167,6 @@ async def submit(request, who, filename, body, params, key, *, preview=False):
         if preview:
             return {"filename": name, "total": total}
         options = params.effective(container.settings, machine=who == "1c")
-        if options.get("web") and not container.settings.spec_web_enabled:
-            raise HTTPException(422, "Поиск в интернете отключён")
         digest = sha256(body).hexdigest()
         signature = fingerprint([name, digest, options])
         actual = await container.spec_jobs.create(
@@ -279,9 +290,10 @@ class FinalApproval(Approval):
 class Internet(BaseModel):
     model_config = ConfigDict(extra="forbid")
     revision: int = Field(ge=0, strict=True)
-    action: Literal["start", "cancel"]
+    action: Literal["start", "cancel", "resume"]
+    web: bool = False
     row_id: str | None = Field(None, pattern="^(0|[1-9][0-9]{0,5})$")
-    mode: Literal["missing", "unconfirmed", "all"] = "missing"
+    mode: Literal["missing", "unconfirmed", "all"] = "all"
     region: str | None = Field(default=None, max_length=100, pattern=r"^[\w .,-]+$")
 
 

@@ -13,7 +13,7 @@
     {% for method, path, caption, info in [
       ('POST', '/import-json', 'Отправьте утверждённый JSON Mapper', 'Передайте исходные байты, X-API-Key и Idempotency-Key. Сохраните отдельный job_id расчёта. Для поиска в интернете добавьте ?web=true.'),
       ('GET', '/{job_id}', 'Дождитесь готовности', 'Проверяйте ready каждые 3 секунды в фоне. При ошибке покажите причину.'),
-      ('GET', '/{job_id}/review', 'Сравните предложения', 'Один запрос возвращает revision и до трёх вариантов для каждой строки. Сверяйте поставщика, единицу цены и сумму партии.'),
+      ('GET', '/{job_id}/review', 'Сравните предложения', 'Для каждой строки доступны до трёх вариантов из базы и до трёх из интернета. При web=true локальный расчёт готов раньше. Следите за web.status и revision перед утверждением.'),
       ('PATCH', '/{job_id}/selection', 'Измените выбор при необходимости', 'Передайте revision, row_id, action и для select — offer_id. Обновите все полученные строки и итоги.'),
       ('POST', '/{job_id}/approve', 'Утвердите расчёт', 'По решению пользователя передайте актуальную revision, даже если правок не было. Изменения условий согласуйте отдельно.'),
       ('GET', '/{job_id}/result.json?version=approved&view=onec', 'Сохраните утверждённые цены', 'Проверьте approval_status задания цен. В items[].pricing цена за исходную единицу — source_unit_price, сумма закупки — total.')
@@ -52,17 +52,23 @@
       </select>
     </label>
     {% endif %}
-    {% if web_enabled %}
-    <label><input type="checkbox" name="web" aria-controls="spec-online-options"> Поиск предложений в интернете</label>
-    <div id="spec-online-options" hidden>
-      <label>Искать <select name="web_mode">
-        <option value="missing">Без цены</option><option value="unconfirmed">Без подтверждённой цены</option><option value="all">Все позиции</option>
-      </select></label>
-      <label>Регион <input name="web_region" maxlength="100" value="{{ web_region }}"></label>
-      <small class="muted">В поиск передаётся наименование из C. Для уточнения может использоваться артикул.</small>
-      <button type="button" class="button" data-online-start hidden>Сравнить в интернете</button>
+    <div class="spec-online-options">
+      <label title="Платный поиск отправит во внешний API Kimi полные наименования всех позиций, а также артикулы, бренды, единицы и регион при наличии.">
+        <input type="checkbox" name="web" aria-describedby="spec-web-hint"> Поиск предложений в интернете
+      </label>
+      <div class="spec-balance">
+        <details>
+          <summary title="Показать денежный остаток, бонусы и время последнего успешного запроса">
+            <span data-balance role="status">Kimi · проверяем баланс…</span>
+          </summary>
+          <div class="spec-balance__details" data-balance-details></div>
+        </details>
+        <button type="button" data-balance-refresh title="Обновить баланс аккаунта Kimi" aria-label="Обновить баланс Kimi">↻</button>
+      </div>
+      <small data-balance-error hidden></small>
+      <small id="spec-web-hint" class="muted" hidden>Платный поиск отправит в Kimi полные наименования всех позиций, артикулы, бренды, единицы и регион при наличии.</small>
+      <button type="button" class="button" data-online-start hidden title="Запустить платный поиск для всех позиций текущей спецификации">Сравнить все позиции в интернете</button>
     </div>
-    {% endif %}
     <div id="spec-index-hint" class="muted"></div>
     <button type="submit" class="button button--primary" disabled>Заполнить цены</button>
     <output data-message aria-live="polite"></output>
@@ -103,6 +109,7 @@
         <span data-web-progress role="status"></span>
         <progress aria-label="Проверено в интернете"></progress>
         <button type="button" class="button" data-online-cancel title="Сохранить уже найденные варианты и остановить поиск">Остановить поиск</button>
+        <button type="button" class="button" data-online-resume hidden title="Продолжить платный поиск для оставшихся позиций">Продолжить поиск</button>
       </div>
       <div class="spec-review__filters" role="group" aria-label="Отбор позиций">
         {% for key, label in [('total','Все'),('priced','С ценой'),('clarify','Уточнить'),('unpriced','Без цены'),('modified','Изменены')] %}

@@ -4,7 +4,7 @@
 import json
 import re
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 from lxml import html
 
@@ -76,6 +76,12 @@ def prop(name, value, u=None, source="table"):
     )
 
 
+def _unit(text):
+    return {"упак": "упак.", "упаковку": "упак.", "бухту": "бухта", "штуку": "шт."}.get(
+        text.lower(), CODES.get(text, unit(text))
+    )
+
+
 def terms(text, raw):
     """Тариф по явной цене и единице, неизвестные сведения остаются пустыми."""
     spec = raw.get("priceSpecification")
@@ -103,9 +109,7 @@ def terms(text, raw):
         )
     ):
         u = m[1]
-    u = {"упак": "упак.", "упаковку": "упак.", "бухту": "бухта", "штуку": "шт."}.get(
-        u.lower(), CODES.get(u, unit(u))
-    )
+    u = _unit(u)
     price = decimal_text(raw.get("price") or spec.get("price"))
     money = clean(raw.get("priceCurrency") or spec.get("priceCurrency")).upper()
     if not money and re.search(r"\d\s*" + RUB, text, re.I):
@@ -135,6 +139,10 @@ def terms(text, raw):
         restriction = "Агрегированная или специальная цена"
     if re.search("оптов|опт\\b", text, re.I) and not re.search(r"от \d+ шт", text, re.I):
         restriction = "Не подтверждено условие оптовой цены"
+    if re.search(AMOUNT + r"\s*(?:[-…–—]|\.{2,}|до)\s*" + AMOUNT + r"\s*" + RUB, text, re.I):
+        restriction = "Указан диапазон цен"
+    if re.search(r"по (?:запросу|звонку)|цена договорная", text, re.I):
+        restriction = "Цена по запросу"
     mode = "unknown"
     if spec.get("valueAddedTaxIncluded") is True or re.search(
         r"с ндс|включая ндс|ндс включ[её]н|в т\.?\s*ч\.? ндс", text, re.I
@@ -163,21 +171,55 @@ def terms(text, raw):
         if m := re.search(pattern, text, re.I):
             result[k] = decimal_text(m[1])
     if m := re.search(
-        r"(?:в упаковке|упаковк[ау]|бухт[ау]|рулон|упак\.?)\s*[:(]?\s*(\d+)\s*(шт|м)\b", text, re.I
+        r"(?:в упаковке|упаковк[ау]|бухт[ау]|рулон|упак\.?)\s*[:(]?\s*(\d+(?:[.,]\d+)?)\s*(шт|м|кг)\b",
+        text,
+        re.I,
     ):
-        result["pack"] = dict(quantity=m[1], unit=unit(m[2]))
+        result["pack"] = dict(quantity=decimal_text(m[1]), unit=unit(m[2]))
     if m := re.search(r"доставка[^.;]{1,60}", text, re.I):
         result["delivery"] = m[0]
     return result
 
 
+def _money(lines):
+    for line in lines:
+        for m in re.finditer(r"(?<![\d.,])(" + AMOUNT + r")\s*" + RUB + r"(?!\w)", line, re.I):
+            if amount := decimal_text(m[1]):
+                yield amount, line
+
+
+def _price_rows(main):
+    """Тарифы таблицы адресуем полным обозначением строки, не общей шапкой."""
+    rows = []
+    for tr in main.xpath(".//tr")[:150]:
+        cells = [clean(" ".join(cell.itertext())) for cell in tr.xpath("./td|./th")]
+        if len(cells) < 2:
+            continue
+        line = " ".join(cells)
+        if len(line) > 620:
+            continue
+        prices = list(_money([line]))
+        names = [
+            cell
+            for cell in cells
+            if len(cell) > 5
+            and re.search(r"\w{3}", cell)
+            and re.search(r"\d", cell)
+            and not re.search(RUB, cell, re.I)
+        ]
+        if len(prices) == 1 and len(names) == 1:
+            rows.append(dict(name=names[0], tariff=terms(line, {"price": prices[0][0]})))
+    return rows
+
+
 def parse(body, url, checked):
     tree = html.fromstring(body)
     domain = urlsplit(url).hostname.removeprefix("www.")
-    products = [o for o in objects(tree) if "Product" in as_list(o.get("@type"))]
+    markup = list(objects(tree))
+    products = [o for o in markup if "Product" in as_list(o.get("@type"))]
     removed = []
     for node in tree.xpath(
-        "//del|//s|//strike|//script|//iframe|//style|//footer|//header|//nav|//noscript|//aside|//form[@role='search']|//*[@class or @hidden]"
+        '//del|//s|//strike|//script|//iframe|//style|//footer|//header|//nav|//noscript|//aside|//form[@role="search"]|//*[@class or @hidden or @style or @aria-hidden or @type="hidden"]'
     ):
         name = node.get("class", "")
         if node.tag in {"del", "s", "strike"} or re.search(r"old.price|price.old", name, re.I):
@@ -198,16 +240,18 @@ def parse(body, url, checked):
                 "aside",
             }
             or node.get("hidden") is not None
+            or node.get("aria-hidden") == "true"
+            or node.get("type") == "hidden"
+            or re.search(
+                r"display\s*:\s*none|visibility\s*:\s*hidden|line-through",
+                node.get("style", ""),
+                re.I,
+            )
             or re.search(DROP, name, re.I)
         ):
             node.drop_tree()
     headings = [clean(n.text_content()) for n in tree.xpath("//h1") if clean(n.text_content())]
-    links = [
-        dict(name=clean(n.text_content()), url=urljoin(url, n.get("href")))
-        for n in tree.xpath(
-            '//a[@href and (contains(@href,"product") or contains(@href,"catalog") or @itemprop="url")]'
-        )[:60]
-    ]
+    listing = not products and any("ItemList" in as_list(o.get("@type")) for o in markup)
     conflicts = []
     scopes = tree.xpath(
         '//*[contains(@itemtype,"/Product") and not(contains(@itemtype,"ProductGroup"))]'
@@ -257,11 +301,20 @@ def parse(body, url, checked):
     offers = as_list(raw.get("offers"))
     micro = get_field(main, "price") or get_field(tree, "product:price:amount")
     code = get_field(main, "priceCurrency") or get_field(tree, "product:price:currency")
-    visible = []
-    for line in lines:
-        for m in re.finditer(r"(?<![\d.,])(" + AMOUNT + r")\s*" + RUB + r"(?!\w)", line, re.I):
-            if amount := decimal_text(m[1]):
-                visible.append((amount, line))
+    if len(headings) == 1 and not any(_money(lines)):
+        for node in main.xpath(".//p|.//div[not(div)]|.//td")[:80]:
+            line = clean(" ".join(node.itertext()))
+            if len(line) < 180 and line not in lines and re.search(r"цена|₽|руб", line, re.I):
+                lines.append(line)
+    visible = list(_money(lines))
+    if (
+        not products
+        and not scopes
+        and len(main.xpath('.//a[contains(@href,"product") or @itemprop="url"]')) > 1
+    ):
+        listing = True
+    if listing:
+        conflicts.append("Страница списка без однозначного исполнения")
     text = " · ".join(
         [
             *lines,
@@ -285,9 +338,13 @@ def parse(body, url, checked):
     for i, offer in enumerate(offers[:10]):
         if not isinstance(offer, dict):
             continue
-        if label(offer.get("seller")):
-            seller = label(offer["seller"])
         t = terms(text, offer)
+        if vendor := label(offer.get("seller")):
+            t["seller"] = vendor
+            if len(offers) == 1:
+                seller = vendor
+        if data := label(offer.get("areaServed")):
+            t["region"] = data
         t.update(
             fragment="Offer-" + str(i),
             raw={
@@ -314,12 +371,13 @@ def parse(body, url, checked):
         amounts.add(decimal_text(micro))
     if len(amounts - {None}) > 1 and len(offers) <= 1:
         conflicts.append("Значения цены расходятся")
-    if not offers and re.search("цена|₽|руб", clean(main.text_content()), re.I) and len(links) < 4:
-        lines.extend(
-            clean(n.text_content())
-            for n in main.xpath(".//p|.//td")[:40]
-            if re.search("цена|₽|руб", n.text_content(), re.I) and len(n.text_content()) < 180
-        )
+    quoted_units = {_unit(m[2]) for m in re.finditer(BASIS, text, re.I)}
+    tariff_units = {t["unit"] for t in tariffs if t.get("unit")}
+    if len(offers) <= 1 and len(quoted_units | tariff_units) > 1:
+        conflicts.append("Единицы цены расходятся")
+    bases = {decimal_text(m[1] or "1") for m in re.finditer(BASIS, text, re.I)}
+    if len(offers) <= 1 and len(bases | {t["basis"] for t in tariffs}) > 1:
+        conflicts.append("Количество в базе цены расходится")
     return dict(
         domain=domain,
         url=url,
@@ -337,5 +395,6 @@ def parse(body, url, checked):
         removed=removed[:4],
         visible=visible[:8],
         fragments=list(dict.fromkeys(lines))[:10],
-        links=links if not tariffs or conflicts else [],
+        rows=_price_rows(main),
+        listing=listing,
     )

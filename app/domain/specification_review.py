@@ -416,16 +416,13 @@ def present(row: dict, state: dict) -> dict:
                 "seller_domain",
                 "availability",
                 "web_version",
+                "verified",
+                "evidence",
             )
         }
         | public_offer(v, src, frozen=frozen)
         for v in online["web_choices"]
     ]
-    # При сравнении двух источников сохраняем совместимую веб-колонку.
-    # В общем списке выбранное предложение всегда первое, даже когда оно с сайта.
-    combined = online["choices"] + online["web_choices"]
-    by_id = {v["offer_id"]: v for v in combined}
-    online["choices"] = sorted(by_id.values(), key=lambda v: v["offer_id"] != p["offer_id"])[:3]
     clarify = p["status"] == "reference" or (
         not p["total"]
         and any(
@@ -486,8 +483,9 @@ def merge_document(doc: dict, rows: list[dict], state: dict) -> dict:
                 )
         view = present(row, state)
         item["pricing"] = dict(
-            p,
+            {k: v for k, v in p.items() if k != "_kimi"},
             offers=view["choices"],
+            web_offers=view["web_choices"],
             nearest=view["nearest"],
             selected_source=view["selected_source"],
             suggested_offer_id=suggested(row, state)["offer_id"],
@@ -495,7 +493,9 @@ def merge_document(doc: dict, rows: list[dict], state: dict) -> dict:
                 (v["offer_id"] for v in view["choices"] if v.get("source_type") != "web"), None
             ),
             web_offer_id=next((v["offer_id"] for v in view["web_choices"]), None),
-            web_variants=websites(row, state),
+            web_variants=[
+                {k: x for k, x in v.items() if k != "_kimi"} for v in websites(row, state)
+            ],
             comparison=view["comparison"],
             needs_source=view["needs_source"],
             variants=variants,

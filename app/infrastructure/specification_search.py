@@ -92,17 +92,6 @@ class SharedModels:
             rows, system, self.s.catalog_vlm_max_tokens, self.s.catalog_vlm_timeout
         )
 
-    async def public_facts(self, system, schema, values):
-        """Отдельная схема для каждого шага. Настройки модели остаются общими."""
-        response = await self._chat(
-            values,
-            system,
-            min(2048, self.s.spec_vlm_tokens),
-            min(30, self.s.spec_model_timeout),
-            schema.model_json_schema(),
-        )
-        return schema.model_validate_json(response["content"])
-
     async def resolve_terms(self, rows):
         prompt = """Определи, обозначает ли поле то же свойство того же объекта, что один из вариантов.
         Учитывай роль, единицы, тип изделия. Различай вход и выход, рабочее и номинальное, габарит и толщину, материал и покрытие.

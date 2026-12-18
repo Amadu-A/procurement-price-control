@@ -5,10 +5,11 @@ import {element} from "./api.js";
 export function money(value, currency) {
     if (value == null) return "—";
     return Number(value).toLocaleString("ru-RU", {minimumFractionDigits:2,maximumFractionDigits:12})
-        + " " + (currency === "RUB" ? "₽" : currency);
+        + " " + (currency === "RUB" ? "₽" : currency || "валюта не указана");
 }
 
 function flag(value) {
+    if (value?.verified===false) return "empty";
     if (value?.manual_reference) return "reference";
     if (value?.manual_only) return "empty";
     if (value?.pricing_eligibility === "reference_only") return "reference";
@@ -16,49 +17,65 @@ function flag(value) {
 }
 
 function hint(value) {
-    return [...new Set([...(value?.reasons || []), ...(value?.warnings || [])].filter(Boolean))].join(" ");
+    return [...new Set([value?.reason, ...(value?.reasons || []), ...(value?.warnings || [])].filter(Boolean))].join(" · ");
 }
 
 function label(value) {
     const title = {reference:"Ценовой ориентир. Требуется подтверждение до заказа",
         preliminary:"Предварительное соответствие", exact:"Точное соответствие",
-        empty:value?.manual_only ? "Только ручной выбор для бюджета" : "Без цены"}[flag(value)];
+        empty:value?.verified===false ? "Не подтверждено" : value?.manual_only ? "Только ручной выбор для бюджета" : "Без цены"}[flag(value)];
     return [title, hint(value)].filter(Boolean).join(". ");
 }
 
 function link(v) {
     const a = element("a","↗");
     a.className = "spec-choice__link";
-    a.href = v.product_id ? "/?product=" + encodeURIComponent(v.product_id) : v.source_url;
-    if (!v.product_id && !/^https?:\/\//i.test(v.source_url || "")) a.removeAttribute("href");
+    const local = v.product_id && v.source_type!=="web";
+    if (local) {
+        const query = new URLSearchParams({product:v.product_id});
+        if (v.offer_id && v.offer_version_id) {
+            query.set("offer",v.offer_id);
+            query.set("version",v.offer_version_id);
+        }
+        a.href = "/?"+query;
+    } else {
+        const address = v.web_offer_url || v.source_url;
+        let url;
+        try { url = new URL(address); }
+        catch { return document.createDocumentFragment(); }
+        if (!["http:","https:"].includes(url.protocol) || url.username || url.password) return document.createDocumentFragment();
+        a.href = url.href;
+    }
     a.target = "_blank";
     a.rel = "noopener noreferrer";
-    a.title = v.product_id ? "Открыть карточку товара в новой вкладке" : "Открыть страницу продавца";
+    a.title = local ? "Открыть карточку товара в новой вкладке" : "Открыть страницу продавца";
     a.setAttribute("aria-label", a.title + " — " + v.product_name);
     return a;
 }
 
 function tariff(v) {
-    if (v.total==null) return (v.raw_price ?? v.purchase_price) == null ? "Нет цены" :
-        money(v.raw_price ?? v.purchase_price, v.currency) + " / " + (v.raw_unit || v.supplier_unit || "единица не подтверждена");
-    const unit = (v.supplier_unit || "ед.").replace(/\s*\([^)]+\)$/, "");
-    return money(v.purchase_price,v.currency) + "/" + unit;
+    const value=v.raw_price ?? v.purchase_price;
+    if (value==null) return "Цена не указана";
+    return money(value,v.currency) + " / " + (v.raw_unit || v.supplier_unit || "единица не подтверждена");
 }
 
-function lot(v, withTotal = true) {
-    const detail = (v.supplier_unit || "ед.").replace(/\s*\(([^)]+)\)$/," × $1");
-    return v.supplier_quantity + " " + detail + (withTotal ? " · " + money(v.total,v.currency) : "");
+function lot(v) {
+    return v.supplier_quantity==null ? "" : [v.supplier_quantity,v.supplier_unit].filter(Boolean).join(" ");
 }
 
-function ourTariff(v, row) {
-    if (v.total==null || !Number(v.actual_quantity || row.quantity)) return tariff(v);
-    return money(v.source_unit_price ?? Number(v.total)/Number(v.actual_quantity || row.quantity),v.currency) + " / " + (row.unit || "ед.");
+function amounts(v, row) {
+    const source=v.source_unit_price!=null && (v.source_unit || row.unit) ?
+        money(v.source_unit_price,v.currency) + " / " + (v.source_unit || row.unit) : "";
+    const vendor=tariff(v);
+    return [source || vendor, source && vendor!==source && "У продавца " + vendor, v.total!=null && lot(v)].filter(Boolean);
 }
 
 function freshness(v) {
     const source = {saved:"Сохранённая цена", file:"Прайс",updated:"Проверено",failed:"Обновить не удалось",withdrawn:"Тариф отозван"};
     const date=v.price_date ? v.price_date.split("-").reverse().join(".") : "";
-    const checked=v.checked_at && v.refresh_status==="updated" ? new Date(v.checked_at).toLocaleString("ru-RU",{dateStyle:"short",timeStyle:"short"}) : "";
+    const web=v.source_type==="web";
+    const checked=v.checked_at && (web || v.refresh_status==="updated") ? new Date(v.checked_at).toLocaleString("ru-RU",{dateStyle:"short",timeStyle:"short"}) : "";
+    if (web) return [v.region || "Регион не подтверждён",checked ? "Проверка "+checked : date].filter(Boolean).join(" · ");
     return [v.quote_warning ? "Обновить не удалось" : source[v.refresh_status], checked, date && "Цена от "+date].filter(Boolean).join(" · ");
 }
 
@@ -77,7 +94,7 @@ function differences(v) {
         else if (f.name) append([f.name, f.required_value, f.candidate_value||"нет данных"].filter(Boolean).join(" · "));
     }
     for (const text of [...(v.source_conflicts||[]), ...(v.conflicting_characteristics||[]), ...(v.differences||[]),
-        ...(v.reasons||[]), ...(v.warnings||[]),v.technical_comment,v.calculation_error,v.quantity_note]) append(text);
+        ...(v.reasons||[]), ...(v.warnings||[]),v.reason,v.technical_comment,v.calculation_error,v.quantity_note]) append(text);
     if (!lines.length) return null;
     const details=element("details"), list=element("ul");
     details.className="spec-menu__notes";
@@ -104,10 +121,13 @@ export function reviewRow(row, navigate, open, controls) {
     name.addEventListener("click", () => navigate(row.row_id));
     source.append(name,element("small","Количество " + [row.quantity, row.unit].filter(Boolean).join(" ")));
     tr.append(source);
+    const pending=["running","paused"].includes(row.web_status);
+    const progress=controls?.paused ? "Поиск на паузе" : "Идёт проверка…";
     if (controls?.search) {
-        const run=action(row.web_status==="running" ? "Идёт проверка…" : row.web_status ? "Повторить поиск" : "Сравнить в интернете","spec-web-link");
-        run.title="Проверить эту позицию у продавцов в интернете";
-        run.disabled=row.web_status==="running";
+        const run=action(pending ? progress : row.web_status ? "Повторить поиск" : "Сравнить в интернете","spec-web-link");
+        run.title="Платный поиск в Kimi передаст полное наименование этой позиции, артикул, бренд, единицу и регион при наличии";
+        run.dataset.running=String(pending);
+        run.disabled=Boolean(controls.blocked) || pending;
         run.addEventListener("click",()=>controls.search(row.row_id));
         source.append(run);
     }
@@ -125,19 +145,20 @@ export function reviewRow(row, navigate, open, controls) {
         const selected=row.selected_source===side;
         const values=web ? row.web_choices : row.choices.filter(item => item.source_type!=="web");
         const v=dual || row.selected_offer_id || (!web && row.selection_source==="automatic") ? values[0] : null;
-        const suggested=!web && !selected && v && (!dual || v.manual_only);
+        const suggested=!selected && v && (!dual || v.manual_only || web && v.verified===false);
         const near=web ? row.web_nearest : row.nearest;
         const manual=row.selection_source!=="automatic";
         const wrapper = element("div");
         wrapper.className = "spec-choice";
-        const available = !controls?.frozen && (values.length || manual && !web);
+        const available = values.length || (!controls?.frozen && manual && !web);
         const trigger = available ? action("", "spec-choice__trigger") : element("span");
         const desc = element("span");
         const text = v?.product_name || (!manual && (near?.product_name || near?.name)) ||
-            (web && row.web_status==="running" ? "Ищем предложения…" : web && !row.web_status ? "Не проверялось" : !web && !values.length ? "Нет предложений" : available ? "Без цены" : "Цена не найдена");
+            (web && pending ? progress : web && !row.web_status ? "Не проверялось" : !web && !values.length ? "Нет предложений" : available ? "Без цены" : "Цена не найдена");
         const detail = v ? [v.supplier_name, v.product_article || v.supplier_sku].filter(Boolean).join(" · ") :
             (web ? near?.reason || row.web_reason : near?.reason || row.legacy_hint || row.reason) || "";
-        desc.append(element(v ? "strong" : "span", text),element("small",detail));
+        desc.append(element(v ? "strong" : "span", text));
+        if (detail && detail!==text) desc.append(element("small",detail));
         trigger.dataset.quality=flag(v);
         trigger.title=[text, v ? label(v) : detail, manual && selected ? "Изменено вручную" : ""].filter(Boolean).join(". ");
         if (available) {
@@ -145,7 +166,7 @@ export function reviewRow(row, navigate, open, controls) {
             trigger.setAttribute("aria-expanded","false");
             trigger.setAttribute("aria-label",trigger.title);
             trigger.dataset.select = row.row_id;
-            trigger.addEventListener("click", () => open(trigger,{...row,choices:values}));
+            trigger.addEventListener("click", () => open(trigger,{...row,choices:values,frozen:controls.frozen}));
         } else trigger.className="spec-choice__empty";
         trigger.append(desc);
         if (manual && selected) {
@@ -165,20 +186,24 @@ export function reviewRow(row, navigate, open, controls) {
             pick.name="source-"+row.row_id;
             pick.value=side;
             pick.checked=selected && !row.needs_source;
-            pick.disabled=controls.frozen;
+            pick.disabled=controls.frozen || v.selectable===false || v.verified===false;
             pick.setAttribute("aria-label",(web ? "Интернет" : "База")+" · "+row.name);
             pick.addEventListener("change",()=>{
                 for (const input of tr.querySelectorAll("input[type=radio]")) input.checked=input.value===row.selected_source && !row.needs_source;
                 controls.choose({row_id:row.row_id,action:"select",offer_id:v.offer_id});
             });
             mark.append(pick,element("span", (selected ? (row.needs_source ? "Предложено · " : "Выбрано · ") : "")+
-                (v.manual_only ? "Только для бюджета" : v.relation==="analogue" ? "Аналог" : "То же изделие")));
+                (v.verified===false ? "Не подтверждено" : v.manual_only ? "Только для бюджета" :
+                    v.relation==="analogue" ? "Аналог" : v.match_status==="exact" ? "То же изделие" : "Проверить соответствие")));
             product.append(mark);
             product.classList.toggle("is-chosen",selected);
         }
         product.append(wrapper);
         if (!web && row.article_note) product.append(element("small", row.article_note));
-        if (web && v) product.append(element("small",[v.region || "Регион не подтверждён",new Date(v.checked_at).toLocaleString("ru-RU",{dateStyle:"short",timeStyle:"short"})].join(" · ")));
+        if (web && v) {
+            product.append(element("small",freshness(v)));
+            if (v.reason && v.reason!==v.calculation_error) product.append(element("small",v.reason));
+        }
         if (selected && row.manual_reference) {
             const badge=element("small","Выбрано вручную · ориентир");
             badge.className="spec-choice__budget";
@@ -190,15 +215,20 @@ export function reviewRow(row, navigate, open, controls) {
             product.append(element("small",[caption,!dual && v.relation==="analogue" ? "Аналог" : "",...(v.differences||[])].filter(Boolean).join(" · ")));
         }
         if (v) {
-            if (!web && v.total==null) {
-                price.append(element("strong",tariff(v)),element("small",v.calculation_error || row.reason || "Нет цены партии"));
-            } else {
-                price.append(element("strong",web ? tariff(v) : ourTariff(v,row)),element("small",lot(v,false)),element("b",money(v.total,v.currency)));
+            if (web && v.verified===false) {
+                const note=element("small","Цена не подтверждена");
+                note.className="spec-unverified";
+                price.append(note);
             }
+            const [unit,...details]=amounts(v,row);
+            price.append(element("strong",unit));
+            for (const note of details) price.append(element("small",note));
+            if (v.total!=null) price.append(element("b",money(v.total,v.currency)));
+            else price.append(element("small",v.calculation_error || (!web && row.reason) || "Нет цены партии"));
             if (!web && freshness(v)) price.append(element("small",freshness(v)));
             if (Number(v.excess_quantity)>0) price.append(element("small","Излишек "+v.excess_quantity+" "+row.unit));
             if (v.split_delivery) price.append(element("small","Составная поставка. Уточнить раскрой"));
-            if (dual && row.comparison.winner===side) {
+            if (dual && row.comparison.winner===side && row.web_choices[0]?.verified!==false) {
                 price.className="spec-cheaper";
                 price.append(element("small","Дешевле на "+money(row.comparison.difference,row.comparison.currency)+(row.comparison.estimated ? " · оценка" : "")));
             }
@@ -253,36 +283,38 @@ export function offerMenu(box, commit) {
             const selected = row.selected_offer_id === v.offer_id;
             group.classList.toggle("is-current",selected);
             const pick = option("", "select", v.offer_id);
-            pick.disabled = v.selectable === false;
+            pick.disabled = row.frozen || v.selectable === false || v.verified === false;
             pick.setAttribute("aria-pressed",String(selected));
             pick.title = label(v);
-            const prefix = !selected && flag(v)==="reference" ? "В бюджет +" : "";
+            const prefix = !pick.disabled && !selected && v.total!=null && flag(v)==="reference" ? "В бюджет +" : "";
             const cost = element("strong",prefix + money(v.total,v.currency));
             const title = element("strong",(selected ? "✓ " : "") + v.product_name);
             const context = element("small",[v.supplier_name,v.product_article && "Арт. "+v.product_article,v.supplier_sku && "SKU "+v.supplier_sku].filter(Boolean).join(" · "));
-            const status = element("small",v.calculation_error || v.conflicts?.[0] || v.missing_details?.[0] || label(v));
+            const issue = v.calculation_error || v.conflicts?.[0] || v.missing_details?.[0];
+            const status = element("small",v.verified===false ?
+                ["Цена не подтверждена",issue || hint(v)].filter(Boolean).join(" · ") : issue || label(v));
             status.className = "spec-menu__status";
-            const info=v.total==null ? "Исходный тариф · "+tariff(v) :
-                (v.source_type==="web" ? tariff(v) : ourTariff(v,row))+" · "+lot(v,false);
+            const info=v.total==null ? "Исходный тариф · "+tariff(v) : amounts(v,row).join(" · ");
             pick.append(title,cost,context,element("small",info),status);
-            if (v.product_id && freshness(v)) pick.append(element("small",freshness(v)));
+            if (freshness(v)) pick.append(element("small",freshness(v)));
             group.append(pick,link(v));
-            const explanation=v.product_id && differences(v);
+            const explanation=differences(v);
             if (explanation) {
                 explanation.addEventListener("toggle",()=>{if(anchor)position();});
                 group.append(explanation);
             }
             box.append(group);
         }
-        if (row.selection_source !== "cleared") box.append(option("Оставить без цены","clear"));
-        if (row.selection_source !== "automatic") box.append(option("Вернуть автоматический выбор","reset"));
+        if (!row.frozen && row.selection_source !== "cleared") box.append(option("Оставить без цены","clear"));
+        if (!row.frozen && row.selection_source !== "automatic") box.append(option("Вернуть автоматический выбор","reset"));
         box.hidden=false;
         position();
         box.scrollTop=0;
-        box.querySelector("button").focus({preventScroll:true});
+        box.querySelector("button:enabled, a, summary")?.focus({preventScroll:true});
     }
     box.addEventListener("keydown", e => {
-        const items = [...box.querySelectorAll("button")];
+        const items = [...box.querySelectorAll("button:enabled")];
+        if (!items.length) return;
         const k = items.indexOf(document.activeElement);
         const to = {Home:0, End:items.length-1,ArrowDown:(k+1)%items.length,ArrowUp:(k+items.length-1)%items.length};
         if (e.key in to) {

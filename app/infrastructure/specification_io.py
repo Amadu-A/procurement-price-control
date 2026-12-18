@@ -449,7 +449,11 @@ class SpecificationDocuments:
 
     async def observation(self, job, key, task, report):
         name = f"web-{key}-{task['run']}.json"
-        await asyncio.to_thread(write_json, self.auto_folder(job) / name, report)
+        public = dict(
+            report,
+            choices=[{k: v for k, v in item.items() if k != "_kimi"} for item in report["choices"]],
+        )
+        await asyncio.to_thread(write_json, self.auto_folder(job) / name, public)
         return name
 
     async def results(
@@ -465,12 +469,12 @@ class SpecificationDocuments:
             await asyncio.to_thread(write_json, target / "choices.json", entries)
             state = initial()
             opts = job.get("parameters", {})
-            if opts.get("web") and self.s.spec_web_enabled:
+            if opts.get("web") and opts.get("web_provider") == "kimi":
                 state["budget"] = bool(opts.get("budget"))
                 schedule(
                     entries,
                     state,
-                    opts.get("web_mode", "missing"),
+                    "all",
                     opts.get("web_region") or self.s.spec_web_region,
                 )
                 await asyncio.to_thread(write_json, target / "review.json", state)

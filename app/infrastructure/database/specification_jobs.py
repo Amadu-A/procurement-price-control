@@ -22,7 +22,7 @@ def compatible_request(
         return False
     if bool(saved.get("web")) != bool(parameters.get("web")):
         return False
-    obsolete = {"articles", "names", "budget", "refresh", "web"}
+    obsolete = {"articles", "names", "budget", "refresh", "web", "web_provider", "web_mode"}
     if not parameters.get("web"):
         obsolete.update(("web_region", "web_mode"))
     elif "web_mode" not in saved:
@@ -212,6 +212,23 @@ class SpecificationJobs:
                 .order_by(jobs.c.finished_at.desc())
                 .limit(1)
             )
+
+    @asynccontextmanager
+    async def web_dispatch(self):
+        """Один диспетчер на базу. Сессионная блокировка вне транзакции освобождается при разрыве."""
+        async with self.engine.connect() as conn:
+            await conn.execution_options(isolation_level="AUTOCOMMIT")
+            key = func.hashtext("procurement-price-control:kimi")
+            acquired = await conn.scalar(select(func.pg_try_advisory_lock(key)))
+            try:
+                yield acquired
+            finally:
+                if acquired:
+                    try:
+                        await conn.scalar(select(func.pg_advisory_unlock(key)))
+                    except BaseException:
+                        await conn.invalidate()
+                        raise
 
     async def pending_web(self):
         """Признак в задании позволяет продолжить прерванную проверку без обхода файлов."""
