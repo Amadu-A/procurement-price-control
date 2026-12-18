@@ -90,6 +90,71 @@ def test_api_v1_contract(settings):
             assert types == ({kind[:-1], "null"} if kind.endswith("?") else {kind})
 
 
+@pytest.mark.parametrize(
+    ("prices", "mapper", "price_host", "mapper_host"),
+    [
+        (
+            "http://192.168.55.3:8094",
+            "http://192.168.55.3:8087",
+            '"192.168.55.3", 8094, "", "http"',
+            '"192.168.55.3", 8087, "", "http"',
+        ),
+        (
+            "https://prices.example:8443",
+            "http://mapper.example:8007",
+            '"prices.example", 8443, "", "https"',
+            '"mapper.example", 8007, "", "http"',
+        ),
+        (
+            "http://cost.example",
+            "https://json.example",
+            '"cost.example", 80, "", "http"',
+            '"json.example", 443, "", "https"',
+        ),
+    ],
+)
+def test_independent_connection_settings(settings, prices, mapper, price_host, mapper_host):
+    settings.app_public_origin = prices
+    settings.onec_mapper_origin = mapper
+    with TestClient(create_app(settings), base_url="http://untrusted.invalid") as client:
+        response = client.get("/onec/pricing.zip")
+        assert "no-store" in response.headers["cache-control"]
+        panel = client.get("/specification-pricing").text
+        schema = client.get("/openapi.json").json()
+    with ZipFile(BytesIO(response.content)) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert (manifest["origin"], manifest["mapper_origin"]) == (prices, mapper)
+        assert "/onec/pricing.zip?v=" + manifest["git_sha"] in panel
+        intro = archive.read("README.md").decode()
+        module = archive.read("bsl/pricing.bsl").decode()
+        assert module.count("ВызватьHTTPМетод(") == 1
+        assert module.count("Новый HTTPСоединение(") == 2
+        assert "СертификатыУдостоверяющихЦентровОС" in module
+        assert "192.168.55.3" not in module
+        connection = archive.read("examples/connection.bsl").decode()
+        for name, host in [("Цен", price_host), ("Mapper", mapper_host)]:
+            line = f"Адрес{name} = ЦеныСервер.АдресСервиса({host});"
+            assert line in intro and line in connection
+        for text in [intro, panel, schema["paths"][BASE + "/import-json"]["post"]["description"]]:
+            assert prices + BASE in text and mapper + "/api/v1/specifications" in text
+            assert "untrusted.invalid" not in text
+        for name in archive.namelist():
+            content = archive.read(name).decode()
+            assert "prices.example.org" not in content
+            assert "только по HTTPS" not in content
+            assert "Не передавайте ключ по HTTP" not in content
+        raw = json.loads(archive.read("examples/basic/automatic.json"))
+        assert raw["items"][0]["pricing"]["offer_url"].startswith(prices + "/?")
+        assert (
+            raw
+            == schema["paths"][BASE + "/{job_id}/result.json"]["get"]["responses"]["200"][
+                "content"
+            ]["application/json"]["examples"]["automatic"]["value"]
+        )
+        review = json.loads(archive.read("examples/04-review.json"))
+        assert review["rows"][0]["choices"][0]["product_card_url"].startswith(prices + "/?")
+
+
 def test_package_replays_real_contract(settings):
     with TestClient(create_app(settings)) as client:
         response = client.get("/onec/pricing.zip")
@@ -108,8 +173,11 @@ def test_package_replays_real_contract(settings):
         }
         assert b"Idempotency-Key" in archive.read("bsl/pricing.bsl")
         assert "ЗначениеЦены(" not in archive.read("bsl/demo.bsl").decode()
-        files = {k: json.loads(archive.read("examples/" + k + ".json")) for k in demonstration()}
-    assert files == demonstration()
+        files = {
+            k: json.loads(archive.read("examples/" + k + ".json"))
+            for k in demonstration(settings.catalog_origin)
+        }
+    assert files == demonstration(settings.catalog_origin)
     MapperDocument.model_validate(files["01-request"])
     Accepted.model_validate(files["02-accepted"])
     for name in ("03-ready", "13-status"):
@@ -181,8 +249,8 @@ def test_package_replays_real_contract(settings):
     assert not any(v["selectable"] for r in rows.values() for v in r["choices"])
 
 
-def test_nearest_with_or_without_valid_tariff():
-    files = demonstration()
+def test_nearest_with_or_without_valid_tariff(settings):
+    files = demonstration(settings.catalog_origin)
     item = files["05-automatic"]["items"][3]
     price = item["pricing"]
     v = dict(price["offers"][0], technical_key="test", selectable=False)

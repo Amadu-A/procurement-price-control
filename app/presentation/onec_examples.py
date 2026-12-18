@@ -20,12 +20,12 @@ def uid(n: int) -> str:
     return str(UUID(int=n, version=4))
 
 
-def demonstration() -> dict:
+def demonstration(origin: str) -> dict:
     """Снимки и ответы строятся из одних исходных строк и тарифов по правилам API."""
     source = example("request")
     bolt = dict(source["items"][1], Caption="Рым-болт М20 DIN 580", Quantity="2", index=48)
     source["items"].extend([bolt, dict(bolt, index=91)])
-    base = example("automatic")["items"][0]["pricing"]
+    base = example("automatic", origin)["items"][0]["pricing"]
     blank = example("unpriced")["items"][1]["pricing"]
     template = base["offers"][0]
     job = uid(999)
@@ -44,7 +44,7 @@ def demonstration() -> dict:
             product_article="A-004" if reel else None,
             product_mpn=None,
             supplier_sku=f"SKU-{idx}",
-            product_card_url=f"https://prices.example.org/?product={pid}",
+            product_card_url=f"{origin}/?product={pid}",
             source_url=f"https://seller.example.org/products/{idx}" if total else None,
             technical_key=str(idx),
             selectable=not manual,

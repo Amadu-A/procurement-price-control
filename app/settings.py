@@ -98,6 +98,7 @@ class Settings(BaseSettings):
     vi_catalog_timeout_seconds: int = Field(default=7200, ge=900, le=21600)
     session_https_only: bool
     app_public_origin: str
+    onec_mapper_origin: str
     onec_api_key: SecretStr
     mapper_base_url: str
     mapper_api_key: SecretStr
@@ -160,20 +161,25 @@ class Settings(BaseSettings):
                 or mapper.fragment
             ):
                 raise ValueError("Укажите корректный MAPPER_BASE_URL")
-        if self.app_public_origin:
-            parts = urlsplit(self.app_public_origin)
+        for name in ("app_public_origin", "onec_mapper_origin"):
+            origin = getattr(self, name)
+            if name == "app_public_origin" and not origin:
+                continue
+            parts = urlsplit(origin)
             if (
                 parts.scheme not in {"http", "https"}
                 or not parts.hostname
                 or parts.username is not None
+                or parts.port == 0
                 or parts.query
                 or parts.fragment
                 or parts.path not in {"", "/"}
+                or any(c.isspace() or c in '"\\?#' for c in origin)
             ):
                 raise ValueError(
-                    "APP_PUBLIC_ORIGIN должен содержать только схему, хост и необязательный порт"
+                    f"{name.upper()} должен содержать только схему, хост и необязательный порт"
                 )
-            self.app_public_origin = self.app_public_origin.rstrip("/")
+            setattr(self, name, origin.rstrip("/"))
         for name in ("spec_extracting_key", "spec_mapper_key"):
             if getattr(self, name).get_secret_value():
                 self.check_secret(name)

@@ -9,6 +9,8 @@
     <form method="dialog"><button class="onec-close" aria-label="Закрыть инструкцию" title="Закрыть" autofocus>×</button></form>
   </header>
   <p>После подтверждения номенклатуры можно записать документ без цен или начать расчёт. Для заказа нужна отдельная проверка.</p>
+  <p>Сервис цен — <code>{{ public_origin }}/api/v1/specification-pricing</code><br>
+    Spec Mapper — <code>{{ mapper_origin }}/api/v1/specifications</code></p>
   <ol>
     {% for method, path, caption, info in [
       ('POST', '/import-json', 'Отправьте утверждённый JSON Mapper', 'Передайте исходные байты, X-API-Key и Idempotency-Key. Сохраните отдельный job_id расчёта. Для поиска в интернете добавьте ?web=true.'),
@@ -25,9 +27,9 @@
     </li>
     {% endfor %}
   </ol>
-  <p class="muted">Передавайте ключ только по HTTPS. При обрыве запуска сохраните прежние ключ операции, тело и параметры. После обрыва правки или утверждения перечитайте состояние.</p>
+  <p class="muted">Используйте разные ключи X-API-Key для цен и Mapper. При обрыве запуска сохраните прежний ключ операции, тело и параметры. После обрыва правки или утверждения перечитайте состояние.</p>
   <nav aria-label="Интеграция с 1С">
-    <a class="button" href="/onec/pricing.zip" download title="Скачать BSL, инструкцию, схему API и согласованные примеры JSON">Скачать комплект для 1С</a>
+    <a class="button" href="/onec/pricing.zip?v={{ kit_sha }}" download title="Скачать BSL, инструкцию, схему API и согласованные примеры JSON">Скачать комплект для 1С</a>
     <a class="button" href="/docs" target="_blank" rel="noopener">Swagger</a>
   </nav>
   <div class="muted" role="status"></div>

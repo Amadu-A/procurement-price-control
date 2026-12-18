@@ -119,7 +119,8 @@ def page(request: Request, template: str, title: str, **context):
 @router.get("/onec/pricing.zip")
 def onec_download(request: Request):
     """Скачать модули 1С, документацию и контракт этого экземпляра сервиса."""
-    data = package(request.app.openapi(), c(request).settings.catalog_origin)
+    settings = c(request).settings
+    data = package(request.app.openapi(), settings.catalog_origin, settings.onec_mapper_origin)
     return Response(
         data,
         media_type="application/zip",
@@ -136,7 +137,9 @@ async def pricing_specification(request: Request):
         request,
         "specification_pricing",
         "Заполнение цен",
-        public_origin=c(request).settings.app_public_origin,
+        public_origin=c(request).settings.catalog_origin,
+        mapper_origin=c(request).settings.onec_mapper_origin,
+        kit_sha=build_sha(),
         buyers=await c(request).catalog.personal_buyers()
         if request.session.get("operator")
         else [],

@@ -250,8 +250,17 @@ ERRORS = {
 }
 
 
-def example(name):
-    return json.loads((EXAMPLES / (name + ".json")).read_text("utf8"))
+def example(name: str, origin: str = "") -> dict:
+    """Ссылки на карточки в примерах используют тот же адрес, что рабочие результаты."""
+    doc = json.loads((EXAMPLES / (name + ".json")).read_text("utf8"))
+    if origin:
+        for item in doc["items"]:
+            price = item.get("pricing", {})
+            for obj in [price, *price.get("offers", [])]:
+                for field in ("product_card_url", "offer_url"):
+                    if obj.get(field):
+                        obj[field] = origin + "/?" + obj[field].split("?", 1)[1]
+    return doc
 
 
 def install_schema(app):
@@ -266,9 +275,15 @@ def install_schema(app):
         request = MapperDocument.model_json_schema(ref_template="#/components/schemas/{model}")
         components["schemas"].update(request.pop("$defs", {}))
         components["schemas"]["MapperDocument"] = request
+        settings = app.state.container.settings
+        origin = settings.catalog_origin
         root = "/api/v1/specification-pricing"
         post = data["paths"][root + "/import-json"]["post"]
         post["description"] += (
+            f"\n\nСервис цен — `{origin}{root}`. "
+            f"Spec Mapper — `{settings.onec_mapper_origin}/api/v1/specifications`. "
+            "Используйте разные ключи X-API-Key. Если утверждённые байты уже в 1С, "
+            "запрос к Mapper не нужен."
             "\n\nКоммерческие реквизиты задаются сервером 1С через query без изменения байтов Mapper. "
             "Допустимы organization_guid, contract_guid (UUID), project_code (до 120 символов), "
             "comparison_currency (по умолчанию RUB) и tax_comparison_mode (estimate, with_vat или without_vat). "
@@ -286,7 +301,7 @@ def install_schema(app):
         # Те же примеры используются при проверке модулей в учебной базе и в ZIP.
         from app.presentation.onec_examples import demonstration
 
-        demo = demonstration()
+        demo = demonstration(origin)
         endpoints = data["paths"]
         for suffix, method, result, requests in (
             ("review", "get", "04-review", ()),
@@ -311,7 +326,7 @@ def install_schema(app):
         body = get["responses"]["200"].setdefault("content", {}).setdefault("application/json", {})
         body.update(
             schema={"$ref": "#/components/schemas/PricedDocument"},
-            examples={key: {"value": example(key)} for key in ("automatic", "unpriced")}
+            examples={key: {"value": example(key, origin)} for key in ("automatic", "unpriced")}
             | {"approved": {"value": demo["14-approved"]}},
         )
         return data
