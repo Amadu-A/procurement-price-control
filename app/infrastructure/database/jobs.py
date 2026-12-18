@@ -215,7 +215,9 @@ class JobRepository:
                 status="queued",
                 received_at=received_at,
                 request_sha256=request_sha256,
-                progress={"stage": "Ожидает обработки"},
+                progress={"stage": "Ожидание срока поставщика", "retry_at": retry.isoformat()}
+                if retry
+                else {"stage": "Ожидает обработки"},
             )
         )
         await conn.execute(insert(outbox).values(job_id=ident))
@@ -473,7 +475,13 @@ class JobRepository:
             changes.update(
                 connection_ok=not error and not partial,
                 connection_checked_at=func.clock_timestamp(),
-                connection_http_status=200 if not error else None,
+                connection_http_status=200
+                if not error
+                else await conn.scalar(
+                    select(jobs.c.progress["http_status"].as_integer()).where(
+                        jobs.c.id == job["id"]
+                    )
+                ),
                 connection_error=changes["last_error"],
             )
         if not error:

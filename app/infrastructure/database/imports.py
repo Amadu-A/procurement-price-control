@@ -286,7 +286,8 @@ class Publisher:
             for r in await conn.execute(
                 text("""
             SELECT o.source_item_key,o.product_id,o.is_available_in_source,
-                   old.payload->'_identity' AS facts,old.payload->'param' AS params
+                   old.payload->'_identity' AS facts,old.payload->'param' AS params,
+                   old.payload#>'{source_terms,additional_prices}' AS extra
             FROM supplier_offers o LEFT JOIN LATERAL (
                 SELECT i.original_payload AS payload FROM price_list_items i
                 WHERE i.offer_id=o.id AND i.source_id=o.source_id AND i.is_primary AND i.price_list_id IS NOT NULL
@@ -303,6 +304,10 @@ class Publisher:
         for key, facts, context in incoming:
             previous = prior.get(key[1])
             row = data[key[1]]
+            if previous:
+                row["extra_price_changed"] = previous.extra != row["raw"]["source_terms"].get(
+                    "additional_prices"
+                )
             if differences := row["raw"].get("price_conflicts"):
                 conflicts[key[1]] = differences
             if previous is None or previous.facts != facts:
@@ -639,7 +644,10 @@ class Publisher:
                 totals["changed_items"] += int(
                     old.value_hash != signature or description != old.description
                 )
-                totals["price_changes"] += int(tuple(commercial[k] for k in _PRICES) != old.prices)
+                totals["price_changes"] += int(
+                    tuple(commercial[k] for k in _PRICES) != old.prices
+                    or row.get("extra_price_changed", False)
+                )
             if old and old.value_hash == signature:
                 version_id = old.version_id
                 totals["unchanged_prices"] += 1

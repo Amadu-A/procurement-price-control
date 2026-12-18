@@ -235,6 +235,12 @@ def item(node):
         unit=unit,
         unit_label=label,
         price_quantity=quantity,
+        observed_tariffs=[
+            key
+            for key in ("retail", "gold")
+            if node.xpath(".//*[@data-test=$key]", key=f"product-{key}-price")
+            or not (retail or gold)
+        ],
         retail=retail,
         gold=gold,
     )
@@ -370,6 +376,22 @@ def permitted(url, resource, navigation=None):
     }
 
 
+def allowed_redirect(url, destination):
+    """По редиректу допустим тот же узел HTTPS и тот же номер страницы."""
+    if not permitted(destination, "fetch"):
+        return False
+    old, new = urlsplit(url), urlsplit(destination)
+    return (
+        old.netloc == new.netloc
+        and old.path.rstrip("/") == new.path.rstrip("/")
+        and (
+            old.query == new.query
+            or old.path.startswith("/catalog/")
+            and {old.query, new.query} == {"", "p=0"}
+        )
+    )
+
+
 class Stop(SourceAccessError):
     """Блокировка или неверный регион запрещают дальнейшие переходы всех вкладок."""
 
@@ -384,25 +406,26 @@ class Network:
         self.documents = []
         self.failures = {}
 
-    def request(self, url, method, headers, body):
+    def request(self, url, method, headers, body, remaining=2):
         # Один запрос без автоматического следования Location. IP проверяет общий транспорт.
         with httpx.Client(
             transport=PinnedTransport(), timeout=self.timeout, trust_env=False
         ) as client:
             with client.stream(method, url, headers=headers, content=body) as response:
                 status = response.status_code
-                if status in (403, 429):
+                if status in (401, 403, 429):
                     return status, dict(response.headers), b""
                 if status in (301, 302, 303, 307, 308):
                     destination = urljoin(url, response.headers.get("location", ""))
                     if (
-                        not permitted(destination, "fetch")
-                        or urlsplit(destination).path != urlsplit(url).path
+                        not remaining
+                        or self.stopped
+                        or method != "GET"
+                        or not allowed_redirect(url, destination)
+                        or url == destination
                     ):
                         raise SourceFormatError("Перенаправление вне разрешённого адреса", status)
-                    raise SourceFormatError(
-                        "Перенаправление изменило адрес или параметры страницы", status
-                    )
+                    return self.request(destination, method, headers, body, remaining - 1)
                 data = bytearray()
                 start = monotonic()
                 for chunk in response.iter_bytes(65536):
@@ -457,8 +480,12 @@ class Network:
                     self.request, req.url, req.method, headers, req.post_data_buffer
                 )
                 self.report[str(code)] += 1
-                if code in (403, 429):
-                    reason = f"Петрович · HTTP {code} · {typ} · {urlsplit(req.url).hostname}"
+                if code in (403, 429) or (code == 401 and typ == "document"):
+                    address = self.navigation.get(page, SITE)
+                    reason = (
+                        f"Петрович · HTTP {code} · {typ} · {urlsplit(req.url).hostname} · {address}"
+                    )
+                    # Одна вкладка останавливает весь обход, включая выдачу следующей категории.
                     self.stopped = Stop(
                         reason,
                         code,
@@ -638,7 +665,7 @@ class Crawl:
                 raise
             if not response or response.status != 200:
                 status = response.status if response else None
-                if status in (403, 429):
+                if status in (401, 403, 429):
                     raise Stop(
                         f"HTTP {status}",
                         status,
@@ -710,18 +737,16 @@ class Crawl:
                         observed_at=stamp,
                         region=self.region,
                     )
-                await self.save(
-                    category.external_id,
-                    dict(
-                        number=number,
-                        state=state,
-                        next=following,
-                        codes=codes,
-                        observed_at=stamp,
-                        url=page.url,
-                    ),
-                    items,
+                entry = dict(
+                    number=number,
+                    state=state,
+                    next=following,
+                    codes=codes,
+                    observed_at=stamp,
+                    url=page.url,
                 )
+                await self.save(category.external_id, entry, items)
+                history.append(entry)
                 previous.update(codes)
             if not following:
                 if number < resume:
@@ -737,7 +762,7 @@ class Crawl:
 
         async def slot(page):
             for category in remaining:
-                history = checkpoints.get(category.external_id, [])
+                history = checkpoints.setdefault(category.external_id, [])
                 if history and not history[-1]["next"]:
                     continue
                 try:
@@ -790,6 +815,16 @@ def consolidate(records):
     ]
     conflicts = {}
     for tariff in ("retail", "gold"):
+        # Пропуск блока тарифа в другой категории отличается от явно снятой цены.
+        for r in reversed(records):
+            if (r.get("unit"), r.get("price_quantity")) != (
+                last.get("unit"),
+                last.get("price_quantity"),
+            ):
+                break
+            if tariff in r.get("observed_tariffs", ("retail", "gold")):
+                last[tariff] = r[tariff]
+                break
         amounts = list(dict.fromkeys(r[tariff] for r in records if r[tariff]))
         if len(amounts) > 1:
             conflicts[tariff] = amounts
@@ -804,7 +839,9 @@ class Petrovich:
         self.store, self.grid, self.timeout = store, grid, timeout
 
     async def register(self):
-        if not REGISTRY.exists():
+        if not REGISTRY.is_file():
+            if await self.store.configured(KEY):
+                raise SourceFormatError("В образе нет реестра подключённого каталога Петровича")
             return None
         meta, _ = registry()
         settings = profile(meta, self.region)
@@ -858,7 +895,6 @@ class Petrovich:
             async with lock:
                 record(entry)
                 await self.store.save(job, key, entry, items, status("Сбор страниц каталога"))
-                checkpoints.setdefault(key, []).append(entry)
 
         await progress(job, **status("Открытие каталога"))
         network = Network(self.timeout)

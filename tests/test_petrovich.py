@@ -106,6 +106,10 @@ def test_calendar():
 
 def test_boundaries():
     assert p.permitted(CAT.url, "document", CAT.url)
+    assert p.allowed_redirect(CAT.url, CAT.url + "?p=0")
+    assert not p.allowed_redirect(CAT.url, CAT.url + "?p=1")
+    assert not p.allowed_redirect(CAT.url, p.SITE + "product/603758/")
+    assert not p.allowed_redirect(CAT.url, "https://internal.example/catalog/12106/")
     assert p.permitted("https://cs.p-static.ru/img.png", "image")
     for addr in [
         p.SITE + "product/603758/",
@@ -242,7 +246,7 @@ async def test_tabs_pagination_restart(monkeypatch):
     assert resumed.opened == [CAT.url + "?p=1", CAT.url + "?p=2"]
 
 
-@pytest.mark.parametrize("code", [403, 429])
+@pytest.mark.parametrize("code", [401, 403, 429])
 async def test_global_stop(code):
     page = Page()
 
@@ -255,3 +259,45 @@ async def test_global_stop(code):
     with pytest.raises(p.Stop) as exc:
         await p.Crawl(net, "Москва", None).run([page], [CAT, CAT], {})
     assert exc.value.retry_after == 600 and page.opened == [CAT.url] and not exc.value.temporary
+
+
+async def test_second_page_failure_keeps_first_page(monkeypatch):
+    net = p.Network(10)
+    stored = []
+
+    async def save(key, entry, items):
+        stored.append((entry["number"], entry["state"]))
+
+    async def read(page, *args):
+        return screen() if page.number == 0 else screen(busy=True)
+
+    monkeypatch.setattr(p, "observe", read)
+    await p.Crawl(net, "Москва", save).run([Page()], [CAT], {})
+    assert stored == [(1, "products"), (2, "error")]
+
+
+async def test_captcha_stops_without_another_request():
+    class Captcha:
+        async def evaluate(self, *args):
+            return {"captcha": True}
+
+    with pytest.raises(p.Stop, match="CAPTCHA"):
+        await p.observe(Captcha(), 10, p.Network(1))
+
+
+def test_separate_observations_of_tariffs():
+    first = dict(parsed(), category="1", category_url=CAT.url, page=1, observed_at="1")
+    newer = dict(
+        first,
+        retail="519.00",
+        gold=None,
+        observed_tariffs=["retail"],
+        category="2",
+        observed_at="2",
+    )
+    result = p.consolidate([first, newer])
+    assert result["gold"] == "502.00" and result["retail"] == "519.00"
+    assert result["price_conflicts"] == {"retail": ["517.00", "519.00"]}
+    assert result["categories"] == ["1", "2"]
+    withdrawn = dict(newer, retail=None, observed_tariffs=["retail", "gold"])
+    assert p.consolidate([first, withdrawn])["gold"] is None

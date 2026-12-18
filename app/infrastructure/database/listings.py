@@ -23,6 +23,12 @@ class Listings:
         self.queue = queue
         self.engine = queue.engine
 
+    async def configured(self, key):
+        async with self.engine.connect() as conn:
+            return bool(
+                await conn.scalar(select(sources.c.id).where(sources.c.adapter == key).limit(1))
+            )
+
     async def register(self, slug, title, site, profile):
         """Не сдвигает уже установленный срок, в том числе пропущенный при простое."""
         async with self.engine.begin() as conn:
@@ -193,6 +199,7 @@ class Listings:
                             stage="Обход остановлен",
                             incomplete=True,
                             network=dict(metrics),
+                            http_status=error.http_status,
                             retry_at=until.isoformat() if until else None,
                             reason=str(error),
                         )

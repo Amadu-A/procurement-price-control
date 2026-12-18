@@ -18,6 +18,7 @@
 <div class="cards">
 {% for row in rows %}
 {% set sources = connections.get(row.id, []) %}
+{% set listings = sources | selectattr('config.listing') | list %}
 {% set main_source = sources | selectattr('code', 'equalto', 'main') | first | default(none) %}
 <article class="panel card">
   <details data-supplier-details>
@@ -29,7 +30,15 @@
       </div>
       <div>
         <span class="badge {% if row.online %}badge--succeeded{% endif %}" data-supplier-connection-badge>
-          {{- 'Обновление цен подключено' if row.online else 'Обновление цен не подключено' -}}
+          {%- if listings -%}
+            {%- set managed = listings[0] -%}
+            {%- if managed.latest_job and managed.latest_job.status in ('queued','running') -%}Обновление каталога
+            {%- elif managed.last_error -%}Проверьте результат обхода
+            {%- elif managed.connection_ok -%}Обновление цен подключено
+            {%- else -%}Обновление по расписанию{%- endif -%}
+          {%- else -%}
+            {{- 'Обновление цен подключено' if row.online else 'Обновление цен не подключено' -}}
+          {%- endif -%}
         </span>
         {% for file in row.files %}
         <div class="muted">▤ {{ file.filename }} · {{ file.price_date.strftime('%d.%m.%Y') if file.price_date else 'дата не указана' }}</div>
@@ -43,7 +52,6 @@
         <a href="/api/v1/price-lists/{{ file.id }}/file" title="Скачать сохранённый исходный файл">{{ file.filename }}</a>
         {% endfor %}
       </div>
-      {% set listings = sources | selectattr('config.listing') | list %}
       {% for source in listings %}
         {% set last = source.latest_job %}
         {% set progress = last.progress if last else {} %}

@@ -24,7 +24,7 @@ function connectionData(form) {
 
 function updateBadge(detail) {
     const badge = detail?.querySelector("[data-supplier-connection-badge]");
-    if (!badge) return;
+    if (!badge || detail.querySelector("[data-listing]")) return;
     const online = Boolean(detail.querySelector('[data-connection][data-saved-online="yes"]'));
     badge.classList.toggle("badge--succeeded", online);
     badge.textContent = online ? "Обновление цен подключено" : "Обновление цен не подключено";
