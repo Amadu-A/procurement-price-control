@@ -2,13 +2,14 @@
 """Регистрация управляемых источников и промежуточное хранение страниц до публикации."""
 
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, insert, or_, select, text, update
+from sqlalchemy import func, insert, or_, select, text, update
 
 from app.domain.source_schedule import next_check
-from app.infrastructure.database.jobs import Conflict, NotFound, log, now
+from app.infrastructure.database.jobs import LISTING_LEASE, Conflict, NotFound, log, now
 from app.infrastructure.database.schema import (
     jobs,
     listing_pages,
@@ -138,6 +139,58 @@ class Listings:
                 history[key].append(entry)
             return history
 
+    @asynccontextmanager
+    async def exclusive(self, job):
+        """Блокировка на сеанс PostgreSQL. Навигация не удерживает транзакцию или строки."""
+        key = func.hashtextextended(f"procurement:listing:{job['source_id']}", 0)
+        async with self.engine.connect() as conn:
+            await conn.execution_options(isolation_level="AUTOCOMMIT")
+            try:
+                acquired = await conn.scalar(select(func.pg_try_advisory_lock(key)))
+            except BaseException:
+                await conn.invalidate()
+                raise
+            if not acquired:
+                raise Conflict("У источника уже открыт сеанс обхода")
+            try:
+                await self._renew(conn, job)
+                yield lambda: self._renew(conn, job)
+            finally:
+                try:
+                    await conn.scalar(select(func.pg_advisory_unlock(key)))
+                except BaseException:
+                    await conn.invalidate()
+                    raise
+
+    async def _lease(self, job_id, lease_token, *, cleanup):
+        query = (
+            select(
+                (jobs.c.status == "running")
+                & (jobs.c.lease_token == lease_token)
+                & (jobs.c.lease_until > func.clock_timestamp())
+            )
+            .join(sources, sources.c.id == jobs.c.source_id)
+            .where(
+                jobs.c.id == job_id,
+                jobs.c.kind == "refresh",
+                jobs.c.parameters["listing"].as_boolean(),
+                sources.c.config["listing"].as_boolean(),
+            )
+        )
+        if cleanup:
+            # Длительная публикация могла уже взять задание под блокировку и ожидать commit.
+            query = query.with_for_update(of=jobs, skip_locked=True)
+        async with self.engine.connect() as conn:
+            value = await conn.scalar(query)
+        return value is False if cleanup else value is True
+
+    async def active_lease(self, job_id: UUID, lease_token: UUID) -> bool:
+        return await self._lease(job_id, lease_token, cleanup=False)
+
+    async def orphaned(self, job_id: UUID, lease_token: UUID) -> bool:
+        """Чужие задания и неизвестные идентификаторы никогда не разрешают очистку."""
+        return await self._lease(job_id, lease_token, cleanup=True)
+
     async def save(self, job, category, checkpoint, items, progress):
         async with self.engine.begin() as conn:
             await self.queue.lock_active(conn, job)
@@ -156,7 +209,7 @@ class Listings:
                 .values(
                     progress=progress,
                     updated_at=func.now(),
-                    lease_until=now() + timedelta(seconds=120),
+                    lease_until=func.clock_timestamp() + LISTING_LEASE,
                 )
             )
             if checkpoint.get("error"):
@@ -172,21 +225,27 @@ class Listings:
 
     async def heartbeat(self, job):
         async with self.engine.begin() as conn:
-            renewed = await conn.scalar(
-                update(jobs)
-                .where(
-                    jobs.c.id == job["id"],
-                    jobs.c.status == "running",
-                    jobs.c.lease_token == job["lease_token"],
-                )
-                .values(lease_until=now() + timedelta(seconds=120))
-                .returning(jobs.c.id)
+            await self._renew(conn, job)
+
+    @staticmethod
+    async def _renew(conn, job):
+        renewed = await conn.scalar(
+            update(jobs)
+            .where(
+                jobs.c.id == job["id"],
+                jobs.c.status == "running",
+                jobs.c.lease_token == job["lease_token"],
+                jobs.c.lease_until > func.clock_timestamp(),
             )
-            if not renewed:
-                raise Conflict("Обход отменён или передан другому обработчику")
+            .values(lease_until=func.clock_timestamp() + LISTING_LEASE)
+            .returning(jobs.c.id)
+        )
+        if not renewed:
+            raise Conflict("Обход отменён или передан другому обработчику")
 
     async def blocked(self, job, error, metrics):
         async with self.engine.begin() as conn:
+            await self.queue.lock_source(conn, job["source_id"])
             await self.queue.lock_active(conn, job)
             until = now() + timedelta(seconds=error.retry_after) if error.retry_after else None
             await conn.execute(
@@ -197,6 +256,7 @@ class Listings:
                     progress=jobs.c.progress.concat(
                         dict(
                             stage="Обход остановлен",
+                            blocked=True,
                             incomplete=True,
                             network=dict(metrics),
                             http_status=error.http_status,
@@ -206,11 +266,19 @@ class Listings:
                     ),
                 )
             )
+            # Отказ и освобождение аренды неделимы. После аварии recover не повторит отказ.
+            await self.queue.finish(conn, job, error=str(error))
 
     async def grouped(self, job_id):
         """Внешняя сортировка PostgreSQL. В Python хранится только один код с его вхождениями."""
         query = text("""
-            SELECT r.value FROM listing_pages p CROSS JOIN LATERAL jsonb_array_elements(p.records)
+            WITH complete AS (
+                SELECT category FROM listing_pages WHERE job_id=:job GROUP BY category
+                HAVING bool_and(checkpoint->>'state'<>'error') AND count(*)=max(number)
+                AND max(number)=max(number) FILTER (WHERE checkpoint->>'next' IS NULL)
+            )
+            SELECT r.value FROM listing_pages p JOIN complete USING (category)
+              CROSS JOIN LATERAL jsonb_array_elements(p.records)
               WITH ORDINALITY AS r(value,pos) WHERE job_id=:job
             ORDER BY r.value->>'code', r.value->>'observed_at', p.category,p.number,r.pos
         """)
@@ -264,27 +332,8 @@ class Listings:
                     raise Conflict("Профиль изменён или обход не остановлен")
                 if last["retry_at"] and last["retry_at"] > now():
                     raise Conflict("Срок ожидания поставщика ещё не истёк")
-                await conn.execute(
-                    delete(listing_pages).where(
-                        listing_pages.c.job_id == ident,
-                        listing_pages.c.checkpoint["state"].astext == "error",
-                    )
-                )
-                await conn.execute(
-                    update(jobs)
-                    .where(jobs.c.id == ident)
-                    .values(
-                        status="queued",
-                        attempts=0,
-                        retry_at=None,
-                        finished_at=None,
-                        error=None,
-                        progress={**last["progress"], "stage": "Продолжение обхода"},
-                    )
-                )
-                await conn.execute(
-                    update(outbox).where(outbox.c.job_id == ident).values(sent_at=None)
-                )
+                await self.queue.resume_listing(conn, last, actor)
+                return
             else:
                 if last["status"] not in ("running", "queued"):
                     raise Conflict("Обход уже завершён")
@@ -308,7 +357,7 @@ class Listings:
                 )
             await log(
                 conn,
-                "listing_resume" if resume else "listing_cancel",
+                "listing_cancel",
                 actor,
                 "succeeded",
                 job_id=ident,

@@ -1,7 +1,6 @@
 # tests/test_petrovich.py
 """Карточка, безопасность переходов, единицы, таймеры и восстановление пагинации."""
 
-import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -150,6 +149,8 @@ def test_mixed_pages():
         .replace('?p=2">3', '?p=9">10')
     )
     assert p.pagination(shift, CAT, 8) == CAT.url + "?p=8"
+    with pytest.raises(SourceFormatError):
+        p.pagination(shift, CAT, 1)
     only = '<div><button data-test="products-next-button">Дальше</button></div>'
     assert p.pagination(only, CAT, 1) == "button"
     assert p.pagination(only.replace("button data", "button disabled data"), CAT, 1) is None
@@ -183,6 +184,10 @@ class Page:
     def __init__(self):
         self.opened = []
         self.number = 0
+        self.clicks = 0
+
+    def is_closed(self):
+        return False
 
     async def goto(self, url, **kw):
         assert "/product/" not in url
@@ -197,25 +202,23 @@ class Page:
 
     async def click(self, **kw):
         self.number += 1
+        self.clicks += 1
 
 
 async def test_tabs_pagination_restart(monkeypatch):
     net = p.Network(10)
-    pages = [Page() for _ in range(3)]
+    page = Page()
     cats = [CAT] + [
         p.Category(str(i), "другие", p.SITE + f"catalog/{i}/", ("другие",)) for i in range(1, 5)
     ]
     saved = {}
     waits = []
-    barrier = asyncio.Barrier(3)
 
     async def save(key, entry, items):
         saved.setdefault(key, []).append(entry)
 
     async def observe(page, seconds, network):
         waits.append(seconds)
-        if len(waits) <= 3:
-            await asyncio.wait_for(barrier.wait(), 1)
         n = page.number
         if "/1/" in page.url:
             return screen(cards=[], pagination="")
@@ -235,10 +238,10 @@ async def test_tabs_pagination_restart(monkeypatch):
         )
 
     monkeypatch.setattr(p, "observe", observe)
-    await p.Crawl(net, "Москва", save).run(pages, cats, {})
-    assert waits.count(10) == 5 and waits.count(6) == 3
-    assert [page.opened[0] for page in pages] == [c.url for c in cats[:3]]
-    assert pages[0].opened[:3] == [CAT.url, CAT.url + "?p=1", CAT.url + "?p=2"]
+    await p.Crawl(net, "Москва", save).run([page], cats, {})
+    assert waits == [10, 6, 6, 10, 10, 6, 10, 10]
+    assert page.opened == [CAT.url, CAT.url + "?p=1", CAT.url + "?p=2", *(c.url for c in cats[1:])]
+    assert page.clicks == 1
     assert saved["1"][0]["state"] == "error" and saved["4"][0]["state"] == "products"
     assert len(saved["2"]) == 2 and len(saved["12106"]) == 3
     resumed = Page()
@@ -246,7 +249,7 @@ async def test_tabs_pagination_restart(monkeypatch):
     assert resumed.opened == [CAT.url + "?p=1", CAT.url + "?p=2"]
 
 
-@pytest.mark.parametrize("code", [401, 403, 429])
+@pytest.mark.parametrize("code", [403, 429])
 async def test_global_stop(code):
     page = Page()
 
@@ -259,6 +262,38 @@ async def test_global_stop(code):
     with pytest.raises(p.Stop) as exc:
         await p.Crawl(net, "Москва", None).run([page], [CAT, CAT], {})
     assert exc.value.retry_after == 600 and page.opened == [CAT.url] and not exc.value.temporary
+
+
+@pytest.mark.parametrize("permitted", [True, False])
+async def test_intermediate_401_waits_for_dom(monkeypatch, permitted):
+    page = Page()
+    waits, saved = [], []
+
+    async def challenge(url, **kwargs):
+        page.opened.append(url)
+        page.url = url
+        return SimpleNamespace(status=401, headers={})
+
+    async def observe(page, seconds, network):
+        waits.append(seconds)
+        return screen(
+            pagination="", cards=[CARD] if permitted else [], cities=["Москва"] if permitted else []
+        )
+
+    async def save(key, entry, items):
+        saved.append(entry["state"])
+
+    page.goto = challenge
+    monkeypatch.setattr(p, "observe", observe)
+    crawl = p.Crawl(p.Network(10), "Москва", save)
+    if permitted:
+        await crawl.run([page], [CAT], {})
+        assert saved == ["products"]
+    else:
+        with pytest.raises(p.Stop) as exc:
+            await crawl.run([page], [CAT], {})
+        assert exc.value.http_status == 401 and not saved
+    assert waits == [10] and page.opened == [CAT.url]
 
 
 async def test_second_page_failure_keeps_first_page(monkeypatch):

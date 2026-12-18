@@ -56,33 +56,38 @@ async def process(container: Container, message, tasks=None) -> None:
                 except Conflict:
                     pass
             return
-        if job["parameters"].get("listing") and tasks is not None:
+        if job["parameters"].get("listing"):
             # ACK после аренды в PostgreSQL. Долгий обход не держит слот RabbitMQ.
-            tasks.create_task(run_listing(container, job, source))
+            if tasks is None:
+                await run_listing(container, job, source)
+            else:
+                tasks.create_task(run_listing(container, job, source))
             return
         await run_import(container, job, source)
 
 
 async def run_listing(container, job, source):
-    async def pulse():
+    async def pulse(renew):
         while True:
             await asyncio.sleep(5)
-            await container.listings.heartbeat(job)
+            await renew()
 
-    work = asyncio.create_task(run_import(container, job, source))
-    heartbeat = asyncio.create_task(pulse())
     try:
-        done, _ = await asyncio.wait((work, heartbeat), return_when=asyncio.FIRST_COMPLETED)
-        for task in done:
-            task.result()
+        async with container.listings.exclusive(job) as renew:
+            work = asyncio.create_task(run_import(container, job, source))
+            heartbeat = asyncio.create_task(pulse(renew))
+            try:
+                done, _ = await asyncio.wait((work, heartbeat), return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                work.cancel()
+                heartbeat.cancel()
+                await asyncio.gather(work, heartbeat, return_exceptions=True)
     except Conflict:
         return
     except Exception as exc:
         logger.error("Прерван обход %s (%s)", job["id"], type(exc).__name__)
-    finally:
-        work.cancel()
-        heartbeat.cancel()
-        await asyncio.gather(work, heartbeat, return_exceptions=True)
 
 
 async def run_import(container, job, source):
@@ -101,6 +106,11 @@ async def run_import(container, job, source):
         )
         await operation.execute(job, source, container.jobs.progress)
     except (SourceAccessError, SourceFormatError, Conflict) as error:
+        if job["parameters"].get("listing") and not await container.listings.active_lease(
+            job_id, job["lease_token"]
+        ):
+            # Отказ уже зафиксирован вместе с остановкой, либо аренда отозвана.
+            return
         if (
             job["kind"] == "refresh"
             and isinstance(error, SourceAccessError)
@@ -124,16 +134,48 @@ async def consume(container: Container, queue, tasks) -> None:
             await process(container, message, tasks)
 
 
+async def cleanup_listings(container: Container) -> None:
+    """Повторяем уборку после аварии, не прерывая диспетчер из-за ошибок диска или Grid."""
+    for path in container.storage.path("staging").glob("*.*.jsonl"):
+        try:
+            ident, token = map(UUID, path.stem.split("."))
+        except ValueError:
+            continue
+        if path.name != f"{ident}.{token}.jsonl" or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            if await container.listings.orphaned(ident, token):
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Отложена очистка снимка %s (%s)", ident, type(exc).__name__)
+    for adapter in container.listing_adapters.values():
+        try:
+            async with asyncio.timeout(30):
+                await adapter.cleanup()
+        except Exception as exc:
+            logger.warning("Отложена очистка сессий каталога (%s)", type(exc).__name__)
+
+
+async def maintain_listings(container: Container) -> None:
+    """Стартовая и периодическая уборка не задерживает очередь других поставщиков."""
+    while True:
+        try:
+            await cleanup_listings(container)
+        except Exception as exc:
+            logger.warning("Отложена уборка обхода (%s)", type(exc).__name__)
+        await asyncio.sleep(60)
+
+
 async def dispatch(container: Container, channel) -> None:
     async def send(ident, kind):
         await publish(channel, ident, kind)
 
-    last_cleanup = 0.0
+    last_cleanup = None
     while True:
         await container.jobs.recover()
         await container.jobs.dispatch(send)
         now = asyncio.get_running_loop().time()
-        if now - last_cleanup >= 60:
+        if last_cleanup is None or now - last_cleanup >= 60:
             await container.jobs.schedule_due()
             for source_id in await container.import_store.sources_to_rotate():
                 await container.import_store.rotate(source_id)
@@ -171,6 +213,7 @@ async def run() -> None:
                 async with connection:
                     publisher = await connection.channel()
                     async with asyncio.TaskGroup() as tasks:
+                        tasks.create_task(maintain_listings(container))
                         for name in (QUEUE_NAME, PRICING_QUEUE):
                             consumer = await connection.channel()
                             await consumer.set_qos(prefetch_count=1)

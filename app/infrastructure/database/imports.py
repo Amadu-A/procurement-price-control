@@ -305,6 +305,7 @@ class Publisher:
             previous = prior.get(key[1])
             row = data[key[1]]
             if previous:
+                row["parameters_changed"] = previous.params != row["raw"].get("param")
                 row["extra_price_changed"] = previous.extra != row["raw"]["source_terms"].get(
                     "additional_prices"
                 )
@@ -314,11 +315,8 @@ class Publisher:
                 pending.append((key, facts, context))
             else:
                 context["_identity"] = facts
-                if previous.params != row["raw"].get(
-                    "param"
-                ) or previous.is_available_in_source != row["values"].get(
-                    "is_available_in_source", True
-                ):
+                available = row["values"].get("is_available_in_source", True)
+                if row["parameters_changed"] or previous.is_available_in_source != available:
                     related.add(previous.product_id)
         if conflicts:
             await log(
@@ -642,7 +640,9 @@ class Publisher:
                     + (val.get("is_available_in_source", True),)
                 )
                 totals["changed_items"] += int(
-                    old.value_hash != signature or description != old.description
+                    old.value_hash != signature
+                    or description != old.description
+                    or row.get("parameters_changed", False)
                 )
                 totals["price_changes"] += int(
                     tuple(commercial[k] for k in _PRICES) != old.prices

@@ -4,7 +4,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.domain.catalog import fingerprint
@@ -12,6 +12,7 @@ from app.domain.source_schedule import next_check, retry_time
 from app.domain.xlsx_profile import KPSR_PROFILE
 from app.infrastructure.database.schema import (
     jobs,
+    listing_pages,
     offers,
     operations,
     outbox,
@@ -19,6 +20,8 @@ from app.infrastructure.database.schema import (
     requests,
     sources,
 )
+
+LISTING_LEASE = timedelta(seconds=120)
 
 
 class Conflict(ValueError):
@@ -230,6 +233,73 @@ class JobRepository:
             source_id=source_id,
         )
 
+    @staticmethod
+    async def _retry_failed_pages(conn: AsyncConnection, ident: UUID) -> None:
+        await conn.execute(
+            delete(listing_pages).where(
+                listing_pages.c.job_id == ident,
+                listing_pages.c.checkpoint["state"].astext == "error",
+            )
+        )
+
+    async def resume_listing(self, conn: AsyncConnection, last, actor: str) -> None:
+        """Под блокировкой источника возобновляет тот же обход и сохраняет успешные страницы."""
+        ident = last["id"]
+        await self._retry_failed_pages(conn, ident)
+        delayed = last["retry_at"] and last["retry_at"] > now()
+        progress = dict(last["progress"])
+        for key in ("blocked", "error", "http_status", "reason", "retry_at", "next_refresh_at"):
+            progress.pop(key, None)
+        progress["stage"] = "Продолжение обхода"
+        if delayed:
+            progress.update(
+                stage="Ожидание срока поставщика", retry_at=last["retry_at"].isoformat()
+            )
+        await conn.execute(
+            update(jobs)
+            .where(jobs.c.id == ident)
+            .values(
+                status="queued",
+                attempts=0,
+                retry_at=last["retry_at"] if delayed else None,
+                finished_at=None,
+                error=None,
+                progress=progress,
+                updated_at=func.now(),
+            )
+        )
+        await conn.execute(update(outbox).where(outbox.c.job_id == ident).values(sent_at=None))
+        await log(
+            conn, "listing_resume", actor, "succeeded", job_id=ident, source_id=last["source_id"]
+        )
+
+    async def _schedule_listing(self, conn: AsyncConnection, source, moment: datetime) -> datetime:
+        """После общего отказа продолжаем с контрольной точки, если реестр не менялся."""
+        last = (
+            (
+                await conn.execute(
+                    select(jobs)
+                    .where(jobs.c.source_id == source["id"])
+                    .order_by(jobs.c.created_at.desc())
+                    .limit(1)
+                    .with_for_update()
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if (
+            last
+            and last["status"] == "failed"
+            and last["parameters"].get("listing")
+            and last["parameters"].get("retry_revision") == source["revision"]
+            and last["progress"].get("blocked")
+        ):
+            await self.resume_listing(conn, last, "scheduler")
+            return max(moment, last["retry_at"] or moment)
+        await self.queue_job(conn, uuid4(), source["id"], "scheduler", source=source)
+        return moment
+
     async def schedule_due(self) -> int:
         moment = now()
         active = (
@@ -260,11 +330,15 @@ class JobRepository:
                     )
                 ):
                     continue
-                await self.queue_job(conn, uuid4(), ident, "scheduler", source=source)
+                slot = moment
+                if source["config"].get("listing"):
+                    slot = await self._schedule_listing(conn, source, moment)
+                else:
+                    await self.queue_job(conn, uuid4(), ident, "scheduler", source=source)
                 await conn.execute(
                     update(sources)
                     .where(sources.c.id == ident)
-                    .values(next_refresh_at=next_check(source, moment, self.timezone))
+                    .values(next_refresh_at=next_check(source, slot, self.timezone))
                 )
                 queued += 1
             return queued
@@ -299,7 +373,9 @@ class JobRepository:
                             retry_at=None,
                             attempts=jobs.c.attempts + 1,
                             started_at=func.coalesce(jobs.c.started_at, func.now()),
-                            lease_until=now() + timedelta(seconds=120 if listing else timeout + 60),
+                            lease_until=func.clock_timestamp() + LISTING_LEASE
+                            if listing
+                            else now() + timedelta(seconds=timeout + 60),
                             lease_token=token,
                         )
                         .returning(jobs)
@@ -372,7 +448,7 @@ class JobRepository:
         return dict(row)
 
     async def lock_active(self, conn: AsyncConnection, job: dict) -> None:
-        active = await conn.scalar(
+        query = (
             select(jobs.c.id)
             .where(
                 jobs.c.id == job["id"],
@@ -381,6 +457,9 @@ class JobRepository:
             )
             .with_for_update()
         )
+        if job.get("parameters", {}).get("listing"):
+            query = query.where(jobs.c.lease_until > func.clock_timestamp())
+        active = await conn.scalar(query)
         if active is None:
             raise Conflict("Аренда задания истекла")
 
@@ -436,6 +515,35 @@ class JobRepository:
             )
         return True
 
+    async def _listing_report(self, conn: AsyncConnection, job, summary, error) -> dict:
+        source = (
+            (await conn.execute(select(sources).where(sources.c.id == job["source_id"])))
+            .mappings()
+            .one()
+        )
+        scheduled = source["next_refresh_at"]
+        moment = now()
+        if scheduled and scheduled <= moment:
+            # Не догоняем пропущенную неделю сразу после долгого обхода или отказа.
+            scheduled = next_check(source, moment, self.timezone)
+            await conn.execute(
+                update(sources)
+                .where(sources.c.id == job["source_id"])
+                .values(next_refresh_at=scheduled)
+            )
+        report = dict(summary or {})
+        if error:
+            details, retry_at = (
+                await conn.execute(
+                    select(jobs.c.progress, jobs.c.retry_at).where(jobs.c.id == job["id"])
+                )
+            ).one()
+            report.update(details, error=error)
+            if scheduled and retry_at:
+                scheduled = max(scheduled, retry_at)
+        report["next_refresh_at"] = scheduled.isoformat() if scheduled else None
+        return report
+
     async def finish(
         self,
         conn: AsyncConnection,
@@ -446,6 +554,9 @@ class JobRepository:
     ) -> None:
         if job["source_id"]:
             await self.lock_source(conn, job["source_id"])
+        listing = (job.get("parameters") or {}).get("listing")
+        if listing:
+            summary = await self._listing_report(conn, job, summary, error)
         status = "failed" if error else "succeeded"
         count = await conn.execute(
             update(jobs)
@@ -458,7 +569,7 @@ class JobRepository:
                 error=error,
                 finished_at=func.clock_timestamp(),
                 updated_at=func.clock_timestamp(),
-                progress=jobs.c.progress if error else summary or {},
+                progress=jobs.c.progress if error and not listing else summary or {},
                 lease_token=None,
                 lease_until=None,
             )
@@ -466,22 +577,16 @@ class JobRepository:
         if count.rowcount != 1:
             raise Conflict("Аренда задания истекла")
         changes = {"last_error": error}
-        if (job.get("parameters") or {}).get("listing"):
+        if listing:
             partial = bool(summary and summary.get("incomplete"))
-            if partial:
+            if partial and not error:
                 changes["last_error"] = "Неполный обход. Не обработано категорий: " + str(
                     summary["failed_categories"]
                 )
             changes.update(
                 connection_ok=not error and not partial,
                 connection_checked_at=func.clock_timestamp(),
-                connection_http_status=200
-                if not error
-                else await conn.scalar(
-                    select(jobs.c.progress["http_status"].as_integer()).where(
-                        jobs.c.id == job["id"]
-                    )
-                ),
+                connection_http_status=summary.get("http_status") if error else 200,
                 connection_error=changes["last_error"],
             )
         if not error:
@@ -549,6 +654,8 @@ class JobRepository:
                 if job["attempts"] >= 3 and not job["parameters"].get("listing"):
                     await self.finish(conn, job, error="Истекло время работы обработчика")
                 else:
+                    if job["parameters"].get("listing"):
+                        await self._retry_failed_pages(conn, job["id"])
                     await conn.execute(
                         update(jobs)
                         .where(jobs.c.id == job["id"])

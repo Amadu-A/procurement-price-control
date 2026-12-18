@@ -122,6 +122,8 @@ services:
   procurement-browser:
     image: selenium/standalone-chromium:4.54.0-20261124
     restart: unless-stopped
+    volumes:
+      - ./scripts/listing-chromium.sh:/opt/selenium/listing-chromium.sh:ro
     shm_size: 512m
     mem_limit: 1536m
     cpus: 2

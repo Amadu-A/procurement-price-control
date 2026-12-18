@@ -1,8 +1,57 @@
 <!-- app/presentation/templates/journal.html -->
 {% extends "base.html" %}
 {% block content %}
-<div class="panel table-scroll"><table class="data-table"><thead><tr><th>Дата</th><th>Операция</th><th>Поставщик</th><th>Источник</th><th>Результат</th><th>Время</th><th>Подробности</th></tr></thead>
-<tbody>{% for row in rows %}<tr><td>{{ row.created_at.strftime('%d.%m.%Y %H:%M') }}</td><td>{{ row.action }}</td><td>{{ row.supplier_name or '—' }}</td><td>{{ row.source_name or '—' }}</td><td>{{ row.result }}</td>
-<td>{{ ((row.finished_at - row.started_at).total_seconds()|round(1)) ~ ' с' if row.finished_at and row.started_at else '—' }}</td>
-<td>{% if row.details %}<details><summary>{{ row.details.error or 'Результаты' }}</summary><dl>{% for key,value in row.details.items() %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}</dl></details>{% else %}—{% endif %}</td></tr>{% else %}<tr><td colspan="7">Операций пока нет.</td></tr>{% endfor %}</tbody></table></div>
+<div class="panel table-scroll">
+  <table class="data-table">
+    <thead><tr><th>Дата</th><th>Операция</th><th>Поставщик</th><th>Источник</th><th>Результат</th><th>Время</th><th>Подробности</th></tr></thead>
+    <tbody>
+      {% for row in rows %}
+        {% set data = row.details %}
+        {% set crawl = row.listing and (row.active_status or (row.action == 'price_import' and row.result in ('succeeded', 'failed'))) %}
+        <tr>
+          <td>{{ row.created_at.strftime('%d.%m.%Y %H:%M') }}</td>
+          <td>{{ 'Обход каталога' if crawl else row.action }}</td>
+          <td>{{ row.supplier_name or '—' }}</td>
+          <td>{{ row.source_name or '—' }}</td>
+          <td>{{ data.stage if crawl and data.stage else row.result }}</td>
+          <td>
+            {% if crawl and data.elapsed_seconds is defined %}
+              {% set seconds = data.elapsed_seconds|int %}
+              {{ '%d:%02d:%02d'|format(seconds // 3600, seconds // 60 % 60, seconds % 60) }}
+            {% elif row.finished_at and row.started_at %}
+              {{ (row.finished_at - row.started_at).total_seconds()|round(1) }} с
+            {% else %}—{% endif %}
+          </td>
+          <td>
+            {% if crawl %}
+              {% if data.categories is defined %}
+                <strong>Категорий пройдено {{ data.completed|default(0) }} из {{ data.categories }}</strong>
+                <div>Страниц · {{ data.pages|default(0) }} · Ошибок категорий · {{ data.failed_categories|default(0) }}</div>
+                <div>Уникальных кодов · {{ data.unique_codes|default(0) }} · Дублей · {{ data.duplicates|default(0) }}</div>
+              {% endif %}
+              {% if data.new_offers is defined %}
+                <div>Новых предложений · {{ data.new_offers }} · Изменённых · {{ data.changed_items|default('—') }}</div>
+              {% endif %}
+              {% if data.current_url %}
+                <div>Категория {{ data.current_category }} · Страница {{ data.current_page }}{% if data.region %} · {{ data.region }}{% endif %}</div>
+                <div>{{ data.current_url }}</div>
+              {% endif %}
+              {% if data.network and data.network.bytes is defined %}<div>Получено · {{ data.network.bytes }} байт</div>{% endif %}
+              {% if data.error %}<div>{{ data.error }}</div>{% endif %}
+              {% if row.next_refresh_at %}
+                <div class="muted">Следующий запуск · {{ row.next_refresh_at|local_moment(supplier_timezone) }} {{ supplier_timezone }}</div>
+              {% endif %}
+            {% endif %}
+            {% if data %}
+              <details>
+                <summary>{{ 'Подробности обхода' if crawl else data.error or 'Результаты' }}</summary>
+                <dl>{% for key,value in data.items() %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+              </details>
+            {% elif not crawl %}—{% endif %}
+          </td>
+        </tr>
+      {% else %}<tr><td colspan="7">Операций пока нет.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endblock %}

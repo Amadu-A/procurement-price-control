@@ -1583,20 +1583,66 @@ class Catalog:
         )
 
     async def journal(self) -> list[dict]:
-        return await self.rows(
+        """Закрепляет текущий обход над последними событиями без журнала на каждую страницу."""
+        listing = jobs.c.parameters["listing"].as_boolean()
+        operation = (
+            select(operations.c.id)
+            .where(
+                operations.c.job_id == jobs.c.id,
+                operations.c.action.in_(("price_import", "listing_resume")),
+            )
+            .order_by(operations.c.id.desc())
+            .limit(1)
+            .correlate(jobs)
+            .scalar_subquery()
+        )
+        active = (
+            select(operation.label("id"), jobs.c.status, jobs.c.progress, jobs.c.retry_at)
+            .where(jobs.c.status.in_(("running", "queued")), listing)
+            .cte()
+        )
+        recent = select(operations.c.id).order_by(operations.c.id.desc()).limit(200)
+        rows = await self.rows(
             select(
                 operations,
                 sources.c.name.label("source_name"),
+                sources.c.next_refresh_at,
                 suppliers.c.name.label("supplier_name"),
                 jobs.c.started_at,
                 jobs.c.finished_at,
+                listing.label("listing"),
+                active.c.status.label("active_status"),
+                active.c.progress,
+                active.c.retry_at,
             )
+            .select_from(operations)
             .outerjoin(sources, sources.c.id == operations.c.source_id)
             .outerjoin(
                 suppliers,
                 suppliers.c.id == func.coalesce(operations.c.supplier_id, sources.c.supplier_id),
             )
             .outerjoin(jobs, jobs.c.id == operations.c.job_id)
-            .order_by(operations.c.id.desc())
+            .outerjoin(active, active.c.id == operations.c.id)
+            .where(operations.c.id.in_(union_all(recent, select(active.c.id))))
+            .order_by(active.c.id.is_not(None).desc(), operations.c.id.desc())
             .limit(200)
         )
+        for row in rows:
+            progress = row.pop("progress")
+            retry_at = row.pop("retry_at")
+            if not row["listing"]:
+                for key in ("listing", "next_refresh_at", "active_status"):
+                    row.pop(key)
+                continue
+            if row["active_status"]:
+                due = retry_at or row["next_refresh_at"]
+                row["next_refresh_at"] = due
+                row["details"] = {
+                    **row["details"],
+                    **progress,
+                    "job_status": row["active_status"],
+                    "next_refresh_at": due.isoformat() if due else None,
+                }
+            elif row["listing"] and (scheduled := row["details"].get("next_refresh_at")):
+                row["next_refresh_at"] = datetime.fromisoformat(scheduled)
+        return rows

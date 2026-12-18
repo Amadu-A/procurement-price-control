@@ -4,7 +4,9 @@
 import asyncio
 import hashlib
 import json
+import logging
 import re
+import socket
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -18,6 +20,7 @@ from uuid import UUID
 import httpx
 from lxml import html
 from playwright.async_api import Error as BrowserError
+from playwright.async_api import TimeoutError as BrowserTimeout
 from playwright.async_api import async_playwright
 
 from app.application.source_ports import SourceAccessError, SourceFormatError, SourcePriceList
@@ -25,6 +28,7 @@ from app.domain.xlsx_profile import normalize_unit
 from app.infrastructure.sources.browser import _FLAGS
 from app.infrastructure.sources.http import PinnedTransport, retry_delay
 
+logger = logging.getLogger(__name__)
 SITE = "https://petrovich.ru/"
 KEY = "petrovich"
 REGISTRY = Path("examples/petrovich_reestr.json")
@@ -59,13 +63,13 @@ def registry(path: Path = REGISTRY) -> tuple[dict, list[Category]]:
             if (
                 not re.fullmatch(r"[0-9]+", ident)
                 or not name.strip()
-                or ident in seen
                 or url != SITE + f"catalog/{ident}/"
             ):
-                raise SourceFormatError("Неверная или повторная категория Петровича")
-            seen.add(ident)
+                raise SourceFormatError("Неверная категория Петровича")
             branch = (*parents, name)
-            categories.append(Category(ident, name, url, branch, bool(node["children"])))
+            if ident not in seen:
+                seen.add(ident)
+                categories.append(Category(ident, name, url, branch, bool(node["children"])))
             visit(node["children"], branch)
 
     visit(obj.pop("nodes"), ())
@@ -330,16 +334,23 @@ def pagination(fragment, category, number):
             following[pos] = btn.get("href")
     if buttons and active != [number]:
         raise SourceFormatError("Не подтверждён номер страницы")
-    if href := following.get(number + 1):
+    more = doc.xpath(".//*[@data-test='products-next-button']")
+    enabled = [
+        b
+        for b in more
+        if "disabled" not in b.attrib
+        and b.get("aria-disabled") != "true"
+        and "hidden" not in b.attrib
+    ]
+    href = following.get(number + 1) or next(
+        (b.get("href") for b in enabled if b.get("href")), None
+    )
+    if href:
         url = urljoin(category.url, href)
         if page_number(category, url) != number + 1:
             raise SourceFormatError("Ссылка пропускает страницу")
         return url
-    more = doc.xpath(".//*[@data-test='products-next-button']")
-    if any(
-        "disabled" not in b.attrib and b.get("aria-disabled") != "true" and "hidden" not in b.attrib
-        for b in more
-    ):
+    if enabled:
         return "button"
     if following or not (buttons or more):
         raise SourceFormatError("Не подтверждён конец пагинации")
@@ -393,7 +404,11 @@ def allowed_redirect(url, destination):
 
 
 class Stop(SourceAccessError):
-    """Блокировка или неверный регион запрещают дальнейшие переходы всех вкладок."""
+    """Общий отказ. Остановить весь обход и сохранить последнюю контрольную точку."""
+
+
+class NavigationError(SourceFormatError):
+    """Исчерпаны попытки при временной недоступности страницы."""
 
 
 class Network:
@@ -405,6 +420,7 @@ class Network:
         self.report = Counter()
         self.documents = []
         self.failures = {}
+        self.owner = None
 
     def request(self, url, method, headers, body, remaining=2):
         # Один запрос без автоматического следования Location. IP проверяет общий транспорт.
@@ -413,7 +429,7 @@ class Network:
         ) as client:
             with client.stream(method, url, headers=headers, content=body) as response:
                 status = response.status_code
-                if status in (401, 403, 429):
+                if status in (403, 429):
                     return status, dict(response.headers), b""
                 if status in (301, 302, 303, 307, 308):
                     destination = urljoin(url, response.headers.get("location", ""))
@@ -480,19 +496,25 @@ class Network:
                     self.request, req.url, req.method, headers, req.post_data_buffer
                 )
                 self.report[str(code)] += 1
-                if code in (403, 429) or (code == 401 and typ == "document"):
-                    address = self.navigation.get(page, SITE)
-                    reason = (
-                        f"Петрович · HTTP {code} · {typ} · {urlsplit(req.url).hostname} · {address}"
+                self.report["bytes"] += len(data)
+                if self.stopped:
+                    return await route.abort()
+                if code in (403, 429):
+                    addr = urlsplit(req.url)
+                    path = (
+                        addr.path if addr.path == "/__qrator/validate" or typ == "document" else ""
                     )
-                    # Одна вкладка останавливает весь обход, включая выдачу следующей категории.
+                    address = self.navigation.get(page, SITE)
                     self.stopped = Stop(
-                        reason,
+                        f"Петрович · HTTP {code} · {typ} · {req.method} {addr.hostname}{path} · {address}",
                         code,
                         temporary=False,
-                        retry_after=retry_delay(fields.get("retry-after")),
+                        retry_after=retry_delay(fields["retry-after"])
+                        if fields.get("retry-after")
+                        else 0,
                     )
                     return await route.abort()
+                # При 401 сервер может выдать исполняемую промежуточную страницу проверки.
                 await route.fulfill(status=code, headers=fields, body=data)
         except (
             BrowserError,
@@ -503,6 +525,8 @@ class Network:
         ) as exc:
             self.report["failed"] += 1
             if req.resource_type == "document":
+                if isinstance(exc.__cause__, socket.gaierror) and not self.stopped:
+                    self.stopped = Stop("Петрович · ошибка DNS при открытии категории")
                 self.failures[req.url] = (
                     exc
                     if isinstance(exc, (SourceAccessError, SourceFormatError))
@@ -520,6 +544,9 @@ async def tabs(grid, network):
     """Используем существующий изолированный Grid. CDP сам не продлевает сессию WebDriver."""
     url = grid.rstrip("/")
     caps = {"browserName": "chrome", "goog:chromeOptions": {"args": _FLAGS}}
+    if network.owner:
+        caps["se:name"] = network.owner
+        caps["goog:chromeOptions"]["binary"] = "/opt/selenium/listing-chromium.sh"
     async with httpx.AsyncClient(base_url=url, timeout=network.timeout, trust_env=False) as client:
         response = await client.post("/session", json={"capabilities": {"alwaysMatch": caps}})
         response.raise_for_status()
@@ -546,27 +573,41 @@ async def tabs(grid, network):
                 )
                 try:
                     await context.route("**/*", network.route)
-                    pages = [await context.new_page() for _ in range(3)]
-                    yield pages
+                    yield [await context.new_page()]
                 finally:
-                    await context.close()
-                    await browser.close()
+                    with suppress(BrowserError):
+                        await context.close()
+                    with suppress(BrowserError):
+                        await browser.close()
         finally:
             pulse.cancel()
             with suppress(asyncio.CancelledError):
                 await pulse
-            with suppress(httpx.HTTPError):
-                await client.delete(f"/session/{ident}", timeout=4)
+            try:
+                await close_session(client, ident)
+            except httpx.HTTPError:
+                logger.warning("Grid не подтвердил закрытие каталога. Очистка будет повторена")
 
 
-_OBSERVE = """([root, fallback, selector, final]) => {
+async def close_session(client, ident):
+    if not re.fullmatch(r"[a-zA-Z0-9-]+", ident):
+        raise SourceFormatError("Неверный идентификатор сеанса Grid")
+    response = await client.delete(f"/session/{ident}", timeout=6)
+    if response.status_code != 404:
+        response.raise_for_status()
+
+
+_OBSERVE = r"""([root, fallback, selector, final]) => {
     const visible = el => el && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden';
     const find = (base, q) => Array.from(base.querySelectorAll(q)).filter(visible);
-    const list = document.querySelector(root) || document.querySelector(fallback);
+    const list = document.querySelector(fallback) || document.querySelector(root);
+    const loader = document.querySelector(root) || list;
     const cards = list ? Array.from(list.querySelectorAll(selector)) : [];
     const captcha = find(document, '[data-test="captcha"],iframe[src*="captcha"],#captcha,form[action*="captcha"]').length > 0
-        || /captcha|подтвердите,? что вы (не робот|человек)|проверка безопасности|доступ ограничен/i.test(document.title)
+        || /captcha|подтвердите,? что вы (не робот|человек)/i.test(document.title)
         || (!cards.length && /введите код с картинки|вы не робот|подтвердите,? что вы человек/i.test(document.body?.innerText || ''));
+    const refused = !cards.length && /доступ (временно )?(ограничен|запрещен)|access denied/i.test(document.title + ' ' + document.body?.innerText);
+    if (refused) return {refused};
     if (!final) {
         if (cards.length) cards[cards.length - 1].scrollIntoView({block:'end'});
         return {captcha, count:cards.length};
@@ -576,8 +617,10 @@ _OBSERVE = """([root, fallback, selector, final]) => {
         .map(n => n.innerText?.trim()).filter(t=>t && t.length <= 100);
     const pages = document.querySelector('#catalog-pagination');
     const area = document.querySelector('main') || document.body;
-    return {captcha, cities,
-        busy:!!list && (list.getAttribute('aria-busy')==='true' || list.matches('.ptui_loadable-content--loading_true,.ptui_loadable-content--loading')
+    const found = area?.innerText.match(/найдено\s*:?\s*(\d+(?:[ \u00a0\u202f]\d{3})*)/i);
+    const total = found ? Number(found[1].replace(/\s/g,'')) : null;
+    return {captcha, cities, total,
+        busy:!!loader && (loader.getAttribute('aria-busy')==='true' || loader.matches('.ptui_loadable-content--loading_true,.ptui_loadable-content--loading')
             || find(list,'[aria-busy="true"],[data-test="loader"],.ptui_loadable-content__loader,.ptui_spinner').length > 0),
         cards:cards.map(c => c.outerHTML),
         pagination:pages?.outerHTML || '',
@@ -599,6 +642,10 @@ async def observe(page, seconds, network):
             if final or page.is_closed():
                 raise
             data = {}
+        if network.stopped:
+            raise network.stopped
+        if data.get("refused"):
+            raise Stop("Петрович · страница отказа в доступе")
         if data.get("captcha"):
             raise Stop("Петрович · сайт запросил CAPTCHA")
         if final:
@@ -636,19 +683,22 @@ def extract(data, category, number, region, previous):
 
 
 class Crawl:
-    """Ровно три потребителя. Следующую категорию получает первая освободившаяся вкладка."""
+    """Одна рабочая вкладка. Переход возможен только после фиксации предыдущей страницы."""
 
-    def __init__(self, network, region, save, limit=None):
+    def __init__(self, network, region, save, limit=None, *, before=None):
         self.network = network
         self.region = region
         self.save = save
         self.limit = limit
+        self.before = before
+        self.page_total = None
 
     async def open(self, page, category, number, target, previous):
         network = self.network
         if network.stopped:
             raise network.stopped
         timeout = network.timeout * 1000
+        response = None
         if target == "button":
             network.navigation[page] = category.url + f"?p={number - 1}"
             await page.locator(NEXT).click(timeout=timeout)
@@ -663,9 +713,9 @@ class Crawl:
                 if target in network.failures:
                     raise network.failures.pop(target) from None
                 raise
-            if not response or response.status != 200:
+            if not response or response.status not in (200, 401):
                 status = response.status if response else None
-                if status in (401, 403, 429):
+                if status in (403, 429):
                     raise Stop(
                         f"HTTP {status}",
                         status,
@@ -680,56 +730,91 @@ class Crawl:
             raise SourceAccessError("Исчерпано время ожидания DOM", temporary=True) from None
         if network.stopped:
             raise network.stopped
+        if (
+            response
+            and response.status == 401
+            and not (data["cards"] or data["empty"] or data["children"])
+        ):
+            raise Stop(
+                "Петрович · HTTP 401 · проверка не открыла каталог",
+                401,
+                retry_after=retry_delay(response.headers.get("retry-after"))
+                if response.headers.get("retry-after")
+                else 0,
+            )
+        self.page_total = data.get("total")
         actual = page_number(category, page.url)
         if actual != number and not (target == "button" and actual < number):
             raise SourceFormatError("Изменился адрес категории")
         return extract(data, category, number, self.region, previous)
 
-    async def collect(self, page, category, history):
-        previous = set()
-        resume = 1
-        target = category.url
-        start = 1
-        for saved in history:
-            previous.update(saved["codes"])
-            resume = saved["number"] + 1
-            if saved["next"] != "button":
-                target = saved["next"]
-                start = resume
-        # Если сайт даёт только кнопку, восстанавливаем DOM от последнего реального href.
-        for number in range(start, 100001):
+    async def fetch(self, page, category, number, target, previous):
+        self.requested_url = page.url if target == "button" else target
+        for attempt in range(3):
             if self.network.stopped:
                 raise self.network.stopped
-            for attempt in range(3):
-                try:
-                    state, following, items = await self.open(
-                        page, category, number, target, previous if number >= resume else set()
+            if self.before:
+                await self.before(category, number, target)
+            self.page_total = None
+            try:
+                return await self.open(page, category, number, target, previous)
+            except (BrowserError, SourceAccessError) as error:
+                if self.network.stopped:
+                    raise self.network.stopped from None
+                if isinstance(error, Stop):
+                    raise
+                if page.is_closed():
+                    raise Stop("Прервана вкладка Chromium") from None
+                if (
+                    target == "button"
+                    or attempt == 2
+                    or (isinstance(error, SourceAccessError) and not error.temporary)
+                ):
+                    failure = (
+                        NavigationError
+                        if isinstance(error, BrowserError) or error.temporary
+                        else SourceFormatError
                     )
-                    break
-                except (BrowserError, SourceAccessError) as error:
-                    if self.network.stopped:
-                        raise self.network.stopped from None
-                    if isinstance(error, Stop):
-                        raise
-                    if page.is_closed():
-                        raise Stop("Прервана вкладка Chromium") from None
-                    if (
-                        target == "button"
-                        or attempt == 2
-                        or isinstance(error, SourceAccessError)
-                        and not error.temporary
-                    ):
-                        raise SourceFormatError(
-                            "Не удалось открыть страницу"
-                            if isinstance(error, BrowserError)
-                            else str(error)
-                        ) from None
-                    await asyncio.sleep(2**attempt)
-            if number >= resume:
-                codes = [p["code"] for p in items]
+                    raise failure(
+                        "Таймаут навигации"
+                        if isinstance(error, BrowserTimeout)
+                        else "Ошибка навигации Chromium"
+                        if isinstance(error, BrowserError)
+                        else str(error)
+                    ) from None
+                await asyncio.sleep(2**attempt)
+
+    async def collect(self, page, category, history):
+        resume = len(history) + 1
+        # DOM кнопки не сохраняется. Восстанавливаем его от начала, сверяя уже принятые страницы.
+        replay = history and history[-1]["next"] == "button"
+        start = 1 if replay else resume
+        target = category.url if start == 1 else history[-1]["next"]
+        previous = {code for entry in history[: start - 1] for code in entry["codes"]}
+        total = history[-1].get("total") if history else None
+        for number in range(start, 100001):
+            state, following, items = await self.fetch(page, category, number, target, previous)
+            codes = [p["code"] for p in items]
+            previous.update(codes)
+            if self.page_total is not None:
+                if total is not None and self.page_total != total:
+                    raise SourceFormatError("Число товаров изменилось во время обхода")
+                total = self.page_total
+            if total is not None and (
+                len(previous) > total or not following and len(previous) != total
+            ):
+                raise SourceFormatError(
+                    f"В разделе заявлено {total}, получено {len(previous)} кодов"
+                )
+            if number < resume:
+                if set(codes) != set(history[number - 1]["codes"]) or not following:
+                    raise SourceFormatError(
+                        "Содержимое раздела изменилось при восстановлении кнопки"
+                    )
+            else:
                 stamp = datetime.now(UTC).isoformat()
-                for p in items:
-                    p.update(
+                for product in items:
+                    product.update(
                         category=category.external_id,
                         category_path=category.path,
                         category_url=category.url,
@@ -744,55 +829,44 @@ class Crawl:
                     codes=codes,
                     observed_at=stamp,
                     url=page.url,
+                    total=total,
                 )
                 await self.save(category.external_id, entry, items)
                 history.append(entry)
-                previous.update(codes)
-            if not following:
-                if number < resume:
-                    raise SourceFormatError("Исчезла кнопка продолжения")
-                return
-            if self.limit and number >= self.limit:
+            if not following or self.limit and number >= self.limit:
                 return
             target = following
         raise SourceFormatError("Превышено число страниц категории")
 
     async def run(self, pages, categories, checkpoints):
-        remaining = iter(categories)
-
-        async def slot(page):
-            for category in remaining:
-                history = checkpoints.setdefault(category.external_id, [])
-                if history and not history[-1]["next"]:
-                    continue
-                try:
-                    await self.collect(page, category, history)
-                except Stop as exc:
-                    self.network.stopped = exc
-                    raise
-                except SourceFormatError as exc:
-                    if self.network.stopped:
-                        raise self.network.stopped from None
-                    await self.save(
-                        category.external_id,
-                        dict(
-                            number=len(history) + 1,
-                            state="error",
-                            next=None,
-                            codes=[],
-                            url=category.url,
-                            error=str(exc),
-                        ),
-                        [],
-                    )
-
-        tasks = [asyncio.create_task(slot(page)) for page in pages]
-        try:
-            await asyncio.gather(*tasks)
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        page = pages[0]
+        consecutive = 0
+        for category in categories:
+            history = checkpoints.setdefault(category.external_id, [])
+            if history and not history[-1]["next"]:
+                continue
+            try:
+                await self.collect(page, category, history)
+                consecutive = 0
+            except Stop as exc:
+                self.network.stopped = exc
+                raise
+            except SourceFormatError as exc:
+                if self.network.stopped:
+                    raise self.network.stopped from None
+                consecutive = consecutive + 1 if isinstance(exc, NavigationError) else 0
+                if consecutive >= 3:
+                    raise Stop(f"Три раздела подряд недоступны · {exc}") from None
+                entry = dict(
+                    number=len(history) + 1,
+                    state="error",
+                    next=None,
+                    codes=[],
+                    url=self.requested_url,
+                    error=str(exc),
+                )
+                await self.save(category.external_id, entry, [])
+                history.append(entry)
 
 
 class Rows:
@@ -838,6 +912,21 @@ class Petrovich:
         self.region, self.gold_org = region, str(gold_org)
         self.store, self.grid, self.timeout = store, grid, timeout
 
+    async def cleanup(self):
+        """Удаляем только сеансы этого источника после отзыва их конкретной аренды."""
+        async with httpx.AsyncClient(
+            base_url=self.grid.rstrip("/"), timeout=5, trust_env=False
+        ) as client:
+            response = await client.get("/status")
+            response.raise_for_status()
+            for node in response.json()["value"]["nodes"]:
+                for slot in node["slots"]:
+                    session = slot.get("session") or {}
+                    name = session.get("capabilities", {}).get("se:name", "")
+                    owner = re.fullmatch(r"petrovich:([a-f0-9]{32}):([a-f0-9]{32})", str(name))
+                    if owner and await self.store.orphaned(UUID(owner[1]), UUID(owner[2])):
+                        await close_session(client, session["sessionId"])
+
     async def register(self):
         if not REGISTRY.is_file():
             if await self.store.configured(KEY):
@@ -855,53 +944,78 @@ class Petrovich:
         if config["registry"]["sha256"] != meta["sha256"] or source["full_catalog"]:
             raise SourceFormatError("Изменились реестр или профиль неполного каталога")
         checkpoints = await self.store.checkpoints(job)
+        network = Network(self.timeout)
+        network.owner = f"petrovich:{job['id'].hex}:{job['lease_token'].hex}"
         seen = set()
-        counts = Counter(categories=len(categories), failed_categories=0)
+        counts = Counter(
+            categories=len(categories),
+            failed_categories=0,
+            completed=0,
+            unique_codes=0,
+            pages=0,
+            duplicates=0,
+        )
         failures = []
+        current = {}
 
-        def record(entry):
+        def record(entry, earlier):
             if entry["state"] == "error":
                 counts["failed_categories"] += 1
-                failures.append(
-                    {"url": entry["url"], "page": entry["number"], "error": entry["error"]}
-                )
-            else:
-                counts["pages"] += 1
-                counts["duplicates"] += len(entry["codes"]) + len(seen)
-                seen.update(entry["codes"])
+                if len(failures) < 12:
+                    failures.append(
+                        {"url": entry["url"], "page": entry["number"], "error": entry["error"]}
+                    )
+                return
+            counts["pages"] += 1
+            if entry["next"]:
+                return
+            counts["completed"] += 1
+            counts[entry["state"] + "_categories"] += 1
+            # В публикацию и итоговое число кодов входят лишь полностью пройденные разделы.
+            for mark in (*earlier, entry):
+                counts["duplicates"] += len(mark["codes"]) + len(seen)
+                seen.update(mark["codes"])
                 counts["duplicates"] -= len(seen)
-                counts["unique_codes"] = len(seen)
-            if not entry["next"]:
-                counts["completed"] += 1
-                counts[entry["state"] + "_categories"] += 1
+            counts["unique_codes"] = len(seen)
 
         for history in checkpoints.values():
-            for entry in history:
-                record(entry)
+            if history:
+                counts["pages"] += len(history) - 1
+                record(history[-1], history[:-1])
 
         def status(stage):
             return dict(
                 counts,
+                **current,
                 stage=stage,
                 region=region,
                 incomplete=bool(failures),
-                failures=failures[:12],
+                failures=failures,
+                network=dict(network.report),
                 elapsed_seconds=int((datetime.now(UTC) - job["started_at"]).total_seconds()),
             )
 
-        lock = asyncio.Lock()
+        async def before(category, number, target):
+            await self.store.heartbeat(job)
+            current.update(
+                current_category=category.external_id,
+                current_page=number,
+                current_url=category.url if target == "button" else target,
+            )
+            await progress(job, **status("Открытие страницы каталога"))
 
         async def save(key, entry, items):
-            async with lock:
-                record(entry)
-                await self.store.save(job, key, entry, items, status("Сбор страниц каталога"))
+            current.update(current_url=entry["url"])
+            record(entry, checkpoints[key])
+            await self.store.save(job, key, entry, items, status("Сбор страниц каталога"))
 
         await progress(job, **status("Открытие каталога"))
-        network = Network(self.timeout)
-        if counts["completed"] < len(categories):
+        if counts["completed"] + counts["failed_categories"] < len(categories):
             try:
                 async with tabs(self.grid, network) as pages:
-                    await Crawl(network, region, save).run(pages, categories, checkpoints)
+                    await Crawl(network, region, save, before=before).run(
+                        pages, categories, checkpoints
+                    )
             except Stop as exc:
                 await self.store.blocked(job, exc, network.report)
                 raise

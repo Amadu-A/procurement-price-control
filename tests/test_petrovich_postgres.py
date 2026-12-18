@@ -5,11 +5,13 @@ import asyncio
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select, update
 
+from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.schema import (
     index_changes,
     jobs,
@@ -22,7 +24,7 @@ from app.infrastructure.database.schema import (
     versions,
 )
 from app.infrastructure.sources import petrovich as p
-from app.workers.imports import run_listing
+from app.workers.imports import cleanup_listings, run_listing
 from tests.test_petrovich import CAT, parsed
 from tests.test_postgres import consume, create_supplier, flow, ok, upload  # noqa: F401
 
@@ -50,6 +52,66 @@ async def index(container, ids):
     results = await vectors.search(name, [[1.0, 0.0], [0.0, 1.0]], 1)
     assert [r[0][0] for r in results] == ids
     return name
+
+
+async def scheduled(c, sid):
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(sources)
+            .where(sources.c.id == sid)
+            .values(next_refresh_at=datetime.now(UTC) - timedelta(days=2))
+        )
+    ticks = await asyncio.gather(c.jobs.schedule_due(), c.jobs.schedule_due())
+    assert sorted(ticks) == [0, 1] and await c.jobs.schedule_due() == 0
+    queued = await c.listings.latest(sid)
+    assert queued["status"] == "queued"
+    return queued["id"]
+
+
+async def restart(c, job, mark, monkeypatch):
+    ident = job["id"]
+    token = job["lease_token"]
+    assert await c.listings.active_lease(ident, token)
+    assert not await c.listings.orphaned(ident, token)
+    assert not await c.listings.orphaned(uuid4(), token)
+    async with c.listings.exclusive(job) as pulse:
+        await pulse()
+        with pytest.raises(Conflict):
+            async with c.listings.exclusive(job):
+                pytest.fail("Второй обход не должен начинаться")
+    await c.listings.save(job, "2", dict(number=1, state="error", error="Сбой страницы"), [], {})
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(jobs)
+            .where(jobs.c.id == ident)
+            .values(lease_until=datetime.now(UTC) - timedelta(seconds=5))
+        )
+    with pytest.raises(Conflict):
+        await c.listings.heartbeat(job)
+    with pytest.raises(Conflict):
+        await c.listings.save(job, CAT.external_id, {"number": 2}, [], {})
+    await c.jobs.recover()
+    assert (await c.jobs.get(ident))["status"] == "queued"
+    assert await c.listings.checkpoints(job) == {CAT.external_id: [mark]}
+    current, _ = await c.jobs.claim(ident)
+    assert await c.listings.orphaned(ident, token)
+    assert not await c.listings.orphaned(ident, current["lease_token"])
+    assert not await c.listings.active_lease(ident, token)
+    async with c.listings.exclusive(current):
+        await c.listings.heartbeat(current)
+    adapter = c.listing_adapters[p.KEY]
+    monkeypatch.setattr(adapter, "cleanup", AsyncMock())
+    stale = c.storage.staging(ident).with_suffix(f".{token}.jsonl")
+    active = c.storage.staging(ident).with_suffix(f".{current['lease_token']}.jsonl")
+    other = c.storage.staging(uuid4()).with_suffix(f".{token}.jsonl")
+    for path in (stale, active, other):
+        path.write_text("{}", encoding="utf-8")
+    await cleanup_listings(c)
+    assert not stale.exists() and active.exists() and other.exists()
+    adapter.cleanup.assert_awaited_once()
+    active.unlink()
+    other.unlink()
+    return current
 
 
 async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
@@ -89,32 +151,14 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     assert "Петрович · каталог сайта" in html and "Обновить каталог" in html
     assert "Обновление по расписанию" in html and "Обновление цен не подключено" not in html
     assert await c.listings.latest(sid) is None
-    async with c.engine.begin() as conn:
-        await conn.execute(
-            update(sources)
-            .where(sources.c.id == sid)
-            .values(next_refresh_at=datetime.now(UTC) - timedelta(days=2))
-        )
-    assert await c.jobs.schedule_due() == 1 and await c.jobs.schedule_due() == 0
-    queued = await c.listings.latest(sid)
-    assert queued["status"] == "queued"
+    queued_id = await scheduled(c, sid)
     url = f"/api/v1/sources/{sid}/refresh"
     ident = UUID(ok(await client.post(url), 202)["id"])
-    assert ident == queued["id"]
+    assert ident == queued_id
     claimed, other_claim = await asyncio.gather(c.jobs.claim(ident), c.jobs.claim(ident))
     assert bool(claimed) != bool(other_claim)
     job, source = claimed or other_claim
     assert source["id"] == sid and source["next_refresh_at"] > datetime.now(UTC)
-    await c.listings.heartbeat(job)
-    async with c.engine.begin() as conn:
-        await conn.execute(
-            update(jobs)
-            .where(jobs.c.id == ident)
-            .values(lease_until=datetime.now(UTC) - timedelta(seconds=5))
-        )
-    await c.jobs.recover()
-    assert (await c.jobs.get(ident))["status"] == "queued"
-    job, _ = await c.jobs.claim(ident)
     mark = dict(number=1, state="products", url=CAT.url, codes=["603758"], next=None)
 
     def product(code, name=None):
@@ -139,10 +183,29 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
             )
         return data
 
-    await c.listings.save(job, CAT.external_id, mark, [product("603758")], {"pages": 1})
+    progress = dict(
+        stage="Сбор страниц каталога",
+        pages=1,
+        categories=2,
+        completed=1,
+        unique_codes=1,
+        current_category=CAT.external_id,
+        current_page=1,
+        current_url=CAT.url,
+        elapsed_seconds=27750,
+        network={"bytes": 5056},
+    )
+    await c.listings.save(job, CAT.external_id, mark, [product("603758")], progress)
+    active = ok(await client.get("/api/v1/operations"))[0]
+    assert active["job_id"] == str(ident) and active["details"]["current_url"] == CAT.url
+    html = (await client.get("/journal")).text
+    assert "Категорий пройдено 1 из 2" in html and "7:42:30" in html
+    assert "5056 байт" in html and "Следующий запуск" in html and CAT.url in html
+    job = await restart(c, job, mark, monkeypatch)
     base = f"/api/v1/jobs/{ident}"
     ok(await client.post(base + "/listing/cancel"), 202)
     assert ok(await client.get(base))["status"] == "cancelled"
+    assert await c.listings.orphaned(ident, job["lease_token"])
     ok(await client.post(base + "/listing/resume"), 202)
     assert (await c.listings.checkpoints(job))["12106"] == [mark]
 
@@ -150,11 +213,11 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     visited = []
 
     @asynccontextmanager
-    async def tabs(*args):
-        yield [type("Tab", (), {"url": CAT.url})() for _ in range(3)]
+    async def tabs(*args, **kwargs):
+        yield [type("Tab", (), {"url": CAT.url})()]
 
     async def open_page(self, page, category, *args):
-        if cycle == 6:
+        if cycle == 6 and category != CAT:
             raise p.Stop("Ограничение частоты", 429, temporary=False, retry_after=3600)
         visited.append(category.external_id)
         page.url = category.url
@@ -195,6 +258,7 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
         return result["progress"], await state(sid)
 
     first, before = await run(ident)
+    assert "Новых предложений · 3" in (await client.get("/journal")).text
     assert visited == ["2"]
     assert (
         first["duplicates"] == 1 and first["new_offers"] == 3 and first["price_discrepancies"] == 1
@@ -222,7 +286,10 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     previous_marks = await marks()
     assert len(previous_marks) == 2
     cycle = 2
-    second, after = await run(await c.jobs.enqueue(sid, "operator"))
+    second_id = await scheduled(c, sid)
+    assert second_id != ident
+    second, after = await run(second_id)
+    assert visited == ["2", "12106", "2"] and second["next_refresh_at"]
     assert second["new_offers"] == 1 and second["new_versions"] == 2
     assert before["0001"].current_version_id == after["0001"].current_version_id
     assert after["603758"].id == before["603758"].id
@@ -301,11 +368,26 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     await run_listing(c, failed, active)
     status = await c.jobs.get(failed_id)
     assert status["status"] == "failed" and status["progress"]["http_status"] == 429
+    assert status["progress"]["next_refresh_at"]
+    assert list(await c.listings.checkpoints(failed)) == ["12106"]
     assert (await c.catalog.get_source(sid))["connection_http_status"] == 429
     assert (await client.post(f"/api/v1/jobs/{failed_id}/listing/resume")).status_code == 409
+    assert await c.jobs.schedule_due() == 0
+    assert await scheduled(c, sid) == failed_id
     deferred = await c.jobs.enqueue(sid, "operator")
-    assert await c.jobs.claim(deferred) is None
-    await c.listings.control(deferred, "operator", False)
+    assert deferred == failed_id and await c.jobs.claim(deferred) is None
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(jobs)
+            .where(jobs.c.id == deferred)
+            .values(retry_at=datetime.now(UTC) - timedelta(seconds=1))
+        )
+    cycle = 5
+    visited.clear()
+    resumed, active = await c.jobs.claim(deferred)
+    await run_listing(c, resumed, active)
+    assert visited == ["2"] and (await c.jobs.get(deferred))["status"] == "succeeded"
+    assert not await c.listings.checkpoints(resumed)
     print(
         "Снимки",
         [
