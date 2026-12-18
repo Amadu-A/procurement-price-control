@@ -160,3 +160,41 @@ def test_one_navigation_even_on_denial(timeout):
     assert seen == ["goto", 10, "screen"] and result["navigation_count"] == 1
     assert ("navigation_error" in result) == timeout
     assert not result["after"]["loaded"] and result["dom"]["access_denied"]
+
+
+def test_temporary_denial():
+    assert d.access_denied("Доступ временно\nограничен")
+    assert d.access_denied("Доступ к сайту временно ограничен")
+    assert not d.access_denied("Доступ открыт")
+
+
+def test_unanswered_requests():
+    class Req:
+        resource_type = "fetch"
+        url = d.TARGET + "?s=test-secret"
+        method = "POST"
+
+    events = d.Events()
+    events.requested(Req())
+    events.close_pending()
+    tracker = d.Performance(events)
+    tracker.consume(
+        [
+            {
+                "message": json.dumps(
+                    {
+                        "message": {
+                            "method": "Network.requestWillBeSent",
+                            "params": dict(
+                                requestId="x", request=dict(url=Req.url, method="POST"), type="XHR"
+                            ),
+                        }
+                    }
+                )
+            }
+        ]
+    )
+    tracker.close_pending()
+    assert [x["type"] for x in events.items] == ["fetch", "xhr"]
+    assert all(x["status"] is None and x["pending"] for x in events.items)
+    assert "test-secret" not in json.dumps(events.items)

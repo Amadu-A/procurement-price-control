@@ -154,6 +154,18 @@ def offline(data: dict) -> dict:
     )
 
 
+def access_denied(text: str) -> bool:
+    """Применяется и к уже сохранённому фрагменту без повторной загрузки страницы."""
+    return bool(
+        re.search(
+            r"доступ (?:к .{0,80} )?(?:временно )?(?:ограничен|запрещ[её]н|заблокирован)\b"
+            r"|access denied|forbidden|ваш (?:запрос|ip).{0,40}заблокирован",
+            " ".join(text.split()),
+            re.I,
+        )
+    )
+
+
 def summarize(data: dict) -> dict:
     try:
         info = offline(data)
@@ -168,13 +180,7 @@ def summarize(data: dict) -> dict:
     data["title"] = clean(data["title"])
     screen = data["title"] + "\n" + note
     data["fragment"] = clean(text)
-    data["access_denied"] = bool(
-        re.search(
-            r"доступ (?:к .{0,80} )?(?:ограничен|запрещ[её]н|заблокирован)|access denied|forbidden|ваш (?:запрос|ip).{0,40}заблокирован",
-            screen,
-            re.I,
-        )
-    )
+    data["access_denied"] = access_denied(screen)
     data["captcha"] |= bool(
         re.search(
             r"captcha|подтвердите,? что вы (?:не робот|человек)|введите код с картинки|проверка безопасности",
@@ -201,6 +207,7 @@ class Events:
     def __init__(self):
         self.items = []
         self.denied = {}
+        self.unanswered = {}
         self.start = time.monotonic()
         self.wall = time.time()
 
@@ -230,8 +237,25 @@ class Events:
         except Exception:
             return req.url == TARGET
 
+    def requested(self, req):
+        if req.resource_type in TYPES:
+            self.unanswered[req] = self.elapsed()
+
+    def close_pending(self):
+        for req, at in self.unanswered.items():
+            self.add(
+                req.resource_type,
+                req.url,
+                at=at,
+                method=req.method,
+                main=self.main_document(req),
+                pending=True,
+            )
+        self.unanswered.clear()
+
     def response(self, r):
         req = r.request
+        self.unanswered.pop(req, None)
         typ = req.resource_type
         if typ in TYPES or r.status == 429:
             entry = self.add(
@@ -273,6 +297,7 @@ class Events:
             entry["read_error"] = error_name(exc)
 
     def failed(self, req):
+        self.unanswered.pop(req, None)
         if req.resource_type in TYPES:
             self.add(
                 req.resource_type,
@@ -336,6 +361,7 @@ class Performance:
                 self.frame = p.get("frameId")
             self.pending[key] = dict(
                 type=typ,
+                at=at,
                 url=req["url"],
                 method=req.get("method"),
                 main=typ == "document" and self.frame == p.get("frameId"),
@@ -356,8 +382,22 @@ class Performance:
         elif method == "Network.loadingFinished":
             self.pending.pop(key, None)
 
+    def close_pending(self):
+        for src in self.pending.values():
+            if src["type"] in TYPES and not src.get("answered"):
+                self.events.add(
+                    src["type"],
+                    src["url"],
+                    at=src["at"],
+                    method=src["method"],
+                    main=src["main"],
+                    pending=True,
+                )
+        self.pending.clear()
+
     def response(self, key, r, at, typ=None):
         src = self.pending.get(key, {})
+        src["answered"] = True
         typ = typ or src.get("type")
         if typ in TYPES or r.get("status") == 429:
             self.events.add(
@@ -426,6 +466,7 @@ def playwright_case(args, result, events, path):
             page = context.new_page()
             if len(context.pages) != 1:
                 raise RuntimeError("Нарушена изоляция сессии")
+            page.on("request", events.requested)
             page.on("response", events.response)
             page.on("requestfailed", events.failed)
             page.on("requestfinished", events.finished)
@@ -444,6 +485,7 @@ def playwright_case(args, result, events, path):
                 lambda: None,
             )
         finally:
+            events.close_pending()
             browser.close()
 
 
@@ -518,6 +560,7 @@ def selenium_case(args, result, events, path):
             lambda: path.write_bytes(driver.get_screenshot_as_png()),
             collect,
         )
+        tracker.close_pending()
 
 
 def save(path, data):

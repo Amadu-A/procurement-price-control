@@ -48,7 +48,7 @@ xvfb-run -a -e .tmp/logs/petrovich-xvfb.log "$PY" -m scripts.diagnose_petrovich 
 Используйте совместимый ChromeDriver из Chrome for Testing, распакованный в `.tmp/temp/chromedriver-win64`. Пакет Selenium нужен только для шагов 3 и 4. Устанавливается во временный каталог, вне среды проекта.
 
 ```powershell
-uv pip install --python .tmp/venv-312/Scripts/python.exe --target .tmp/temp/petrovich-selenium 'selenium>=4.30,<5' --cache-dir .tmp/temp/uv-petrovich
+uv pip install --python .tmp/venv-312/Scripts/python.exe --target .tmp/temp/petrovich-selenium 'selenium==4.55.0' --cache-dir .tmp/temp/uv-petrovich
 $env:PYTHONPATH="$PWD/.tmp/temp/petrovich-selenium;$env:PYTHONPATH"
 & .tmp/venv-312/Scripts/python.exe -m scripts.diagnose_petrovich --driver selenium --binary "$env:LOCALAPPDATA/ms-playwright/chromium-1248/chrome-win64/chrome.exe" --chromedriver "$PWD/.tmp/temp/chromedriver-win64/chromedriver.exe"
 ```
@@ -58,7 +58,7 @@ $env:PYTHONPATH="$PWD/.tmp/temp/petrovich-selenium;$env:PYTHONPATH"
 Клиент запускается на узле, Chromium работает в существующем Grid с его штатной сетевой изоляцией. Команда рассчитана на одну частную сеть браузерного сервиса. Внутренний порт соответствует `SUPPLIER_BROWSER_URL` проекта. Не публикуйте его наружу.
 
 ```bash
-"$HOME/.local/bin/uv" pip install --python "$PY" --target .tmp/temp/petrovich-selenium 'selenium>=4.30,<5' --cache-dir .tmp/temp/uv-petrovich
+"$HOME/.local/bin/uv" pip install --python "$PY" --target .tmp/temp/petrovich-selenium 'selenium==4.55.0' --cache-dir .tmp/temp/uv-petrovich
 GRID_ID=$(bash scripts/compose.sh ps -q procurement-browser </dev/null)
 GRID_IP=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$GRID_ID")
 test -n "$GRID_IP"
@@ -70,7 +70,7 @@ export PYTHONPATH="$PWD/.tmp/temp/petrovich-selenium:$PYTHONPATH"
 ## Интерпретация и проверка
 
 - Навигация ограничена 30 с. Первый замер выполняется после DOMContentLoaded (у WebDriver — eager) либо по ошибке. Затем страница работает ещё 10 с без взаимодействия. Самостоятельные запросы и перенаправления страницы записываются отдельно. При 429 соблюдайте Retry-After. При прямом запрете дальнейшего доступа прекратите соответствующие проверки. Не повторяйте навигацию при отказе и не взаимодействуйте с CAPTCHA или формой входа.
-- В `.tmp/reports/petrovich-diagnostics/<система>-<драйвер>-<UTC>/` лежат result.json, events.json и screen.png при доступности снимка. Время t отсчитывается от старта браузерного сценария. Значение null для status означает отсутствие измеренного HTTP-статуса. Проверьте снимок перед передачей. Журнал исключает параметры URL, полные заголовки, тела запросов и сообщения консоли. Диагностические признаки короткого ответа 403 в Playwright извлекаются из уже полученного ответа.
+- В `.tmp/reports/petrovich-diagnostics/<система>-<драйвер>-<UTC>/` лежат result.json, events.json и screen.png при доступности снимка. Время t отсчитывается от старта браузерного сценария. Значение null для status означает отсутствие измеренного HTTP-статуса. Признак pending помечает запросы без ответа или ошибки к завершению наблюдения, для них указано время начала запроса. Проверьте снимок перед передачей. Журнал исключает параметры URL, полные заголовки, тела запросов и сообщения консоли. Диагностические признаки короткого ответа 403 в Playwright извлекаются из уже полученного ответа.
 - Сопоставьте dom и after. Счётчик count показывает число узлов в списке, visible — узлы с геометрией без скрытой видимости, unique_codes — число разных цифровых кодов. Для успеха проверьте видимые коды, фрагмент и примеры реальных товаров. analysis.parsed показывает результат item, analysis.moscow — отдельный результат extract с проверкой региона, страницы и пагинации. Город без подтверждения не приравнивается к Москве. Ноль карточек при 200 не доказывает доступность.
 - Синтаксис и тесты не требуют доступа к сайту.
 
