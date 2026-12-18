@@ -126,6 +126,18 @@ def apply_discounts(
     return result, [str(rule["id"]) for rule in rules], False
 
 
+def conditional_amount(offer: dict, context: dict) -> Decimal | None:
+    """Дополнительный тариф допускается только для явно настроенного получателя."""
+    terms = offer.get("source_terms") or {}
+    tariff = terms.get("conditional_tariff") or {}
+    buyer = context.get("organization_guid")
+    if buyer and str(buyer) == tariff.get("organization_guid"):
+        amount = terms.get("additional_prices", {}).get(tariff.get("label"))
+        if amount:
+            return Decimal(amount)
+    return None
+
+
 def needs_public_retail(offer: dict, context: dict) -> bool:
     """Розница из персонального прайса при отсутствии применимой персональной цены."""
     if not (offer.get("source_terms") or {}).get("personal_price_without_recipient"):
@@ -145,6 +157,8 @@ def estimate(
     *,
     supplier_subtotal: Decimal | None = None,
 ) -> dict[str, Any]:
+    if amount := conditional_amount(offer, context):
+        offer = {**offer, "listed_price": amount, "discount_included": True}
     purchase = commercial_quantity(quantity, offer)
     missing = []
     if not (offer.get("pack_quantity") or offer.get("order_increment")):

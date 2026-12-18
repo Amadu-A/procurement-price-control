@@ -1,6 +1,8 @@
 # app/infrastructure/database/imports.py
 """Пакетная публикация снимка и неизменяемая история цен."""
 
+from collections import Counter
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from itertools import batched
 from time import perf_counter
@@ -23,7 +25,8 @@ from app.infrastructure.database.enrichment_jobs import (
     enqueue_selective,
     invalidate_changed,
 )
-from app.infrastructure.database.product_identity import ProductIdentityRepository
+from app.infrastructure.database.jobs import log
+from app.infrastructure.database.product_identity import Plan, ProductIdentityRepository
 from app.infrastructure.database.rashwork_offers import reconcile
 from app.infrastructure.database.schema import (
     observations,
@@ -262,6 +265,74 @@ class Publisher:
         price_id: UUID,
         previous_id: UUID | None = None,
     ) -> dict:
+        if not source["config"].get("listing"):
+            return await self.publish_rows(conn, source, parsed, price_id, previous_id)
+        # Снимок уже сгруппирован по коду. Не загружаем его целиком в план идентификации.
+        counts = Counter()
+        for batch in batched(parsed.rows, self.batch_size):
+            part = replace(parsed, rows=batch, counts={})
+            counts.update(await self.publish_rows(conn, source, part, price_id, previous_id))
+        counts["supplier_products"] = await conn.scalar(
+            select(func.count(func.distinct(offers.c.product_id))).where(
+                offers.c.supplier_id == source["supplier_id"], offers.c.is_available_in_source
+            )
+        )
+        return {**parsed.counts, **counts}
+
+    async def listing_plan(self, conn, source, incoming, rows, price_id):
+        """Для уже известного описания сохраняем привязку без нового сопоставления."""
+        prior = {
+            r.source_item_key: r
+            for r in await conn.execute(
+                text("""
+            SELECT o.source_item_key,o.product_id,o.is_available_in_source,
+                   old.payload->'_identity' AS facts,old.payload->'param' AS params
+            FROM supplier_offers o LEFT JOIN LATERAL (
+                SELECT i.original_payload AS payload FROM price_list_items i
+                WHERE i.offer_id=o.id AND i.source_id=o.source_id AND i.is_primary AND i.price_list_id IS NOT NULL
+                ORDER BY i.id DESC LIMIT 1
+            ) old ON true WHERE o.source_id=:source AND o.source_item_key=ANY(CAST(:keys AS text[]))
+        """),
+                dict(source=source["id"], keys=[key[1] for key, _, _ in incoming]),
+            )
+        }
+        data = {item_key(r): r for r in rows}
+        pending = []
+        related = set()
+        conflicts = {}
+        for key, facts, context in incoming:
+            previous = prior.get(key[1])
+            row = data[key[1]]
+            if differences := row["raw"].get("price_conflicts"):
+                conflicts[key[1]] = differences
+            if previous is None or previous.facts != facts:
+                pending.append((key, facts, context))
+            else:
+                context["_identity"] = facts
+                if previous.params != row["raw"].get(
+                    "param"
+                ) or previous.is_available_in_source != row["values"].get(
+                    "is_available_in_source", True
+                ):
+                    related.add(previous.product_id)
+        if conflicts:
+            await log(
+                conn,
+                "listing_discrepancy",
+                "import",
+                "succeeded",
+                source_id=source["id"],
+                details={"price_list_id": str(price_id), "amounts": conflicts},
+            )
+        plan, old = await self.identity.plan(conn, pending, source) if pending else (Plan(), {})
+        for code, prior_row in prior.items():
+            plan.targets.setdefault((source["id"], code), prior_row.product_id)
+        plan.affected.update(related)
+        plan.affected.update(plan.targets[key] for key, _, _ in pending)
+        return plan, old
+
+    async def publish_rows(self, conn, source, parsed, price_id, previous_id):
+        listing = source["config"].get("listing")
         links: dict[str, tuple[UUID, UUID]] = {}
         totals = {
             "new_products": 0,
@@ -281,7 +352,10 @@ class Publisher:
             totals["matched_series_offers"] = promoted + len(historical)
         incoming, rows = await prepare(conn, source, parsed.rows, historical, price_id)
         identity_start = perf_counter()
-        plan, old = await self.identity.plan(conn, incoming, source)
+        if listing:
+            plan, old = await self.listing_plan(conn, source, incoming, rows, price_id)
+        else:
+            plan, old = await self.identity.plan(conn, incoming, source)
         facts = {key[1]: context["_identity"] for key, _, context in incoming}
         total = len(facts) + len(historical)
         totals.update(
@@ -399,7 +473,7 @@ class Publisher:
                     },
                 )
             )
-        if not recovery:
+        if not recovery and not listing:
             if source["full_catalog"] or source["kind"] == "openapi":
                 totals["disabled_items"] = await self.disable_missing(conn, source["id"], links)
             await supersede(conn, source, links)
@@ -425,6 +499,8 @@ class Publisher:
                 await enqueue_cards(conn, batch)
         if recovery:
             return {**totals, "links": links, "selected": rows.selected}
+        if listing:
+            return totals
         totals["supplier_products"] = await conn.scalar(
             select(
                 func.count(

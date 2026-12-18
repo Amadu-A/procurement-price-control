@@ -7,6 +7,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -120,6 +121,8 @@ class Settings(BaseSettings):
     upload_max_rows: int = Field(gt=0)
     upload_max_cells: int = Field(gt=0)
     supplier_timezone: str
+    petrovich_price_region: str = Field(min_length=1, max_length=100)
+    petrovich_gold_organization_guid: UUID | Literal[""] = ""
     http_timeout_seconds: int = Field(gt=0, le=120)
     supplier_browser_url: str
     price_pdf_max_pages: int = Field(ge=1, le=1000)

@@ -98,7 +98,7 @@ class PriceListResult(ObjectResult):
 
 class JobResult(ObjectResult):
     source_id: UUID
-    status: Literal["queued", "running", "succeeded", "failed"]
+    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
     progress: dict
     error: str | None
     created_at: datetime

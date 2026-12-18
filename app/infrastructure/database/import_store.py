@@ -7,7 +7,7 @@ from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 
 from app.application.import_price import ImportFile
 from app.application.source_ports import SourceDownload, SourceFormatError, SourcePriceList
@@ -17,7 +17,14 @@ from app.infrastructure.database.imports import Publisher, item_key, latest, ver
 from app.infrastructure.database.jobs import Conflict, JobRepository
 from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.rashwork_offers import CATALOG
-from app.infrastructure.database.schema import observations, price_lists, source_conflicts, sources
+from app.infrastructure.database.schema import (
+    jobs,
+    listing_pages,
+    observations,
+    price_lists,
+    source_conflicts,
+    sources,
+)
 from app.infrastructure.storage import Storage, digest
 
 
@@ -200,7 +207,8 @@ class ImportStore:
                     conn, job, source, previous, file.download, "unchanged_file"
                 )
                 return
-            retained = await self.retained_identity(conn, previous, parsed)
+            listing = source["config"].get("listing")
+            retained = {} if listing else await self.retained_identity(conn, previous, parsed)
             if same_file:
                 await self.verify_reprocessed_keys(conn, previous, parsed)
             elif previous and (old_key := previous["summary"].get("key_profile_hash")):
@@ -262,7 +270,7 @@ class ImportStore:
                 file.sha256,
                 parsed.price_date.isoformat() if parsed.price_date else "undated",
                 extension="html"
-                if source["kind"] == "web"
+                if source["kind"] == "web" and not listing
                 else parsed.counts.get("file_format", "xlsx"),
                 previous_path=previous["path"] if same_file else None,
             )
@@ -286,6 +294,14 @@ class ImportStore:
                     accepted_at=func.clock_timestamp(),
                 )
             )
+            if listing:
+                await conn.execute(
+                    delete(listing_pages).where(
+                        listing_pages.c.job_id.in_(
+                            select(jobs.c.id).where(jobs.c.source_id == source["id"])
+                        )
+                    )
+                )
             await self.jobs.finish(conn, job, summary=summary)
 
     async def rotate(self, source_id) -> None:

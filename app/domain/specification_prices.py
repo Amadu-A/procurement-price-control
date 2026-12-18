@@ -11,6 +11,7 @@ from app.domain.pricing import (
     HUNDRED,
     applies,
     apply_discounts,
+    conditional_amount,
     discount_candidates,
     needs_public_retail,
 )
@@ -135,6 +136,8 @@ def source_tariffs(offer: dict, context: dict):
     if role == "retail_price" and not retail and not api:
         retail = number(offer.get("listed_price"))
     r = tax(offer, "retail_price", retail, desired) if retail else None
+    if not api and (amount := conditional_amount(offer, context)):
+        return tax(offer, "listed_price", amount, desired), r, "contract", False
     if needs_public_retail(offer, context):
         if r:
             return r, r, "retail", False

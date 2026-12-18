@@ -184,7 +184,45 @@ function initializeEditor(form) {
     readiness();
 }
 
+function initializeListing(section) {
+    const card = section.closest("[data-supplier-details]");
+    const id = section.dataset.activeJob;
+    const mark = "listing-" + section.dataset.listing;
+    if (location.hash === "#" + mark) card.open = true;
+    section.querySelectorAll("[data-listing-action]").forEach(button => {
+        button.addEventListener("click", () => withFeedback(button, section, async () => {
+            await api("/api/v1" + button.dataset.listingAction, "POST");
+            history.replaceState(null, "", "#" + mark);
+            location.reload();
+        }));
+    });
+    if (!id) return;
+    const poll = async () => {
+        try {
+            if (card.open && !document.hidden) {
+                const job = await api("/api/v1/jobs/" + id);
+                if (!["running", "queued"].includes(job.status)) {
+                    history.replaceState(null, "", "#" + mark);
+                    location.reload();
+                    return;
+                }
+                const p = job.progress;
+                section.querySelector("[data-listing-progress]").textContent = [
+                    p.stage, "Категорий " + (p.completed || 0) + " из " + (p.categories || "—"),
+                    "Страниц " + (p.pages || 0), "Кодов " + (p.unique_codes || 0),
+                    "Ошибок " + (p.failed_categories || 0), (p.elapsed_seconds || 0) + " с",
+                ].join(" · ");
+            }
+        } catch (error) {
+            message(section, error.message, true);
+        }
+        setTimeout(poll, 5000);
+    };
+    poll();
+}
+
 export function initializeSuppliers() {
+    document.querySelectorAll("[data-listing]").forEach(initializeListing);
     const dialog = document.querySelector("[data-supplier-dialog]");
     document.querySelector("[data-add-supplier]")?.addEventListener("click", () => dialog.showModal());
     dialog?.querySelector("[data-cancel-new-supplier]").addEventListener("click", () => dialog.close());

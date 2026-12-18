@@ -73,6 +73,35 @@ async def candidate_products(conn, source, incoming):
     )
     brands = {normalized(v["brand"]) for _, v, _ in incoming if v.get("brand")}
     profile = source["config"].get("parser")
+    if source["config"].get("listing"):
+        # Ограничиваем чтение самим пакетом. Отбор лишь даёт кандидатов общему group_products.
+        names = {normalized(v["name"]) for _, v, _ in incoming}
+        mentions = {
+            part
+            for name in names
+            for part in re.findall(r"[\w./-]+", name)
+            if len(part) >= 4 and any(c.isdigit() for c in part)
+        }
+        return list(
+            await conn.scalars(
+                text("""
+            SELECT product_id FROM supplier_offers WHERE
+                (source_id=:source AND source_item_key=ANY(CAST(:keys AS text[])))
+                OR lower(mpn_raw)=ANY(CAST(:codes AS text[]))
+                OR lower(supplier_article)=ANY(CAST(:codes AS text[]))
+                OR lower(original_name)=ANY(CAST(:names AS text[]))
+            UNION SELECT id FROM products WHERE archived_at IS NULL
+                AND normalized_mpn=ANY(CAST(:tokens AS text[]))
+        """),
+                dict(
+                    source=source["id"],
+                    keys=[k[1] for k, _, _ in incoming],
+                    codes=codes,
+                    names=list(names),
+                    tokens=list(mentions.union(codes)),
+                ),
+            )
+        )
     if profile == KPSR_PROFILE:
         # Шаблон без Kv не является артикулом. Подбираем все публикации семейств,
         # включая прежние редакции этого источника без артикулов.

@@ -41,8 +41,12 @@ async def wait(container: Container, ident: UUID, seconds: int) -> int:
 
 async def configure_supplier_profiles(container: Container) -> None:
     """Применяет политику источников и настройки известных форматов через обычное сохранение."""
+    for adapter in container.listing_adapters.values():
+        await adapter.register()
     for ident in await container.catalog.online_source_ids():
         source = await container.catalog.get_source(ident)
+        if source["adapter"] in container.listing_adapters:
+            continue
         prepared = await container.connections.prepare(source, {})
         if source["config"] != prepared.values["config"]:
             await container.catalog.change_source(

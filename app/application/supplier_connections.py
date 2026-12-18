@@ -146,6 +146,10 @@ class SupplierConnections:
         return result
 
     def settings(self, current: dict | None, changes: dict) -> dict:
+        if (current and current["config"].get("listing")) or (changes.get("config") or {}).get(
+            "listing"
+        ):
+            raise ConnectionSettingsError("Профиль обхода управляется реестром поставщика")
         defaults = {
             "name": PRIMARY_SOURCE_NAME,
             "url": None,

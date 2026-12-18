@@ -149,8 +149,26 @@ class JobRepository:
                     )
                 return active
             ident = job_id or uuid4()
+            if (
+                source["config"].get("listing")
+                and source["next_refresh_at"]
+                and source["next_refresh_at"] <= now()
+            ):
+                await conn.execute(
+                    update(sources)
+                    .where(sources.c.id == source_id)
+                    .values(next_refresh_at=next_check(source, now(), self.timezone))
+                )
             await self.queue_job(
-                conn, ident, source_id, actor, filename, received_at, request_sha256, offer_id
+                conn,
+                ident,
+                source_id,
+                actor,
+                filename,
+                received_at,
+                request_sha256,
+                offer_id,
+                source,
             )
             if idempotency_key:
                 await conn.execute(
@@ -173,9 +191,21 @@ class JobRepository:
         received_at=None,
         request_sha256=None,
         offer_id=None,
+        source=None,
     ):
+        params = {}
+        retry = None
+        if source and source["config"].get("listing"):
+            params = {"listing": True, "retry_revision": source["revision"]}
+            retry = await conn.scalar(
+                select(func.max(jobs.c.retry_at)).where(
+                    jobs.c.source_id == source_id, jobs.c.retry_at > now()
+                )
+            )
         await conn.execute(
             insert(jobs).values(
+                parameters=params,
+                retry_at=retry,
                 id=ident,
                 source_id=source_id,
                 actor=actor,
@@ -228,7 +258,7 @@ class JobRepository:
                     )
                 ):
                     continue
-                await self.queue_job(conn, uuid4(), ident, "scheduler")
+                await self.queue_job(conn, uuid4(), ident, "scheduler", source=source)
                 await conn.execute(
                     update(sources)
                     .where(sources.c.id == ident)
@@ -244,6 +274,13 @@ class JobRepository:
             if source_id is not None:
                 await self.lock_source(conn, source_id)
             kind = await conn.scalar(select(sources.c.kind).where(sources.c.id == source_id))
+            listing = (
+                await conn.scalar(
+                    select(jobs.c.parameters["listing"].as_boolean()).where(jobs.c.id == job_id)
+                )
+                if kind == "web"
+                else False
+            )
             timeout = self.vi_timeout if kind == "openapi" else self.timeout
             job = (
                 (
@@ -260,7 +297,7 @@ class JobRepository:
                             retry_at=None,
                             attempts=jobs.c.attempts + 1,
                             started_at=func.coalesce(jobs.c.started_at, func.now()),
-                            lease_until=now() + timedelta(seconds=timeout + 60),
+                            lease_until=now() + timedelta(seconds=120 if listing else timeout + 60),
                             lease_token=token,
                         )
                         .returning(jobs)
@@ -427,6 +464,18 @@ class JobRepository:
         if count.rowcount != 1:
             raise Conflict("Аренда задания истекла")
         changes = {"last_error": error}
+        if (job.get("parameters") or {}).get("listing"):
+            partial = bool(summary and summary.get("incomplete"))
+            if partial:
+                changes["last_error"] = "Неполный обход. Не обработано категорий: " + str(
+                    summary["failed_categories"]
+                )
+            changes.update(
+                connection_ok=not error and not partial,
+                connection_checked_at=func.clock_timestamp(),
+                connection_http_status=200 if not error else None,
+                connection_error=changes["last_error"],
+            )
         if not error:
             changes["last_checked_at"] = func.clock_timestamp()
         if job["source_id"] and job["kind"] != "offer_quote":
@@ -489,7 +538,7 @@ class JobRepository:
                 if stale is None:
                     continue
                 job = dict(stale)
-                if job["attempts"] >= 3:
+                if job["attempts"] >= 3 and not job["parameters"].get("listing"):
                     await self.finish(conn, job, error="Истекло время работы обработчика")
                 else:
                     await conn.execute(

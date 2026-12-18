@@ -154,6 +154,14 @@ async def refresh(
     return job_link(await c(request).jobs.enqueue(source_id, user, idempotency_key=idempotency_key))
 
 
+@router.post("/jobs/{job_id}/listing/{action}", status_code=202)
+async def control_listing(
+    request: Request, job_id: UUID, action: Literal["cancel", "resume"]
+) -> JobAccepted:
+    await c(request).listings.control(job_id, actor(request), resume=action == "resume")
+    return job_link(job_id)
+
+
 async def save_upload(container, file: UploadFile, target: Path) -> str:
     size = 0
     sha256 = hashlib.sha256()

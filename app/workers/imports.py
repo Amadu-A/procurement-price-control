@@ -17,7 +17,7 @@ from app.settings import Settings
 logger = logging.getLogger(__name__)
 
 
-async def process(container: Container, message) -> None:
+async def process(container: Container, message, tasks=None) -> None:
     async with message.process(requeue=True):
         await container.terms.pin()
         try:
@@ -56,41 +56,72 @@ async def process(container: Container, message) -> None:
                 except Conflict:
                     pass
             return
-        try:
-            if job["kind"] == "refresh":
-                revision = job["parameters"].get("retry_revision", source["revision"])
-                if not source["enabled"] or not source["url"] or revision != source["revision"]:
-                    raise Conflict(
-                        "Источник отключён или изменён. Проверьте настройки перед новым запуском"
-                    )
-            operation = (
-                container.refresh_offer_quote
-                if job["kind"] == "offer_quote"
-                else container.import_price
-            )
-            await operation.execute(job, source, container.jobs.progress)
-        except (SourceAccessError, SourceFormatError, Conflict) as error:
-            if (
-                job["kind"] == "refresh"
-                and isinstance(error, SourceAccessError)
-                and error.temporary
-                and await container.jobs.defer_refresh(
-                    job, source["revision"], str(error), error.retry_after
+        if job["parameters"].get("listing") and tasks is not None:
+            # ACK после аренды в PostgreSQL. Долгий обход не держит слот RabbitMQ.
+            tasks.create_task(run_listing(container, job, source))
+            return
+        await run_import(container, job, source)
+
+
+async def run_listing(container, job, source):
+    async def pulse():
+        while True:
+            await asyncio.sleep(5)
+            await container.listings.heartbeat(job)
+
+    work = asyncio.create_task(run_import(container, job, source))
+    heartbeat = asyncio.create_task(pulse())
+    try:
+        done, _ = await asyncio.wait((work, heartbeat), return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    except Conflict:
+        return
+    except Exception as exc:
+        logger.error("Прерван обход %s (%s)", job["id"], type(exc).__name__)
+    finally:
+        work.cancel()
+        heartbeat.cancel()
+        await asyncio.gather(work, heartbeat, return_exceptions=True)
+
+
+async def run_import(container, job, source):
+    job_id = job["id"]
+    try:
+        if job["kind"] == "refresh":
+            revision = job["parameters"].get("retry_revision", source["revision"])
+            if not source["enabled"] or not source["url"] or revision != source["revision"]:
+                raise Conflict(
+                    "Источник отключён или изменён. Проверьте настройки перед новым запуском"
                 )
-            ):
-                return
-            await container.import_store.finish(job, error=str(error))
-        except Exception as error:
-            logger.error("Импорт %s прерван, тип ошибки %s", job_id, type(error).__name__)
-            await container.import_store.finish(job, error="Внутренняя ошибка обработки прайса")
-        if job["kind"] != "offer_quote":
-            await container.import_store.rotate(source["id"])
+        operation = (
+            container.refresh_offer_quote
+            if job["kind"] == "offer_quote"
+            else container.import_price
+        )
+        await operation.execute(job, source, container.jobs.progress)
+    except (SourceAccessError, SourceFormatError, Conflict) as error:
+        if (
+            job["kind"] == "refresh"
+            and isinstance(error, SourceAccessError)
+            and error.temporary
+            and await container.jobs.defer_refresh(
+                job, source["revision"], str(error), error.retry_after
+            )
+        ):
+            return
+        await container.import_store.finish(job, error=str(error))
+    except Exception as error:
+        logger.error("Импорт %s прерван, тип ошибки %s", job_id, type(error).__name__)
+        await container.import_store.finish(job, error="Внутренняя ошибка обработки прайса")
+    if job["kind"] != "offer_quote":
+        await container.import_store.rotate(source["id"])
 
 
-async def consume(container: Container, queue) -> None:
+async def consume(container: Container, queue, tasks) -> None:
     async with queue.iterator() as iterator:
         async for message in iterator:
-            await process(container, message)
+            await process(container, message, tasks)
 
 
 async def dispatch(container: Container, channel) -> None:
@@ -144,7 +175,7 @@ async def run() -> None:
                             consumer = await connection.channel()
                             await consumer.set_qos(prefetch_count=1)
                             queue = await consumer.declare_queue(name, durable=True)
-                            tasks.create_task(consume(container, queue))
+                            tasks.create_task(consume(container, queue, tasks))
                         tasks.create_task(dispatch(container, publisher))
                         tasks.create_task(dictionary_jobs(container))
                         tasks.create_task(enrich_catalog(container))

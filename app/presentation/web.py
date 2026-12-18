@@ -273,9 +273,13 @@ async def suppliers(request: Request, q: str = Query("", max_length=240)):
     catalog = c(request).catalog
     rows = await catalog.supplier_list(q)
     connections = {}
-    if request.session.get("operator") and rows:
+    if rows:
         sources = await catalog.source_list(supplier_ids=[row["id"] for row in rows])
         for source in sources:
+            if source["config"].get("listing"):
+                source["latest_job"] = await c(request).listings.latest(source["id"])
+            elif not request.session.get("operator"):
+                continue
             if source["kind"] == "openapi":
                 source["token_configured"] = bool(
                     c(request).settings.vi_openapi_token.get_secret_value()

@@ -3,7 +3,8 @@
 .env
 .tmp
 data
-examples
+examples/*
+!examples/petrovich_reestr.json
 renders
 __pycache__
 .venv

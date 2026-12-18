@@ -38,7 +38,7 @@
         {% elif job.progress.product_rows %}Прочитано строк · {{ job.progress.product_rows }}
         {% elif job.status == 'succeeded' %}Завершено{% endif %}
       </div>
-      <span data-badge class="badge badge--{{ job.status }}">{{ 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
+      <span data-badge class="badge badge--{{ job.status }}">{{ 'Остановлен' if job.status == 'cancelled' else 'Неполный обход' if job.progress.incomplete and job.status == 'succeeded' else 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
       {% if job.status == 'succeeded' %}<details class="record__details"><summary title="Показать результаты принятого прайса">Сводка</summary>
         {% if job.progress.conflicts %}<p>Расхождений при приёмке · {{ job.progress.conflicts }}. Осталось применить · {{ job.pending }}</p>{% endif %}
         {% if job.progress.published_on %}<p>Дата публикации на сайте · {{ job.progress.published_on }}</p>{% endif %}

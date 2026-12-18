@@ -18,6 +18,11 @@ RUN groupadd --gid 11001 procurement \
     && mkdir -p /app/data /app/.tmp/temp /app/.tmp/incoming \
     && chown -R procurement:procurement /app/data /app/.tmp
 COPY --chown=11001:11001 docs/ONEC_PRICING.md ./docs/
+# Из рабочей папки примеров в образ допускается только исходный реестр категорий.
+RUN --mount=type=bind,target=/build \
+    if [ -f /build/examples/petrovich_reestr.json ]; then \
+        install -D -m 0444 /build/examples/petrovich_reestr.json /app/examples/petrovich_reestr.json; \
+    fi
 ARG PPC_BUILD_SHA=unversioned
 RUN printf '%s\n' "$PPC_BUILD_SHA" > /app/BUILD_SHA
 USER procurement

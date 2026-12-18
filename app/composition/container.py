@@ -39,6 +39,7 @@ from app.infrastructure.database.enrichment_jobs import EnrichmentJobs
 from app.infrastructure.database.import_store import ImportStore
 from app.infrastructure.database.imports import Publisher
 from app.infrastructure.database.jobs import JobRepository
+from app.infrastructure.database.listings import Listings
 from app.infrastructure.database.offer_prices import OfferPrices
 from app.infrastructure.database.onec import OneCRepository
 from app.infrastructure.database.procurement import ProcurementRepository
@@ -50,6 +51,7 @@ from app.infrastructure.database.term_registry import Registry
 from app.infrastructure.kimi import KimiClient
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
+from app.infrastructure.sources import petrovich
 from app.infrastructure.sources.browser import BrowserPublication
 from app.infrastructure.sources.coded_xlsx import LotarParser, ZenonParser
 from app.infrastructure.sources.econ import VERSION as ECON_VERSION
@@ -343,6 +345,16 @@ class Container:
                 return RASHWORK_VERSION
             return SANTECH_VERSION if source["adapter"] == "santech" else XLSX_VERSION
 
+        self.listings = Listings(self.jobs)
+        self.listing_adapters = {
+            petrovich.KEY: petrovich.Petrovich(
+                self.listings,
+                settings.supplier_browser_url,
+                settings.http_timeout_seconds,
+                settings.petrovich_price_region,
+                settings.petrovich_gold_organization_guid,
+            )
+        }
         self.import_price = ImportPrice(
             self.import_store,
             self.downloader,
@@ -354,4 +366,5 @@ class Container:
             algorithm,
             self.catalog.record_connection,
             settings.vi_catalog_timeout_seconds,
+            self.listing_adapters,
         )

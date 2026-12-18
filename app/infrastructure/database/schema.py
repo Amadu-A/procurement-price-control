@@ -149,6 +149,16 @@ jobs = Table(
     ),
     CheckConstraint("(kind = 'offer_quote') = (offer_id IS NOT NULL)", name="ck_job_offer"),
 )
+listing_pages = Table(
+    "listing_pages",
+    metadata,
+    Column("job_id", Uuid, ForeignKey("processing_jobs.id", ondelete="CASCADE"), primary_key=True),
+    Column("category", Text, primary_key=True),
+    Column("number", Integer, primary_key=True),
+    Column("checkpoint", JSONB, nullable=False),
+    Column("records", JSONB, nullable=False),
+)
+
 Index("ix_jobs_status_created", jobs.c.status, jobs.c.created_at)
 Index(
     "uq_active_source_job",

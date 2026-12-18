@@ -56,8 +56,10 @@ class ImportPrice:
         algorithm: Callable[[dict], str],
         record_connection: Callable,
         vi_timeout: int | None = None,
+        listings: dict | None = None,
     ) -> None:
         self.store = store
+        self.listings = listings or {}
         self.downloader = downloader
         self.parse = parse
         self.staged = staged
@@ -85,6 +87,41 @@ class ImportPrice:
     async def execute(self, job: dict, source: dict, progress: Callable) -> None:
         start = monotonic()
         path = self.staged(job["id"])
+        adapter = self.listings.get(source["adapter"])
+        if adapter:
+            if job["kind"] != "refresh" or not job["parameters"].get("listing"):
+                raise SourceFormatError("Ожидалось задание обхода каталога")
+            # Длительность получения каталога ограничена временем на каждую страницу.
+            # Файл публикации отделён от очистки старых загруженных вручную книг.
+            path = path.with_suffix(f".{job['lease_token']}.jsonl")
+            try:
+                parsed = await adapter.snapshot(job, source, path, progress)
+                seconds = round(monotonic() - start, 3)
+                await progress(job, **{**parsed.counts, "stage": "Публикация каталога"})
+                sha = await asyncio.to_thread(self.digest, path)
+                file = ImportFile(
+                    path,
+                    sha,
+                    path.stat().st_size,
+                    f"{source['code']}.jsonl",
+                    SourceDownload(source["url"]),
+                    datetime.now(UTC),
+                    "website",
+                )
+                await self.store.accept(
+                    job,
+                    source,
+                    parsed,
+                    file,
+                    {
+                        **import_hashes(source, parsed.parser_version),
+                        "source_revision": source["revision"],
+                        "download_seconds": seconds,
+                    },
+                )
+            finally:
+                path.unlink(missing_ok=True)
+            return
         previous = await self.store.previous(source["id"])
         hashes = import_hashes(source, self.algorithm(source))
         same_profile = bool(

@@ -77,7 +77,7 @@ export function initializePrices() {
             try {
                 for (const card of active) {
                     const job = await api("/api/v1/jobs/" + card.dataset.job);
-                    if (["succeeded", "failed"].includes(job.status)) {
+                    if (["succeeded", "failed", "cancelled"].includes(job.status)) {
                         location.reload();
                         return;
                     }
