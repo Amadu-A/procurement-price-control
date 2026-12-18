@@ -91,7 +91,11 @@ async def test_contract_single_post_and_source():
         assert request.headers["content-type"] == "application/json"
         assert KEY.encode() not in request.content
         body = json.loads(request.content)
-        assert body.pop("input") == "Купить " + BOLT + " " + ITEM["region"]
+        assert (
+            body.pop("input")
+            == "Купить " + BOLT + " " + ITEM["region"] + " · Единица измерения — шт"
+        )
+        assert "самых дешёвых" in body["instructions"]
         assert body == dict(
             model="kimi-k3.1-pro",
             reasoning={"effort": "low"},
@@ -131,15 +135,14 @@ def test_response_separate_terms_on_one_card_and_neighbour_errors():
     )
     assert [(o["price"], o["unit"]) for o in result["offers"]] == [("233.98", "кг")]
     assert result["metrics"]["rejected"] == 2 and result["errors"]
-    assert _parse_search(response())["offers"] == []
+    assert _parse_search(response())["offers"][0]["url"] == str(httpx.URL(URL))
     assert _parse_search(response(dict(OFFER, price=None)))["offers"][0]["price"] is None
 
 
 @pytest.mark.parametrize("price", [1, True, {}, [], "a" * 513])
 def test_bad_price(price):
-    with pytest.raises(KimiError) as error:
-        _parse_search(response(dict(OFFER, price=price)))
-    assert error.value.code == "schema"
+    result = _parse_search(response(dict(OFFER, price=price)))
+    assert result["generation_error"] == "schema" and result["offers"][0]["price"] is None
 
 
 @pytest.mark.parametrize(
@@ -157,9 +160,10 @@ def test_bad_price(price):
     ],
 )
 def test_no_domain_only_matching_or_unsafe_link(link):
-    with pytest.raises(KimiError) as error:
-        _parse_search(response(dict(OFFER, url=link)))
-    assert error.value.code == "no_verified_urls"
+    result = _parse_search(response(dict(OFFER, url=link)))
+    assert result["generation_error"] == "no_verified_urls"
+    assert [v["url"] for v in result["offers"]] == [str(httpx.URL(URL))]
+    assert result["offers"][0]["price"] is None
 
 
 @pytest.mark.parametrize(
@@ -195,6 +199,15 @@ def test_diagnostics(variant, code):
         data["status"] = "in_progress"
     if variant == "broken":
         message["text"] = '{"offers":42}'
+    if variant not in ("no_call", "no_sources", "failed"):
+        result = _parse_search(data)
+        assert result["generation_error"] == code and result["errors"]
+        assert result["metrics"]["web_search_call"] == 1
+        assert (
+            result["offers"][0]["url"] == str(httpx.URL(URL))
+            and result["offers"][0]["price"] is None
+        )
+        return
     with pytest.raises(KimiError) as error:
         _parse_search(data)
     assert error.value.code == code
@@ -391,7 +404,14 @@ def test_only_completed_search_sources_recovered(partial):
     result = _parse_search(data)
     assert result["metrics"]["truncated"] == result["metrics"]["recovered"] == 1
     assert result["metrics"]["valid_json"] == 0 and result["errors"]
-    assert result["offers"] == [dict(url=str(httpx.URL(URL)), supplier=None, price=None)]
+    assert result["offers"] == [
+        dict(
+            url=str(httpx.URL(URL)),
+            supplier=None,
+            price=None,
+            origins=[dict(rank=1, mode="responses_lite")],
+        )
+    ]
     data["output"][-1]["status"] = "failed"
     with pytest.raises(KimiError, match="не завершён"):
         _parse_search(data)

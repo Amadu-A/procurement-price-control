@@ -10,40 +10,68 @@ def now():
     return datetime.now(UTC).isoformat()
 
 
+def has_local_offer(row: dict, state: dict) -> bool:
+    """Учитываем только текущий выбор и товары из видимой части реестра."""
+    selected = state.get("updates", {}).get(row["row_id"], {}).get("price", row["automatic"])
+    for item in (selected, *row.get("choices", []), row.get("nearest")):
+        if not item or item.get("source_type") == "web" or item.get("web_offer_url"):
+            continue
+        name = (item.get("product_name") or "").strip().casefold()
+        if (
+            item.get("product_id")
+            or item.get("offer_id")
+            or name not in ("", "цена не найдена", "без цены", "—")
+        ):
+            return True
+    return False
+
+
 def schedule(rows, state, mode, region, key=None):
-    """Каждый запуск получает свою метку. Результат отменённой попытки не применяется."""
-    previous = state.get("web", {})
-    if previous.get("provider") != "kimi":
-        previous = {}
-    todo = previous.get("todo", {}).copy() if key is not None else {}
+    """Фиксируем строки до группировки, резервов и чтения кеша. Один запрос не расширяет очередь."""
+    todo = {}
     run = str(uuid4())
+    failed = False
     for row in rows:
         k = row["row_id"]
-        p = state["updates"].get(k, {}).get("price", row["automatic"])
-        if (
-            k == key
-            or key is None
-            and (
-                mode == "all"
-                or not p["total"]
+        if key is not None:
+            include = k == key
+        elif mode == "no_local_offers":
+            include = not has_local_offer(row, state)
+        elif mode == "all":
+            include = True
+        else:
+            p = state["updates"].get(k, {}).get("price", row["automatic"])
+            include = (
+                not p["total"]
                 or mode == "unconfirmed"
                 and (p["requires_confirmation"] or p["match_status"] != "exact")
             )
-        ):
+        if include:
             todo[k] = dict(run=run, region=region)
+            # В режиме «все» (в том числе 1С) выборка не зависит от результата извлечения.
+            # При аварии самого расчёта schedule не вызывается вообще.
+            failed |= mode == "no_local_offers" and bool(row.get("local_error")) and key is None
     state["web"] = dict(
         provider="kimi",
-        status="running" if todo else "completed",
+        pipeline=2,
+        status="paused" if failed else "running" if todo else "completed",
         mode=mode,
+        single=key is not None,
         region=region,
         todo=todo,
+        row_ids=list(todo),
         started_at=now(),
         total=len(todo),
+        skipped=0 if key is not None else len(rows) - len(todo),
         processed=0,
         errors=0,
-        metrics={},
+        metrics={} if todo else dict(unique_queries=0, cache_hits=0),
         finished_at=None if todo else now(),
     )
+    if failed:
+        state["web"]["paused"] = (
+            "Ошибка локального подбора. Проверьте строки перед продолжением платного поиска."
+        )
     state.setdefault("online", {})
 
 
@@ -56,7 +84,7 @@ def cancel(state):
 def display_job(state):
     if not (job := state.get("web")):
         return None
-    return {k: v for k, v in job.items() if k not in ("todo", "inflight")}
+    return {k: v for k, v in job.items() if k not in ("todo", "inflight", "row_ids")}
 
 
 def websites(row, state):

@@ -232,9 +232,12 @@ async def evaluate(root, number, row, entry, pages):
     raw = root / f"{number}-{mode}-raw.json"
     hit = entry.get("hits", [])
     started = perf_counter()
-    if raw.exists() and not entry.get("error"):
+    if raw.exists():
         data = read(raw)
-        hit = (_parse_basic(data) if mode == MODES[1] else _parse_search(data))["offers"]
+        try:
+            hit = (_parse_basic(data) if mode == MODES[1] else _parse_search(data))["offers"]
+        except KimiError:
+            hit = []
     stats = dict(metrics=Counter(), errors=[], pages=[], audit_all=True)
     job = dict(id=str(uuid5(NAMESPACE_URL, "kimi:pair:" + str(number))), parameters={})
     result = await verify(pages, job, row, REGION, hit, stats)
@@ -294,7 +297,7 @@ async def collect(root, guard, experiment, client, live):
         pages = Snapshots(root, number, s, live)
         for entry in both:
             output.append(await evaluate(root, number, row, entry, pages))
-        write(root / ("live.json" if live else "replay.json"), output)
+        write(root / ("live.json" if live else "reanalysis.json"), output)
         if stop:
             break
     if live:
@@ -312,6 +315,10 @@ async def collect(root, guard, experiment, client, live):
 async def main(action):
     root = ROOT
     root.mkdir(exist_ok=True, parents=True, mode=0o700)
+    if action == "baseline":
+        baseline = read(root / "replay.json")
+        print("Записанные результаты", len(baseline), "поисковых запросов", 0)
+        return baseline
     if action == "prepare":
         container = Container(Settings())
         try:
@@ -351,6 +358,6 @@ async def main(action):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=("prepare", "record", "replay"), default="replay", nargs="?"
+        "action", choices=("prepare", "record", "replay", "baseline"), default="replay", nargs="?"
     )
     asyncio.run(main(parser.parse_args().action))

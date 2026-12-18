@@ -32,7 +32,8 @@ def reservation(settings, mode: str, payload: dict) -> Decimal:
     return sum(
         amounts(
             dict(
-                input_tokens=settings.kimi_reserve_input_tokens + len(query(payload).encode()),
+                input_tokens=settings.kimi_reserve_input_tokens
+                + len(query(payload, lite=True).encode()),
                 output_tokens=settings.kimi_max_output_tokens,
                 web_search_call=settings.kimi_reserve_search_calls,
             ),

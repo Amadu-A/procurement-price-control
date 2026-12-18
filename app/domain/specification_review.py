@@ -265,6 +265,7 @@ def make_registry(doc: dict, indices: list[int]) -> list[dict]:
                 brand=str(src.get("Brand") or ""),
                 article=str(src.get("Article") or ""),
                 nearest=hint(near, menu),
+                local_error=item.get("characteristic_extraction", {}).get("status") == "error",
                 article_note=(
                     item.get("characteristic_extraction", {}).get("article_decision") or {}
                 ).get("summary"),

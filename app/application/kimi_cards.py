@@ -7,6 +7,12 @@ from uuid import UUID, uuid5
 
 from app.application.source_ports import SourceAccessError
 from app.domain.catalog import fingerprint
+from app.domain.specification_article_codes import (
+    article,
+    extended_code,
+    other_execution,
+    requested_codes,
+)
 from app.domain.specification_online import now
 from app.domain.specification_profiles import norm
 from app.domain.specification_quantities import PriceUnavailable, number, unit
@@ -248,6 +254,14 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
             raise PriceUnavailable(data["error"])
         card = _product(hit, data, row)
         check = check_product(row, card)
+        wanted = requested_codes(row)
+        codes = wanted["Article"] | wanted["Caption"]
+        actual = article(card.get("mpn"))
+        if any(
+            extended_code(code, card["name"]) or (actual and other_execution(code, actual))
+            for code in codes
+        ) or (actual and wanted["Article"] and actual not in wanted["Article"]):
+            raise PriceUnavailable("Исполнение или артикул производителя отличается от запроса")
         t = _tariff(hit, card, fresh)
         card = dict(
             card,
@@ -314,7 +328,7 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
     if pack and pack.get("quantity") and pack.get("unit"):
         v["warnings"].append(f"В упаковке {pack['quantity']} {pack['unit']}")
     v.update(
-        _kimi={k: x for k, x in hit.items() if k not in {"snippet", "text"}},
+        _kimi={k: x for k, x in hit.items() if k not in {"snippet", "text", "origins"}},
         evidence=hit.get("evidence"),
         relation=check.get("relation") or ("same" if v["verified"] else "uncertain"),
         differences=list(dict.fromkeys([*v.get("differences", []), *hit.get("differences", [])])),
@@ -322,6 +336,45 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
     if hit.get("reason") and hit["reason"] not in v["warnings"]:
         v["warnings"].append(hit["reason"])
     return v
+
+
+def _variants(data, row):
+    """Разделяем только самостоятельные тарифы, с доказанной базой цены по каждому."""
+    options = data.get("tariffs", [])
+    rows = [r for r in data.get("rows", []) if norm(r["name"]) == norm(row["name"])]
+    if len(rows) > 1:
+        return [dict(data, rows=[r]) for r in rows]
+    if len(options) < 2 or data.get("rows") or data.get("conflicts"):
+        return [data]
+    keys = {
+        (t.get("basis"), t.get("unit"), t.get("seller"), fingerprint(t.get("pack") or {}))
+        for t in options
+    }
+    if len(keys) != len(options) or any(t.get("restriction") or not t.get("unit") for t in options):
+        return [data]
+    return [dict(data, tariffs=[t]) for t in options]
+
+
+def _order(values):
+    """Цены сравниваем внутри группы с общей валютой, налогами, регионом и доставкой."""
+    groups = {}
+    for v in values:
+        if not v.get("verified"):
+            continue
+        key = (
+            v.get("relation") == "analogue",
+            v.get("match_status") != "exact",
+            v.get("pricing_eligibility") == "reference_only",
+            v.get("currency"),
+            v.get("vat_basis"),
+            v.get("region"),
+            v["raw_tariff"].get("delivery"),
+        )
+        groups.setdefault(key, []).append(v)
+    out = []
+    for key in sorted(groups, key=lambda k: k[:3]):
+        out.extend(menu_order(groups[key], None))
+    return out + [v for v in values if not v["verified"]]
 
 
 async def verify(
@@ -333,41 +386,61 @@ async def verify(
     report: dict,
     *,
     fresh: bool = False,
+    analysis=None,
 ) -> list[dict]:
-    """У разных исполнений может быть одна ссылка. Читаем её только один раз."""
+    """Ранг источника сохраняется до отбора. Лимит меню применяется в самом конце."""
     cards = {}
     results = {}
-    confirmed = 0
-    for hit in offers[:5]:
+    labels = [None] * len(offers)
+    if analysis and not fresh:
+        labels = await analysis.classify(row, offers, report["metrics"])
+    for rank, (hit, label) in enumerate(zip(offers, labels, strict=True), 1):
         url = hit["url"]
-        if url not in cards:
-            cards[url] = await _read(client, url, region, report, fresh)
-        if not (data := cards[url]):
-            report["pages"].append(dict(url=url, verified=False, reason=report["errors"][-1]))
-            continue
-        v = _observation(job, row, region, hit, data, fresh)
-        report["pages"].append(
-            dict(
-                url=url,
-                checked_at=v["checked_at"],
-                verified=v["verified"],
-                reason=v["reason"],
-                relation=v["relation"],
-                match_status=v["match_status"],
-                raw_price=v.get("raw_price"),
-                raw_unit=v.get("raw_unit"),
-                total=v.get("total"),
-                seller=v.get("supplier_name"),
-                product_name=v.get("product_name"),
-                status=v.get("status"),
-                currency=v.get("currency"),
-                warnings=v.get("warnings"),
-            )
+        sources = hit.get("origins") or [dict(rank=rank, mode=report.get("search_mode"))]
+        origin = dict(
+            url=url,
+            row_id=row["row_id"],
+            origins=[dict(rank=s["rank"], mode=s["mode"]) for s in sources],
+            screening=label,
+            recommendation=hit.get("recommendation"),
         )
-        if v["offer_id"] not in results:
-            results[v["offer_id"]] = v
-            confirmed += int(v["verified"])
-            if confirmed >= 3 and not report.get("audit_all"):
-                break
-    ordered = menu_order(list(results.values()), None)
-    return (ordered + [v for v in results.values() if not v["verified"]])[:3]
+        if not fresh and (hit.get("non_product") or label and label["kind"] == "irrelevant"):
+            reason = (
+                "Ссылка не ведёт на конкретный товар" if hit.get("non_product") else label["reason"]
+            )
+            report["pages"].append(dict(origin, verified=False, reason=reason, excluded=True))
+            continue
+        if url not in cards:
+            card = await _read(client, url, region, report, fresh)
+            if analysis and card and not card.get("error"):
+                card = await analysis.extract(row, card, report["metrics"])
+            cards[url] = card
+        if not (data := cards[url]):
+            report["pages"].append(dict(origin, verified=False, reason=report["errors"][-1]))
+            continue
+        for variant in _variants(data, row):
+            v = _observation(job, row, region, hit, variant, fresh)
+            report["pages"].append(
+                dict(
+                    origin,
+                    checked_at=v["checked_at"],
+                    verified=v["verified"],
+                    reason=v["reason"],
+                    relation=v["relation"],
+                    match_status=v["match_status"],
+                    raw_price=v.get("raw_price"),
+                    raw_unit=v.get("raw_unit"),
+                    total=v.get("total"),
+                    seller=v.get("supplier_name"),
+                    product_name=v.get("product_name"),
+                    status=v.get("status"),
+                    currency=v.get("currency"),
+                    warnings=v.get("warnings"),
+                    analysis=data.get("analysis"),
+                    offer_id=v["offer_id"],
+                    raw_tariff=v["raw_tariff"],
+                )
+            )
+            results.setdefault(v["offer_id"], v)
+    ordered = _order(list(results.values()))
+    return ordered if fresh else ordered[:3]

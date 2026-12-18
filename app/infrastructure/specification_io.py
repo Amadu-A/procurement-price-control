@@ -458,7 +458,7 @@ class SpecificationDocuments:
 
     async def results(
         self, job: dict, doc: dict, indices: list[int], *, approved: bool = False
-    ) -> None:
+    ) -> bool:
         """Готовит связанные файлы в отдельной папке до публикации ссылки на неё."""
         folder = self.folder(job["id"])
         target = folder / str(job["lease_token"])
@@ -474,7 +474,7 @@ class SpecificationDocuments:
                 schedule(
                     entries,
                     state,
-                    "all",
+                    opts.get("web_mode", "all"),
                     opts.get("web_region") or self.s.spec_web_region,
                 )
                 await asyncio.to_thread(write_json, target / "review.json", state)
@@ -501,6 +501,7 @@ class SpecificationDocuments:
         await asyncio.to_thread(enrich, doc)
         await asyncio.to_thread(write_json, target / "result.json", doc)
         await asyncio.to_thread(export, path, doc, indices, target / "result.xlsx")
+        return not approved and state.get("web", {}).get("status") == "running"
 
 
 def literal(cell, value):

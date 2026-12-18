@@ -25,7 +25,7 @@ from app.infrastructure.sources.http import retry_delay
 from app.infrastructure.specification_web import public_link
 
 _API = "https://api.moonshot.ai/v1/"
-PROMPT = """Найди в интернете до 5 предложений российских продавцов по запросу. Сначала точное изделие, затем аналоги. Верни только JSON {"offers":[{"supplier":"…","url":"…","price":"…"}]}. Дай прямые ссылки из выдачи. Цену укажи с валютой и единицей как на сайте. Если цены нет, верни null. Не выдумывай. Если ничего нет, верни {"offers":[]}."""
+PROMPT = """Найди до 5 самых дешёвых подходящих предложений российских продавцов по полному запросу. Сначала точное изделие, затем технически подходящие аналоги. Предпочитай прямые карточки. Сравнимые предложения отсортируй по цене за одинаковую единицу. Верни только JSON {"offers":[{"supplier":"…","url":"…","price":"…"}]}. Укажи цену с валютой и единицей как у продавца либо null. Не выдумывай цены и ссылки. Если ничего нет, верни {"offers":[]}."""
 
 _PRIVATE = re.compile(
     r"(?i)(?:\b(?:authorization|bearer|basic\s+[a-z0-9+/]{12,}|private[ _-]?key)\b"
@@ -113,22 +113,90 @@ def _metrics(data: dict, calls: list[dict]) -> dict:
     )
 
 
-def _recover(candidates, metrics, problem):
-    """Только URL завершённых вызовов. Повреждённое сообщение остаётся ошибкой."""
-    if not candidates:
-        raise KimiError("truncated", problem, metrics=metrics)
-    metrics.update(recovered=1, valid_json=0)
-    return dict(
-        offers=[dict(url=u, supplier=None, price=None) for u in candidates[:5]],
-        errors=[problem + ". Проверяем ссылки самого поиска"],
-        metrics=metrics,
-    )
+def _sources(items, mode):
+    """Каждый безопасный адрес сохраняет исходные ранги и контекст вхождений."""
+    sources = {}
+    rejected = []
+    for rank, item in enumerate(items, 1):
+        try:
+            url = public_link(item.get("url"))
+        except (ValueError, SourceAccessError):
+            rejected.append(dict(rank=rank, mode=mode, reason="Недопустимый адрес источника"))
+            continue
+        origin = dict(
+            rank=rank,
+            mode=mode,
+            **{
+                k: item[k][:limit]
+                for k, limit in (
+                    ("title", 512),
+                    ("snippet", 1600),
+                    ("text", 12000),
+                    ("site_name", 256),
+                    ("date", 80),
+                )
+                if isinstance(item.get(k), str)
+            },
+        )
+        hit = sources.setdefault(url, dict(url=url, price=None, supplier=None, origins=[]))
+        hit["origins"].append(origin)
+        if mode == "search_basic" and len(hit["origins"]) == 1:
+            hint = search_price(origin.get("snippet"), snippet=True)
+            if not hint["price"]:
+                hint = search_price(origin.get("text"), snippet=True)
+            hit.update(
+                product_name=origin.get("title", ""),
+                supplier=origin.get("site_name", ""),
+                date=origin.get("date", ""),
+                **hint,
+            )
+        if not _url(url):
+            hit["non_product"] = True
+    return sources, rejected
 
 
 def _parse_search(data: dict) -> dict:
     output = _objects(data.get("output"))
     calls = [x for x in output if x.get("type") == "web_search_call"]
     metrics = _metrics(data, calls)
+    if not calls:
+        raise KimiError("no_search", "Kimi не вызвал веб-поиск", metrics=metrics)
+    completed = [x for x in calls if x.get("status") == "completed"]
+    if not completed:
+        raise KimiError("search_failed", "Веб-поиск Kimi не завершён", metrics=metrics)
+    items = [
+        item
+        for call in completed
+        for item in _objects(_object(call.get("action")).get("sources"))
+        if item.get("type", "url") == "url"
+    ]
+    sources, rejected = _sources(items, "responses_lite")
+    metrics["sources"] = len(items)
+    if not sources:
+        raise KimiError(
+            "no_sources", "Kimi не вернул допустимых источников поиска", metrics=metrics
+        )
+    try:
+        result = _recommendations(data, output, sources, metrics)
+    except KimiError as failure:
+        result = _recover(sources, metrics, str(failure), failure.code)
+    if rejected:
+        result["excluded"] = rejected
+    return result
+
+
+def _recover(sources, metrics, problem, code="truncated"):
+    """Если генерация не удалась, проверяем ссылки независимо от неё."""
+    metrics.update(recovered=1, valid_json=0)
+    return dict(
+        offers=list(sources.values()),
+        errors=[problem + ". Проверяем источники поиска"],
+        generation_error=code,
+        metrics=metrics,
+    )
+
+
+def _recommendations(data, output, sources, metrics):
     messages = [x for x in output if x.get("type") == "message"]
     content = [part for m in messages for part in _objects(m.get("content"))]
     partial = data.get("status") == "incomplete" or any(
@@ -142,24 +210,6 @@ def _parse_search(data: dict) -> dict:
         m.get("status") not in (None, "completed", "incomplete") for m in messages
     ):
         raise KimiError("invalid", "Ответ Kimi не завершён", metrics=metrics)
-    if not calls:
-        raise KimiError("no_search", "Kimi не вызвал веб-поиск", metrics=metrics)
-    completed = [x for x in calls if x.get("status") == "completed"]
-    if not completed:
-        raise KimiError("search_failed", "Веб-поиск Kimi не завершён", metrics=metrics)
-    sources = list(
-        dict.fromkeys(
-            url
-            for call in completed
-            for item in _objects(_object(call.get("action")).get("sources"))
-            if item.get("type", "url") == "url" and (url := _url(item.get("url")))
-        )
-    )
-    metrics["sources"] = len(sources)
-    if not sources:
-        raise KimiError(
-            "no_sources", "Kimi не вернул допустимых источников поиска", metrics=metrics
-        )
     text = "".join(
         p["text"]
         for p in content
@@ -189,7 +239,7 @@ def _parse_search(data: dict) -> dict:
         raise KimiError("schema", "Kimi не вернул объект с массивом offers", metrics=metrics)
     offers = {}
     broken = foreign = 0
-    for item in items[:5]:
+    for index, item in enumerate(items[:5], 1):
         try:
             offer = _Offer.model_validate(item)
         except ValidationError:
@@ -199,7 +249,15 @@ def _parse_search(data: dict) -> dict:
         if url not in sources:
             foreign += 1
             continue
-        offers.setdefault(url, dict(url=url, supplier=offer.supplier, **search_price(offer.price)))
+        offers.setdefault(
+            url,
+            dict(
+                sources[url],
+                recommendation=index,
+                supplier=offer.supplier,
+                **search_price(offer.price),
+            ),
+        )
     metrics.update(
         rejected=len(items) - len(offers), valid_json=int(not broken and len(items) <= 5)
     )
@@ -214,7 +272,16 @@ def _parse_search(data: dict) -> dict:
         raise KimiError(
             "no_verified_urls" if foreign else "schema", " · ".join(errors), metrics=metrics
         )
-    return dict(offers=list(offers.values()), metrics=metrics, errors=errors)
+    if not offers:
+        metrics["recovered"] = 1
+    for url, hit in sources.items():
+        offers.setdefault(url, hit)
+    return dict(
+        offers=list(offers.values()),
+        metrics=metrics,
+        errors=errors,
+        generation_error=("schema" if broken else "no_verified_urls" if foreign else None),
+    )
 
 
 def _parse_basic(data: dict) -> dict:
@@ -224,29 +291,7 @@ def _parse_basic(data: dict) -> dict:
         raise KimiError(
             "invalid", "Некорректный ответ Search Basic", metrics=dict(requests=1, unknown_cost=1)
         )
-    hits = {}
-    for item in _objects(items)[:5]:
-        if not (url := _url(item.get("url"))) or url in hits:
-            continue
-        fields = {
-            k: item[k]
-            for k in ("title", "site_name", "snippet", "text", "date")
-            if isinstance(item.get(k), str)
-        }
-        snippet = fields.get("snippet", "")[:1600]
-        body = fields.get("text", "")[:12000]
-        hint = search_price(snippet, snippet=True)
-        if not hint["price"]:
-            hint = search_price(body, snippet=True)
-        hits[url] = dict(
-            url=url,
-            product_name=fields.get("title", "")[:512],
-            supplier=fields.get("site_name", "")[:256],
-            date=fields.get("date", "")[:80],
-            snippet=snippet,
-            text=body,
-            **hint,
-        )
+    hits, excluded = _sources(_objects(items), "search_basic")
     metrics = dict(
         requests=1,
         basic_search=int(bool(items)),
@@ -260,7 +305,7 @@ def _parse_basic(data: dict) -> dict:
         web_search_call=0,
     )
     errors = ["Search Basic не вернул допустимых прямых ссылок"] if items and not hits else []
-    return dict(offers=list(hits.values()), metrics=metrics, errors=errors)
+    return dict(offers=list(hits.values()), metrics=metrics, errors=errors, excluded=excluded)
 
 
 def _failure(status: int, data: dict, retry: str | None, *, balance: bool) -> KimiError:
@@ -555,7 +600,7 @@ class KimiClient:
             raise KimiError(
                 "quota", "Пополните баланс Kimi и продолжите поиск", metrics={"requests": 0}
             )
-        question = query(payload)
+        question = query(payload, lite=not basic)
         body = (
             dict(text_query=question, limit=5, timeout_seconds=10, include_content=True)
             if basic

@@ -196,6 +196,7 @@ class Container:
             OnlineClient(settings, self.storage),
             self.kimi,
             settings,
+            models=self.models,
         )
         self.spec_review = SpecificationReview(
             self.spec_jobs,

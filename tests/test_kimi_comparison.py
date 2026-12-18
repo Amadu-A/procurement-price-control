@@ -58,11 +58,10 @@ async def test_pairs_one_ledger_one_snapshot(tmp_path, settings, monkeypatch, fa
     for i in range(req // 2):
         paths = ["/v1/responses", "/v1/tools/search"]
         assert [x[0] for x in calls[2 * i : 2 * i + 2]] == (paths if i % 2 == 0 else paths[::-1])
-        assert (
-            calls[2 * i][1]
-            == calls[2 * i + 1][1]
-            == "Купить " + rows[i]["name"] + " " + experiment.REGION
-        )
+        queries = dict(calls[2 * i : 2 * i + 2])
+        common = "Купить " + rows[i]["name"] + " " + experiment.REGION
+        assert queries["/v1/tools/search"] == common
+        assert queries["/v1/responses"] == common + " · Единица измерения — " + rows[i]["unit"]
     if fail == "timeout":
         assert Decimal(experiment.read(tmp_path / "account.json")["spent_or_reserved"]) > 0
     replayed = await experiment.collect(

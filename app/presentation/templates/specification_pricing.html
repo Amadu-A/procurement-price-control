@@ -55,9 +55,14 @@
     </label>
     {% endif %}
     <div class="spec-online-options">
-      <label title="Платный поиск отправит во внешний API Kimi полные наименования всех позиций, а также артикулы, бренды и регион при наличии.">
-        <input type="checkbox" name="web" aria-describedby="spec-web-hint"> Поиск предложений в интернете
-      </label>
+      <div class="spec-web-filters">
+        <label title="По вашему запросу Kimi получит название товара, артикул, бренд, регион и единицу измерения">
+          <input type="checkbox" name="web" aria-describedby="spec-web-hint"> Поиск предложений в интернете
+        </label>
+        <label title="Если из нашей базы найден хотя бы один вариант, даже серый или оранжевый, интернет-поиск по этой строке пропускается">
+          <input type="checkbox" name="web_empty" aria-description="Если из нашей базы найден хотя бы один вариант, даже серый или оранжевый, интернет-поиск по этой строке пропускается" disabled> Только для позиций, где нет предложений
+        </label>
+      </div>
       <div class="spec-balance">
         <details>
           <summary title="Показать денежный остаток, бонусы и время последнего успешного запроса">
@@ -68,7 +73,7 @@
         <button type="button" data-balance-refresh title="Обновить баланс аккаунта Kimi" aria-label="Обновить баланс Kimi">↻</button>
       </div>
       <small data-balance-error hidden></small>
-      <small id="spec-web-hint" class="muted" hidden>Платный поиск отправит в Kimi полные наименования всех позиций, артикулы, бренды и регион при наличии.</small>
+      <small id="spec-web-hint" class="muted" hidden>Платный поиск отправит в Kimi полные наименования отобранных позиций, артикулы, бренды, регион и единицы измерения.</small>
       <button type="button" class="button" data-online-start hidden title="Запустить платный поиск для всех позиций текущей спецификации">Сравнить все позиции в интернете</button>
     </div>
     <div id="spec-index-hint" class="muted"></div>

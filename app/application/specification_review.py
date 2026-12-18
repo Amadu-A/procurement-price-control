@@ -99,7 +99,7 @@ class SpecificationReview:
                     UTC
                 ):
                     raise InvalidSelection("Дождитесь окончания паузы Kimi")
-                web.update(status="running", paused=None, inflight=[], retry_at=None)
+                web.update(status="running", paused=None, inflight=[], retry_at=None, pipeline=2)
             else:
                 key = payload.get("row_id")
                 if key is None and not (payload.get("web") or job["parameters"].get("web")):
@@ -112,12 +112,16 @@ class SpecificationReview:
                 schedule(
                     rows,
                     state,
-                    "all",
+                    "all"
+                    if job.get("actor") == "1c"
+                    else payload.get("mode")
+                    or state.get("web", {}).get("mode")
+                    or job["parameters"].get("web_mode", "all"),
                     payload.get("region") or self.settings.spec_web_region,
                     key,
                 )
             state["revision"] += 1
-            await self.jobs.mark_web(conn, job, bool(state.get("web", {}).get("todo")))
+            await self.jobs.mark_web(conn, job, state.get("web", {}).get("status") == "running")
             await self.documents.save_review(job, state)
             return response(job, rows, state)
 

@@ -160,6 +160,8 @@ def quote(job: dict, row: dict, card: dict, tariff: dict, region: str, check: di
         tariff.get("tier"),
         region,
     ]
+    if tariff.get("pack"):
+        identity.append(tariff["pack"])
     if tariff.get("seller"):
         identity.append(tariff["seller"])
     key = str(uuid5(UUID(str(job["id"])), fingerprint(identity)))

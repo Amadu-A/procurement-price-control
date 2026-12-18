@@ -39,7 +39,7 @@ class Commercial(BaseModel):
 
 class Options(Commercial):
     web: bool = False
-    web_mode: Literal["missing", "unconfirmed", "all"] = "all"
+    web_mode: Literal["missing", "unconfirmed", "all", "no_local_offers"] = "all"
     web_region: str | None = Field(default=None, max_length=100, pattern=r"^[\w .,-]+$")
 
     def effective(self, settings, *, machine: bool) -> dict:
@@ -47,7 +47,7 @@ class Options(Commercial):
         data.update(articles=True, names=True, budget=True, refresh=False)
         if self.web:
             data.update(
-                web_mode="all",
+                web_mode="all" if machine else self.web_mode,
                 web_provider="kimi",
                 web_region=settings.spec_web_region
                 if machine
@@ -293,7 +293,7 @@ class Internet(BaseModel):
     action: Literal["start", "cancel", "resume"]
     web: bool = False
     row_id: str | None = Field(None, pattern="^(0|[1-9][0-9]{0,5})$")
-    mode: Literal["missing", "unconfirmed", "all"] = "all"
+    mode: Literal["missing", "unconfirmed", "all", "no_local_offers"] = "all"
     region: str | None = Field(default=None, max_length=100, pattern=r"^[\w .,-]+$")
 
 
@@ -344,7 +344,9 @@ async def review(request: Request, job_id: UUID, who: Owner):
 @router.post("/{job_id}/internet")
 async def internet(request: Request, job_id: UUID, who: Owner, payload: Internet):
     """Только серверный поиск для строк загруженной спецификации."""
-    return await handle(c(request).spec_review.internet(job_id, who, payload.model_dump()))
+    return await handle(
+        c(request).spec_review.internet(job_id, who, payload.model_dump(exclude_unset=True))
+    )
 
 
 @router.patch(

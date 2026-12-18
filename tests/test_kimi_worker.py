@@ -197,3 +197,31 @@ def test_separate_meter_and_query_keys(settings):
     assert amounts(metrics, settings, a) == (Decimal("0.010"), Decimal("0.00282"))
     assert amounts(metrics, settings, b) == (Decimal("0.002"), 0)
     assert reservation(settings, a, item) > Decimal("0.07")
+
+
+async def test_filtered_same_query_is_applied_only_to_target(queue):
+    from tests.test_seller_analysis import basket
+
+    q = queue
+    q.rows = basket()
+    q.registry.return_value = q.rows
+    q.state = initial()
+    schedule(q.rows, q.state, "no_local_offers", REGION)
+    await q.online.step()
+    q.kimi.search.assert_awaited_once()
+    assert list(q.state["online"]) == ["3"]
+    assert q.state["web"]["metrics"]["unique_queries"] == 1
+    assert q.state["web"]["processed"] == 1 and q.state["web"]["skipped"] == 3
+    q.state = initial()
+    schedule(q.rows[:3], q.state, "no_local_offers", REGION)
+    await q.online.step()
+    assert not q.state.get("kimi_usage")
+    q.kimi.search.assert_awaited_once()
+
+
+async def test_unfinished_legacy_search_needs_explicit_confirmation(queue):
+    q = queue
+    q.state["web"].pop("pipeline")
+    await q.online.step()
+    assert q.state["web"]["status"] == "paused"
+    q.kimi.search.assert_not_awaited()

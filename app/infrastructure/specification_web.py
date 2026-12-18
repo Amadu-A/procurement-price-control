@@ -207,7 +207,7 @@ class OnlineClient:
 
     async def page(self, link, region, metrics, *, fresh=False, allow_render=False):
         url = public_link(link)
-        key = self.path("page", "v3", region, url)
+        key = self.path("page", "v4", region, url)
         async with self.locks[key]:
             if not fresh and (cached := self.get(key)):
                 metrics["page_hits"] += 1

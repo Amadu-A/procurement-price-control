@@ -357,9 +357,9 @@ class SpecificationPricing:
         )
         summary.update(doc["pricing_summary"])
         summary.update(unpriced=total - summary["priced"], processed=total, stage="Завершено")
-        await self.documents.results(job, doc, indices)
+        pending = await self.documents.results(job, doc, indices)
         if options.get("web") and options.get("web_provider") == "kimi":
-            summary["web_pending"] = True
+            summary["web_pending"] = bool(pending)
         if options["names"] and state.get("caption_key"):
             summary["caption_key"] = state["caption_key"]
         await self.jobs.finish(job, summary | {"result_path": str(job["lease_token"])})

@@ -23,6 +23,10 @@ def compatible_request(
     if bool(saved.get("web")) != bool(parameters.get("web")):
         return False
     obsolete = {"articles", "names", "budget", "refresh", "web", "web_provider", "web_mode"}
+    if parameters.get("web") and (saved.get("web_mode") == "no_local_offers") != (
+        parameters.get("web_mode") == "no_local_offers"
+    ):
+        return False
     if not parameters.get("web"):
         obsolete.update(("web_region", "web_mode"))
     elif "web_mode" not in saved:

@@ -44,6 +44,13 @@ export function reviewPanel(form,result) {
     const sidebar=panel.closest(".spec-work");
     const collapse=panel.querySelector("[data-collapse]");
     const enable=form.elements.web;
+    const empty=form.elements.web_empty;
+    const searchMode=()=>enable.checked && empty.checked ? "no_local_offers" : "all";
+    function resetSearch() {
+        enable.checked=false;
+        empty.checked=false;
+        options();
+    }
     const start=form.querySelector("[data-online-start]");
     const hint=form.querySelector("#spec-web-hint");
     let timer, online=null, polling=false, dual=false, blocked="", uploading=false;
@@ -63,6 +70,10 @@ export function reviewPanel(form,result) {
     collapse.addEventListener("click",()=>fold(!sidebar.classList.contains("is-folded")));
     function options() {
         enable.disabled=Boolean(blocked || busy || uploading);
+        if (!enable.checked) empty.checked=false;
+        empty.disabled=enable.disabled || !enable.checked;
+        start.textContent=empty.checked ? "Сравнить позиции без предложений" : "Сравнить все позиции в интернете";
+        start.title=empty.checked ? "Запустить платный поиск только для строк без местных предложений" : "Запустить платный поиск для всех позиций текущей спецификации";
         hint.hidden=!enable.checked;
         start.hidden=!enable.checked || !status || ["running","paused"].includes(online?.status) || status==="approved";
         start.disabled=enable.disabled;
@@ -70,6 +81,8 @@ export function reviewPanel(form,result) {
     }
     function lockSearch(value) { uploading=value; options(); }
     enable.addEventListener("change",options);
+    empty.addEventListener("change",options);
+    resetSearch();
     start.addEventListener("click",()=>internet("start"));
     stop.addEventListener("click",()=>internet("cancel"));
     resume.addEventListener("click",()=>internet("resume"));
@@ -78,7 +91,7 @@ export function reviewPanel(form,result) {
         const generation=epoch;
         lock(true,row_id);
         try {
-            const data=await api(path+"/internet","POST",{action,row_id,revision,web:action==="start" && enable.checked});
+            const data=await api(path+"/internet","POST",{action,row_id,revision,mode:searchMode(),web:action==="start" && enable.checked});
             if (generation!==epoch) return;
             notice.classList.remove("message--error");
             notice.textContent=action==="cancel" ? "Поиск остановлен. Полученные предложения сохранены." : "";
@@ -130,6 +143,9 @@ export function reviewPanel(form,result) {
         const info=stage.querySelector("[data-web-progress]");
         const metrics=online.metrics || {};
         info.textContent=[title,(online.processed || 0)+" из "+online.total,
+            online.skipped!=null && "пропущено "+online.skipped,
+            metrics.unique_queries!=null && "уникальных запросов "+metrics.unique_queries,
+            "из кеша "+(metrics.cache_hits || 0),
             metrics.verified!=null && "подтверждено цен "+metrics.verified,
             online.errors && "с ограничениями "+online.errors,online.paused].filter(Boolean).join(" · ");
         info.title=[metrics.unique_queries!=null && "Уникальных позиций "+metrics.unique_queries,
@@ -352,11 +368,14 @@ export function reviewPanel(form,result) {
             throw e;
         }
         if (generation!==epoch) return;
+        enable.checked=Boolean(data.web && !data.web.single && !blocked);
+        empty.checked=enable.checked && data.web.mode==="no_local_offers";
+        options();
         update(data,progress);
         panel.closest(".spec-work").classList.add("is-reviewed");
         panel.hidden=false; result.hidden=false; approve.disabled=false;
         if (status==="approved") notice.textContent="Расчёт утверждён. Версия "+revision+".";
         facts.load(path+"/characteristics.json");
     }
-    return {clear,load,lockSearch};
+    return {clear,load,lockSearch,resetSearch,searchMode};
 }

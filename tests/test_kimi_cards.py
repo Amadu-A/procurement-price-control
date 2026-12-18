@@ -122,8 +122,8 @@ def test_table_coatings_and_limit():
         offers.append(dict(HIT, product_name=name, price=str(223 + i)))
     table = parse("<main><h1>Болты</h1><table>" + "".join(rows) + "</table></main>", URL, now())
     offers.append(dict(HIT, url=URL + "/other"))
-    result, _, calls = check([table], offers)
-    assert calls == 1 and len({v["offer_id"] for v in result}) == 3
+    result, _, calls = check([table, SourceAccessError("Отказ", 403)], offers)
+    assert calls == 2 and len({v["offer_id"] for v in result}) == 3
     assert {v["product_name"]: v["raw_price"] for v in result if v["verified"]} == {
         v["product_name"]: v["price"] for v in offers[:3]
     }
@@ -135,7 +135,7 @@ def test_table_coatings_and_limit():
 def test_limited_checks_and_failed_pages():
     hits = [dict(HIT, url=f"{URL}?v={n}") for n in range(6)]
     result, report, calls = check([SourceAccessError("Доступ запрещён", 403)] * 6, hits)
-    assert calls == 5 and len(report["errors"]) == 5 and len(result) == 3
+    assert calls == 6 and len(report["errors"]) == 6 and len(result) == 3
     assert not result[0]["supplier_name"] and result[0]["seller_domain"] == "shop.example"
     assert any("В выдаче указан Магазин" in w for w in result[0]["warnings"])
     assert all(v["raw_price"] == "223" and "403" in v["reason"] and not v["total"] for v in result)

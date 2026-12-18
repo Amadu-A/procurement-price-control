@@ -116,6 +116,14 @@ class SharedModels:
         )
         return await self._chat(rows, prompt, 2048, self.s.characteristic_timeout, schema)
 
+    async def seller_analysis(
+        self, rows: list[dict], system: str, tokens: int, schema: dict
+    ) -> dict:
+        """Один ограниченный вызов локальной модели без внешних инструментов."""
+        return await self._chat(
+            rows, system, min(tokens, self.s.spec_vlm_tokens), self.s.spec_model_timeout, schema
+        )
+
     async def _chat(self, rows, system, tokens, timeout, schema=SCHEMA):
         data = await request(
             "POST",

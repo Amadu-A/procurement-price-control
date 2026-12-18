@@ -54,7 +54,7 @@ if (form) {
     }
     file.addEventListener("change", async () => {
         const seq = ++generation;
-        review.clear(); sessionStorage.removeItem("spec-pricing-job");
+        review.clear(); review.resetSearch(); sessionStorage.removeItem("spec-pricing-job");
         job = null; ready = false; start.disabled = true; result.hidden = true; message(form, ""); count.textContent = "";
         remove.hidden = !file.files.length;
         filename.textContent = file.files[0]?.name || "Выберите спецификацию";
@@ -105,7 +105,10 @@ if (form) {
         const params = new URLSearchParams();
         const buyer = form.elements.organization_guid?.value;
         if (buyer) params.set("organization_guid", buyer);
-        if (form.elements.web.checked && !form.elements.web.disabled) params.set("web","true");
+        if (form.elements.web.checked && !form.elements.web.disabled) {
+            params.set("web","true");
+            params.set("web_mode",review.searchMode());
+        }
         review.clear(); sessionStorage.removeItem("spec-pricing-job");
         lock(true); message(form,""); result.hidden = true;
         try {

@@ -5,8 +5,8 @@ import re
 import unicodedata
 
 
-def query(payload: dict) -> str:
-    """Одинаковая публичная строка для двух методов, без количества и данных учёта."""
+def query(payload: dict, *, lite: bool = False) -> str:
+    """Публичная строка запроса, без количества и данных учёта."""
 
     def clean(value):
         return " ".join(unicodedata.normalize("NFC", value or "").split())
@@ -16,7 +16,10 @@ def query(payload: dict) -> str:
         value = clean(payload.get(field))
         if value and not re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", name, re.I):
             name += " " + value
-    return f"Купить {name} {clean(payload.get('region'))}".rstrip()
+    target = f"Купить {name} {clean(payload.get('region'))}".rstrip()
+    if lite and (u := clean(payload.get("unit"))):
+        target += f" · Единица измерения — {u}"
+    return target
 
 
 class KimiError(Exception):

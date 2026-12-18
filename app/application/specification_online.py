@@ -11,6 +11,7 @@ from uuid import uuid4
 from app.application.kimi_cards import verify
 from app.application.kimi_meter import amounts, free, reservation
 from app.application.kimi_port import KimiError, query
+from app.application.seller_analysis import AnalysisSession, SellerAnalysis
 from app.domain.catalog import fingerprint
 from app.domain.specification_online import cancel, now, record
 from app.domain.specification_quantities import PriceUnavailable
@@ -18,7 +19,7 @@ from app.domain.specification_review import InvalidSelection
 from app.domain.specification_seller import check_product, quote
 
 # При изменении промпта или схемы не используем старые результаты.
-FORMAT = "seller-search-3"
+FORMAT = "seller-search-4"
 PAUSE = {"quota", "auth", "model", "not_configured", "rate", "timeout", "network", "invalid"}
 
 
@@ -40,7 +41,7 @@ def cache_key(owner, model, payload, mode="responses_lite"):
             owner,
             mode,
             model if mode == "responses_lite" else None,
-            query(payload),
+            query(payload, lite=mode == "responses_lite"),
             payload["region"],
         ]
     )
@@ -71,7 +72,8 @@ class CheckedPages:
 
 
 class OnlinePricing:
-    def __init__(self, jobs, documents, client, kimi, settings):
+    def __init__(self, jobs, documents, client, kimi, settings, models=None):
+        self.analysis = SellerAnalysis(models) if models else None
         self.jobs, self.documents, self.client, self.kimi, self.s = (
             jobs,
             documents,
@@ -148,7 +150,11 @@ class OnlinePricing:
             await asyncio.to_thread(
                 self.client.put,
                 group["path"],
-                dict(offers=result["offers"], errors=result["errors"]),
+                {
+                    k: result[k]
+                    for k in ("offers", "errors", "generation_error", "excluded")
+                    if k in result
+                },
                 self.s.kimi_search_cache_hours,
             )
         return result
@@ -179,11 +185,13 @@ class OnlinePricing:
             metrics["errors"] += 1
         else:
             pages = CheckedPages(self.client, {})
+            session = AnalysisSession(self.analysis) if self.analysis else None
             for index, (key, task) in enumerate(group["items"]):
                 report = dict(
                     metrics=Counter(),
                     errors=list(result["errors"]),
-                    pages=[],
+                    pages=list(result.get("excluded", [])),
+                    generation_error=result.get("generation_error"),
                     provider="kimi",
                     search_mode=self.s.kimi_search_mode,
                     request_id=result.get("request_id") if not index else None,
@@ -197,7 +205,13 @@ class OnlinePricing:
                     report["metrics"]["shared_queries"] += 1
                 try:
                     choices = await verify(
-                        pages, job, rows[int(key)], task["region"], result["offers"], report
+                        pages,
+                        job,
+                        rows[int(key)],
+                        task["region"],
+                        result["offers"],
+                        report,
+                        analysis=session,
                     )
                 except Exception:
                     report["errors"].append("Не удалось проверить предложение продавца")
@@ -300,6 +314,15 @@ class OnlinePricing:
                 ):
                     await self.jobs.mark_web(conn, job, False)
                     return True
+                if (
+                    web.get("provider") == "kimi"
+                    and web.get("pipeline") != 2
+                    and not web.get("inflight")
+                ):
+                    pause(web, "Задание создано до обновления поиска. Подтвердите продолжение.")
+                    await self.documents.save_review(job, state)
+                    await self.jobs.mark_web(conn, job, False)
+                    return True
                 if web.get("provider") != "kimi" or web.get("inflight"):
                     if web.get("provider") != "kimi":
                         cancel(state)
@@ -342,7 +365,16 @@ class OnlinePricing:
         try:
             if hit := previous.get("_kimi"):
                 report = dict(metrics=Counter(), errors=[], pages=[])
-                values = await verify(client, job, row, region, [hit], report, fresh=True)
+                values = await verify(
+                    client,
+                    job,
+                    row,
+                    region,
+                    [hit],
+                    report,
+                    fresh=True,
+                    analysis=AnalysisSession(self.analysis) if self.analysis else None,
+                )
             else:
                 # Архивные документы содержат исходный URL и технический отпечаток.
                 page = await client.page(previous["source_url"], region, Counter(), fresh=True)

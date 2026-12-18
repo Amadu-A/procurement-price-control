@@ -270,6 +270,48 @@ def _price_rows(main):
     return rows
 
 
+def _evidence(main, name, seller, domain, properties, lines, tariffs):
+    """Фрагменты одной карточки. Заголовки таблиц остаются при строках исполнений."""
+    blocks = {"name": name}
+    if seller != domain:
+        blocks["seller"] = seller
+    for i, t in enumerate(tariffs):
+        if t.get("raw"):
+            blocks[f"offer{i}"] = json.dumps(t["raw"], ensure_ascii=False)
+    for i, p in enumerate(properties[:60]):
+        blocks[f"property{i}"] = p["quote"]
+    for i, line in enumerate(lines):
+        blocks[f"price{i}"] = line
+    seen = set(blocks.values())
+    for i, tr in enumerate(main.xpath(".//tr[td]")[:500]):
+        row = clean(" ".join(tr.itertext()))
+        if row in seen or not re.search(r"\d", row):
+            continue
+        header = tr.xpath("ancestor::table[1]//tr[th][1]")
+        prefix = clean(" ".join(header[0].itertext()))[:180] if header else ""
+        blocks[f"row{i}"] = f"{prefix} | {row}" if prefix else row
+        seen.add(row)
+    for i, node in enumerate(
+        main.xpath(".//p|.//div[not(div)]|.//li[not(ul)]|.//label|.//dd")[:1600]
+    ):
+        line = clean(" ".join(node.itertext()))
+        if (
+            len(line) > 360
+            or line in seen
+            or not re.search(
+                r"руб|₽|упаков|минимальн|артикул|кратност|продавец|наличи|цен[ау]|НДС|заказ от",
+                line,
+                re.I,
+            )
+        ):
+            continue
+        blocks[f"body{i}"] = line
+        seen.add(line)
+        if len(seen) > 650:
+            break
+    return {k: v for k, v in blocks.items() if v}
+
+
 def parse(body, url, checked):
     tree = html.fromstring(body)
     domain = urlsplit(url).hostname.removeprefix("www.")
@@ -466,6 +508,7 @@ def parse(body, url, checked):
         sku=sku,
         mpn=mpn,
         properties=properties[:60],
+        blocks=_evidence(main, name, seller, domain, properties, lines, tariffs),
         seller=seller,
         region=region or None,
         conflicts=conflicts,
