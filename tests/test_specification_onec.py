@@ -4,6 +4,7 @@
 import asyncio
 import json
 import os
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
@@ -20,12 +21,14 @@ from app.application.specification_name_matching import model_row
 from app.domain.catalog import fingerprint
 from app.domain.specification_onec import links, quantities, reason_code
 from app.domain.specification_prices import choose_price
+from app.domain.specification_review import initial, make_registry
 from app.infrastructure.database.schema import jobs
-from app.infrastructure.specification_io import inspect_file, rows
+from app.infrastructure.specification_io import inspect_file, rows, write_json
 from app.main import create_app
-from app.presentation.onec_contract import PricedDocument, example
+from app.presentation.onec_contract import PricedDocument, Review, example
 from tests.test_postgres import flow as flow
 from tests.test_specification_pricing import offer, price_rule
+from tests.test_web_export import line, original, tariff
 
 BASE = "/api/v1/specification-pricing"
 
@@ -117,6 +120,10 @@ def test_swagger_and_permissions(settings):
         html = c.get("/docs").text
         assert 'src="/static/swagger-ui/' in html and "https://" not in html
         schema = c.get("/openapi.json").json()
+        models = schema["components"]["schemas"]
+        for model, field in (("ReviewRow", "choices"), ("Pricing", "offers")):
+            assert models[model]["properties"][field]["maxItems"] == 3
+            assert models[model]["properties"]["web_" + field]["maxItems"] == 5
         assert schema["components"]["securitySchemes"]["OneCKey"]["name"] == "X-API-Key"
         route = schema["paths"][BASE + "/import-json"]["post"]
         assert route["security"] == [{"OneCKey": []}]
@@ -139,6 +146,91 @@ def test_swagger_and_permissions(settings):
             ).status_code
             == 413
         )
+
+
+@pytest.mark.parametrize("position", [4, 5])
+def test_onec_select_and_approve_later_web_offers(settings, monkeypatch, position):
+    """Готовые наблюдения и файловый снимок без живого каталога и обращений к продавцам."""
+    app = create_app(settings)
+    container = app.state.container
+    job = dict(
+        id=uuid4(),
+        status="succeeded",
+        finished_at=datetime.now(UTC),
+        filename="specification.json",
+        parameters=dict(web=True, budget=True),
+        progress=dict(currency="RUB", budget=True, result_path="automatic"),
+    )
+    local = [tariff(f"База {n}", "200.00") | dict(technical_key=str(n)) for n in range(4)]
+    doc = original([line(0, *local)])
+    web = [
+        tariff(f"Интернет {n}", f"{n}00.00")
+        | dict(
+            offer_id=str(uuid4()),
+            source_url=f"https://seller.example/item/{n}",
+            product_id=None,
+            product_card_url=None,
+            supplier_id=None,
+            source_type="web",
+            selectable=True,
+            verified=True,
+            manual_only=False,
+        )
+        for n in range(1, 7)
+    ]
+    state = initial() | dict(
+        online={"0": dict(choices=web, files=[])}, web=dict(status="completed", todo={})
+    )
+    folder = container.spec_documents.auto_folder(job)
+    folder.mkdir(parents=True)
+    write_json(folder / "result.json", doc)
+    write_json(folder / "choices.json", make_registry(doc, [2]))
+    write_json(folder / "review.json", state)
+
+    @asynccontextmanager
+    async def locked(ident, owner):
+        assert ident == job["id"] and owner == "1c"
+        yield job, None
+
+    monkeypatch.setattr(container.spec_jobs, "get", AsyncMock(return_value=job))
+    monkeypatch.setattr(container.spec_jobs, "locked", locked)
+    monkeypatch.setattr(container.spec_jobs, "mark_web", AsyncMock())
+    verify = AsyncMock(side_effect=lambda job, row, price, pages: price)
+    monkeypatch.setattr(container.online, "recheck", verify)
+    search = AsyncMock(side_effect=AssertionError("Повторный поиск Kimi"))
+    monkeypatch.setattr(container.kimi, "search", search)
+    path = f"{BASE}/{job['id']}"
+    headers = {"X-API-Key": settings.onec_api_key.get_secret_value()}
+    with TestClient(app, headers=headers) as client:
+        review = Review.model_validate(client.get(path + "/review").json())
+        row = review.rows[0]
+        assert len(row.choices) == 3
+        assert [x.offer_id for x in row.web_choices] == [x["offer_id"] for x in web[:5]]
+        chosen = row.web_choices[position - 1]
+        payload = dict(row_id=row.row_id, revision=review.revision, action="select")
+        url = path + "/selection"
+        assert client.patch(url, json=dict(payload, offer_id=web[5]["offer_id"])).status_code == 422
+        changed = client.patch(url, json=dict(payload, offer_id=chosen.offer_id))
+        assert changed.status_code == 200, changed.text
+        draft = Review.model_validate(client.get(path + "/review").json())
+        assert draft.rows[0].selected_offer_id == chosen.offer_id
+        assert len(draft.rows[0].web_choices) == 5
+        current = client.get(path + "/result.json?version=current&view=onec").json()
+        assert (
+            current["items"][0]["pricing"]["web_offers"] == changed.json()["rows"][0]["web_choices"]
+        )
+        approved = client.post(path + "/approve", json={"revision": draft.revision})
+        assert approved.status_code == 200, approved.text
+        assert Review.model_validate(approved.json()).status == "approved"
+        result = client.get(path + "/result.json?version=approved&view=onec")
+        assert result.status_code == 200, result.text
+        price = PricedDocument.model_validate(result.json()).items[0].pricing
+        assert price.offer_id == chosen.offer_id and price.total == chosen.total
+        assert price.web_offer_url == chosen.web_offer_url == web[position - 1]["source_url"]
+        assert len(price.offers) == 3 and len(price.web_offers) == 5
+        assert price.web_offers[0].offer_id == chosen.offer_id
+    search.assert_not_awaited()
+    verify.assert_awaited_once()
 
 
 @pytest.mark.skipif(not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Нужна изолированная БД")

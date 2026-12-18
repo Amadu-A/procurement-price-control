@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from app.domain.specification_offers import safe_url
 
+WEB_OFFERS_LIMIT = 5
 SEARCH_RULES = "seller-menu-5"
 _DOCUMENT = re.compile(
     r"\.(?:pdf|docx?|xlsx?|xlsm|pptx?|od[stp]|rtf|djvu|epub|zip|rar|7z|csv|xml|jpe?g|png|webp|svg)(?:$|[/;])",
@@ -175,8 +176,8 @@ def _archived(state):
 def websites(row, state):
     choices = state.get("online", {}).get(row["row_id"], {}).get("choices", [])
     if _archived(state):
-        return choices
-    return [v for v in choices if visible_web_offer(v)][:3]
+        return choices[:WEB_OFFERS_LIMIT]
+    return [v for v in choices if visible_web_offer(v)][:WEB_OFFERS_LIMIT]
 
 
 def suggested(row, state):
@@ -301,7 +302,7 @@ def sides(row, state, entry, local):
 
 
 def pinned_choices(state, key, choices):
-    """Ручной выбор остаётся первым, даже если его нет в новой тройке."""
+    """Ручной выбор остаётся первым, даже если его нет в новой выдаче."""
     previous = state["online"].get(key, {})
     active = state["updates"].get(key, {}).get("price", {})
     if active.get("source_type") != "web":
@@ -311,8 +312,8 @@ def pinned_choices(state, key, choices):
             active = next((v for v in choices if v["offer_id"] == remembered), active)
     if active and (not active.get("web_offer_url") or visible_web_offer(active)):
         others = [v for v in choices if v["offer_id"] != active["offer_id"]]
-        return [active, *others[:2]]
-    return choices
+        return [active, *others[: WEB_OFFERS_LIMIT - 1]]
+    return choices[:WEB_OFFERS_LIMIT]
 
 
 def record(state, key, task, report, filename):

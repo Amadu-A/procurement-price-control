@@ -22,7 +22,7 @@ from openpyxl.utils.exceptions import InvalidFileException
 from app.application.supplier_enrichment import product_url
 from app.domain.specification_facts import FACTS_VERSION, caption_facts
 from app.domain.specification_onec import compact, enrich
-from app.domain.specification_online import schedule
+from app.domain.specification_online import WEB_OFFERS_LIMIT, schedule
 from app.domain.specification_review import (
     MANUAL_REFERENCE,
     initial,
@@ -747,7 +747,7 @@ def _tariffs(value: dict) -> str:
 def _web_notes(price: dict) -> str:
     """Условия вариантов храним в примечании источника, не меняя сумму и структуру шаблона."""
     notes = []
-    for value in (price.get("web_offers") or [])[:3]:
+    for value in (price.get("web_offers") or [])[:WEB_OFFERS_LIMIT]:
         link = product_url(value.get("web_offer_url") or value.get("source_url"))
         if not link:
             continue
@@ -767,7 +767,20 @@ def _web_notes(price: dict) -> str:
         )
     if not notes:
         return ""
-    return "Интернет-предложения для сверки. Суммы не складываются.\n" + "\n\n".join(notes)
+    heading = "Интернет-предложения для сверки. Суммы не складываются.\n"
+    # Оставляем место вводному тексту. Сокращаем только длинные пояснения после ссылок.
+    if sum(map(len, notes)) > 28000:
+        room = 28000 // len(notes)
+        notes = [part[: room - 1] + "…" if len(part) > room else part for part in notes]
+    return heading + "\n\n".join(notes)
+
+
+def _source_note(summary: str, alternatives: str) -> str:
+    """Сохраняем ссылки всех продавцов даже при длинных предупреждениях о цене."""
+    if not alternatives:
+        return summary
+    intro = summary[: 32000 - len(alternatives) - 2]
+    return "\n\n".join(filter(None, (intro, alternatives)))
 
 
 def _preview_price(price: dict, currency: str) -> tuple[dict, Decimal | None, str]:
@@ -927,9 +940,10 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 annotate(sheet.cell(i, 9), notice)
                 annotate(
                     ref,
-                    "\n".join(
-                        filter(None, [price.get("supplier_name"), notice, note, alternatives])
-                    )[:32000],
+                    _source_note(
+                        "\n".join(filter(None, [price.get("supplier_name"), notice, note]))[:32000],
+                        alternatives,
+                    ),
                 )
                 continue
             if price.get("purchase_price") is None:
@@ -972,7 +986,7 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 preliminary.append(i)
             if note:
                 details.append(note)
-            annotate(ref, "\n\n".join(filter(None, (" ".join(details), alternatives))))
+            annotate(ref, _source_note(" ".join(details), alternatives))
             annotate(sheet.cell(i, 9), " ".join(details))
             retail_tax = price.get("retail_vat_basis")
             annotate(

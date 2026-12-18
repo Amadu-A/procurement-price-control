@@ -399,7 +399,7 @@ def test_non_html_after_allowed_redirects(kind, monkeypatch):
 
 
 def test_catalog_path_and_menu_limit_after_all_exclusions():
-    links = [f"{URL}/catalog/{i}" for i in range(8)]
+    links = [f"{URL}/catalog/{i}" for i in range(10)]
     cards = [
         page("12 ₽/шт.", name="Инструкция по эксплуатации", url=links[0]),
         page("40 ₽/шт.", name="Настольная лампа", url=links[1]),
@@ -407,12 +407,12 @@ def test_catalog_path_and_menu_limit_after_all_exclusions():
         dict(page(url=links[3]), non_product="Сайт требует дополнительной проверки"),
         *[
             page(f"{price} ₽/шт.", url=link)
-            for price, link in zip((250, 210, 220, 140), links[4:], strict=True)
+            for price, link in zip((250, 210, 220, 140, 180, 240), links[4:], strict=True)
         ],
     ]
     results, report, calls = check(cards, [dict(url=u) for u in links])
-    assert calls == 8 and len(report["pages"]) == 8
-    assert [v["total"] for v in results] == ["1400.00", "2100.00", "2200.00"]
+    assert calls == 10 and len(report["pages"]) == 10
+    assert [v["total"] for v in results] == ["1400.00", "1800.00", "2100.00", "2200.00", "2400.00"]
     assert all(p["decision"] == "excluded" for p in report["pages"][:4])
     assert report["pages"][4]["decision"] == "rank_limit"
-    assert [p["menu_rank"] for p in report["pages"][-3:]] == [2, 3, 1]
+    assert [p["menu_rank"] for p in report["pages"][5:]] == [3, 4, 1, 2, 5]

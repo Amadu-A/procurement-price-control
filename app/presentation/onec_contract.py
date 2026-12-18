@@ -9,6 +9,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.domain.specification_online import WEB_OFFERS_LIMIT
+
 TAG = "1С · Заполнение цен"
 GUIDE = """Передайте байты утверждённого документа Mapper с X-API-Key сервиса цен. Для новой операции используйте новый UUID Idempotency-Key. При обрыве повторите те же байты и параметры с прежним ключом. Сохраните job_id. Опрос каждые 3 секунды с конечным сроком ожидания.
 
@@ -173,7 +175,7 @@ class Pricing(Tariff):
     selection_source: str
     warnings: list[str]
     offers: list[Offer] = Field(max_length=3)
-    web_offers: list[Offer] = Field(default_factory=list, max_length=3)
+    web_offers: list[Offer] = Field(default_factory=list, max_length=WEB_OFFERS_LIMIT)
 
 
 class ResultItem(MapperRow):
@@ -213,7 +215,7 @@ class ReviewRow(Extensible):
     warnings: list[str]
     nearest: Nearest | None
     choices: list[Offer] = Field(max_length=3)
-    web_choices: list[Offer] = Field(default_factory=list, max_length=3)
+    web_choices: list[Offer] = Field(default_factory=list, max_length=WEB_OFFERS_LIMIT)
 
 
 class Review(Extensible):

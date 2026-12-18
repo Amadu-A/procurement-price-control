@@ -96,7 +96,7 @@ SPEC_MAX_BYTES по умолчанию 8388608 байт, SPEC_MAX_ROWS — 2000.
 | effective_unit_price | string? | стоимость закупки на требуемую единицу с излишком, например «83.333333333333» |
 | product_card_url, offer_url | URL? | абсолютная карточка и конкретная пара предложения с версией. Архивная пара не выделяет другую цену |
 | source_url, web_offer_url | URL? | страница источника и внешняя карточка продавца. У интернет-предложения без карточки каталога product_card_url и offer_url равны null |
-| offers, web_offers | array | до трёх вариантов в каждом списке. Учитывайте только выбранный offer_id и одну сумму total |
+| offers, web_offers | array | до трёх локальных вариантов в offers и до пяти интернет-предложений в web_offers. Те же пределы у choices и web_choices в review. Учитывайте только выбранный offer_id и одну сумму total |
 | web_offers[].verified, checked_at, evidence | bool?, string?, string? | подтверждение цены страницей, время проверки и фрагмент источника. При verified=false покажите исходный тариф и причину без возможности выбора |
 | raw_price, raw_unit, calculation_error | string? | исходный тариф, единица до пересчёта и причина невозможности расчёта |
 | nearest | object? | подсказка только для просмотра. Не передавать её в selection |

@@ -337,7 +337,7 @@ async def handle(operation):
     summary="Получить ревизию и варианты",
 )
 async def review(request: Request, job_id: UUID, who: Owner):
-    """Текущее состояние и не более трёх проверенных вариантов на строку."""
+    """Текущее состояние, до трёх предложений из базы и до пяти из интернета на строку."""
     return await handle(c(request).spec_review.review(job_id, who))
 
 

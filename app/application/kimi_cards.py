@@ -14,7 +14,7 @@ from app.domain.specification_article_codes import (
     other_execution,
     requested_codes,
 )
-from app.domain.specification_online import document_link, now, visible_web_offer
+from app.domain.specification_online import WEB_OFFERS_LIMIT, document_link, now, visible_web_offer
 from app.domain.specification_profiles import norm
 from app.domain.specification_quantities import PriceUnavailable, number, unit
 from app.domain.specification_review import EMPTY
@@ -554,7 +554,7 @@ async def verify(
             )
             results.setdefault(v["offer_id"], v)
     ordered = _order(list(results.values()))
-    choices = ordered if fresh else ordered[:3]
+    choices = ordered if fresh else ordered[:WEB_OFFERS_LIMIT]
     ids = {v["offer_id"]: i for i, v in enumerate(choices, 1)}
     for page in report["pages"]:
         page["menu_rank"] = ids.get(page.get("offer_id"))

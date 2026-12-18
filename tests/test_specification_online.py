@@ -261,3 +261,20 @@ def test_no_local_excludes_concrete_nearest_but_not_empty_or_withdrawn():
     assert state["web"]["status"] == "paused"
     schedule(rows, state, "no_local_offers", REGION, "2")
     assert state["web"]["status"] == "running" and state["web"]["row_ids"] == ["2"]
+
+
+@pytest.mark.parametrize("remembered", [False, True])
+def test_pinned_web_choice_preserves_four_other_offers(remembered):
+    from app.domain.specification_online import pinned_choices
+
+    base = value("85 ₽/шт.", None)
+    offers = [dict(base, offer_id=str(i), web_offer_url=f"{URL}?i={i}") for i in range(6)]
+    chosen = offers[4]
+    state = initial() | {"online": {"0": {"choices": offers[:5]}}}
+    if remembered:
+        state["sides"] = {"0": {"web": chosen["offer_id"]}}
+    else:
+        state["updates"]["0"] = dict(price=chosen, source="manual")
+    for incoming in (offers[:5], [*offers[:4], offers[5]]):
+        assert pinned_choices(state, "0", incoming) == [chosen, *offers[:4]]
+    assert pinned_choices(state, "0", [chosen]) == [chosen]

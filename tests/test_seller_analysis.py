@@ -89,7 +89,7 @@ def test_lowest_valid_tariff_last():
         for price, u in zip([230, 235, 290, 300, 340, 380, 112], urls, strict=True)
     ]
     result, report, calls = check(cards, [dict(url=u) for u in urls])
-    assert calls == 7 and len(report["pages"]) == 7 and len(result) == 3
+    assert calls == 7 and len(report["pages"]) == 7 and len(result) == 5
     assert result[0]["total"] == "1120.00" and result[0]["source_url"] == urls[-1]
     assert not any(v["order_allowed"] for v in result)
 
@@ -213,8 +213,8 @@ def test_remembered_web_choice_survives_switch_to_local():
     state["updates"]["0"] = dict(price=dict(offer_id="local", source_type="price"))
     task = state["web"]["todo"]["0"]
     report = dict(
-        choices=[dict(offer_id=str(i)) for i in range(3)], status="found", reason="", metrics={}
+        choices=[dict(offer_id=str(i)) for i in range(5)], status="found", reason="", metrics={}
     )
     assert record(state, "0", task, report, "file.json")
-    assert [v["offer_id"] for v in state["online"]["0"]["choices"]] == ["old", "0", "1"]
+    assert [v["offer_id"] for v in state["online"]["0"]["choices"]] == ["old", "0", "1", "2", "3"]
     assert state["updates"]["0"]["price"]["offer_id"] == "local"

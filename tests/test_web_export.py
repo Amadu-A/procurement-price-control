@@ -231,3 +231,34 @@ async def test_two_sources_explicit_clear_and_cached_revision(tmp_path):
             assert present(rows[0], state)["display_by_source"] == {"local": None, "web": None}
     assert (await docs.preview(job, initial(), "automatic")) != path
     assert len(list(folder.glob("export-*.xlsx"))) == 4
+
+
+def test_long_web_notes_keep_all_five_seller_links(tmp_path):
+    rows = [line(0)]
+    offers = [
+        tariff(f"Продавец {n}", "100.00")
+        | dict(
+            source_type="web",
+            verified=False,
+            source_url=f"https://seller.example/{n}/" + "a" * 2300,
+            product_card_url=None,
+            reason="Ограничение " * 1200,
+            tariff_options=[dict(amount="100", currency="RUB", unit="шт.", label="Условия " * 500)],
+        )
+        for n in range(1, 7)
+    ]
+    state = initial() | {"online": {"0": {"choices": offers}}}
+    doc = merge_document(original(rows), rows, state)
+    price = doc["items"][0]["pricing"]
+    assert price["unconfirmed"] and len(price["web_offers"]) == 5
+    target = tmp_path / "five.xlsx"
+    export(tmp_path / "spec.json", doc, [2], target)
+    book = load_workbook(target)
+    try:
+        comment = book.active["AB2"].comment.text
+        assert len(comment) <= 32000
+        assert all(item["source_url"] in comment for item in offers[:5])
+        assert offers[5]["source_url"] not in comment
+        assert UNCONFIRMED in comment
+    finally:
+        book.close()
