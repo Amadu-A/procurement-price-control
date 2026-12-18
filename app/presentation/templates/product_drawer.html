@@ -77,7 +77,7 @@
     </section>
     {% else %}
       {% for reference in group.history if reference.reference_only %}
-      <p class="muted">{{ reference.source_name }} · Справочно · прежний XLSX</p>
+      <p class="muted">Справочно · прежний XLSX</p>
       {{ display_quote(reference.quote) }}
       {% else %}<p class="muted">Отсутствует в текущем прайсе</p>{% endfor %}
     {% endfor %}
