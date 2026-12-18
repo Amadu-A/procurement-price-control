@@ -87,6 +87,54 @@ def _rates(item, blocks):
             yield amount, unit(basis[2]), count, ref
 
 
+def _surcharges(items, blocks):
+    """Условие оплаты не меняет базовую цену и не даёт ставку для общего пересчёта."""
+    for item in items:
+        for fact in item["facts"]:
+            if fact["field"] not in {"vat", "conditions"}:
+                continue
+            text = blocks[fact["id"]]
+            match = re.search(
+                r"(?:прибавляется|добавляется|дополнительно|плюс|\+)\s*\+?\s*(\d{1,2})\s*%\s*НДС\b",
+                text,
+                re.I,
+            )
+            if match and match[1] in fact["quote"]:
+                basis = " при безналичном расчёте" if re.search(r"безналичн", text, re.I) else ""
+                yield f"По условиям продавца{basis} добавляется {match[1]}% НДС. Сумма указана до доплаты."
+
+
+def _standalone(card, items, ref, amount):
+    """Цена без микроразметки требует той же карточки, полного названия и явной базы."""
+    blocks = card["blocks"]
+    if not any(
+        any(
+            f["id"] == "name" and f["field"] == "name" and f["value"] == card["name"]
+            for f in item["facts"]
+        )
+        and any(f["field"] == "price" and f["id"] == ref for f in item["facts"])
+        for item in items
+    ):
+        return False
+    if not re.fullmatch(
+        r"цена\s*[:—-]?\s*" + MONEY.pattern + RATE.pattern + r"\s*\.?",
+        blocks[ref],
+        re.I,
+    ):
+        return False
+    # Не достраиваем тариф при других суммах, упаковках или условиях продажи.
+    for text in blocks.values():
+        if re.search(
+            r"наличи[яе]\s*нет|нет в наличии|под заказ|кратност|упаков|минимальн|оптом|по карт|только для|без НДС|скидк|акци[яи]|доставк|итого|от\s+\d",
+            text,
+            re.I,
+        ):
+            return False
+        if any(_amount(m[1]) != amount for m in MONEY.finditer(text)):
+            return False
+    return True
+
+
 def enrich_card(card: dict, items: list[dict]) -> dict:
     """Заполняем только пропуски одной модификации, сохраняя исходные условия и запреты."""
     if card.get("conflicts") or card.get("listing") or card.get("rows") or not card.get("name"):
@@ -109,6 +157,8 @@ def enrich_card(card: dict, items: list[dict]) -> dict:
                 changes.setdefault(field, set()).add(f["value"])
     original = options[0] if options else {}
     result = dict(card)
+    if conditions := list(dict.fromkeys(_surcharges(items, blocks))):
+        result["surcharges"] = conditions
     for field, values in changes.items():
         if len(values) == 1 and (
             not card.get(field) or field == "seller" and card[field] == card.get("domain")
@@ -137,7 +187,11 @@ def enrich_card(card: dict, items: list[dict]) -> dict:
     if original.get("amount") and original.get("unit") and original.get("currency"):
         return result
     # Для нового тарифа исключаем неоднозначность и неподтверждённые условия продажи.
-    if not options or not original.get("amount"):
+    if not options:
+        if not _standalone(card, items, ref, amount):
+            return result
+        original = dict(quote=blocks[ref], availability=None, vat_mode="unknown", delivery=None)
+    elif not original.get("amount"):
         return result
     if any(
         re.search(

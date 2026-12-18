@@ -223,7 +223,7 @@ class OnlineClient:
                     self.until[host] = time.monotonic() + e.delay
                     raise
                 result = await asyncio.to_thread(parse, data["body"], data["final"], now())
-                # Ошибку загрузки не кешируем. Строки таблицы проверяются по отдельности.
-                if result.get("rows") or (result["name"] and not result["conflicts"]):
-                    self.put(key, result, self.s.spec_web_price_hours)
+                # Кешируем материалы, включая противоречивые. Решения по потребностям независимы.
+                # Ошибки загрузки сюда не попадают.
+                self.put(key, result, self.s.spec_web_price_hours)
                 return result

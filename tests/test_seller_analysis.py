@@ -7,16 +7,20 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from openpyxl import load_workbook
 
 from app.application.kimi_cards import verify
 from app.application.seller_analysis import SellerAnalysis
 from app.domain.catalog import fingerprint
 from app.domain.seller_evidence import enrich_card, verified_values
-from app.domain.specification_online import has_local_offer, schedule
+from app.domain.specification_offers import candidate
+from app.domain.specification_online import has_local_offer, record, schedule
 from app.domain.specification_review import initial
 from app.infrastructure.database.specification_jobs import compatible_request
 from app.infrastructure.kimi import KimiClient, _parse_basic, _parse_search
+from app.infrastructure.specification_io import export
 from app.kimi_local import restricted
+from app.presentation.onec_contract import Offer
 from app.presentation.specification_pricing_api import Options
 from tests.test_kimi import OFFER, response
 from tests.test_kimi_cards import JOB, ROW, URL, check, page
@@ -151,3 +155,66 @@ async def test_experiment_denies_even_balance(monkeypatch):
         async with httpx.AsyncClient(trust_env=False) as http:
             await http.get("https://api.moonshot.ai/v1/users/me/balance")
     assert counts["blocked"] == 2 and counts["kimi_requests"] == 1
+
+
+def test_payment_clause_export_and_onec(tmp_path):
+    card = page()
+    clause = "Безналичный расчёт (к стоимости прибавляется +18% НДС)"
+    card["blocks"]["body100"] = clause
+    facts = verified_values(
+        dict(facts=[dict(field="vat", id="body100", value="+18% НДС", quote=clause)]),
+        card["blocks"],
+    )
+    enriched = enrich_card(card, [dict(facts=facts)])
+    value = check([enriched])[0][0]
+    assert value["verified"] and value["total"] == "2230.00"
+    assert value["conditional"] and value["pricing_eligibility"] == "reference_only"
+    public = candidate(value, dict(Units="шт.", Quantity=10))
+    Offer.model_validate(public)
+    assert any("18% НДС" in w for w in public["warnings"])
+    empty = dict(purchase_price=None, web_offers=[public])
+    doc = dict(items=[dict(Caption=ROW["name"], Quantity=10, Units="шт.", pricing=empty)])
+    xlsx = tmp_path / "out.xlsx"
+    export(tmp_path / "input.json", doc, [2], xlsx)
+    book = load_workbook(xlsx)
+    try:
+        assert book.active["I2"].value is None and book.active["L2"].value is None
+        note = book.active["AB2"].comment.text
+        assert URL in note and "18% НДС" in note and "223 RUB / шт." in note
+    finally:
+        book.close()
+
+
+def test_explicit_rate_in_other_fragment_requires_name_and_unique_price():
+    card = page("Цена договорная")
+    card["tariffs"] = []
+    line = "Цена 20 ₽/шт."
+    card["blocks"] = {"body0": line, "name": card["name"]}
+    facts = [
+        dict(id="body0", quote=line, field=k, value=v)
+        for k, v in (("unit", "шт."), ("currency", "₽"), ("price", "20"))
+    ]
+    valid = verified_values(dict(facts=facts), card["blocks"])
+    assert not enrich_card(card, [dict(facts=valid)])["tariffs"]
+    facts.append(dict(id="name", field="name", value=card["name"], quote=card["name"]))
+    items = [dict(facts=verified_values(dict(facts=facts), card["blocks"]))]
+    enriched = enrich_card(card, items)
+    assert check([enriched], [dict(url=URL)])[0][0]["total"] == "200.00"
+    card["blocks"]["body1"] = "Другая цена 11 ₽/шт."
+    assert not enrich_card(card, items)["tariffs"]
+
+
+def test_remembered_web_choice_survives_switch_to_local():
+    state = initial()
+    schedule(basket(), state, "all", REGION, "0")
+    selected = dict(offer_id="old", source_type="web")
+    state["sides"] = {"0": dict(web="old")}
+    state["online"]["0"] = dict(choices=[selected])
+    state["updates"]["0"] = dict(price=dict(offer_id="local", source_type="price"))
+    task = state["web"]["todo"]["0"]
+    report = dict(
+        choices=[dict(offer_id=str(i)) for i in range(3)], status="found", reason="", metrics={}
+    )
+    assert record(state, "0", task, report, "file.json")
+    assert [v["offer_id"] for v in state["online"]["0"]["choices"]] == ["old", "0", "1"]
+    assert state["updates"]["0"]["price"]["offer_id"] == "local"

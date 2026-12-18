@@ -324,6 +324,10 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
                     v["warnings"].append(
                         "Суммы на странице без выбора тарифа — " + ", ".join(prices)
                     )
+    if surcharges := card.get("surcharges"):
+        v["warnings"].extend(surcharges)
+        if v["verified"]:
+            v.update(status="reference", pricing_eligibility="reference_only", conditional=True)
     pack = v["raw_tariff"].get("pack")
     if pack and pack.get("quantity") and pack.get("unit"):
         v["warnings"].append(f"В упаковке {pack['quantity']} {pack['unit']}")
@@ -369,6 +373,7 @@ def _order(values):
             v.get("vat_basis"),
             v.get("region"),
             v["raw_tariff"].get("delivery"),
+            v.get("conditional"),
         )
         groups.setdefault(key, []).append(v)
     out = []

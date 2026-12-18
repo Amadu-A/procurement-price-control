@@ -209,7 +209,12 @@ def record(state, key, task, report, filename):
     previous = state["online"].get(key, {})
     choices = report["choices"]
     active = state["updates"].get(key, {}).get("price", {})
-    if active.get("source_type") == "web":
+    if active.get("source_type") != "web":
+        remembered = state.get("sides", {}).get(key, {}).get("web")
+        active = next((v for v in previous.get("choices", []) if v["offer_id"] == remembered), {})
+        if active:
+            active = next((v for v in choices if v["offer_id"] == remembered), active)
+    if active:
         others = [v for v in choices if v["offer_id"] != active["offer_id"]]
         choices = [active, *others[:2]]
     state["online"][key] = dict(

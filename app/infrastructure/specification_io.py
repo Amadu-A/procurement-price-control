@@ -625,6 +625,30 @@ def annotate(cell, note):
         cell.comment = None
 
 
+def _web_notes(price: dict) -> str:
+    """Условия вариантов храним в примечании источника, не меняя сумму и структуру шаблона."""
+    notes = []
+    for value in (price.get("web_offers") or [])[:3]:
+        link = product_url(value.get("web_offer_url") or value.get("source_url"))
+        if not link:
+            continue
+        name = " · ".join(filter(None, (value.get("supplier_name"), value.get("product_name"))))
+        rate = "Цена не подтверждена"
+        money = value.get("currency") or "валюта не указана"
+        if value.get("raw_price") is not None:
+            rate = f"{value['raw_price']} {money} / {value.get('raw_unit') or 'единица не подтверждена'}"
+        if value.get("total"):
+            rate += f" · партия {value['total']} {money}"
+        else:
+            rate += " · в расчёт не включено"
+        reasons = [value.get("reason"), *(value.get("warnings") or [])]
+        details = " · ".join(dict.fromkeys(filter(None, reasons)))
+        notes.append(f"{name[:500]}\n{link[:3000]}\n{rate[:400]}\n{details[:2000]}")
+    if not notes:
+        return ""
+    return "Интернет-предложения для сверки. Суммы не складываются.\n" + "\n\n".join(notes)
+
+
 def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
     book = load_workbook(path) if path.suffix == ".xlsx" else template(doc)
     try:
@@ -715,7 +739,10 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 literal(
                     ref, " · ".join(filter(None, [price.get("supplier_name"), MANUAL_REFERENCE]))
                 )
+            alternatives = _web_notes(price)
             if price.get("purchase_price") is None:
+                if alternatives:
+                    annotate(ref, alternatives)
                 annotate(
                     sheet.cell(i, 9),
                     " ".join(
@@ -753,7 +780,7 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 preliminary.append(i)
             if note:
                 details.append(note)
-            annotate(ref, " ".join(details))
+            annotate(ref, "\n\n".join(filter(None, (" ".join(details), alternatives))))
             annotate(sheet.cell(i, 9), " ".join(details))
             retail_tax = price.get("retail_vat_basis")
             annotate(
