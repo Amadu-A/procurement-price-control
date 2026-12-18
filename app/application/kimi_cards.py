@@ -268,7 +268,7 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
             check.get("reasons", []) or ["Цена и единица подтверждены страницей продавца"]
         )
     except PriceUnavailable as exc:
-        details = dict(hit)
+        details = dict(hit, supplier=None)
         if card:
             details.update(
                 product_name=card["name"],
@@ -293,6 +293,8 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
                 currency=observed.get("currency"),
             )
         v = _advice(job, row, details, region, data["checked_at"], str(exc), check)
+        if not v["supplier_name"] and hit.get("supplier"):
+            v["warnings"].append(f"Продавец не подтверждён. В выдаче указан {hit['supplier']}")
         if observed:
             v["raw_tariff"] = observed
             basis = _raw_unit(observed.get("unit"), observed.get("basis"))

@@ -111,3 +111,30 @@ async def test_replay_access_error_uses_original_time(tmp_path, settings):
     result = await experiment.evaluate(tmp_path, 1, experiment.rows()[0], entry, snapshots)
     assert result["pages"][0]["checked_at"] == checked
     assert "403" in result["pages"][0]["reason"]
+
+
+async def test_offline_cli_needs_no_runtime_secrets_or_network(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Для воспроизведения не нужны подключение и ключи")
+
+    monkeypatch.setattr(experiment, "ROOT", tmp_path)
+    for symbol in ("Settings", "RecordedClient", "load_page", "Container"):
+        monkeypatch.setattr(experiment, symbol, forbidden)
+    experiment.write(tmp_path / "dictionary.json", seed())
+    experiment.write(
+        tmp_path / "experiment.json",
+        dict(
+            inputs_hash=experiment.fingerprint(experiment.ITEMS),
+            region=experiment.REGION,
+            rows=experiment.rows(),
+        ),
+    )
+    experiment.write(
+        tmp_path / "1-search_basic.json", dict(mode="search_basic", hits=[dict(url=URL)])
+    )
+    path = tmp_path / ("1-" + experiment.fingerprint(URL) + ".json")
+    experiment.write(
+        path, dict(status=403, checked_at="2026-01-03T15:00:00+00:00", error="Ошибка доступа")
+    )
+    result = await experiment.main("replay")
+    assert len(result) == 1 and "403" in result[0]["pages"][0]["reason"]

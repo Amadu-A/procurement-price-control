@@ -250,7 +250,7 @@ async def evaluate(root, number, row, entry, pages):
 
 async def collect(root, guard, experiment, client, live):
     """Единый бюджет на обе стороны. Ни одного повтора неизвестной попытки."""
-    s = client.settings
+    s = client.settings if live else None
     output = []
     cost = Decimal(0)
     count = 0
@@ -261,12 +261,13 @@ async def collect(root, guard, experiment, client, live):
         if before is None:
             raise RuntimeError("Не удалось сверить баланс")
         write(root / "before.json", before)
-    ceiling = min(LIMIT, Decimal(str(s.kimi_max_cost_usd)), Decimal(before or LIMIT))
+        ceiling = min(LIMIT, Decimal(str(s.kimi_max_cost_usd)), Decimal(before))
     for number, row in enumerate(experiment["rows"], 1):
         payload = inputs(row, REGION)
         order = MODES if number % 2 else MODES[::-1]
-        allowance = sum(reservation(s, m, payload) for m in order)
-        if live and (count + 2 > 10 or cost + allowance > ceiling):
+        if live and (
+            count + 2 > 10 or cost + sum(reservation(s, m, payload) for m in order) > ceiling
+        ):
             stop = "Остаток меньше резерва пары или достигнут лимит вызовов"
             break
         both = []
@@ -311,11 +312,8 @@ async def collect(root, guard, experiment, client, live):
 async def main(action):
     root = ROOT
     root.mkdir(exist_ok=True, parents=True, mode=0o700)
-    settings = Settings()
-    live = action == "record"
-    guard = settings.data_dir / "kimi-private" / "pairs-20261218"
     if action == "prepare":
-        container = Container(settings)
+        container = Container(Settings())
         try:
             exp = await prepare(container, root)
             print(exp["sha"], exp["revision"], len(exp["rows"]), exp["inputs_hash"])
@@ -333,7 +331,9 @@ async def main(action):
         if inputs(row, REGION) != inputs(source, REGION) or row["quantity"] != source["quantity"]:
             raise RuntimeError("Посторонняя позиция")
     install(Dictionary.from_snapshot(read(root / "dictionary.json")))
-    if live:
+    if action == "record":
+        settings = Settings()
+        guard = settings.data_dir / "kimi-private" / "pairs-20261218"
         if (
             exp["sha"] != build_sha()
             or build_sha() == "unversioned"
@@ -342,10 +342,10 @@ async def main(action):
             raise RuntimeError("Неверная версия или лимит")
         if guard.exists():
             print("Запись уже начиналась. Только локальное воспроизведение")
-            live = False
         else:
             guard.mkdir(mode=0o700, parents=True, exist_ok=False)
-    await collect(root, guard, exp, RecordedClient(settings), live)
+            return await collect(root, guard, exp, RecordedClient(settings), True)
+    return await collect(root, None, exp, None, False)
 
 
 if __name__ == "__main__":

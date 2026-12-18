@@ -136,6 +136,8 @@ def test_limited_checks_and_failed_pages():
     hits = [dict(HIT, url=f"{URL}?v={n}") for n in range(6)]
     result, report, calls = check([SourceAccessError("Доступ запрещён", 403)] * 6, hits)
     assert calls == 5 and len(report["errors"]) == 5 and len(result) == 3
+    assert not result[0]["supplier_name"] and result[0]["seller_domain"] == "shop.example"
+    assert any("В выдаче указан Магазин" in w for w in result[0]["warnings"])
     assert all(v["raw_price"] == "223" and "403" in v["reason"] and not v["total"] for v in result)
     result, _, _ = check([page(url=URL + "?v=2")], hits[:1])
     assert not result[0]["verified"] and not result[0]["total"]
