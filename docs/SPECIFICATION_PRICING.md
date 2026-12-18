@@ -196,9 +196,9 @@ Excel сохраняет исходные D и E и заполняет F:L по 
 На aistation из корня проекта в приватном .env укажите единственную строку `KIMI_SEARCH_MODE=search_basic` либо `KIMI_SEARCH_MODE=responses_lite`. Если строки нет, действует .env.example. Перечитать настройки API и worker и вывести только режим можно следующими командами.
 
 ```bash
-bash scripts/compose.sh up -d --no-deps --force-recreate --wait procurement-api procurement-worker
+bash scripts/compose.sh --publish up -d --no-deps --force-recreate --wait procurement-api procurement-worker
 bash scripts/compose.sh exec -T procurement-api printenv KIMI_SEARCH_MODE
 bash scripts/compose.sh exec -T procurement-worker printenv KIMI_SEARCH_MODE
 ```
 
-Контрольный модуль `app.kimi_comparison` принимает только зафиксированные пять строк и не запускается сервисом. Этап prepare фиксирует снимок справочника и извлечение. Этап record разрешён только для согласованного однократного эксперимента. Маркеры попыток в проектном хранилище блокируют повторную оплату после перезапуска. До пересоздания worker сохраните каталог `.tmp/reports/kimi-pairs` из контейнера в одноимённый локальный каталог. Для воспроизведения на записи из корня проекта используйте `python -m app.kimi_comparison replay`. Эта команда не запрашивает баланс, не вызывает генерацию или поиск и не обращается к продавцам.
+Контрольный модуль `app.kimi_comparison` принимает только зафиксированные пять строк и не запускается сервисом. Этап prepare фиксирует снимок справочника и извлечение. Этап record разрешён только для согласованного однократного эксперимента. Маркеры попыток в проектном хранилище блокируют повторную оплату после перезапуска. До пересоздания worker сохраните каталог `.tmp/reports/kimi-pairs` из контейнера в одноимённый локальный каталог. Для воспроизведения на записи из корня проекта используйте `python -m app.kimi_comparison replay`. Эта команда работает без настроек сервера и ключа, не запрашивает баланс, не вызывает генерацию или поиск и не обращается к продавцам.
