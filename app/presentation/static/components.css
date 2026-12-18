@@ -16,7 +16,12 @@ textarea{resize:vertical}
 .filter{display:grid;gap:.4rem;margin-bottom:.6rem}
 .filter--inline{grid-template-columns:minmax(8rem,1fr) auto}
 .filter__options,.form__row,.form__actions{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap}
-.filter__options select{min-height:1.85rem;padding:.22rem .45rem;font-size:.87rem}
+.filter__multi{display:inline-flex;align-items:center;gap:.35rem;cursor:pointer;font-size:.87rem}
+.filter__multi input{flex:none;margin:0}
+@media(max-width:40rem){.filter__options select{flex-basis:100%}.filter__options{row-gap:.65rem}.filter__multi{flex:1 1 auto}.stats__item{padding:.35rem}.stats dd{font-size:1rem}.stats dt{font-size:.77rem}}
+.filter__count{font-weight:600;margin:.75rem}
+.filter__options,.filter__search{min-width:0}
+.filter__options select{flex:1 1 11rem;min-width:0;max-width:100%;min-height:1.85rem;padding:.22rem .45rem;font-size:.87rem}
 .form__row label{min-width:9rem}
 .data-table{width:100%;border-collapse:collapse}
 .data-table th,.data-table td{border-bottom:1px solid var(--border);padding:.4rem .8rem;text-align:left;vertical-align:middle}

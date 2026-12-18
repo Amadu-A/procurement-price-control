@@ -72,6 +72,7 @@ async def test_two_books_keep_identity_and_restrict_costs(flow, monkeypatch):
                         offers.c.current_version_id,
                         offers.c.is_available_in_source,
                         versions.c.listed_price,
+                        versions.c.retail_price,
                         versions.c.organization_guid,
                     )
                     .join_from(offers, versions, versions.c.id == offers.c.current_version_id)
@@ -186,6 +187,8 @@ async def test_two_books_keep_identity_and_restrict_costs(flow, monkeypatch):
         assert old == 230
     bad = book(False, [PANEL, *fillers, (*PANEL[:2], 1)])
     report = await send(zenon, bad)
-    assert report["conflicts"] == 1 and report["published_codes"] == 10
-    assert not (await state(zenon))[PANEL[0]].is_available_in_source
+    assert report["conflicts"] == 0 and report["published_codes"] == 11
+    selected = (await state(zenon))[PANEL[0]]
+    assert selected.is_available_in_source and selected.id == current[PANEL[0]].id
+    assert selected.retail_price == 1
     assert await state(lotar) == updated

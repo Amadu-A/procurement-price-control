@@ -28,6 +28,7 @@ from app.domain.product_identity import (
     group_products,
     known,
 )
+from app.domain.source_conflicts import replacement
 from app.domain.xlsx_profile import (
     EFI_PROFILES,
     EKOMERA_PROFILE,
@@ -173,6 +174,13 @@ async def candidate_products(conn, source, incoming):
         async for part in stream.partitions(2048):
             found.update(pid for pid, name in part if index.mentions(normalized(name)))
         return list(found)
+    # При исчезновении артикула всё равно нужен прежний UUID по ключу этой серии.
+    if not codes:
+        return list(
+            await conn.scalars(
+                select(offers.c.product_id).where(offers.c.source_id == source["id"]).distinct()
+            )
+        )
     found = set()
     # Крупные регулярные выражения ограничиваем пакетами. Литеральные знаки артикула сохраняются.
     for start in range(0, len(codes), 128):
@@ -202,6 +210,32 @@ async def candidate_products(conn, source, incoming):
         )
         found.update(rows)
     return list(found)
+
+
+async def recovery_candidates(conn, source, incoming):
+    """При восстановлении включаем полные карточки прежних ключей и кандидатов по индексам кодов."""
+    values = {v[k] for _, v, _ in incoming for k in ("article", "mpn", "model") if v.get(k)}
+    return list(
+        await conn.scalars(
+            text("""
+        WITH codes AS MATERIALIZED (SELECT DISTINCT spec_article(code) AS norm
+              FROM unnest(CAST(:codes AS text[])) code WHERE spec_article(code)<>'')
+        SELECT product_id FROM supplier_offers
+          WHERE source_id=:source AND source_item_key=ANY(CAST(:keys AS text[]))
+        UNION SELECT product_id FROM supplier_offers WHERE mpn_raw IS NOT NULL
+          AND spec_article(mpn_raw)=ANY(ARRAY(SELECT norm FROM codes))
+        UNION SELECT product_id FROM supplier_offers WHERE supplier_article IS NOT NULL
+          AND spec_article(supplier_article)=ANY(ARRAY(SELECT norm FROM codes))
+        UNION SELECT id FROM products WHERE archived_at IS NULL AND normalized_mpn=ANY(CAST(:terms AS text[]))
+    """),
+            {
+                "source": source["id"],
+                "keys": [key[1] for key, _, _ in incoming],
+                "codes": list(values),
+                "terms": [normalized(v) for v in values],
+            },
+        )
+    )
 
 
 def elapsed(start: float) -> float:
@@ -253,7 +287,10 @@ class Plan:
     reasons: Counter = field(default_factory=Counter)
     examples: list = field(default_factory=list)
     comparisons: int = 0
-    disputes: dict[str, dict] = field(default_factory=dict)
+    changed: dict[Key, UUID] = field(default_factory=dict)
+    replaced: set[UUID] = field(default_factory=set)
+    previous: dict[UUID, UUID] = field(default_factory=dict)
+    affected: set[UUID] = field(default_factory=set)
 
 
 _LOAD = """
@@ -322,24 +359,18 @@ def make_plan(
 ) -> Plan:
     """Распределяет исходные предложения до записи, сохраняя старейшие пригодные UUID."""
     frozen = set(frozen or ())
-    disputes = {}
+    changed = {}
+    replacements = set()
     for key, values, row in incoming:
         previous = entries.get(key)
         facts = known(values)
-        if not previous and row.get("disagreements"):
-            disputes[key[1]] = row["disagreements"]
-            row["_identity"] = facts
-            continue
         if previous:
-            a, b = Evidence.from_values(previous.values), Evidence.from_values(facts)
-            changes = differences(a, b)
-            changes.update(row.get("disagreements", {}))
-            if changes:
-                disputes[key[1]] = changes
-                frozen.add(previous.product)
-                row["_identity"] = facts
-                continue
-            facts = {**previous.values, **facts}
+            if previous.values != facts:
+                changed[key] = previous.product
+                a, b = Evidence.from_values(previous.values), Evidence.from_values(facts)
+                if replacement(a.values, b.values, differences(a, b)):
+                    replacements.add(key)
+            # Удалённое в новой версии поле не должно вернуться из прежней карточки.
             previous.values = facts
         else:
             entries[key] = Item(None, None, source["supplier_id"], facts)
@@ -358,12 +389,6 @@ def make_plan(
             variants[key[0], signature].append(key)
     order_pairs = [*order_pairs, *((a[0], a[1]) for a in variants.values() if len(a) == 2)]
     del variants
-    if disputes:
-        order_pairs = [
-            (a, b)
-            for a, b in order_pairs
-            if not any(k[0] == source["id"] and k[1] in disputes for k in (a, b))
-        ]
     groups = group_products(
         {k: Evidence.from_values(v.values, k[0]) for k, v in entries.items()},
         order_pairs=order_pairs,
@@ -373,7 +398,9 @@ def make_plan(
             if entries[a].product is not None and entries[a].product == entries[b].product
         ),
     )
-    plan = Plan(reasons=groups.reasons, comparisons=groups.comparisons, disputes=disputes)
+    plan = Plan(reasons=groups.reasons, comparisons=groups.comparisons, changed=changed)
+    if changed:
+        detach_replacements(plan, entries, groups.members, replacements)
     memberships = defaultdict(set)
     old_members = defaultdict(list)
     for n, group in enumerate(groups.members):
@@ -436,7 +463,7 @@ def make_plan(
             pending.extend(related)
 
     profile = (source.get("config") or {}).get("parser")
-    preserve_existing = profile in {
+    preserve_existing = source.get("recovery", False) or profile in {
         *RASHWORK_PROFILES,
         *EFI_PROFILES,
         LD_PRIDE_PROFILE,
@@ -517,7 +544,60 @@ def make_plan(
             plan,
             split=any(len(memberships[p]) > 1 for p in ids),
         )
+    if changed:
+        rebuild_changed(plan, entries, catalog, replacements)
     return plan
+
+
+def detach_replacements(
+    plan: Plan, entries: dict[Key, Item], groups: list, replacements: set[Key]
+) -> None:
+    """Старый UUID остаётся у прежнего исполнения, даже если изменился его якорь."""
+    affected = set(plan.changed.values())
+    plan.affected.update(affected)
+    keep = {}
+    for key, item in entries.items():
+        if item.product in affected:
+            # При одновременной правке всех строк отдаём приоритет уточнению перед заменой.
+            priority = (key in replacements, key in plan.changed, key)
+            if item.product not in keep or priority < keep[item.product]:
+                keep[item.product] = priority
+    for group in groups:
+        for key in group:
+            if key not in plan.changed:
+                continue
+            item = entries[key]
+            pid = item.product
+            other = any(entries[k].product and entries[k].product != pid for k in group)
+            if keep[pid][-1] not in group or (key in replacements and other):
+                item.product = None
+
+
+def rebuild_changed(
+    plan: Plan, entries: dict[Key, Item], catalog: dict, replacements: set[Key]
+) -> None:
+    """Проецирует обе стороны переноса только из своих предложений."""
+    for key, pid in plan.changed.items():
+        target = plan.targets[key]
+        item = entries[key]
+        plan.affected.add(target)
+        if pid != target:
+            plan.previous[item.offer] = pid
+    members = defaultdict(list)
+    for k, item in entries.items():
+        pid = plan.targets.get(k, item.product)
+        if pid in plan.affected:
+            members[pid].append(k)
+    for pid, keys in members.items():
+        if pid not in catalog or pid in plan.redirects:
+            continue
+        if all(k in replacements and plan.changed[k] == pid for k in keys):
+            plan.replaced.add(pid)
+        plan.cards.pop(pid, None)
+        assign(tuple(keys), [pid], entries, catalog, plan, split=True)
+    for key, pid in plan.changed.items():
+        if plan.targets[key] == pid:
+            plan.moves.pop(entries[key].offer, None)
 
 
 def assign(
@@ -607,7 +687,9 @@ class ProductIdentityRepository:
         if product_ids is not None and (incoming is not None or source is not None):
             raise ValueError("Нельзя ограничить набор кандидатов во время импорта")
         scope = list(product_ids) if product_ids is not None else None
-        if source and source.get("config", {}).get("parser") and incoming is not None:
+        if source and source.get("recovery"):
+            scope = await recovery_candidates(conn, source, incoming)
+        elif source and source.get("config", {}).get("parser") and incoming is not None:
             scope = await candidate_products(conn, source, incoming)
         cards = {
             r["id"]: dict(r)
@@ -654,7 +736,7 @@ class ProductIdentityRepository:
             SELECT s.product_id,a.supplier_id,(to_jsonb(s)-'id'-'product_id')::text
             FROM discount_rule_scopes s JOIN discount_rules r ON r.id=s.rule_id
             JOIN agreement_revisions v ON v.id=r.revision_id JOIN agreements a ON a.id=v.agreement_id
-            WHERE s.product_id IS NOT NULL""")
+            WHERE s.product_id IS NOT NULL AND s.retired_at IS NULL""")
         ):
             scopes_by_product[pid].add((supplier, scope))
         manufacturer_scopes = set(
@@ -696,7 +778,7 @@ class ProductIdentityRepository:
                 await conn.execute(
                     text("""
             SELECT product_id FROM source_conflicts WHERE product_id IS NOT NULL AND
-                (decision IS NULL OR decision IN ('different','same'))
+                decision IN ('different','same')
             UNION SELECT o.product_id FROM source_conflicts c JOIN supplier_offers o ON o.id=c.result_offer_id
             WHERE c.decision='different'
         """)
@@ -814,12 +896,38 @@ class ProductIdentityRepository:
                 stmt,
                 [{("v_" + k if k != "pid" else k): v for k, v in row.items()} for row in batch],
             )
-        if plan.moves or plan.redirects:
+        for batch in batches(list(plan.replaced), self.batch_size):
+            await conn.execute(
+                update(mappings)
+                .where(mappings.c.product_id.in_(batch), mappings.c.revoked_at.is_(None))
+                .values(revoked_at=func.now())
+            )
+            await conn.execute(
+                text("""UPDATE discount_rule_scopes SET retired_at=now()
+                WHERE product_id=ANY(CAST(:ids AS uuid[])) AND retired_at IS NULL"""),
+                {"ids": list(batch)},
+            )
+            await log(
+                conn,
+                "source_replacement",
+                actor,
+                "succeeded",
+                details={"products": [str(pid) for pid in batch]},
+            )
+        if plan.moves or plan.redirects or plan.replaced:
             await self.transfer(conn, plan, actor)
 
     async def transfer(self, conn: AsyncConnection, plan: Plan, actor: str) -> None:
         """Обновляет в том числе устаревшие ссылки и сбрасывает открытые расчёты."""
-        affected = set(chain(plan.redirects, plan.redirects.values(), plan.moves.values()))
+        affected = set(
+            chain(
+                plan.redirects,
+                plan.redirects.values(),
+                plan.moves.values(),
+                plan.previous.values(),
+                plan.replaced,
+            )
+        )
         preview_sessions = (
             select(items.c.session_id)
             .join(candidates, candidates.c.item_id == items.c.id)

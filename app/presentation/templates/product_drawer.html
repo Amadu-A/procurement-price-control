@@ -31,10 +31,6 @@
   {% for group in supplier_groups %}
   <article class="drawer__offer">
     <header><h4>{{ group.name }}</h4></header>
-    {% for offer in group.history if offer.under_review %}
-      <p class="review-warning">Код {{ offer.source_item_key }} на проверке. Прежняя цена сохранена в истории и исключена из расчёта.
-        <a href="/prices/review?source={{ offer.source_id }}&amp;code={{ offer.source_item_key|urlencode }}">Сравнить строки</a></p>
-    {% endfor %}
     {% for offer in group.offers %}
     <section class="supplier-offer-line" data-offer-id="{{ offer.id }}" data-version-id="{{ offer.current_version_id }}">
       {% if group.offers|length > 1 %}<h5>{{ offer.source_name }} · {{ offer.sku or offer.supplier_article or offer.source_item_key }}</h5>{% endif %}
@@ -79,7 +75,7 @@
       {% endif %}
       {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">Открыть товар на сайте ↗</a>{% else %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
     </section>
-    {% else %}{% if not group.history|selectattr("under_review")|list %}<p class="muted">Отсутствует в текущем прайсе</p>{% endif %}{% endfor %}
+    {% else %}<p class="muted">Отсутствует в текущем прайсе</p>{% endfor %}
     <details data-history><summary title="Посмотреть наблюдения всех источников поставщика">История цен</summary>
       {% for offer in group.history %}<span hidden data-history-offer="{{ offer.id }}" data-source-name="{{ offer.source_name }}" data-sku="{{ offer.sku or '' }}"></span>{% endfor %}
       <div data-history-content aria-live="polite"></div>

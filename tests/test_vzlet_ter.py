@@ -8,7 +8,6 @@ from io import BytesIO
 import pytest
 from openpyxl import Workbook
 
-from app.application.source_ports import SourceFormatError
 from app.domain.catalog_characteristics import compose
 from app.domain.product_identity import Evidence, group_products
 from app.domain.specification_article_matching import exact_match
@@ -100,8 +99,8 @@ def test_geometry_and_base_prices(tmp_path, settings, wide):
         "требуется подтверждение" in d["raw"]["source_terms"]["price_labels"]["price_without_vat"]
     )
     path.write_bytes(meter_book([(350, LINE, 90000), (350, LINE, 111111)]))
-    with pytest.raises(SourceFormatError, match="разные цены"):
-        VzletTerParser(settings).parse_configured(path, {}, lambda *_: None)
+    different = VzletTerParser(settings).parse_configured(path, {}, lambda *_: None)
+    assert different.rows[1]["duplicate_conflict"]
 
 
 @pytest.mark.parametrize(

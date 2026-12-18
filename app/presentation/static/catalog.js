@@ -2,6 +2,8 @@
 import {api} from "./api.js";
 
 export function initializeCatalog() {
+    const multi = document.querySelector('.filter input[name="multi_supplier"]');
+    multi?.addEventListener("change", () => multi.form.requestSubmit());
     const table = document.querySelector("[data-catalog]");
     const host = document.querySelector("[data-catalog-drawer]");
     if (!host) return;
@@ -87,7 +89,7 @@ export function initializeCatalog() {
         try {
             const endpoint = new URL("/catalog/products/" + encodeURIComponent(id) + "/drawer", location.origin);
             const listing = listUrl();
-            for (const key of ["supplier", "source", "maker"]) {
+            for (const key of ["supplier", "source", "maker", "multi_supplier"]) {
                 if (listing.searchParams.has(key)) endpoint.searchParams.set(key, listing.searchParams.get(key));
             }
             const response = await fetch(endpoint, {signal: request.signal});

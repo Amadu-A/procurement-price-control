@@ -164,7 +164,7 @@ def test_original_kit_precision_and_compatibility(settings):
         and sum(bool(r["values"]["variant"]) for r in rows) == 46
     )
     assert sum(r["values"]["configuration"] == "ТЭР" for r in rows) == 6
-    conflict = [r for r in rows if r["values"].get("is_available_in_source") is False]
+    conflict = [r for r in rows if r.get("duplicate_conflict")]
     assert [(r["row"], r["primary"], r["raw"]["source_price"]) for r in conflict] == [
         (104, True, "8300"),
         (105, False, "10600"),

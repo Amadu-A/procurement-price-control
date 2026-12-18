@@ -117,9 +117,7 @@ def diagnostics(rows, issues):
         key = row["source_key"]
         if key in observed:
             if observed[key] != (price, raw["source_code"]):
-                raise SourceFormatError(
-                    f"{row['sheet']}:{row['row']}: разные цены или коды одной комплектации"
-                )
+                row["duplicate_conflict"] = True
             row["primary"] = False
         observed[key] = (price, raw["source_code"])
         unknown.update(raw["unknown"])

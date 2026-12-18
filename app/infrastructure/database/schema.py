@@ -304,6 +304,7 @@ offers = Table(
     Column("characteristic_extraction", JSONB),
     Column("product_url", Text),
     Column("current_version_id", Uuid, index=True),
+    Column("identity_from_item", BigInteger, nullable=False, server_default="0"),
     Column("is_available_in_source", Boolean, nullable=False, server_default=text("true")),
     Column("first_seen_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("last_seen_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
@@ -418,7 +419,9 @@ source_conflicts = Table(
     Column("selected_row", Integer),
     fk("result_offer_id", "supplier_offers", optional=True),
     created(),
-    CheckConstraint("decision IS NULL OR decision IN ('same','different','expired','superseded')"),
+    CheckConstraint(
+        "decision IS NULL OR decision IN ('same','different','expired','superseded','applied')"
+    ),
     CheckConstraint("(decision IS NULL) = (decided_at IS NULL)"),
 )
 Index(
@@ -496,6 +499,7 @@ scopes = Table(
     Column("project_code", Text),
     Column("contract_guid", Uuid),
     Column("article", Text),
+    Column("retired_at", DateTime(timezone=True)),
 )
 mappings = Table(
     "product_mappings",

@@ -15,7 +15,7 @@ from app.domain.characteristics import dictionary
 from app.domain.product_identity import Evidence, group_products
 from app.domain.specification_prices import source_tariffs
 from app.domain.specification_quantities import PriceUnavailable
-from app.infrastructure.database.catalog import price_options, quote
+from app.infrastructure.database.catalog import price_options
 from app.infrastructure.database.imports import price_record
 from app.presentation.schemas import SourceConfig
 from tests.test_imp_pumps import calculate
@@ -356,7 +356,11 @@ def test_electropompa_conflicts_formats_and_executions(settings, tmp_path):
         )
 
     assert not records[5]["primary"] and current(6)["retail_price"] == 33
-    assert current(7)["retail_price"] is None and "90.00 EUR" in quote(current(7))["label"]
+    from app.infrastructure.database.source_conflicts import read_incoming
+
+    _, publication = read_incoming({"id": "test"}, doc.rows, {})
+    picked = {r["row"] for r in publication if r["primary"]}
+    assert 8 in picked and 7 not in picked and current(8)["retail_price"] == 91
     assert doc.counts["duplicates"] == doc.counts["equivalent"] == 1
     assert not current(2)["listed_price"] and current(2)["retail_price"] == 10
     promo, retail = price_options(current(11))

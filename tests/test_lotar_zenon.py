@@ -155,8 +155,9 @@ def test_zenon_codes_zero_and_duplicate(settings, tmp_path):
         if reverse:
             variants.reverse()
         conflict = parse(settings, tmp_path, False, variants)
-        incoming, _ = read_incoming({"id": uuid4()}, conflict.rows, {}, {})
-        assert len(incoming) == 1 and "duplicate" in incoming[0][2]["disagreements"]
+        incoming, rows = read_incoming({"id": uuid4()}, conflict.rows, {})
+        assert len(incoming) == 1 and list(rows)[-1]["primary"]
+        assert commercial(list(rows)[-1])["retail_price"] == variants[-1][2]
 
 
 @pytest.mark.parametrize("lotar", [True, False])

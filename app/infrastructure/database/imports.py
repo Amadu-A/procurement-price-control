@@ -17,7 +17,7 @@ from app.domain.catalog import fingerprint, normalized
 from app.domain.completeness import issues
 from app.domain.product_identity import known
 from app.domain.xlsx_profile import RASHWORK_PROFILES
-from app.infrastructure.database.characteristics import refresh_file_changes
+from app.infrastructure.database.characteristics import refresh_file_changes, refresh_products
 from app.infrastructure.database.enrichment_jobs import (
     enqueue_cards,
     enqueue_selective,
@@ -32,7 +32,7 @@ from app.infrastructure.database.schema import (
     versions,
 )
 from app.infrastructure.database.source_conflicts import item_key as item_key
-from app.infrastructure.database.source_conflicts import prepare, separate
+from app.infrastructure.database.source_conflicts import prepare, supersede
 
 _COMMERCIAL = (
     "currency",
@@ -169,14 +169,44 @@ def quote_terms(commercial: dict, product: dict, sku: str, region: str) -> dict:
 def observed_quotes(source_id, keys=None):
     """Последние подтверждённые ответы products, включая прежние наблюдения внутри XLSX/ZIP-серии."""
     raw = observations.c.original_payload
-    query = select(
-        observations.c.offer_id,
-        observations.c.source_item_key,
-        observations.c.observed_at,
-        raw["products"].label("product"),
-        raw["quote_region_id"].astext.label("region"),
-    ).where(
-        observations.c.source_id == source_id, observations.c.is_primary, raw.has_key("products")
+    prior = observations.alias("last_file")
+    last_params = (
+        select(prior.c.original_payload["param"])
+        .where(
+            prior.c.offer_id == observations.c.offer_id,
+            prior.c.source_id == source_id,
+            prior.c.price_list_id.is_not(None),
+            prior.c.is_primary,
+        )
+        .order_by(prior.c.id.desc())
+        .limit(1)
+        .correlate(observations)
+        .scalar_subquery()
+    )
+    query = (
+        select(
+            last_params.label("params"),
+            versions.c.pack_quantity,
+            versions.c.price_unit,
+            versions.c.price_quantity,
+            versions.c.currency,
+            observations.c.offer_id,
+            observations.c.source_item_key,
+            observations.c.observed_at,
+            raw["products"].label("product"),
+            raw["quote_region_id"].astext.label("region"),
+        )
+        .select_from(
+            observations.join(offers, offers.c.id == observations.c.offer_id).join(
+                versions, versions.c.id == offers.c.current_version_id
+            )
+        )
+        .where(
+            observations.c.id >= offers.c.identity_from_item,
+            observations.c.source_id == source_id,
+            observations.c.is_primary,
+            raw.has_key("products"),
+        )
     )
     if keys is not None:
         query = query.where(observations.c.offer_id.in_(keys))
@@ -220,12 +250,8 @@ class Publisher:
         self,
         batch_size: int,
         identity: ProductIdentityRepository,
-        conflict_limit: int,
-        conflict_percent: float,
     ) -> None:
         self.identity = identity
-        self.conflict_limit = conflict_limit
-        self.conflict_percent = conflict_percent
         self.batch_size = batch_size
 
     async def publish(
@@ -249,33 +275,26 @@ class Publisher:
             "unchanged_prices": 0,
         }
         historical = {}
-        if source["config"].get("parser") in RASHWORK_PROFILES:
+        recovery = source.get("recovery", False)
+        if not recovery and source["config"].get("parser") in RASHWORK_PROFILES:
             historical, promoted = await reconcile(conn, source, parsed.rows)
             totals["matched_series_offers"] = promoted + len(historical)
-        incoming, pending = await prepare(conn, source, parsed.rows, historical)
+        incoming, rows = await prepare(conn, source, parsed.rows, historical, price_id)
         identity_start = perf_counter()
         plan, old = await self.identity.plan(conn, incoming, source)
         facts = {key[1]: context["_identity"] for key, _, context in incoming}
         total = len(facts) + len(historical)
-        blocked, verified = await separate(
-            conn,
-            source,
-            parsed.rows,
-            plan.disputes,
-            facts,
-            pending,
-            price_id,
-            total,
-            self.conflict_limit,
-            self.conflict_percent,
-        )
         totals.update(
             unique_codes=total,
-            verified_codes=len(verified),
-            conflicts=len(blocked),
-            pending_conflicts=len(blocked),
-            published_codes=total - len(blocked),
+            conflicts=0,
+            pending_conflicts=0,
+            published_codes=total,
+            duplicate_selections=len(rows.selected),
+            reassigned_offers=len(plan.previous),
         )
+        reset = {key[1] for key in plan.changed}
+        old_bindings = plan.previous
+        affected = plan.affected
         await self.identity.apply(conn, plan, old, "import")
         totals["identity_seconds"] = round(perf_counter() - identity_start, 3)
         new_cards = plan.cards.keys() - old.keys()
@@ -287,23 +306,20 @@ class Publisher:
         if selective:
             new_cards = set()
         del incoming, plan, old
-        saved = (
-            await self.saved_versions(conn, source["id"]) if source["kind"] == "openapi" else None
-        )
+        saved = None
         quotes = {}
         if source["kind"] == "openapi":
-            quotes = {r.offer_id: r for r in await conn.execute(observed_quotes(source["id"]))}
+            saved = await self.saved_versions(conn, source["id"], list(facts) if recovery else None)
+            ids = [r.offer_id for r in saved.values()] if recovery else None
+            quotes = {r.offer_id: r for r in await conn.execute(observed_quotes(source["id"], ids))}
         for batch in batched(
-            (
-                r
-                for r in parsed.rows
-                if r["primary"] and item_key(r) not in historical and item_key(r) not in blocked
-            ),
-            self.batch_size,
+            (r for r in rows if r["primary"] and item_key(r) not in historical), self.batch_size
         ):
-            await self.apply_batch(conn, source, batch, links, totals, targets, saved, quotes)
+            await self.apply_batch(
+                conn, source, batch, links, totals, targets, saved, quotes, reset
+            )
         if historical:
-            for row in parsed.rows:
+            for row in rows:
                 key = item_key(row)
                 if key not in historical:
                     continue
@@ -326,10 +342,10 @@ class Publisher:
                     )
                     totals["new_versions"] += 1
                 links[key] = ident, version
+        if recovery:
+            affected.update(targets[source["id"], key] for key in links)
         del saved, targets
-        for batch in batched(
-            (r for r in parsed.rows if item_key(r) not in blocked), self.batch_size
-        ):
+        for batch in batched(rows, self.batch_size):
             await conn.execute(
                 insert(observations),
                 [
@@ -344,8 +360,8 @@ class Publisher:
                         "original_payload": {
                             **row["raw"],
                             **(
-                                {"_equivalence": verified[item_key(row)]}
-                                if item_key(row) in verified
+                                {"_previous_product_id": str(old_bindings[links[item_key(row)][0]])}
+                                if links[item_key(row)][0] in old_bindings
                                 else {}
                             ),
                             **(
@@ -365,14 +381,35 @@ class Publisher:
                     for row in batch
                 ],
             )
-        if source["full_catalog"] or source["kind"] == "openapi":
-            totals["disabled_items"] = await self.disable_missing(
-                conn, source["id"], links, blocked
+        for batch in batched(reset, self.batch_size):
+            affected.update(
+                await conn.scalars(
+                    text("""
+                UPDATE supplier_offers o SET identity_from_item=i.id,
+                    characteristic_extraction=CASE WHEN :clear THEN NULL ELSE o.characteristic_extraction END
+                FROM price_list_items i WHERE i.price_list_id=:price_id AND i.is_primary AND i.offer_id=o.id
+                    AND o.id=ANY(CAST(:ids AS uuid[])) RETURNING o.product_id
+            """),
+                    {
+                        "price_id": price_id,
+                        "ids": [links[k][0] for k in batch],
+                        "clear": recovery
+                        or source["kind"] == "openapi"
+                        or bool(source["config"].get("structured_only")),
+                    },
+                )
             )
+        if not recovery:
+            if source["full_catalog"] or source["kind"] == "openapi":
+                totals["disabled_items"] = await self.disable_missing(conn, source["id"], links)
+            await supersede(conn, source, links)
+            await refresh_file_changes(conn, price_id, previous_id)
+        if affected:
+            await refresh_products(conn, affected)
         totals["unchanged_items"] = totals["updated_offers"] - totals["changed_items"]
-        await refresh_file_changes(conn, price_id, previous_id)
         if (
-            not source["config"].get("structured_only")
+            not recovery
+            and not source["config"].get("structured_only")
             and source["kind"] != "openapi"
             and not await conn.scalar(
                 text(
@@ -386,6 +423,8 @@ class Publisher:
                 await enqueue_selective(conn, price_id)
             for batch in batched(new_cards, 500):
                 await enqueue_cards(conn, batch)
+        if recovery:
+            return {**totals, "links": links, "selected": rows.selected}
         totals["supplier_products"] = await conn.scalar(
             select(
                 func.count(
@@ -398,9 +437,7 @@ class Publisher:
         )
         return {**parsed.counts, **totals}
 
-    async def disable_missing(
-        self, conn: AsyncConnection, source_id: UUID, links: dict, blocked: set[str]
-    ) -> int:
+    async def disable_missing(self, conn: AsyncConnection, source_id: UUID, links: dict) -> int:
         """Новая версия ещё не видна статистике PostgreSQL. Сверяем уже построенный набор ключей."""
         active = select(offers.c.id, offers.c.source_item_key).where(
             offers.c.source_id == source_id, offers.c.is_available_in_source.is_(True)
@@ -408,7 +445,7 @@ class Publisher:
         missing = []
         async with conn.stream(active.execution_options(yield_per=8192)) as stream:
             async for ident, key in stream:
-                if key not in blocked and (key not in links or links[key][0] != ident):
+                if key not in links or links[key][0] != ident:
                     missing.append(ident)
         count = 0
         for batch in batched(missing, self.batch_size):
@@ -459,6 +496,7 @@ class Publisher:
         targets: dict,
         current: dict[str, SavedVersion] | None,
         quotes: dict,
+        reset: set[str],
     ) -> None:
         if current is None:
             current = await self.saved_versions(conn, source["id"], [item_key(row) for row in rows])
@@ -480,7 +518,7 @@ class Publisher:
                 "sku": val.get("sku"),
                 "ens_number": val.get("ens_number"),
                 "jde_number": val.get("jde_number"),
-                "original_name": row["raw"].get("name")
+                "original_name": (row["raw"].get("name") or val["name"])
                 if val.get("is_available_in_source") is False
                 else val["name"],
                 "original_manufacturer": val.get("manufacturer"),
@@ -499,7 +537,22 @@ class Publisher:
                 if row["raw"].get(f) and commercial.get(f) is None
             }
             observed = quotes.get(ident)
-            if observed and observed.region == source["config"].get("region_id", MOSCOW):
+            if observed and (
+                observed.params != row["raw"].get("param")
+                or any(
+                    # Единица только из /products сама по себе не меняет упаковку XML.
+                    getattr(observed, field) != commercial[field]
+                    for field in ("price_unit", "price_quantity", "pack_quantity", "currency")
+                    if field not in ("price_unit", "price_quantity")
+                    or commercial[field] is not None
+                )
+            ):
+                reset.add(key)
+            if (
+                observed
+                and key not in reset
+                and observed.region == source["config"].get("region_id", MOSCOW)
+            ):
                 descriptive.update(quote_terms(commercial, observed.product, key, observed.region))
             signature = commercial_hash(commercial, descriptive)
             if old:

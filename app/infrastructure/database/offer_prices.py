@@ -29,7 +29,7 @@ _RECOVERY = text("""
         SELECT i.observed_at, p.value::numeric AS price, upper(btrim(i.original_payload->>'currencyId')) AS currency
         FROM price_list_items i
         CROSS JOIN LATERAL (SELECT btrim(i.original_payload->>'price') AS value) p
-        WHERE i.offer_id = o.id AND i.source_id = o.source_id AND i.is_primary AND i.price_list_id IS NOT NULL
+        WHERE i.offer_id = o.id AND i.id >= o.identity_from_item AND i.source_id = o.source_id AND i.is_primary AND i.price_list_id IS NOT NULL
           AND upper(btrim(i.original_payload->>'currencyId')) ~ '^[A-Z]{3}$'
           AND CASE WHEN p.value ~ '^[+]?[0-9]{1,16}([.][0-9]{1,8})?$' THEN p.value::numeric > 0 ELSE false END
         ORDER BY i.id DESC LIMIT 1

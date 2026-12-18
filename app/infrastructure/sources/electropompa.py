@@ -185,7 +185,7 @@ def read_item(grid, n, counts, issues):
 
 
 def consolidate(items, counts, issues):
-    """Ошибочное наблюдение не затирает цену. При конфликте суммы остаются только в исходных данных."""
+    """Ошибочное наблюдение не затирает цену. Порядок действительных строк сохраняем."""
 
     def amounts(item):
         values = item["values"]
@@ -206,10 +206,8 @@ def consolidate(items, counts, issues):
         )
         message = "Расхождение цен: " + display
         for r in items:
-            r["raw"]["source_terms"].update(conflicting_prices=variants, price_status_label=message)
-            r["values"].update(
-                retail_price=None, price_with_vat=None, price_flags={"retail_price": "invalid"}
-            )
+            r["raw"]["source_terms"]["conflicting_prices"] = variants
+            r["duplicate_conflict"] = True
             issues.append(dict(sheet=r["sheet"], row=r["row"], message=message))
     elif len(valid) != len(items):
         counts["error_pairs"] += 1

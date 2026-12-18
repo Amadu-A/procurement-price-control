@@ -11,6 +11,7 @@ from itertools import combinations, product
 
 from app.domain.catalog import normalized
 from app.domain.ld_fittings import fitting_conflict, ld_marking, normalize_ld
+from app.domain.source_conflicts import distinct_size
 from app.domain.vzlet_ter import supplied_signature
 from app.domain.xlsx_profile import normalize_unit
 
@@ -205,6 +206,8 @@ def differences(left: Evidence, right: Evidence) -> dict[str, tuple[str, str]]:
 
 def conflict(left: Evidence, right: Evidence) -> str | None:
     """Возвращает первый известный конфликт, пропуская отсутствующие признаки."""
+    if distinct_size(left.values.get("name", ""), right.values.get("name", "")):
+        return "size"
     return next(
         (
             k

@@ -2814,25 +2814,29 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     assert book.active["I2"].value == amount and book.active["L3"].value == amount * 2
     book.close()
 
-    # Полная выгрузка с несовместимой моделью блокирует и отдельную старую котировку.
+    # Новая модель сразу доступна, котировка от прежнего исполнения остаётся в истории.
     XML = XML.replace(b"<model>VT.051.N.05</model>", b"<model>VT.051.N.05-R</model>")
     monkeypatch.setattr(container.vi, "transport", lambda: httpx.MockTransport(serve))
     paths.clear()
     contested = await refresh()
     assert (
-        contested["conflicts"] == 1
+        contested["conflicts"] == 0
         and contested["disabled_items"] == 0
-        and contested["published_codes"] == 1
+        and contested["published_codes"] == 2
     )
     assert paths == ["/open-api/v1/catalog"]
-    assert (await client.post(quote_url)).status_code == 409
-    assert not (await container.spec_catalog.commercial([linked_product]))[0].get(
-        str(linked_product)
-    )
+    async with container.engine.connect() as conn:
+        actual = (
+            await conn.execute(
+                select(offers, versions.c.wholesale_price, versions.c.listed_price)
+                .join(versions, versions.c.id == offers.c.current_version_id)
+                .where(offers.c.id == target)
+            )
+        ).one()
+        assert actual.is_available_in_source and actual.listed_price == xml_price
+        assert actual.wholesale_price is None and actual.identity_from_item > 0
     assert (await container.offer_prices.restore(ident, 1))["new_versions"] == 0
-    assert not (await container.spec_catalog.commercial([linked_product]))[0].get(
-        str(linked_product)
-    )
+    assert (await refresh_quote())["new_versions"] == 1
 
 
 async def test_caption_mpn_with_blank_or_unrelated_article_and_no_tariff(flow):
@@ -3529,7 +3533,7 @@ async def test_meter_kits_reprice_and_resolve_conflict(flow, xlsx):
     assert (await publish(original))["product_rows"] == 3
     prior = await snapshot()
     blocked, single = sorted(prior)
-    assert not prior[blocked].is_available_in_source
+    assert prior[blocked].is_available_in_source
     assert prior[blocked].source_terms["conflicting_prices"] == {"2": "8300", "3": "10600"}
     assert prior[single].listed_price is None and prior[single].is_available_in_source
     assert (await publish(original))["unchanged_file"]
@@ -3537,7 +3541,7 @@ async def test_meter_kits_reprice_and_resolve_conflict(flow, xlsx):
     ok(await client.patch("/api/v1/sources/" + sid, json={"config": config}))
     await publish(original)
     confirmed = await snapshot()
-    assert confirmed[single].listed_price == 15000 and confirmed[blocked].listed_price is None
+    assert confirmed[single].listed_price == 15000 and confirmed[blocked].listed_price == 10600
     await publish(workbook(names[1]))
     resolved = await snapshot()
     assert len(resolved) == 3 and all(r.is_available_in_source for r in resolved.values())
@@ -3979,7 +3983,7 @@ async def test_equipment_matrix_reparse_and_selection(flow, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_conflict_review_atomic_bindings(flow, xlsx, monkeypatch):
+async def test_automatic_source_updates(flow, xlsx, monkeypatch):
     client, c = flow
     _, src = await create_supplier(client, "Проверка кода")
     sid = src["id"]
@@ -4020,26 +4024,9 @@ async def test_conflict_review_atomic_bindings(flow, xlsx, monkeypatch):
                 )
             }
 
-    async def pending():
-        return (await c.reviews.page(UUID(sid), "", 1))["conflicts"]
-
-    async def decide(case, action, n=0, confirm=False):
-        return await client.post(
-            f"/api/v1/price-conflicts/{case['id']}/decision",
-            json={
-                "revision": str(case["revision"]),
-                "selected": n,
-                "decision": action,
-                "confirm_separation": confirm,
-            },
-        )
-
     assert (await publish(book(1, "A1", 100)))["status"] == "succeeded"
     old = (await active())["001"]
-    bad = await publish(book(2, "B1", 110, more=True))
-    assert bad["status"] == "failed" and "2 из 10" in bad["error"]
-    assert not await pending() and (await active())["001"] == old
-    document = book(2, "B1", 110)
+    document = book(2, "B1", 110, more=True)
     with monkeypatch.context() as patch:
 
         async def fail(*args, **kwargs):
@@ -4047,69 +4034,362 @@ async def test_conflict_review_atomic_bindings(flow, xlsx, monkeypatch):
 
         patch.setattr(c.import_store.publisher, "apply_batch", fail)
         assert (await publish(document))["error"] == "Сбой записи"
-    assert not await pending() and (await active())["001"] == old
-    job = await publish(document)
-    assert job["status"] == "succeeded", job["error"]
-    stats = job["progress"]
-    assert [
-        stats[k]
-        for k in (
-            "new_offers",
-            "changed_items",
-            "unchanged_items",
-            "conflicts",
-            "disabled_items",
-            "price_changes",
-        )
-    ] == [1, 1, 7, 1, 1, 1]
-    result = await active()
-    assert not result["001"].is_available_in_source and result["001"].price_with_vat == 100
-    assert not result["010"].is_available_in_source and result["011"].is_available_in_source
-    page = (await client.get("/prices")).text
-    assert "Обработан с замечаниями" in page and "Опубликовано кодов · 9" in page
-    assert "Это тот же товар" in (await client.get("/prices/review", params={"source": sid})).text
-    assert "исключена" in (await client.get(f"/?product={old.product_id}")).text
-    assert not (await c.spec_catalog.commercial([str(old.product_id)]))[0].get(str(old.product_id))
-    (case,) = await pending()
-    ok(await decide(case, "defer"))
-    assert (await decide(case, "same")).status_code == 409
+    assert (await active())["001"] == old
+    stats = (await publish(document))["progress"]
+    assert stats["conflicts"] == 0 and stats["published_codes"] == 10
+    current = await active()
+    assert not current["010"].is_available_in_source
+    item = current["001"]
+    assert item.id == old.id and item.product_id == old.product_id
+    assert (
+        item.supplier_article == "B1" and item.is_available_in_source and item.price_with_vat == 110
+    )
     assert (await publish(document))["progress"]["unchanged_file"]
-    (case,) = await pending()
-    assert (await publish(book(3, "B1", 110)))["status"] == "succeeded"
-    (repeated,) = await pending()
-    assert repeated["id"] == case["id"] and (await decide(case, "same")).status_code == 409
-    changed_job = await publish(book(4, "B1", 120))
-    assert changed_job["status"] == "succeeded"
-    (changed,) = await pending()
-    assert changed["id"] != case["id"] and (await decide(repeated, "same")).status_code == 409
-    results = await asyncio.gather(decide(changed, "same"), decide(changed, "same"))
-    assert sorted(r.status_code for r in results) == [200, 409]
-    same = (await active())["001"]
-    assert (
-        same.id == old.id
-        and same.product_id == old.product_id
-        and same.price_with_vat == 120
-        and same.is_available_in_source
+    assert (await active())["001"] == item
+    assert (await publish(book(1, "A1", 100)))["status"] == "failed"
+    assert (await publish(book(3, "B2", 210, duplicate=True)))["progress"][
+        "duplicate_selections"
+    ] == 1
+    item = (await active())["001"]
+    assert (item.id, item.product_id, item.supplier_article, item.price_with_vat) == (
+        old.id,
+        old.product_id,
+        "X08",
+        515,
     )
-    assert not await pending()
-    summary = (await c.jobs.get(UUID(str(changed_job["id"]))))["progress"]
-    assert summary["published_codes"] == 10 and summary["pending_conflicts"] == 0
-    assert (await publish(book(5, "B1", 130, duplicate=True)))["status"] == "succeeded"
-    (last,) = await pending()
-    assert (
-        len(last["evidence"]["rows"]) == 2 and (await decide(last, "different")).status_code == 409
+    assert (await client.get("/prices/review")).status_code == 404
+    assert "Позиции на проверке" not in (await client.get("/prices")).text
+    async with c.engine.connect() as conn:
+        assert not await conn.scalar(
+            select(source_conflicts.c.id).where(source_conflicts.c.source_id == UUID(sid))
+        )
+        assert await conn.scalar(
+            select(operations.c.id).where(
+                operations.c.source_id == UUID(sid), operations.c.action == "source_duplicate"
+            )
+        )
+        assert (
+            await conn.scalar(select(products.c.name).where(products.c.id == item.product_id))
+            == "Другой вариант"
+        )
+        assert (
+            await conn.scalar(
+                select(func.count())
+                .select_from(observations)
+                .where(observations.c.offer_id == old.id)
+            )
+            == 4
+        )
+    assert ok(await client.get("/api/v1/products", params={"q": "X08"}))["total"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_shared_product_and_search(flow, xlsx):
+    """Два источника одного продавца, три разных продавца и смена размера на общей карточке."""
+    from app.infrastructure.database.schema import suppliers
+
+    client, c = flow
+    tag = "Z" + uuid4().hex[:8]
+    a, one = await create_supplier(client, "А" + tag)
+    b, two = await create_supplier(client, "Б" + tag)
+    d, three = await create_supplier(client, "В" + tag)
+    extra = ok(
+        await client.post(
+            f"/api/v1/suppliers/{a['id']}/sources", json={"code": "second", "name": "Вторая серия"}
+        ),
+        201,
     )
-    assert (await decide(last, "different", None, True)).status_code == 409
-    ok(await decide(last, "different", 1, True))
-    final = await active()
-    new = final["001"]
-    assert new.id != old.id and new.product_id != old.product_id and new.price_with_vat == 515
-    assert final["retired:" + str(old.id)].price_with_vat == 120
-    assert len(ok(await client.get(f"/api/v1/offers/{old.id}/history"))) == 2
-    assert len(ok(await client.get(f"/api/v1/offers/{new.id}/history"))) == 1
+
+    async def send(source, length=80, title="", price=25):
+        data = xlsx(
+            [
+                [
+                    "ЕНС",
+                    "Наименование",
+                    "Артикул",
+                    "Бренд",
+                    "Производитель",
+                    "Цена с НДС",
+                    "Ед. изм.",
+                ],
+                [
+                    "001",
+                    f"Болт М20×{length} {tag} {title}".strip(),
+                    tag + "B",
+                    tag,
+                    tag,
+                    price,
+                    "шт.",
+                ],
+                ["002", f"Гайка {tag}", tag + "X", tag, tag, price, "шт."],
+            ]
+        )
+        job = await consume(c, ok(await upload(client, source["id"], data), 202)["id"])
+        assert job["status"] == "succeeded", job.get("error")
+        async with c.engine.connect() as conn:
+            return (
+                await conn.execute(
+                    select(
+                        offers,
+                        products.c.name,
+                        products.c.manufacturer_id,
+                        versions.c.price_with_vat,
+                    )
+                    .join(products, products.c.id == offers.c.product_id)
+                    .join(versions, versions.c.id == offers.c.current_version_id)
+                    .where(
+                        offers.c.source_id == UUID(source["id"]), offers.c.source_item_key == "001"
+                    )
+                )
+            ).one()
+
+    async def count(n, **filters):
+        params = dict(q=tag, multi_supplier=1, size=1, **filters)
+        data = ok(await client.get("/api/v1/products", params=params))
+        assert data["total"] == n and len(data["items"]) == min(n, 1), data
+        page = await client.get("/", params=params)
+        assert f"Найдено товаров с общим поставщиком — {n}<" in page.text
+        if n > 1:
+            page2 = ok(await client.get("/api/v1/products", params=dict(params, page=2)))
+            assert page2["total"] == n and page2["items"][0]["id"] != data["items"][0]["id"]
+
+    await count(0)
+    original = await send(one)
+    await count(0)
+    other = await send(two, price=50)
+    assert original.product_id == other.product_id and original.id != other.id
+    assert original.manufacturer_id
+    await count(2, source=one["id"], supplier=a["id"], maker=original.manufacturer_id)
+    changed = await send(one, title="оцинкованный", price=30)
+    assert changed.product_id == original.product_id
+    updated = await send(one, length=100, price=100)
+    assert updated.id == original.id and updated.product_id != original.product_id
+    assert "100" in updated.name and updated.price_with_vat == 100
+    await count(1, source=one["id"])
     async with c.engine.connect() as conn:
         assert (
-            await conn.scalars(
-                select(source_conflicts.c.decision).where(source_conflicts.c.source_id == UUID(sid))
+            await conn.scalar(select(products.c.name).where(products.c.id == other.product_id))
+            == other.name
+        )
+        assert await conn.scalar(
+            select(observations.c.id).where(
+                observations.c.offer_id == updated.id,
+                observations.c.original_payload["_previous_product_id"].astext
+                == str(other.product_id),
             )
-        ).all().count("different") == 1
+        )
+    await send(extra, length=100)
+    await count(1)
+    await send(three, length=100)
+    await count(2, supplier=a["id"])
+    await count(1, supplier=b["id"])
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(suppliers).where(suppliers.c.id == UUID(d["id"])).values(archived_at=func.now())
+        )
+    await count(1)
+    await count(0, source=three["id"])
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(offers)
+            .where(offers.c.supplier_id == UUID(b["id"]))
+            .values(is_available_in_source=False)
+        )
+    await count(0)
+
+
+@pytest.mark.asyncio
+async def test_recover_and_resume_source_rows(flow, xlsx, monkeypatch):
+    from app.domain.catalog import fingerprint, json_value
+    from app.infrastructure.database.conflict_review import apply_source_updates
+    from app.infrastructure.database.source_conflicts import item_key
+
+    client, c = flow
+    _, src = await create_supplier(client, "Восстановление")
+    sid = UUID(src["id"])
+    tag = uuid4().hex[:8]
+
+    async def upload_price(day, n=3):
+        doc = xlsx(
+            [
+                [f"Прайс {day:02d}.12.2026"],
+                ["ЕНС", "Наименование", "Артикул", "Цена с НДС", "Ед. изм."],
+                *[
+                    [f"0{i}", f"Изделие {tag} {i} {day}", f"{tag}-{i}-{day}", i + day, "шт."]
+                    for i in range(1, n + 1)
+                ],
+            ]
+        )
+        job = await consume(c, ok(await upload(client, str(sid), doc), 202)["id"])
+        assert job["status"] == "succeeded", job.get("error")
+        return UUID(job["progress"]["price_list_id"])
+
+    await upload_price(1)
+    async with c.engine.begin() as conn:
+        old_id = await conn.scalar(
+            select(offers.c.product_id).where(
+                offers.c.source_id == sid, offers.c.source_item_key == "01"
+            )
+        )
+        await conn.execute(
+            insert(mappings).values(
+                id=uuid4(),
+                product_id=old_id,
+                onec_guid=uuid4(),
+                mapping_method="manual",
+                confirmed_by="test",
+                evidence={"code": "01"},
+            )
+        )
+    ok(
+        await client.post(
+            "/api/v1/agreements",
+            json={
+                "supplier_id": src["supplier_id"],
+                "name": "Старое изделие",
+                "rules": [
+                    {
+                        "discount_type": "percentage",
+                        "discount_value": "5",
+                        "scopes": [{"product_id": str(old_id)}],
+                    }
+                ],
+            },
+        ),
+        201,
+    )
+    store = c.import_store
+    original = store.publisher.publish
+
+    async def legacy(conn, source, parsed, pid, previous):
+        for row in parsed.rows:
+            key = item_key(row)
+            old = (
+                await conn.execute(
+                    select(offers).where(offers.c.source_id == sid, offers.c.source_item_key == key)
+                )
+            ).one()
+            version = old.current_version_id
+            row["values"].update(model="Новая серия", unit="м", pack_quantity="12")
+            if key == "02":
+                row["values"]["is_available_in_source"] = False
+            evidence = json_value(
+                dict(
+                    rows=[row],
+                    source_revision=source["revision"],
+                    before=dict(version_id=version, product_id=old.product_id),
+                )
+            )
+            sign = fingerprint(
+                [version, old.product_id, [dict(row, row=None, primary=None)], source["revision"]]
+            )
+            await conn.execute(
+                insert(source_conflicts).values(
+                    id=uuid4(),
+                    revision=uuid4(),
+                    offer_id=old.id,
+                    product_id=old.product_id,
+                    version_id=version,
+                    source_id=sid,
+                    source_item_key=key,
+                    fingerprint=sign,
+                    evidence=evidence,
+                    price_list_id=pid,
+                )
+            )
+        await conn.execute(
+            update(offers).where(offers.c.source_id == sid).values(is_available_in_source=False)
+        )
+        return {
+            **parsed.counts,
+            "conflicts": 3,
+            "unique_codes": 3,
+            "published_codes": 0,
+            "pending_conflicts": 3,
+        }
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store.publisher, "publish", legacy)
+        pid = await upload_price(2)
+
+    async def fail(*args):
+        await original(*args)
+        raise Conflict("Отказ после применения")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store.publisher, "publish", fail)
+        with pytest.raises(Conflict, match="Отказ после"):
+            await apply_source_updates(store, 1)
+    outcome = await apply_source_updates(store, 2)
+    assert outcome["applied"] == 3 and outcome["new_versions"] == 3 and outcome["new_offers"] == 0
+    assert (await apply_source_updates(store, 1))["new_versions"] == 0
+    async with c.engine.connect() as conn:
+        summary = await conn.scalar(select(price_lists.c.summary).where(price_lists.c.id == pid))
+        assert (
+            summary["conflicts"] == 3
+            and summary["pending_conflicts"] == 0
+            and summary["auto_applied"] == 3
+        )
+        result = (
+            await conn.execute(
+                select(
+                    offers,
+                    versions.c.price_unit,
+                    versions.c.pack_quantity,
+                    products.c.attributes,
+                    source_conflicts.c.product_id.label("old_card"),
+                    source_conflicts.c.offer_id.label("old_offer"),
+                )
+                .join_from(offers, versions, versions.c.id == offers.c.current_version_id)
+                .join(products, products.c.id == offers.c.product_id)
+                .join(source_conflicts, source_conflicts.c.result_offer_id == offers.c.id)
+                .where(offers.c.source_id == sid)
+            )
+        ).all()
+        assert len(result) == 3
+        for row in result:
+            assert row.old_card == row.product_id and row.old_offer == row.id
+            assert row.is_available_in_source == (row.source_item_key != "02")
+            assert (
+                row.price_unit == "м"
+                and row.pack_quantity == 12
+                and row.attributes["model"] == "Новая серия"
+            )
+
+        assert await conn.scalar(
+            select(mappings.c.revoked_at).where(mappings.c.product_id == old_id)
+        )
+        assert await conn.scalar(select(scopes.c.retired_at).where(scopes.c.product_id == old_id))
+    # В новой частичной публикации первый код заменён, остальные ждут применения принятого файла.
+    ok(await client.patch(f"/api/v1/sources/{sid}", json={"full_catalog": False}))
+    with monkeypatch.context() as patch:
+        patch.setattr(store.publisher, "publish", legacy)
+        previous = await upload_price(3)
+    await upload_price(4, n=1)
+    assert (await apply_source_updates(store, 2))["applied"] == 2
+    async with c.engine.connect() as conn:
+        statuses = dict(
+            (
+                await conn.execute(
+                    select(source_conflicts.c.source_item_key, source_conflicts.c.decision).where(
+                        source_conflicts.c.price_list_id == previous
+                    )
+                )
+            ).all()
+        )
+        assert statuses == {"01": "superseded", "02": "applied", "03": "applied"}
+        assert (
+            await conn.scalar(
+                select(offers.c.supplier_article).where(
+                    offers.c.source_id == sid, offers.c.source_item_key == "01"
+                )
+            )
+            == f"{tag}-1-4"
+        )
+    await upload_price(5, n=1)
+    async with c.engine.connect() as conn:
+        assert await conn.scalar(
+            select(offers.c.is_available_in_source).where(
+                offers.c.source_id == sid, offers.c.source_item_key == "03"
+            )
+        )

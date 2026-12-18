@@ -153,13 +153,20 @@ async def home(
     supplier: FilterId = None,
     maker: FilterId = None,
     source: FilterId = None,
+    multi_supplier: bool = False,
     p: int = Query(1, ge=1, le=100000),
     product: UUID | None = None,
 ):
     catalog = c(request).catalog
     filters = {
         k: v
-        for k, v in {"q": q, "supplier": supplier, "maker": maker, "source": source}.items()
+        for k, v in {
+            "q": q,
+            "supplier": supplier,
+            "maker": maker,
+            "source": source,
+            "multi_supplier": int(multi_supplier),
+        }.items()
         if v
     }
     if product:
@@ -174,7 +181,14 @@ async def home(
         )
     totals = await catalog.totals()
     result = await catalog.search(
-        q.strip(), supplier, maker, source, p, 50, unfiltered_total=totals["products"]
+        q.strip(),
+        supplier,
+        maker,
+        source,
+        p,
+        50,
+        multi_supplier=multi_supplier,
+        unfiltered_total=totals["products"],
     )
     return page(
         request,
@@ -190,6 +204,7 @@ async def home(
         supplier=supplier,
         maker=maker,
         source=source,
+        multi_supplier=multi_supplier,
         pages=max(1, (result["total"] + 49) // 50),
         filters=urlencode(filters),
         detail_filters=urlencode({**filters, "p": p}),
@@ -224,16 +239,21 @@ async def product_drawer(
     supplier: FilterId = None,
     source: FilterId = None,
     maker: FilterId = None,
+    multi_supplier: bool = False,
 ):
     """Возвращает только боковую карточку, без повторного поиска товаров."""
     selection = await c(request).catalog.product_detail(product_id)
-    visible = (not maker or selection["detail"]["manufacturer_id"] == maker) and (
-        not (supplier or source)
-        or any(
-            o["is_available_in_source"]
-            and (not supplier or o["supplier_id"] == supplier)
-            and (not source or o["source_id"] == source)
-            for o in selection["selected"]
+    visible = (
+        (not multi_supplier or selection["summary"]["supplier_count"] >= 2)
+        and (not maker or selection["detail"]["manufacturer_id"] == maker)
+        and (
+            not (supplier or source)
+            or any(
+                o["is_available_in_source"]
+                and (not supplier or o["supplier_id"] == supplier)
+                and (not source or o["source_id"] == source)
+                for o in selection["selected"]
+            )
         )
     )
     return templates.TemplateResponse(
@@ -245,26 +265,6 @@ async def product_drawer(
             "visible": visible,
             "operator": request.session.get("operator"),
         },
-    )
-
-
-@router.get("/prices/review")
-async def price_review(
-    request: Request,
-    source: UUID | None = None,
-    code: str = Query("", max_length=240),
-    p: int = Query(1, ge=1, le=100000),
-):
-    data = await c(request).reviews.page(source, code.strip(), p)
-    filters = urlencode({k: v for k, v in (("source", source), ("code", code.strip())) if v})
-    return page(
-        request,
-        "price_review",
-        "Проверка позиций",
-        source=source,
-        code=code.strip(),
-        filters=filters,
-        **data,
     )
 
 

@@ -17,10 +17,15 @@
     <select name="supplier" aria-label="Поставщик"><option value="">Поставщик</option>{% for row in suppliers %}<option value="{{ row.id }}" {% if row.id == supplier %}selected{% endif %}>{{ row.name }}</option>{% endfor %}</select>
     <select name="maker" aria-label="Производитель"><option value="">Производитель</option>{% for row in makers %}<option value="{{ row.id }}" {% if row.id == maker %}selected{% endif %}>{{ row.name }}</option>{% endfor %}</select>
     <select name="source" aria-label="Источник"><option value="">Источник</option>{% for row in sources %}<option value="{{ row.id }}" {% if row.id == source %}selected{% endif %}>{{ row.name }}</option>{% endfor %}</select>
+    <label class="filter__multi" title="Показывать товары с активными предложениями минимум двух разных поставщиков">
+      <input type="checkbox" name="multi_supplier" value="1"{% if multi_supplier %} checked{% endif %}>
+      Товары с общим поставщиком
+    </label>
     <button class="button" type="submit" title="Отобразить товары, которые соответствуют поиску и выбранным фильтрам">Найти</button>
   </div>
 </form>
 <section class="panel" aria-label="Товары" data-catalog>
+  {% if multi_supplier %}<p class="filter__count">Найдено товаров с общим поставщиком — {{ data.total|number }}</p>{% endif %}
   <table class="data-table">
     <thead><tr><th scope="col">Наименование / артикул</th><th scope="col" class="data-table__end">Цена</th></tr></thead>
     <tbody>

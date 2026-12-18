@@ -112,8 +112,6 @@ class Settings(BaseSettings):
     bootstrap_santech: bool
     bootstrap_wait_seconds: int = Field(ge=0, le=300)
     santech_publication_url: str
-    import_conflict_limit: int = Field(ge=0)
-    import_conflict_percent: float = Field(ge=0, le=100)
     import_batch_size: int = Field(ge=1, le=2000)
     upload_max_bytes: int = Field(gt=0)
     upload_zip_max_bytes: int = Field(gt=0)

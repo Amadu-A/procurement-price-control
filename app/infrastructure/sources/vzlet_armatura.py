@@ -197,19 +197,9 @@ class VzletArmaturaParser(GenericParser):
             if len({Decimal(item["raw"]["source_price"]) for item in observations}) < 2:
                 continue
             refs = {str(item["row"]): item["raw"]["source_price"] for item in observations}
-            diagnostic = (
-                "Разные цены одного исполнения в строках "
-                + ", ".join(refs)
-                + ". Требуется подтверждение."
-            )
+            diagnostic = "Разные цены одного исполнения в строках " + ", ".join(refs)
             for item in observations:
-                item["values"].update(
-                    listed_price=None,
-                    price_flags={"listed_price": "missing"},
-                    is_available_in_source=False,
-                )
-                terms = item["raw"]["source_terms"]
-                terms.pop("additional_prices", None)
-                terms.update(conflicting_prices=refs, price_status_label=diagnostic)
+                item["duplicate_conflict"] = True
+                item["raw"]["source_terms"]["conflicting_prices"] = refs
                 issues.append(dict(sheet=grid.title, row=item["row"], message=diagnostic))
         return finish(rows, VERSION, checkpoint, dict(counts), issues)

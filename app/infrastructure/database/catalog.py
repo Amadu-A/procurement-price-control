@@ -7,6 +7,7 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import Numeric, Text, and_, case, func, insert, or_, select, true, union_all, update
+from sqlalchemy.dialects.postgresql import aggregate_order_by, array_agg
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -99,6 +100,8 @@ def price_observations(owner, at=None, *, specification=False):
     conditions = [observations.c.offer_id == owner.c.id, observations.c.is_primary]
     if at is not None:
         conditions.append(observations.c.observed_at <= at)
+    else:
+        conditions.append(observations.c.id >= owner.c.identity_from_item)
     listed = (
         select(
             price_lists.c.price_date,
@@ -946,6 +949,24 @@ class Catalog:
             )
         return union_all(*branches)
 
+    @staticmethod
+    def multi_page(filters, offset: int, size: int):
+        """Считаем разные юрлица до отбора по источнику или продавцу."""
+        archived = select(suppliers.c.id).where(suppliers.c.archived_at.is_not(None))
+        shared = (
+            select(offers.c.product_id)
+            .where(offers.c.is_available_in_source.is_(True), offers.c.supplier_id.not_in(archived))
+            .group_by(offers.c.product_id)
+            .having(func.count(offers.c.supplier_id.distinct()) >= 2)
+            .subquery()
+        )
+        ordered = array_agg(aggregate_order_by(products.c.id, products.c.name, products.c.id))
+        return (
+            select(func.count(), ordered[offset + 1 : offset + size])
+            .select_from(products.join(shared, shared.c.product_id == products.c.id))
+            .where(*filters)
+        )
+
     async def search(
         self,
         q: str,
@@ -955,6 +976,7 @@ class Catalog:
         page: int,
         size: int,
         *,
+        multi_supplier: bool = False,
         selected_product: UUID | None = None,
         unfiltered_total: int | None = None,
     ) -> dict:
@@ -971,23 +993,33 @@ class Catalog:
         if maker:
             filters.append(products.c.manufacturer_id == maker)
         if supplier or source:
-            filters.append(select(offers.c.id).where(*membership).exists())
+            participant = select(offers.c.id).where(*membership)
+            if multi_supplier:
+                participant = participant.join(
+                    suppliers, suppliers.c.id == offers.c.supplier_id
+                ).where(suppliers.c.archived_at.is_(None))
+            filters.append(participant.exists())
         if q:
             filters.append(products.c.id.in_(self.text_matches(q)))
-        unfiltered = not (q or supplier or source or maker)
+        unfiltered = not (q or supplier or source or maker or multi_supplier)
         total = unfiltered_total if unfiltered else None
         if unfiltered and total is None:
             total = (await self.totals())["products"]
-        # Широкие поля и производитель нужны лишь после отсечения строк предыдущих страниц.
-        ids = (
-            select(products.c.id, products.c.name)
-            .where(*filters)
-            .order_by(products.c.name, products.c.id)
-            .offset((page - 1) * size)
-            .limit(size)
-            .subquery()
-        )
+        offset = (page - 1) * size
         async with self.reader.connect() as conn:
+            if multi_supplier:
+                # Один агрегат даже для пустой страницы. В приложение попадает только срез UUID.
+                total, page_ids = (await conn.execute(self.multi_page(filters, offset, size))).one()
+                filters = [products.c.id.in_(page_ids or [])]
+                offset = 0
+            ids = (
+                select(products.c.id, products.c.name)
+                .where(*filters)
+                .order_by(products.c.name, products.c.id)
+                .offset(offset)
+                .limit(size)
+                .subquery()
+            )
             if total is None:
                 total = await conn.scalar(
                     select(func.count()).select_from(products).where(*filters)
@@ -1018,6 +1050,8 @@ class Catalog:
                 offers.c.product_id.in_([r["id"] for r in rows]),
                 offers.c.is_available_in_source.is_(True),
             ]
+            if multi_supplier:
+                current_offers.append(suppliers.c.archived_at.is_(None))
             grouped = {}
             listed, api = price_observations(offers)
             matches = (
@@ -1253,25 +1287,28 @@ class Catalog:
                 ]
             )
             .select_from(observations.join(past, past.c.id == observations.c.offer_version_id))
-            .where(observations.c.offer_id == offers.c.id, observations.c.is_primary)
+            .where(
+                observations.c.offer_id == offers.c.id,
+                observations.c.is_primary,
+                observations.c.id >= offers.c.identity_from_item,
+            )
             .correlate(offers, sources, terms)
             .lateral()
         )
         rows = (
             await conn.execute(
                 select(
-                    *(column for column in offers.c if column.name != "characteristic_extraction"),
+                    *(
+                        column
+                        for column in offers.c
+                        if column.name not in {"characteristic_extraction", "identity_from_item"}
+                    ),
                     suppliers.c.name.label("supplier_name"),
                     sources.c.name.label("source_name"),
                     sources.c.kind.label("source_kind"),
-                    current_source().label("current_source"),
-                    select(source_conflicts.c.id)
-                    .where(
-                        source_conflicts.c.offer_id == offers.c.id,
-                        source_conflicts.c.decision.is_(None),
-                    )
-                    .exists()
-                    .label("under_review"),
+                    and_(current_source(), suppliers.c.archived_at.is_(None)).label(
+                        "current_source"
+                    ),
                     sources.c.enabled.label("source_enabled"),
                     sources.c.config["region_id"].astext.label("region_id"),
                     last_list.c.catalog_seen,

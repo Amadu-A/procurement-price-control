@@ -15,6 +15,7 @@ from app import term_cli
 from app.application.vi_openapi import BASE, profile
 from app.composition.container import Container
 from app.infrastructure.database.characteristics import backfill, inventory
+from app.infrastructure.database.conflict_review import apply_source_updates
 from app.infrastructure.messaging import check
 from app.infrastructure.storage import safe_name
 from app.settings import Settings
@@ -94,6 +95,8 @@ async def execute(args) -> int:
                     container.engine, settings.data_dir / "characteristics", args.batch_size
                 )
             )
+        elif args.command == "apply-source-updates":
+            output(await apply_source_updates(container.import_store, args.batch_size, output))
         elif args.command == "restore-vi-prices":
             output(await container.offer_prices.restore(args.source_id, settings.import_batch_size))
         elif args.command == "merge-products":
@@ -154,6 +157,9 @@ def main() -> int:
     term_cli.configure(modes)
     for name in ("health", "broker", "bootstrap", "refresh-santech", "report"):
         modes.add_parser(name)
+    modes.add_parser(
+        "apply-source-updates", help="Применить отложенные коды принятых прайсов"
+    ).add_argument("--batch-size", type=int, default=500)
     modes.add_parser("merge-products", help="Диагностика консолидации каталога").add_argument(
         "--apply", action="store_true", help="Применить проверенный в транзакции план"
     )

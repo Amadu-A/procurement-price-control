@@ -40,14 +40,15 @@ _LOAD = """
         SELECT DISTINCT ON (h.origin,h.raw,h.supplement) h.* FROM (
         SELECT 'file' AS origin, i.id AS observation_id, i.observed_at, {file} AS raw,
                (src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))) IS TRUE AS supplement
-         FROM price_list_items i LEFT JOIN supplier_sources src ON src.id=i.source_id
-         WHERE i.offer_id=o.id AND i.is_primary AND i.price_list_id IS NOT NULL
+         FROM (SELECT DISTINCT ON (l.source_id) l.* FROM price_list_items l
+            WHERE l.offer_id=o.id AND l.id>=o.identity_from_item AND l.is_primary AND l.price_list_id IS NOT NULL
+            ORDER BY l.source_id,l.id DESC) i LEFT JOIN supplier_sources src ON src.id=i.source_id
         UNION ALL
         SELECT 'api', i.id, i.observed_at, jsonb_strip_nulls(jsonb_build_object(
             'technicalSpecifications',i.original_payload->'products'->'technicalSpecifications',
             'weightAndDimensions',i.original_payload->'products'->'weightAndDimensions',
             'unit',i.original_payload->'products'->'unit')), false
-        FROM price_list_items i WHERE i.offer_id=o.id AND i.is_primary AND i.original_payload ? 'products'
+        FROM price_list_items i WHERE i.offer_id=o.id AND i.id>=o.identity_from_item AND i.is_primary AND i.original_payload ? 'products'
         ) h WHERE h.raw IS NOT NULL AND h.raw <> '{{}}'::jsonb
         ORDER BY h.origin,h.raw,h.supplement,h.observed_at DESC,h.observation_id DESC
     ) snap

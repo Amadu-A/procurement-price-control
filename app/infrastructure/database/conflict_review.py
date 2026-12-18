@@ -1,282 +1,220 @@
 # app/infrastructure/database/conflict_review.py
-"""Проверка одной сохранённой строки под той же блокировкой, что и публикация."""
+"""Повторное применение отложенных строк 0016 из принятого файла без скачивания и VLM."""
 
+import asyncio
 from collections import Counter
-from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, null, select, update
+from sqlalchemy import select, text
 
-from app.domain.product_identity import known
-from app.infrastructure.database.characteristics import refresh_products
-from app.infrastructure.database.imports import observed_quotes
+from app.application.source_ports import SourcePriceList
+from app.domain.catalog import fingerprint
 from app.infrastructure.database.jobs import Conflict, log
-from app.infrastructure.database.product_identity import Item, Plan, assign, catalog_lock
+from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.schema import (
     jobs,
     observations,
     offers,
     price_lists,
-    products,
     sources,
     suppliers,
 )
-from app.infrastructure.database.schema import (
-    source_conflicts as reviews,
-)
+from app.infrastructure.database.schema import source_conflicts as reviews
+from app.infrastructure.database.source_conflicts import item_key, sync_counts
+from app.infrastructure.storage import digest
 
 
-class ConflictReview:
-    def __init__(self, store):
-        self.engine = store.jobs.engine
-        self.publisher = store.publisher
+def verify_rows(item, source, current):
+    """Формат отпечатка строго соответствует опубликованной версии 0016."""
+    evidence = item["evidence"]
+    rows, before = evidence["rows"], evidence["before"]
+    signature = fingerprint(
+        [
+            before.get("version_id"),
+            before.get("product_id"),
+            [dict(r, row=None, primary=None) for r in rows],
+            evidence["source_revision"],
+        ]
+    )
+    if (
+        item["fingerprint"] != signature
+        or source["revision"] != evidence["source_revision"]
+        or not rows
+        or not any(r["primary"] for r in rows)
+        or any(item_key(r) != item["source_item_key"] for r in rows)
+    ):
+        raise Conflict("Не совпадают отпечаток, источник или ключ сохранённой записи")
+    if current != (item["offer_id"], item["version_id"], item["product_id"]):
+        raise Conflict("Привязка или версия предложения изменилась вне публикации")
+    return rows
 
-    async def page(self, source_id: UUID | None, code: str, page: int) -> dict:
-        criteria = [reviews.c.decision.is_(None)]
-        if source_id:
-            criteria.append(reviews.c.source_id == source_id)
-        if code:
-            criteria.append(reviews.c.source_item_key == code)
-        async with self.engine.connect() as conn:
-            count = await conn.scalar(select(func.count()).select_from(reviews).where(*criteria))
-            rows = (
-                (
-                    await conn.execute(
-                        select(
-                            reviews,
-                            suppliers.c.name.label("supplier"),
-                            sources.c.name.label("series"),
-                            price_lists.c.price_date,
-                        )
-                        .join(sources, reviews.c.source_id == sources.c.id)
-                        .join(suppliers, sources.c.supplier_id == suppliers.c.id)
-                        .join(price_lists, reviews.c.price_list_id == price_lists.c.id)
-                        .where(*criteria)
-                        .order_by(reviews.c.created_at, reviews.c.id)
-                        .limit(20)
-                        .offset(20 * (page - 1))
-                    )
-                )
-                .mappings()
-                .all()
-            )
-        return dict(conflicts=rows, count=count, page_number=page, more=count > page * 20)
 
-    async def decide(
-        self, ident: UUID, revision: UUID, decision: str, selected: int | None, actor: str
-    ) -> dict:
-        async with self.engine.begin() as conn:
-            await catalog_lock(conn)
-            item = (
-                (
-                    await conn.execute(
-                        select(reviews)
-                        .where(
-                            reviews.c.id == ident,
-                            reviews.c.revision == revision,
-                            reviews.c.decision.is_(None),
-                        )
-                        .with_for_update()
-                    )
-                )
-                .mappings()
-                .one_or_none()
-            )
-            if not item:
-                raise Conflict("Решение или данные изменились. Обновите список")
-            source = (
-                (
-                    await conn.execute(
-                        select(sources).where(sources.c.id == item["source_id"]).with_for_update()
-                    )
-                )
-                .mappings()
-                .one()
-            )
-            price = (
-                (
-                    await conn.execute(
-                        select(price_lists).where(price_lists.c.id == item["price_list_id"])
-                    )
-                )
-                .mappings()
-                .one()
-            )
-            active = await conn.scalar(
-                select(jobs.c.id)
-                .where(jobs.c.source_id == source["id"], jobs.c.status.in_(("queued", "running")))
-                .limit(1)
-            )
-            if (
-                active
-                or not price["is_current"]
-                or source["revision"] != item["evidence"]["source_revision"]
-            ):
-                raise Conflict("Источник обновляется или версия устарела. Сверьте актуальный прайс")
-            result = None
-            if decision == "defer":
-                await conn.execute(
-                    update(reviews).where(reviews.c.id == ident).values(revision=uuid4())
-                )
-            else:
-                rows = item["evidence"]["rows"]
-                if selected is None or not 0 <= selected < len(rows):
-                    raise Conflict("Укажите подтверждённую строку прайса")
-                row = rows[selected]
-                if row["values"].get("is_available_in_source") is False:
-                    raise Conflict("Строка не содержит действующего предложения")
-                result = await self.apply(conn, source, item, row, decision)
-                await conn.execute(
-                    update(reviews)
-                    .where(reviews.c.id == ident)
-                    .values(
-                        decision=decision,
-                        selected_row=selected,
-                        result_offer_id=result,
-                        actor=actor,
-                        decided_at=func.clock_timestamp(),
-                    )
-                )
-                remaining = await conn.scalar(
-                    select(func.count())
-                    .select_from(reviews)
-                    .where(reviews.c.price_list_id == price["id"], reviews.c.decision.is_(None))
-                )
-                summary = dict(
-                    price["summary"],
-                    pending_conflicts=remaining,
-                    published_codes=price["summary"]["unique_codes"] - remaining,
-                )
-                await conn.execute(
-                    update(price_lists)
-                    .where(price_lists.c.id == price["id"])
-                    .values(summary=summary)
-                )
-                await conn.execute(
-                    update(jobs).where(jobs.c.id == price["job_id"]).values(progress=summary)
-                )
-            await log(
-                conn,
-                "source_conflict",
-                actor,
-                "succeeded",
-                source_id=source["id"],
-                supplier_id=source["supplier_id"],
-                job_id=price["job_id"],
-                object_id=ident,
-                details=dict(
-                    decision=decision,
-                    selected_row=selected,
-                    revision=str(revision),
-                    price_list_id=str(price["id"]),
-                    fingerprint=item["fingerprint"],
-                    code=item["source_item_key"],
-                    offer_id=str(result) if result else None,
-                ),
-            )
-            return {"decision": decision, "offer_id": result}
-
-    async def apply(self, conn, source, item, row, decision):
-        key = item["source_item_key"]
-        current = (
-            (
-                await conn.execute(
-                    select(offers)
-                    .where(offers.c.source_id == source["id"], offers.c.source_item_key == key)
-                    .with_for_update()
-                )
-            )
-            .mappings()
-            .one_or_none()
-        )
+async def validate_file(storage, price, checked):
+    if not price["path"] or price["removed_at"]:
+        raise Conflict("Принятый исходный файл отсутствует")
+    path = storage.path(price["path"])
+    stat = path.stat()
+    key = (price["id"], price["sha256"], stat.st_size, stat.st_mtime_ns, stat.st_ino)
+    if key not in checked:
         if (
-            current
-            and (
-                current["id"] != item["offer_id"]
-                or current["product_id"] != item["product_id"]
-                or current["current_version_id"] != item["version_id"]
-                or current["is_available_in_source"]
-            )
-        ) or (not current and (item["offer_id"] or decision == "same")):
-            raise Conflict("Прежняя привязка изменилась или отсутствует")
-        pair = (source["id"], key)
-        facts = known(row["values"])
-        quotes = {}
-        plan = Plan()
-        if decision == "different":
-            if current:
-                # UNIQUE сохраняется. Исходный код и обе стороны привязки остаются в журнале и наблюдениях.
-                await conn.execute(
-                    update(offers)
-                    .where(offers.c.id == current["id"])
-                    .values(
-                        source_item_key="retired:" + str(current["id"]),
-                        updated_at=func.clock_timestamp(),
-                    )
-                )
-            assign((pair,), (), {pair: Item(None, None, source["supplier_id"], facts)}, {}, plan)
-            await self.publisher.identity.apply(conn, plan, {}, "review")
-        elif decision == "same":
-            pid = current["product_id"]
-            plan.targets[pair] = pid
-            if source["kind"] == "openapi":
-                quotes = {
-                    r.offer_id: r
-                    for r in await conn.execute(observed_quotes(source["id"], [current["id"]]))
-                }
-            await conn.execute(
-                update(offers)
-                .where(offers.c.id == current["id"])
-                .values(characteristic_extraction=null())
-            )
-            # Общую карточку не перезаписываем по названию одного из продавцов.
-            others = await conn.scalar(
-                select(offers.c.id)
-                .where(offers.c.product_id == pid, offers.c.id != current["id"])
-                .limit(1)
-            )
-            if not others:
-                attrs = (
-                    await conn.scalar(select(products.c.attributes).where(products.c.id == pid))
-                ).copy()
-                attrs.update(
-                    {
-                        k: v
-                        for k, v in facts.items()
-                        if k not in ("name", "mpn", "manufacturer", "article", "unit")
-                    }
-                )
-                await conn.execute(
-                    update(products)
-                    .where(products.c.id == pid)
-                    .values(name=facts["name"], attributes=attrs, updated_at=func.clock_timestamp())
-                )
-        else:
-            raise Conflict("Неизвестное решение")
-        links = {}
+            stat.st_size != price["size"]
+            or await asyncio.to_thread(digest, path) != price["sha256"]
+        ):
+            raise Conflict("Контрольная сумма принятого прайса не совпадает")
+        checked.add(key)
 
-        await self.publisher.apply_batch(
-            conn, source, [row], links, Counter(), plan.targets, None, quotes
+
+async def effective(conn, source, price, batch):
+    """В полном снимке отсутствие означает снятие. В частичном ищем более новый ключ."""
+    keys = [r["source_item_key"] for r in batch]
+    current = {
+        key: (ident, version, pid)
+        for key, ident, version, pid in await conn.execute(
+            select(
+                offers.c.source_item_key,
+                offers.c.id,
+                offers.c.current_version_id,
+                offers.c.product_id,
+            )
+            .where(offers.c.source_id == source["id"], offers.c.source_item_key.in_(keys))
+            .with_for_update()
         )
-        offer_id, version_id = links[key]
-        payload = {
-            **row["raw"],
-            "_identity": facts,
-            "_groups": row["values"].get("category_path", []),
-        }
-        if row.get("pricing"):
-            payload["_pricing"] = row["pricing"]
-        await conn.execute(
-            insert(observations).values(
-                source_id=source["id"],
-                price_list_id=item["price_list_id"],
-                offer_id=offer_id,
-                offer_version_id=version_id,
-                sheet_name=row["sheet"],
-                row_number=row["row"],
-                source_item_key=key,
-                original_payload=payload,
-                is_primary=True,
+    }
+    replaced = set(
+        await conn.scalars(
+            select(observations.c.source_item_key)
+            .join(price_lists, price_lists.c.id == observations.c.price_list_id)
+            .where(
+                observations.c.source_id == source["id"],
+                observations.c.source_item_key.in_(keys),
+                observations.c.offer_id.in_([r[0] for r in current.values()])
+                if len(current) == len(keys)
+                else True,
+                observations.c.is_primary,
+                price_lists.c.accepted_at >= price["accepted_at"],
             )
         )
-        await refresh_products(conn, [plan.targets[pair]])
-        return offer_id
+    )
+    archived = await conn.scalar(
+        select(suppliers.c.archived_at).where(suppliers.c.id == source["supplier_id"])
+    )
+    full = source["full_catalog"] or source["kind"] == "openapi"
+    expired = archived or (not price["is_current"] and full)
+    states = {}
+    rows = []
+    for item in batch:
+        key = item["source_item_key"]
+        if key in replaced:
+            states[key] = "superseded"
+        elif expired:
+            states[key] = "expired"
+        else:
+            rows.extend(verify_rows(item, source, current.get(key, (None, None, None))))
+            states[key] = "applied"
+    return states, rows
+
+
+async def apply_batch(conn, store, limit, checked):
+    await catalog_lock(conn)
+    pending = reviews.c.decision.is_(None)
+    pid = await conn.scalar(
+        select(reviews.c.price_list_id).where(pending).order_by(reviews.c.price_list_id).limit(1)
+    )
+    if not pid:
+        return None
+    price = (
+        (await conn.execute(select(price_lists).where(price_lists.c.id == pid).with_for_update()))
+        .mappings()
+        .one()
+    )
+    sid = price["source_id"]
+    source = (
+        (await conn.execute(select(sources).where(sources.c.id == sid).with_for_update()))
+        .mappings()
+        .one()
+    )
+    active = await conn.scalar(
+        select(jobs.c.id)
+        .where(jobs.c.source_id == sid, jobs.c.status.in_(("queued", "running")))
+        .limit(1)
+    )
+    if active or not price["accepted_at"]:
+        raise Conflict("Источник обновляется или ещё не принят")
+    batch = (
+        (
+            await conn.execute(
+                select(reviews)
+                .where(reviews.c.price_list_id == pid, pending)
+                .order_by(reviews.c.source_item_key)
+                .limit(limit)
+                .with_for_update()
+            )
+        )
+        .mappings()
+        .all()
+    )
+    if any(item["source_id"] != sid for item in batch):
+        raise Conflict("Прайс принадлежит другому источнику")
+    states, rows = await effective(conn, source, price, batch)
+    result = {}
+    if rows:
+        await validate_file(store.storage, price, checked)
+        parsed = SourcePriceList(price["price_date"], rows, [], {}, [], price["parser_version"])
+        result = await store.publisher.publish(conn, dict(source, recovery=True), parsed, pid)
+    links = result.get("links", {})
+    positions = {item_key(row): i for i, row in enumerate(rows) if row["primary"]}
+    positions.update(result.get("selected", {}))
+    decisions = []
+    offset = 0
+    for item in batch:
+        key = item["source_item_key"]
+        applied = states[key] == "applied"
+        decisions.append(
+            dict(
+                ident=item["id"],
+                decision=states[key],
+                offer=links[key][0] if applied else None,
+                selected=positions[key] - offset if applied else None,
+            )
+        )
+        if applied:
+            offset += len(item["evidence"]["rows"])
+    await conn.execute(
+        text("""UPDATE source_conflicts SET decision=:decision,result_offer_id=:offer,
+        selected_row=:selected,actor='automatic',decided_at=clock_timestamp()
+        WHERE id=:ident AND decision IS NULL"""),
+        decisions,
+    )
+    await sync_counts(conn, pid)
+    metrics = Counter(states.values())
+    metrics.update(
+        {
+            k: result.get(k, 0)
+            for k in ("new_versions", "new_offers", "new_products", "reassigned_offers")
+        }
+    )
+    await log(
+        conn,
+        "source_recovery",
+        "automatic",
+        "succeeded",
+        source_id=sid,
+        object_id=pid,
+        details=dict(metrics),
+    )
+    return metrics
+
+
+async def apply_source_updates(store, batch_size: int, report=None):
+    """Решение и наблюдение фиксируются одним коммитом. Повтор начинает с первой незакрытой строки."""
+    if not 1 <= batch_size <= 1000:
+        raise ValueError("Размер пакета должен быть от 1 до 1000")
+    checked = set()
+    stats = Counter(applied=0, superseded=0, expired=0, new_versions=0)
+    while True:
+        async with store.jobs.engine.begin() as conn:
+            metrics = await apply_batch(conn, store, batch_size, checked)
+        if metrics is None:
+            return dict(stats)
+        stats.update(metrics)
+        if report:
+            report({"batch": dict(metrics), "total": dict(stats)})

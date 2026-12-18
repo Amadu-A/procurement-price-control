@@ -250,6 +250,7 @@ class AgreementRepository:
         for row in (
             await conn.execute(
                 select(scopes).where(
+                    scopes.c.retired_at.is_(None),
                     scopes.c.rule_id.in_([r["id"] for r in found]),
                 )
             )

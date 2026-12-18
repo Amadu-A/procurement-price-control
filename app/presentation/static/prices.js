@@ -1,10 +1,8 @@
 // app/presentation/static/prices.js
 import {api, message, withFeedback} from "./api.js";
 
-import {initializeReviews} from "./source_conflicts.js";
 
 export function initializePrices() {
-    initializeReviews();
     const form = document.querySelector("[data-upload]");
     if (form) {
         const source = form.querySelector("[data-source]");

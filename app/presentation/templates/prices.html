@@ -1,6 +1,5 @@
 <!-- app/presentation/templates/prices.html -->
 {% extends "base.html" %}
-{% block action %}<a class="button" href="/prices/review" title="Открыть все спорные коды поставщиков">Позиции на проверке</a>{% endblock %}
 {% block content %}
 {% if operator %}
 <form class="panel form" data-upload>
@@ -38,10 +37,10 @@
           <div class="muted">Прочитано строк · {{ job.progress.product_rows }}</div>
         {% elif job.progress.product_rows %}Прочитано строк · {{ job.progress.product_rows }}
         {% elif job.status == 'succeeded' %}Завершено{% endif %}
-        {% if job.pending %}<p><a href="/prices/review?source={{ job.source_id }}" title="Сравнить прежние данные и поступившие строки">На проверке — {{ job.pending }}</a></p>{% endif %}
       </div>
-      <span data-badge class="badge badge--{{ job.status }}">{{ 'Обработан с замечаниями' if job.status == 'succeeded' and job.progress.conflicts and not (job.progress.unchanged_file or job.progress.not_modified) else 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
+      <span data-badge class="badge badge--{{ job.status }}">{{ 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
       {% if job.status == 'succeeded' %}<details class="record__details"><summary title="Показать результаты принятого прайса">Сводка</summary>
+        {% if job.progress.conflicts %}<p>Расхождений при приёмке · {{ job.progress.conflicts }}. Осталось применить · {{ job.pending }}</p>{% endif %}
         {% if job.progress.published_on %}<p>Дата публикации на сайте · {{ job.progress.published_on }}</p>{% endif %}
         {% if job.progress.refreshed_characteristics %}<p>Прайс уже принят. Обновлены характеристики карточек · {{ job.progress.refreshed_characteristics }}. Цены не изменились.</p>
         {% elif job.progress.unchanged_file or job.progress.not_modified %}<p>Прайс уже принят. Каталог не изменился.</p>

@@ -9,7 +9,6 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
 
 from app.application.source_ports import SourceFormatError
 from app.presentation.responses import (
@@ -205,21 +204,6 @@ async def upload(
     return job_link(accepted)
 
 
-class ReviewDecision(BaseModel):
-    revision: UUID
-    decision: Literal["same", "different", "defer"]
-    selected: int | None = Field(default=None, ge=0)
-    confirm_separation: bool = False
-
-
-@router.post("/price-conflicts/{ident}/decision")
-async def review_decision(ident: UUID, body: ReviewDecision, request: Request) -> dict:
-    user = actor(request)
-    if body.decision == "different" and not body.confirm_separation:
-        raise HTTPException(409, "Подтвердите создание отдельной карточки")
-    return await c(request).reviews.decide(ident, body.revision, body.decision, body.selected, user)
-
-
 @router.get("/price-lists", response_model=list[PriceListResult])
 async def snapshots(request: Request, source_id: UUID | None = None) -> list[dict]:
     return await c(request).catalog.snapshots(source_id)
@@ -248,10 +232,13 @@ async def search(
     supplier: UUID | None = None,
     maker: UUID | None = None,
     source: UUID | None = None,
+    multi_supplier: bool = False,
     page: int = Query(1, ge=1, le=100000),
     size: int = Query(50, ge=1, le=100),
 ) -> dict:
-    return await c(request).catalog.search(q.strip(), supplier, maker, source, page, size)
+    return await c(request).catalog.search(
+        q.strip(), supplier, maker, source, page, size, multi_supplier=multi_supplier
+    )
 
 
 @router.get("/products/{product_id}", response_model=ProductResult)
