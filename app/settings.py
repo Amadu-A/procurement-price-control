@@ -5,6 +5,7 @@ from base64 import b64decode
 from binascii import Error as DecodeError
 from ipaddress import ip_address
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -55,12 +56,17 @@ class Settings(BaseSettings):
     spec_retention_hours: int = Field(default=168, ge=1, le=2160)
     spec_search_concurrency: int = Field(default=1, ge=1, le=4)
     moonshot_api_key: SecretStr = SecretStr("")
+    kimi_search_mode: Literal["responses_lite", "search_basic"]
+    kimi_reserve_input_tokens: int = Field(ge=4096, le=1048576)
+    kimi_reserve_search_calls: int = Field(ge=1, le=16)
+    kimi_basic_max_bytes: int = Field(ge=1024, le=16000000)
+    kimi_basic_search_usd: float = Field(gt=0, le=10)
     kimi_model: str = Field(min_length=1, max_length=100)
     kimi_concurrency: int = Field(ge=1, le=4)
     kimi_timeout_seconds: int = Field(ge=3, le=180)
     kimi_max_output_tokens: int = Field(ge=256, le=16384)
     kimi_balance_ttl_seconds: int = Field(ge=60, le=3600)
-    kimi_search_cache_hours: int = Field(ge=1, le=168)
+    kimi_search_cache_hours: int = Field(ge=1, le=72)
     kimi_max_attempts: int = Field(ge=1, le=2000)
     kimi_max_cost_usd: float = Field(gt=0, le=1000)
     kimi_input_usd: float = Field(gt=0, le=1000)

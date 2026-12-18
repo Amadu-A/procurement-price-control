@@ -125,7 +125,7 @@ export function reviewRow(row, navigate, open, controls) {
     const progress=controls?.paused ? "Поиск на паузе" : "Идёт проверка…";
     if (controls?.search) {
         const run=action(pending ? progress : row.web_status ? "Повторить поиск" : "Сравнить в интернете","spec-web-link");
-        run.title="Платный поиск в Kimi передаст полное наименование этой позиции, артикул, бренд, единицу и регион при наличии";
+        run.title="Платный поиск в Kimi передаст полное наименование этой позиции, артикул, бренд и регион при наличии";
         run.dataset.running=String(pending);
         run.disabled=Boolean(controls.blocked) || pending;
         run.addEventListener("click",()=>controls.search(row.row_id));

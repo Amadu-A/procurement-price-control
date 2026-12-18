@@ -135,7 +135,7 @@ export function reviewPanel(form,result) {
         info.title=[metrics.unique_queries!=null && "Уникальных позиций "+metrics.unique_queries,
             metrics.attempts!=null && "обращений к Kimi "+metrics.attempts,
             metrics.cache_hits!=null && "из кеша "+metrics.cache_hits,
-            metrics.web_search_call!=null && "вызовов поиска "+metrics.web_search_call,
+            online.search_mode==="search_basic" ? "платных ответов Basic "+(metrics.basic_search || 0) : metrics.web_search_call!=null && "вызовов поиска "+metrics.web_search_call,
             metrics.found!=null && "найдено "+metrics.found].filter(Boolean).join(" · ");
         poll();
     }

@@ -3,13 +3,14 @@
 
 import asyncio
 import time
-import unicodedata
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from uuid import uuid4
 
 from app.application.kimi_cards import verify
-from app.application.kimi_port import KimiError
+from app.application.kimi_meter import amounts, free, reservation
+from app.application.kimi_port import KimiError, query
 from app.domain.catalog import fingerprint
 from app.domain.specification_online import cancel, now, record
 from app.domain.specification_quantities import PriceUnavailable
@@ -17,8 +18,7 @@ from app.domain.specification_review import InvalidSelection
 from app.domain.specification_seller import check_product, quote
 
 # При изменении промпта или схемы не используем старые результаты.
-FORMAT = "responses-v1"
-PROMPT = "procurement-2"
+FORMAT = "seller-search-3"
 PAUSE = {"quota", "auth", "model", "not_configured", "rate", "timeout", "network", "invalid"}
 
 
@@ -33,27 +33,16 @@ def inputs(row, region):
     )
 
 
-def cache_key(owner, model, payload):
-    # Регистр обозначения и знаки размеров могут определять исполнение.
-    normalized = {
-        k: " ".join(unicodedata.normalize("NFC", v).split()) if v else None
-        for k, v in payload.items()
-    }
-    return fingerprint([FORMAT, PROMPT, owner, model, normalized])
-
-
-def estimate(metrics, settings):
-    """Оценка по учтённым токенам, не списание с баланса. Запись кеша на 5 минут по цене входа."""
-    cached = min(metrics.get("cached_tokens", 0), metrics.get("input_tokens", 0))
-    ordinary = metrics.get("input_tokens", 0) - cached
-    return (
-        Decimal(str(settings.kimi_search_usd)) * metrics.get("web_search_call", 0)
-        + (
-            Decimal(str(settings.kimi_output_usd)) * metrics.get("output_tokens", 0)
-            + Decimal(str(settings.kimi_input_usd)) * ordinary
-            + Decimal(str(settings.kimi_cached_usd)) * cached
-        )
-        / 1000000
+def cache_key(owner, model, payload, mode="responses_lite"):
+    return fingerprint(
+        [
+            FORMAT,
+            owner,
+            mode,
+            model if mode == "responses_lite" else None,
+            query(payload),
+            payload["region"],
+        ]
     )
 
 
@@ -95,7 +84,7 @@ class OnlinePricing:
         groups = {}
         for key, task in web["todo"].items():
             data = inputs(rows[int(key)], task["region"])
-            digest = cache_key(job["actor"], self.s.kimi_model, data)
+            digest = cache_key(job["actor"], self.s.kimi_model, data, self.s.kimi_search_mode)
             group = groups.setdefault(digest, dict(payload=data, items=[], digest=digest))
             group["items"].append((key, task))
         return list(groups.values())
@@ -103,13 +92,18 @@ class OnlinePricing:
     async def plan(self, job, rows, state):
         """До HTTP сохраняем резерв. Сбой после отправки требует явного продолжения."""
         web = state["web"]
+        mode = web.setdefault("search_mode", self.s.kimi_search_mode)
+        if mode != self.s.kimi_search_mode:
+            pause(web, "Режим Kimi изменён. Отмените оставшиеся позиции перед новым поиском")
+            await self.documents.save_review(job, state)
+            return []
         groups = self.groups(job, rows, web)
         metrics = web["metrics"]
         metrics.setdefault("unique_queries", len(groups))
         limit = state.setdefault("kimi_usage", dict(attempts=0, cost="0"))
         available = self.s.kimi_max_attempts - limit["attempts"]
-        if Decimal(limit["cost"]) >= Decimal(str(self.s.kimi_max_cost_usd)):
-            available = 0
+        held = limit.setdefault("reserved", {})
+        ceiling = Decimal(str(self.s.kimi_max_cost_usd))
         # Первый ответ подтверждает права аккаунта до запуска параллельной обработки.
         width = self.s.kimi_concurrency if metrics.get("requests") else 1
         batch = []
@@ -122,8 +116,12 @@ class OnlinePricing:
             group["unsafe"] = not self.kimi.safe_input(group["payload"])
             group["paid"] = not group["unsafe"] and group["cached"] is None
             if group["paid"]:
-                if available <= 0:
-                    break
+                reserve = reservation(self.s, mode, group["payload"])
+                if available <= 0 or reserve > free(limit, ceiling):
+                    # Позднее в очереди могут быть уже оплаченные ссылки.
+                    continue
+                group["reservation"] = str(uuid4())
+                held[group["reservation"]] = str(reserve)
                 available -= 1
                 limit["attempts"] += 1
                 metrics["attempts"] = metrics.get("attempts", 0) + 1
@@ -146,9 +144,12 @@ class OnlinePricing:
         if group["cached"] is not None:
             return dict(group["cached"], metrics={"cache_hits": 1})
         result = await self.kimi.search(group["payload"])
-        if result["offers"] or not result["errors"]:
+        if (result["offers"] or not result["errors"]) and not result["metrics"].get("unknown_cost"):
             await asyncio.to_thread(
-                self.client.put, group["path"], result, self.s.kimi_search_cache_hours
+                self.client.put,
+                group["path"],
+                dict(offers=result["offers"], errors=result["errors"]),
+                self.s.kimi_search_cache_hours,
             )
         return result
 
@@ -157,6 +158,7 @@ class OnlinePricing:
         metrics = Counter()
         reports = {}
         failure = None
+        result = dict(offers=[], errors=[])
         try:
             result = await self.lookup(group)
             metrics.update(result["metrics"])
@@ -168,6 +170,11 @@ class OnlinePricing:
             failure = KimiError(
                 "network", "Не удалось подтвердить ответ Kimi. Проверьте соединение"
             )
+        metrics["search_seconds"] = round(time.monotonic() - started, 3)
+        page_start = time.monotonic()
+        status = metrics.pop("http_status", None)
+        if status:
+            metrics[f"http_{status}"] += 1
         if failure and failure.code in PAUSE:
             metrics["errors"] += 1
         else:
@@ -178,7 +185,11 @@ class OnlinePricing:
                     errors=list(result["errors"]),
                     pages=[],
                     provider="kimi",
-                    model=self.s.kimi_model,
+                    search_mode=self.s.kimi_search_mode,
+                    request_id=result.get("request_id") if not index else None,
+                    model=self.s.kimi_model
+                    if self.s.kimi_search_mode == "responses_lite"
+                    else None,
                     query_hash=group["digest"],
                     checked_at=now(),
                 )
@@ -210,6 +221,7 @@ class OnlinePricing:
                 )
                 report.update(status=status, choices=choices, reason=reason)
                 reports[key] = report
+        metrics["processing_seconds"] = round(time.monotonic() - page_start, 3)
         metrics["seconds"] = round(time.monotonic() - started, 3)
         return reports, metrics, failure
 
@@ -222,7 +234,17 @@ class OnlinePricing:
             if state["status"] == "approved":
                 return
             limit = state["kimi_usage"]
-            limit["cost"] = str(Decimal(limit["cost"]) + estimate(metrics, self.s))
+            uncertain = bool(metrics.get("unknown_cost")) or (
+                failure and failure.code in ("timeout", "network")
+            )
+            if group.get("reservation") and not uncertain:
+                limit["reserved"].pop(group["reservation"], None)
+            search, model = amounts(metrics, self.s, self.s.kimi_search_mode)
+            limit["cost"] = str(Decimal(limit["cost"]) + search + model)
+            metrics["search_usd"] = float(search)
+            metrics["tokens_usd"] = float(model)
+            if uncertain:
+                metrics["unknown_cost"] = 1
             if not all(todo.get(k) == t for k, t in group["items"]):
                 # Отмена не возвращает деньги. Расход остаётся в лимите документа.
                 await self.documents.save_review(job, state)

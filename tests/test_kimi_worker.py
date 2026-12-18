@@ -86,7 +86,7 @@ async def test_cost_guard(queue, settings):
     settings.kimi_max_cost_usd = 0.005
     await queue.online.step()
     await queue.online.step()
-    queue.kimi.search.assert_awaited_once()
+    queue.kimi.search.assert_not_awaited()
     assert queue.state["web"]["status"] == "paused"
 
 
@@ -148,3 +148,52 @@ async def test_bulk_requires_opt_in(queue):
     with pytest.raises(InvalidSelection, match="Включите"):
         await q.review.internet(None, None, dict(revision=0, action="start"))
     q.kimi.search.assert_not_awaited()
+
+
+async def test_reserve_parallel_timeout_and_later_cached_rows(queue, settings):
+    q = queue
+    settings.kimi_search_mode = "search_basic"
+    settings.kimi_max_cost_usd = 0.004
+    answer = dict(offers=[], errors=[], metrics={"requests": 1, "basic_search": 1})
+    q.kimi.search.return_value = answer
+    await q.online.step()
+    q.kimi.search.side_effect = KimiError("timeout", "сбой", metrics={"requests": 1})
+    await q.online.step()
+    limit = q.state["kimi_usage"]
+    assert limit["cost"] == "0.002" and list(limit["reserved"].values()) == ["0.002"]
+    assert q.kimi.search.await_count == 2
+    web = q.state["web"]
+    later = q.online.groups(q.job, q.rows, web)[-1]
+    q.online.client.put(q.online.client.path("kimi", later["digest"]), answer, 72)
+    web["status"] = "running"
+    await q.online.step()
+    await q.online.step()
+    assert q.kimi.search.await_count == 2 and q.state["web"]["status"] == "paused"
+    assert list(q.state["web"]["todo"]) == ["1"] and q.state["web"]["metrics"]["cache_hits"] == 1
+
+
+def test_separate_meter_and_query_keys(settings):
+    from app.application.kimi_meter import amounts, reservation
+    from app.application.kimi_port import query
+    from app.application.specification_online import cache_key, inputs
+
+    item = inputs(
+        source(name="ABC M-122", article="M-12", brand="abc", note="только внутри"), REGION
+    )
+    assert query(item) == "Купить ABC M-122 M-12 Москва"
+    a, b = "responses_lite", "search_basic"
+    assert cache_key("x", "m", item, a) != cache_key("x", "m", item, b)
+    assert cache_key("x", "m", item, b) == cache_key("x", "n", dict(item, unit="кг"), b)
+    assert cache_key("x", "m", item, a) != cache_key("x", "n", item, a)
+    metrics = dict(
+        basic_search=1,
+        web_search_call=2,
+        input_tokens=1000,
+        cached_tokens=100,
+        output_tokens=100,
+        reasoning_tokens=50,
+        cache_write_tokens=200,
+    )
+    assert amounts(metrics, settings, a) == (Decimal("0.010"), Decimal("0.00282"))
+    assert amounts(metrics, settings, b) == (Decimal("0.002"), 0)
+    assert reservation(settings, a, item) > Decimal("0.07")

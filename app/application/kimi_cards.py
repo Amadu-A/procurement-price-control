@@ -20,14 +20,16 @@ def _target(url: str) -> tuple:
     return parts.hostname.removeprefix("www."), unquote(parts.path).rstrip("/"), parts.query
 
 
-def _product(hit: dict, card: dict) -> dict:
+def _product(hit: dict, card: dict, row: dict) -> dict:
     domain, path, query = _target(hit["url"])
     if (domain, path, query) != _target(card["url"]):
         raise PriceUnavailable("Перенаправление на другую страницу или исполнение")
     if not (path or query) or re.search(r"/(search|poisk|blog|news|articles)(?:/|$)", path, re.I):
         raise PriceUnavailable("Ссылка не ведёт на конкретный товар")
     if card.get("rows"):
-        rows = [r for r in card["rows"] if norm(r["name"]) == norm(hit["product_name"])]
+        rows = [r for r in card["rows"] if norm(r["name"]) == norm(row["name"])]
+        if not rows and hit.get("product_name"):
+            rows = [r for r in card["rows"] if norm(r["name"]) == norm(hit["product_name"])]
         if len(rows) == 1:
             return dict(
                 url=hit["url"],
@@ -57,8 +59,8 @@ def _product(hit: dict, card: dict) -> dict:
 def _tariff(hit: dict, card: dict, fresh: bool) -> dict:
     """Само совпадение цены не разрешает выбирать между несколькими тарифами."""
     options = card.get("tariffs", [])
-    if not options or not number(hit.get("price")):
-        raise PriceUnavailable("Нет подтверждения цены на странице и в предложении")
+    if not options:
+        raise PriceUnavailable("Нет подтверждённого тарифа на странице")
     if len(options) > 1:
         options = [
             t
@@ -73,14 +75,20 @@ def _tariff(hit: dict, card: dict, fresh: bool) -> dict:
         raise PriceUnavailable(t["restriction"])
     if not number(t.get("amount")):
         raise PriceUnavailable("Цена на странице отсутствует")
-    if not fresh and number(t["amount"]) != number(hit["price"]):
+    if not fresh and number(hit.get("price")) and number(t["amount"]) != number(hit["price"]):
         raise PriceUnavailable(
-            f"Цены расходятся. На странице {t['amount']} {t.get('currency') or ''}"
+            f"Цены расходятся. В выдаче {hit['price']} {hit.get('currency') or ''}, на странице {t['amount']} {t.get('currency') or ''} / {t.get('unit') or '?'}"
         )
     if not t.get("unit"):
         raise PriceUnavailable("На странице продавца не подтверждена единица цены")
     if hit.get("unit") and unit(hit["unit"]) != unit(t.get("unit")):
         raise PriceUnavailable("Единица из выдачи не совпала с карточкой")
+    if (
+        hit.get("search_basis")
+        and hit.get("unit")
+        and number(hit["search_basis"]) != number(t.get("basis", "1"))
+    ):
+        raise PriceUnavailable("Количество в базе цены отличается от выдачи")
     currency = (hit.get("currency") or "").upper()
     if currency in {"РУБ", "РУБ.", "₽", "RUR"}:
         currency = "RUB"
@@ -103,6 +111,7 @@ def _tariff(hit: dict, card: dict, fresh: bool) -> dict:
             kind,
             re.I,
         )
+        or kind == "Условная цена, цена от или по запросу"
         or re.search(r"(?:\bот\s*|\d\s*(?:[—–-]|до)\s*)\d[\d\s,.]*\s*(?:₽|руб|RUB)", evidence, re.I)
         or (re.search(r"опт|wholesale", kind, re.I) and not t.get("tier"))
     ):
@@ -132,7 +141,7 @@ def _advice(
                     row["row_id"],
                     region,
                     hit["url"],
-                    hit["product_name"],
+                    hit.get("product_name") or "Карточка продавца",
                     hit.get("article"),
                     hit.get("unit"),
                     hit.get("supplier"),
@@ -148,12 +157,12 @@ def _advice(
         source_url=hit["url"],
         web_offer_url=hit["url"],
         source_type="web",
-        supplier_name=hit.get("supplier") or domain,
+        supplier_name=hit.get("supplier") or None,
         seller_domain=domain,
         source_description=hit.get("supplier") or domain,
         search_region=region,
         region=hit.get("region"),
-        product_name=hit["product_name"],
+        product_name=hit.get("product_name") or "Карточка продавца",
         product_article=hit.get("article"),
         raw_price=hit.get("price"),
         raw_unit=hit.get("unit"),
@@ -223,18 +232,16 @@ async def _read(client, url: str, region: str, report: dict, fresh: bool) -> dic
 def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh: bool) -> dict:
     check = {}
     t = None
+    card = {}
     try:
         if data.get("error"):
             raise PriceUnavailable(data["error"])
-        card = _product(hit, data)
+        card = _product(hit, data, row)
         check = check_product(row, card)
         t = _tariff(hit, card, fresh)
-        seller = card["seller"]
-        if seller == card["domain"] and hit.get("supplier"):
-            seller = hit["supplier"]
         card = dict(
             card,
-            seller=t.get("seller") or seller,
+            seller=t.get("seller") or card.get("seller"),
             region=t.get("region") or card.get("region"),
         )
         if hit.get("relation") == "analogue" and not can_replace(row):
@@ -251,14 +258,33 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
             check.get("reasons", []) or ["Цена и единица подтверждены страницей продавца"]
         )
     except PriceUnavailable as exc:
-        v = _advice(job, row, hit, region, data["checked_at"], str(exc), check)
-        if t:
-            v["raw_tariff"] = t
+        details = dict(hit)
+        if card:
+            details.update(
+                product_name=card["name"],
+                article=card.get("mpn") or card.get("sku") or hit.get("article"),
+                supplier=card.get("seller") if card.get("seller") != card.get("domain") else None,
+            )
+        options = card.get("tariffs", [])
+        observed = t or (options[0] if len(options) == 1 else None)
+        if observed and observed.get("amount") and not hit.get("price"):
+            details.update(
+                price=observed["amount"],
+                unit=observed.get("unit"),
+                currency=observed.get("currency"),
+            )
+        v = _advice(job, row, details, region, data["checked_at"], str(exc), check)
+        if observed:
+            v["raw_tariff"] = observed
+            if observed.get("unit") and observed["unit"] != v.get("raw_unit"):
+                v["warnings"].append(
+                    f"На странице {observed.get('amount') or '—'} {observed.get('currency') or ''} / {observed['unit']}"
+                )
     pack = v["raw_tariff"].get("pack")
     if pack and pack.get("quantity") and pack.get("unit"):
         v["warnings"].append(f"В упаковке {pack['quantity']} {pack['unit']}")
     v.update(
-        _kimi=hit,
+        _kimi={k: x for k, x in hit.items() if k not in {"snippet", "text"}},
         evidence=hit.get("evidence"),
         relation=check.get("relation") or ("same" if v["verified"] else "uncertain"),
         differences=list(dict.fromkeys([*v.get("differences", []), *hit.get("differences", [])])),
@@ -287,15 +313,31 @@ async def verify(
         if url not in cards:
             cards[url] = await _read(client, url, region, report, fresh)
         if not (data := cards[url]):
+            report["pages"].append(dict(url=url, verified=False, reason=report["errors"][-1]))
             continue
         v = _observation(job, row, region, hit, data, fresh)
         report["pages"].append(
-            dict(url=url, checked_at=v["checked_at"], verified=v["verified"], reason=v["reason"])
+            dict(
+                url=url,
+                checked_at=v["checked_at"],
+                verified=v["verified"],
+                reason=v["reason"],
+                relation=v["relation"],
+                match_status=v["match_status"],
+                raw_price=v.get("raw_price"),
+                raw_unit=v.get("raw_unit"),
+                total=v.get("total"),
+                seller=v.get("supplier_name"),
+                product_name=v.get("product_name"),
+                status=v.get("status"),
+                currency=v.get("currency"),
+                warnings=v.get("warnings"),
+            )
         )
         if v["offer_id"] not in results:
             results[v["offer_id"]] = v
             confirmed += int(v["verified"])
-            if confirmed >= 3:
+            if confirmed >= 3 and not report.get("audit_all"):
                 break
     ordered = menu_order(list(results.values()), None)
     return (ordered + [v for v in results.values() if not v["verified"]])[:3]

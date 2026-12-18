@@ -188,6 +188,28 @@ def _money(lines):
                 yield amount, line
 
 
+def search_price(value: str | None, *, snippet=False) -> dict:
+    """Предварительная цена выдачи. При нескольких суммах не выбираем одну из них."""
+    text = " ".join((value or "").split())[:12000]
+    matches = list(_money([text]))
+    if not matches and not snippet and re.fullmatch(AMOUNT, text):
+        return dict(price=decimal_text(text), evidence=text)
+    distinct = {amount for amount, _ in matches}
+    if len(distinct) != 1:
+        return dict(price=None, evidence=None if snippet else text or None)
+    match = re.search(r"(?<![\d.,])(" + AMOUNT + r")\s*" + RUB + r"(?!\w)", text, re.I)
+    fragment = text[max(0, match.start() - 26) : match.end() + 42]
+    t = terms(fragment, {"price": matches[0][0]})
+    return dict(
+        price=t["amount"],
+        currency="RUB",
+        unit=t["unit"],
+        evidence=fragment,
+        price_kind=t.get("restriction"),
+        search_basis=t["basis"],
+    )
+
+
 def _price_rows(main):
     """Тарифы таблицы адресуем полным обозначением строки, не общей шапкой."""
     rows = []

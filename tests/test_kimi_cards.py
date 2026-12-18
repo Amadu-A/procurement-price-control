@@ -281,3 +281,20 @@ def test_public_projection(txt, expected):
     assert external.web_offer_url == URL
     assert external.product_id is external.product_card_url is external.offer_url is None
     assert external.selectable == (expected is not None)
+
+
+def test_price_only_on_direct_page_and_ambiguous_offers():
+    hit = dict(url=URL, price=None, supplier=None)
+    value = check([page()], [hit])[0][0]
+    assert value["verified"] and value["total"] == "2230.00"
+    assert value["product_name"] == NAME and not value["supplier_name"]
+    assert value["raw_price"] == "223" and value["raw_unit"] == "шт."
+    card = page()
+    card["tariffs"].append(dict(card["tariffs"][0], amount="190"))
+    v = check([card], [hit])[0][0]
+    assert not v["verified"] and not v["total"] and "однозначно" in v["reason"]
+    rejected = check([page("245 ₽/кг")], [hit])[0][0]
+    assert rejected["raw_unit"] == "кг" and rejected["raw_price"] == "245"
+    assert not rejected["total"] and not rejected["selectable"]
+    other = check([page("242 ₽/шт.")], [dict(hit, price="210")])[0][0]
+    assert "210" in other["reason"] and "242" in other["reason"] and not other["verified"]

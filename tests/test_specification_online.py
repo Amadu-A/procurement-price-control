@@ -122,7 +122,7 @@ def test_revisions():
     draft, _ = propose([row], draft, dict(row_id="0", action="reset"))
     assert not current(row, draft)["price"]["total"]
     draft["budget"] = True
-    assert present(row, draft)["selected_source"] == "web"
+    assert present(row, draft)["selected_source"] is None
     draft, _ = propose([row], draft, dict(row_id="0", action="select", offer_id=offer["offer_id"]))
     assert not targets([row], draft, set(), dict(action="approve"), None)
     with pytest.raises(InvalidSelection):

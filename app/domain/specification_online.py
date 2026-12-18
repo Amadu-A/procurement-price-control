@@ -73,7 +73,8 @@ def suggested(row, state):
             for v in websites(row, state)
             if v.get("total")
             and v.get("verified", True)
-            and (v["status"] != "reference" or state.get("budget"))
+            and v["status"] != "reference"
+            and v.get("pricing_eligibility") != "reference_only"
         ),
         local,
     )

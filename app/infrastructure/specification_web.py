@@ -173,7 +173,7 @@ class OnlineClient:
         self.last_cleanup = 0
 
     def path(self, group, *keys):
-        return self.cache / (group + "-" + fingerprint(["kimi-card-v1", *keys]) + ".json")
+        return self.cache / (group + "-" + fingerprint(["kimi-card-v2", *keys]) + ".json")
 
     def get(self, path):
         try:

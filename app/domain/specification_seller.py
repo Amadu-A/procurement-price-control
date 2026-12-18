@@ -166,9 +166,10 @@ def quote(job: dict, row: dict, card: dict, tariff: dict, region: str, check: di
     version = str(uuid5(UUID(key), fingerprint([card["checked_at"], tariff])))
     observed = datetime.fromisoformat(card["checked_at"])
     price_unit = unit(tariff["unit"])
+    seller = card.get("seller") if card.get("seller") != card["domain"] else None
     offer = dict(
         supplier_id=None,
-        supplier_name=card["seller"],
+        supplier_name=seller or "",
         offer_id=key,
         offer_version_id=version,
         listed_price=number(tariff["amount"]),
@@ -212,18 +213,21 @@ def quote(job: dict, row: dict, card: dict, tariff: dict, region: str, check: di
         ),
     )
     ref = (
-        check["pricing_eligibility"] == "reference_only"
+        not seller
+        or check["pricing_eligibility"] == "reference_only"
         or not card.get("region")
         or not tariff.get("availability")
     )
     if tariff.get("tier") and (value["unit_changed"] or unit(row["unit"]) != price_unit):
         raise PriceUnavailable("Не подтверждена единица порога")
     warnings = [
-        card["seller"] + " · " + card["checked_at"],
+        (seller or card["domain"]) + " · " + card["checked_at"],
         "Аналог" if check.get("relation") == "analogue" else "То же изделие",
         *check.get("reasons", []),
         *value["warnings"],
     ]
+    if not seller:
+        warnings.append("Наименование продавца не подтверждено, указан домен")
     if not card.get("region"):
         warnings.append("Регион цены не подтверждён")
     if not tariff.get("availability"):
@@ -241,6 +245,7 @@ def quote(job: dict, row: dict, card: dict, tariff: dict, region: str, check: di
             selectable=True,
             source_type="web",
             supplier_id=None,
+            supplier_name=seller,
             supplier_sku=card.get("sku"),
             product_name=card["name"],
             product_article=card.get("mpn") or card.get("sku"),
@@ -248,7 +253,7 @@ def quote(job: dict, row: dict, card: dict, tariff: dict, region: str, check: di
             product_id=None,
             product_card_url=None,
             checked_at=card["checked_at"],
-            source_description=card["seller"],
+            source_description=seller or card["domain"],
             seller_domain=card["domain"],
             region=card.get("region"),
             region_mismatch=not card.get("region") and bool(region),
