@@ -6,10 +6,13 @@ import json
 import os
 import platform
 import re
+import sys
+import tempfile
 import time
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
+from html import escape
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -28,7 +31,7 @@ DOM = r"""() => {
  const all=(root, selector)=>Array.from(root?.querySelectorAll(selector)||[]);
  const show=e=>!!e.getClientRects().length && getComputedStyle(e).visibility!=='hidden';
  const root=all(document,'#product-list-content');
- const cards=all(root[0],'[data-test="catalog-listing-item"][data-item-code]');
+ const cards=root.flatMap(node=>all(node,'[data-test="catalog-listing-item"][data-item-code]'));
  const visible=cards.filter(show);
  const body=document.body?.innerText || '';
  const cities=all(document.querySelector('header')||document,
@@ -336,6 +339,7 @@ class Performance:
         self.pending = {}
         self.offset = None
         self.frame = None
+        self.main_requests = 0
 
     def consume(self, records):
         for record in records:
@@ -359,12 +363,16 @@ class Performance:
             req = p["request"]
             if self.frame is None and typ == "document" and req["url"] == TARGET:
                 self.frame = p.get("frameId")
+            main = typ == "document" and self.frame == p.get("frameId")
+            if main:
+                self.main_requests += 1
             self.pending[key] = dict(
                 type=typ,
                 at=at,
                 url=req["url"],
                 method=req.get("method"),
-                main=typ == "document" and self.frame == p.get("frameId"),
+                main=main,
+                automatic=main and self.main_requests > 1,
             )
         elif method == "Network.responseReceived":
             self.response(key, p["response"], at, typ)
@@ -376,6 +384,7 @@ class Performance:
                     src["url"],
                     at=at,
                     main=src["main"],
+                    automatic=src["automatic"],
                     method=src["method"],
                     error=error_name(p.get("errorText")),
                 )
@@ -391,6 +400,7 @@ class Performance:
                     at=src["at"],
                     method=src["method"],
                     main=src["main"],
+                    automatic=src["automatic"],
                     pending=True,
                 )
         self.pending.clear()
@@ -408,6 +418,7 @@ class Performance:
                 fields=r.get("headers", {}),
                 method=src.get("method"),
                 main=src.get("main"),
+                automatic=src.get("automatic"),
             )
 
 
@@ -418,32 +429,84 @@ def package(name):
         return None
 
 
-def take(result, events, label, read):
+def excerpt(data):
+    """Фрагмент видимого текста или первой карточки без атрибутов сессии и активного HTML."""
+    if not data["cards"]:
+        return (
+            "<title>"
+            + escape(clean(data["title"]))
+            + "</title>\n<p>"
+            + escape(clean(data["text"]))
+            + "</p>\n"
+        )
+    node = html.fromstring(data["cards"][0])
+    for elem in node.xpath(
+        ".//script|.//style|.//noscript|.//svg|.//iframe|.//form|.//input|.//button|.//img|.//template|.//comment()"
+    ):
+        elem.getparent().remove(elem)
+    for elem in node.iter():
+        if elem.tag not in ("div", "a", "span", "li", "ul", "p", "strong"):
+            elem.tag = "span"
+        attrs = dict(elem.attrib)
+        elem.attrib.clear()
+        for key in ("data-test", "data-item-code", "data-item-page"):
+            if re.fullmatch(r"[a-z0-9_-]{1,60}", attrs.get(key, "")):
+                elem.set(key, attrs[key])
+        if elem.tag == "a":
+            link = address(attrs.get("href", ""))
+            href = (
+                link.get("path")
+                if link.get("scope") == "site"
+                else attrs.get("href", "").split("?")[0]
+            )
+            if href and re.fullmatch(r"/product/[0-9]+/", href):
+                elem.set("href", href)
+        if elem.text:
+            elem.text = clean(elem.text)
+        if elem.tail:
+            elem.tail = clean(elem.tail)
+    return (
+        '<div id="product-list-content">'
+        + html.tostring(node, encoding="unicode", with_tail=False)
+        + "</div>\n"
+    )
+
+
+def take(result, events, label, read, entered, fragment=None):
+    timing = dict(at=events.elapsed(), since_navigation_s=round(time.monotonic() - entered, 3))
     try:
-        at = events.elapsed()
         data = read()
-        result[label] = {"at": at, **summarize(data)}
+        if fragment:
+            try:
+                fragment.write_text(excerpt(data), encoding="utf-8")
+            except Exception as exc:
+                result["fragment_error"] = error_name(exc)
+        result[label] = {**timing, **summarize(data)}
     except Exception as exc:
-        result[label] = {"at": events.elapsed(), "error": error_name(exc)}
+        result[label] = {**timing, "error": error_name(exc)}
 
 
-def observe(result, events, navigate, read, wait, screenshot, collect):
-    """Ровно один переход. Даже при отказе документ получает полное время наблюдения."""
-    start = events.elapsed()
-    result["launch_s"] = start
-    result["navigation_count"] = 1
+def observe(
+    result, events, navigate, read, wait, screenshot, collect, wait_seconds=10, fragment=None
+):
+    """Все отсчёты привязаны к возврату единственной навигации, включая отказ и таймаут."""
+    start = time.monotonic()
+    result.update(launch_s=events.elapsed(), navigation_count=1, wait_seconds=wait_seconds)
     try:
         navigate()
     except Exception as exc:
         result["navigation_error"] = error_name(exc)
-    entered = events.elapsed()
+    entered = time.monotonic()
     result["navigation_s"] = round(entered - start, 3)
-    take(result, events, "dom", read)
+    take(result, events, "dom", read, entered)
     collect()
-    waiting = events.elapsed()
-    wait(10)
-    result["wait_s"] = round(events.elapsed() - waiting, 3)
-    take(result, events, "after", read)
+    if wait_seconds > 10:
+        wait(max(0, entered + 10 - time.monotonic()))
+        take(result, events, "at_10s", read, entered)
+        collect()
+    wait(max(0, entered + wait_seconds - time.monotonic()))
+    take(result, events, "after", read, entered, fragment)
+    result["wait_s"] = result["after"]["since_navigation_s"]
     collect()
     try:
         screenshot()
@@ -483,6 +546,8 @@ def playwright_case(args, result, events, path):
                 lambda delay: page.wait_for_timeout(delay * 1000),
                 lambda: page.screenshot(path=str(path), timeout=5000),
                 lambda: None,
+                args.wait_seconds,
+                path.with_name("fragment.html"),
             )
         finally:
             events.close_pending()
@@ -499,18 +564,32 @@ def chrome(args):
     options.set_capability("goog:loggingPrefs", {"performance": "ALL", "browser": "ALL"})
     if args.headless:
         options.add_argument("--headless")
-    if args.grid:
-        endpoint = os.environ["SUPPLIER_BROWSER_URL"]
-        session = webdriver.Remote(command_executor=endpoint, options=options)
-    else:
-        options.binary_location = args.binary
-        session = webdriver.Chrome(
-            options=options, service=Service(executable_path=args.chromedriver)
-        )
-    try:
+    with ExitStack() as stack:
+        if args.grid:
+            endpoint = os.environ["SUPPLIER_BROWSER_URL"]
+            session = webdriver.Remote(command_executor=endpoint, options=options)
+        else:
+            # ChromeDriver сам создаёт чистый профиль. Короткий путь нужен для Unix-сокета Chrome.
+            base = Path(".tmp").resolve()
+            base.mkdir(exist_ok=True)
+            folder = stack.enter_context(tempfile.TemporaryDirectory(dir=base, prefix="se"))
+            env = dict(
+                os.environ,
+                TMPDIR=folder,
+                TEMP=folder,
+                TMP=folder,
+                XDG_CONFIG_HOME=folder,
+                XDG_CACHE_HOME=folder,
+            )
+            service = Service(executable_path=args.chromedriver, env=env)
+            options.binary_location = args.binary
+            try:
+                session = webdriver.Chrome(options=options, service=service)
+            except BaseException:
+                service.stop()
+                raise
+        stack.callback(session.quit)
         yield session
-    finally:
-        session.quit()
 
 
 def selenium_case(args, result, events, path):
@@ -520,6 +599,14 @@ def selenium_case(args, result, events, path):
         if len(driver.window_handles) != 1:
             raise RuntimeError("Нарушена изоляция сессии")
         caps = driver.capabilities
+        result["windows"] = len(driver.window_handles)
+        if not args.grid and sys.platform == "linux":
+            pid = caps.get("goog:processID")
+            if isinstance(pid, int):
+                try:
+                    result["chrome_executable"] = os.readlink(f"/proc/{pid}/exe")
+                except OSError as exc:
+                    result["chrome_path_error"] = error_name(exc)
         result.update(
             browser=caps.get("browserVersion"),
             chromedriver=(caps.get("chrome", {}).get("chromedriverVersion") or "").split(" ")[0]
@@ -537,7 +624,7 @@ def selenium_case(args, result, events, path):
                         logs = driver.get_log(kind)
                     else:
                         logs = driver.execute("getLog", {"type": kind})["value"]
-                    result.pop(kind + "_log_error", None)
+                    # Ошибку раннего чтения сохраняем даже при успешном следующем замере.
                     if kind == "performance":
                         tracker.consume(logs)
                     else:
@@ -559,6 +646,8 @@ def selenium_case(args, result, events, path):
             time.sleep,
             lambda: path.write_bytes(driver.get_screenshot_as_png()),
             collect,
+            args.wait_seconds,
+            path.with_name("fragment.html"),
         )
         tracker.close_pending()
 
@@ -574,9 +663,17 @@ def main():
         "--grid", action="store_true", help="Использовать существующий Selenium Grid проекта"
     )
     parser_cli.add_argument("--headless", action="store_true")
+    parser_cli.add_argument(
+        "--wait-seconds",
+        type=int,
+        default=10,
+        help="Секунды наблюдения после навигации (по умолчанию 10)",
+    )
     parser_cli.add_argument("--binary", help="Путь к локальному Chrome или Chromium")
     parser_cli.add_argument("--chromedriver", help="Путь к локальному ChromeDriver")
     args = parser_cli.parse_args()
+    if args.wait_seconds <= 0:
+        parser_cli.error("--wait-seconds должен быть положительным")
     if args.grid and (args.driver != "selenium" or args.binary or args.chromedriver):
         parser_cli.error("Для Grid укажите только --driver selenium --grid")
     if not args.grid and (not args.binary or args.driver == "selenium" and not args.chromedriver):
@@ -592,6 +689,10 @@ def main():
         host=platform.node(),
         os=platform.platform(),
         python=platform.python_version(),
+        python_executable=sys.executable,
+        binary=args.binary,
+        chromedriver_binary=args.chromedriver,
+        wait_seconds=args.wait_seconds,
         driver=args.driver,
         grid=args.grid,
         headless=args.headless,
@@ -612,6 +713,23 @@ def main():
         items = sorted(events.items, key=lambda x: x["t"])
         result["finished_utc"] = datetime.now(UTC).isoformat()
         result["documents"] = [e for e in items if e["type"] == "document" and e.get("main", True)]
+        result["automatic_documents"] = (
+            result["documents"][1:]
+            if args.driver == "playwright"
+            else [ev for ev in result["documents"] if ev.get("automatic")]
+        )
+        validation = [
+            ev
+            for ev in items
+            if ev["scope"] == "site"
+            and ev["path"] == "/__qrator/validate"
+            and ev["type"] in ("xhr", "fetch")
+        ]
+        result["qrator"] = dict(
+            observed=any(ev["status"] is not None for ev in validation),
+            request_seen=bool(validation),
+            statuses=[ev["status"] for ev in validation if ev["status"] is not None],
+        )
         result["denials"] = [e for e in items if e["status"] in (401, 403, 429)]
         result["total_s"] = events.elapsed()
         save(out / "events.json", items)
