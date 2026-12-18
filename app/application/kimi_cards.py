@@ -41,7 +41,8 @@ def _product(hit: dict, card: dict, row: dict) -> dict:
                 checked_at=card["checked_at"],
             )
         raise PriceUnavailable("Не найдена однозначная строка таблицы")
-    if card.get("conflicts"):
+    # Противоречащие тарифы одной карточки показываем для сверки, не выбирая цену.
+    if any(c != "Значения цены расходятся" for c in card.get("conflicts", [])):
         raise PriceUnavailable(" · ".join(card["conflicts"][:2]))
     if not card.get("name") or card.get("listing"):
         raise PriceUnavailable("Не удалось определить конкретное исполнение")
@@ -58,6 +59,8 @@ def _product(hit: dict, card: dict, row: dict) -> dict:
 
 def _tariff(hit: dict, card: dict, fresh: bool) -> dict:
     """Само совпадение цены не разрешает выбирать между несколькими тарифами."""
+    if card.get("conflicts"):
+        raise PriceUnavailable(" · ".join(card["conflicts"][:2]))
     options = card.get("tariffs", [])
     if not options:
         raise PriceUnavailable("Нет подтверждённого тарифа на странице")
@@ -128,6 +131,10 @@ def _tariff(hit: dict, card: dict, fresh: bool) -> dict:
     return t
 
 
+def _raw_unit(name, basis):
+    return f"{basis} {name}" if name and number(basis) not in (None, 1) else name
+
+
 def _advice(
     job: dict, row: dict, hit: dict, region: str, checked: str, reason: str, check: dict
 ) -> dict:
@@ -165,12 +172,13 @@ def _advice(
         product_name=hit.get("product_name") or "Карточка продавца",
         product_article=hit.get("article"),
         raw_price=hit.get("price"),
-        raw_unit=hit.get("unit"),
+        raw_unit=_raw_unit(hit.get("unit"), hit.get("search_basis")),
         currency=hit.get("currency"),
         supplier_unit=hit.get("unit"),
         checked_at=checked,
         raw_tariff=dict(
             amount=hit.get("price"),
+            basis=hit.get("search_basis"),
             unit=hit.get("unit"),
             currency=hit.get("currency"),
             pack=dict(quantity=hit.get("pack_quantity"), unit=hit.get("pack_unit"))
@@ -201,9 +209,11 @@ def _advice(
 
 async def _read(client, url: str, region: str, report: dict, fresh: bool) -> dict | None:
     """Сетевые исключения могут содержать адреса, заголовки и служебные данные."""
+    checked_at = now()
     try:
         return await client.page(url, region, report["metrics"], fresh=fresh)
     except SourceAccessError as exc:
+        checked_at = getattr(exc, "checked_at", None) or checked_at
         detail = str(exc)
         if any(
             term in detail
@@ -226,7 +236,7 @@ async def _read(client, url: str, region: str, report: dict, fresh: bool) -> dic
     except Exception:
         message = "Не удалось загрузить или разобрать карточку"
     report["errors"].append(message)
-    return dict(error=message, checked_at=now())
+    return dict(error=message, checked_at=checked_at)
 
 
 def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh: bool) -> dict:
@@ -267,19 +277,37 @@ def _observation(job: dict, row: dict, region: str, hit: dict, data: dict, fresh
             )
         options = card.get("tariffs", [])
         observed = t or (options[0] if len(options) == 1 else None)
-        if observed and observed.get("amount") and not hit.get("price"):
+        if (
+            observed
+            and observed.get("amount")
+            and not card.get("conflicts")
+            and (
+                not hit.get("price")
+                or (not hit.get("unit") and number(hit["price"]) == number(observed["amount"]))
+            )
+        ):
             details.update(
                 price=observed["amount"],
+                search_basis=observed.get("basis"),
                 unit=observed.get("unit"),
                 currency=observed.get("currency"),
             )
         v = _advice(job, row, details, region, data["checked_at"], str(exc), check)
         if observed:
             v["raw_tariff"] = observed
-            if observed.get("unit") and observed["unit"] != v.get("raw_unit"):
+            basis = _raw_unit(observed.get("unit"), observed.get("basis"))
+            if observed.get("amount") and (
+                basis != v["raw_unit"] or number(observed["amount"]) != number(v["raw_price"])
+            ):
                 v["warnings"].append(
-                    f"На странице {observed.get('amount') or '—'} {observed.get('currency') or ''} / {observed['unit']}"
+                    f"На странице {observed['amount']} {observed.get('currency') or ''} / {basis or '?'}"
                 )
+            if card.get("conflicts"):
+                prices = list(dict.fromkeys(price for price, _ in card.get("visible", [])))
+                if prices:
+                    v["warnings"].append(
+                        "Суммы на странице без выбора тарифа — " + ", ".join(prices)
+                    )
     pack = v["raw_tariff"].get("pack")
     if pack and pack.get("quantity") and pack.get("unit"):
         v["warnings"].append(f"В упаковке {pack['quantity']} {pack['unit']}")

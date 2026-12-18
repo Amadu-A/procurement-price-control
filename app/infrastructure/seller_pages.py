@@ -32,7 +32,7 @@ def clean(x):
 def decimal_text(x):
     try:
         v = Decimal(clean(x).replace(" ", "").replace(",", "."))
-        if v.is_finite() and 0 < v < 10**13 and v.as_tuple().exponent >= -6:
+        if v.is_finite() and 0 < v < 10**13 and v == v.quantize(Decimal("0.000001")):
             return format(v.normalize(), "f")
     except InvalidOperation:
         pass
@@ -82,6 +82,44 @@ def _unit(text):
     )
 
 
+UNIT_LABEL = r"(?:единиц[аы] измерения|ед\.?\s*изм(?:ерения)?\.?)"
+UNIT_VALUE = r"(?:шт\.?|штук[аи]?|кг|м|метр|упак\.?|упаковка|бухта|рулон)"
+
+
+def _unit_properties(main):
+    """Отдельная подпись свойства и его значение в одной строке списка."""
+    for item in main.xpath(".//li[count(*)=2]|.//div[contains(@class,'prop') and count(*)=2]")[
+        :500
+    ]:
+        left, right = item.xpath("./*")
+        name, value = clean(left.text_content()), clean(right.text_content())
+        if re.fullmatch(UNIT_LABEL, name.rstrip(": "), re.I) and re.fullmatch(
+            UNIT_VALUE, value, re.I
+        ):
+            yield prop(name, value, source="property")
+
+
+def _quantity_unit(main, amount):
+    """Только явная единица у поля количества в форме с той же единственной ценой."""
+    fields = main.xpath('.//form//input[@name="quantity" and @type="number"]')
+    if len(fields) != 1 or not amount:
+        return None
+    field = fields[0]
+    if field.get("step") != "1" or field.get("min", "1") != "1":
+        return None
+    sibling = field.xpath("following-sibling::*[1]")
+    if not sibling or not re.fullmatch(UNIT_VALUE, value := clean(sibling[0].text_content()), re.I):
+        return None
+    form = field.xpath("ancestor::form[1]")[0]
+    prices = [
+        clean(" ".join(n.itertext()))
+        for n in form.xpath('.//*[@itemprop="price" or contains(@class,"price")]')
+    ]
+    if {price for price, _ in _money(prices)} == {amount}:
+        return _unit(value)
+    return None
+
+
 def terms(text, raw):
     """Тариф по явной цене и единице, неизвестные сведения остаются пустыми."""
     spec = raw.get("priceSpecification")
@@ -103,11 +141,7 @@ def terms(text, raw):
             basis = decimal_text(m[1] or "1")
     if not u and (m := re.search(RUB + r"\s+(шт\.?|м|кг|упак\.?)(?![а-я])", text, re.I)):
         u = m[1]
-    if not u and (
-        m := re.search(
-            r"(?:единица измерения|ед\.?\s*изм(?:ерения)?\.?)\s*[:—-]?\s*([а-я.]+)", text, re.I
-        )
-    ):
+    if not u and (m := re.search(UNIT_LABEL + r"\s*[:—-]?\s*([а-я.]+)", text, re.I)):
         u = m[1]
     u = _unit(u)
     price = decimal_text(raw.get("price") or spec.get("price"))
@@ -122,6 +156,8 @@ def terms(text, raw):
         r"нет в наличии|под заказ|снят с производства|нет на складе|отсутствует", text, re.I
     ):
         availability = "unavailable"
+    if availability == "available" and re.search(r"уточнит[ье] наличие", text, re.I):
+        availability = None
     restriction = None
     if re.search(r"для (?:физлиц|юрлиц|юридических лиц)|после (?:входа|регистрации)", text, re.I):
         restriction = "Требуется подтверждение условий тарифа"
@@ -285,7 +321,12 @@ def parse(body, url, checked):
     name = label(raw.get("name")) or next(iter(headings), "") or get_field(main, "name")
     if not name or not (products or scopes or headings):
         conflicts.append("Нет наименования модификации")
-    seller = get_field(tree, "og:site_name") or domain
+    stores = {
+        label(o)
+        for o in markup
+        if any(kind in ("Store", "OnlineStore") for kind in as_list(o.get("@type"))) and label(o)
+    }
+    seller = (stores.pop() if len(stores) == 1 else "") or get_field(tree, "og:site_name") or domain
     sku = clean(raw.get("sku")) or get_field(main, "sku")
     mpn = clean(raw.get("mpn")) or get_field(main, "mpn")
     properties = []
@@ -304,6 +345,7 @@ def parse(body, url, checked):
             if re.fullmatch("код товара|артикул|sku", cells[0], re.I):
                 sku = sku or cells[1]
             properties.append(prop(*cells))
+    properties.extend(_unit_properties(main))
     lines = []
     for node in main.xpath('.//tr[.//*[@itemprop="price"] or .//*[contains(@class,"price")]]')[:10]:
         line = clean(" ".join(node.itertext()))
@@ -343,7 +385,7 @@ def parse(body, url, checked):
             *[
                 p["quote"]
                 for p in properties
-                if re.search(r"единица измерения|ед\.?измерения|упаковк|кратность", p["name"], re.I)
+                if re.search(UNIT_LABEL + r"|упаковк|кратность", p["name"], re.I)
             ],
         ]
     )[:1400]
@@ -394,6 +436,20 @@ def parse(body, url, checked):
     if len(amounts - {None}) > 1 and len(offers) <= 1:
         conflicts.append("Значения цены расходятся")
     quoted_units = {_unit(m[2]) for m in re.finditer(BASIS, text, re.I)}
+    if len(tariffs) == 1 and not conflicts:
+        t = tariffs[0]
+        units = {
+            _unit(p["value"])
+            for p in properties
+            if re.fullmatch(UNIT_LABEL, p["name"].rstrip(": "), re.I)
+            and re.fullmatch(UNIT_VALUE, p["value"], re.I)
+        }
+        if form_unit := _quantity_unit(main, t["amount"]):
+            units.add(form_unit)
+        quoted_units.update(units)
+        if not t["unit"] and len(units) == 1:
+            t["unit"] = next(iter(units))
+            t["unit_source"] = "quantity" if form_unit else "property"
     tariff_units = {t["unit"] for t in tariffs if t.get("unit")}
     if len(offers) <= 1 and len(quoted_units | tariff_units) > 1:
         conflicts.append("Единицы цены расходятся")

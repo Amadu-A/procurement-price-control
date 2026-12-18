@@ -298,3 +298,54 @@ def test_price_only_on_direct_page_and_ambiguous_offers():
     assert not rejected["total"] and not rejected["selectable"]
     other = check([page("242 ₽/шт.")], [dict(hit, price="210")])[0][0]
     assert "210" in other["reason"] and "242" in other["reason"] and not other["verified"]
+
+
+def test_store_product_properties_and_non_significant_price_zeros():
+    card = parse(
+        '<script type="application/ld+json">[{"@type":"Store","name":"Метизы"},'
+        '{"@type":"Product","name":"' + NAME + '","offers":{"price":"223.00000000",'
+        '"priceCurrency":"RUB","availability":"https://schema.org/InStock"}}]</script>'
+        "<main><ul><li><div><span>Единицы измерения</span></div><div>шт</div></li></ul>"
+        '<p class="price">223 руб. Уточнить наличие</p></main>',
+        URL,
+        now(),
+    )
+    v = check([card], [dict(url=URL)])[0][0]
+    assert v["verified"] and v["supplier_name"] == "Метизы"
+    assert v["raw_unit"] == "шт." and v["total"] == "2230.00"
+    assert not v["availability"] and v["status"] == "reference" and not v["order_allowed"]
+    from app.infrastructure.seller_pages import decimal_text
+
+    assert decimal_text("0.12345600") == "0.123456"
+    assert decimal_text("0.12345670") is None
+
+
+@pytest.mark.parametrize(
+    ("form", "ok"),
+    [
+        (
+            '<form><span class="price">223 ₽</span>{input}<div>Доставка от 300 руб.</div></form>',
+            True,
+        ),
+        ('<form><span class="price">223 ₽/кг</span>{input}</form>', False),
+        ('<span class="price">223 ₽</span><form>{input}</form>', False),
+        ('<span class="price">223 ₽</span><p class="stock">В наличии 10 шт.</p>', False),
+        ('<form><span class="price">223 ₽</span>{input}{input}</form>', False),
+    ],
+)
+def test_seller_quantity_is_bound_to_singular_product_price(form, ok):
+    field = '<input name="quantity" type="number" step="1" min="1"><div>шт.</div>'
+    card = parse(f"<main><h1>{NAME}</h1>{form.format(input=field)}</main>", URL, now())
+    v = check([card], [dict(url=URL)])[0][0]
+    assert v["verified"] is ok
+    assert v["total"] == ("2230.00" if ok else None)
+
+
+def test_different_tariffs_keep_both_units_and_search_basis():
+    hit = dict(HIT, price="300", search_basis="100")
+    v = check([page("223 ₽/кг · Для юрлиц · Розница 290 ₽")], [hit])[0][0]
+    assert v["raw_price"] == "300" and v["raw_unit"] == "100 шт."
+    assert not v["verified"] and not v["total"] and not v["selectable"]
+    assert v["raw_tariff"]["unit"] == "кг"
+    assert any("223 RUB / кг" in w for w in v["warnings"])
+    assert any("290" in w for w in v["warnings"])

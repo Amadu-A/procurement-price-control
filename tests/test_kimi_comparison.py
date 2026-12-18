@@ -98,3 +98,16 @@ async def test_source_pinned_once(tmp_path, monkeypatch):
     assert await experiment.prepare(container, tmp_path) == a
     mock.assert_awaited_once()
     install(Dictionary.from_snapshot(seed()))
+
+
+async def test_replay_access_error_uses_original_time(tmp_path, settings):
+    from app.domain.catalog import fingerprint
+
+    path = tmp_path / ("1-" + fingerprint(URL) + ".json")
+    checked = "2026-01-03T15:00:00+00:00"
+    experiment.write(path, dict(status=403, checked_at=checked, error="Ошибка доступа"))
+    snapshots = experiment.Snapshots(tmp_path, 1, settings, False)
+    entry = dict(mode="search_basic", hits=[dict(url=URL)])
+    result = await experiment.evaluate(tmp_path, 1, experiment.rows()[0], entry, snapshots)
+    assert result["pages"][0]["checked_at"] == checked
+    assert "403" in result["pages"][0]["reason"]

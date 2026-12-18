@@ -165,7 +165,9 @@ class Snapshots:
             write(info, meta)
         meta = read(info)
         if "error" in meta:
-            raise SourceAccessError(meta["error"], meta.get("status"))
+            failure = SourceAccessError(meta["error"], meta.get("status"))
+            failure.checked_at = meta["checked_at"]
+            raise failure
         return parse(gzip.decompress(body.read_bytes()).decode(), meta["final"], meta["checked_at"])
 
 
