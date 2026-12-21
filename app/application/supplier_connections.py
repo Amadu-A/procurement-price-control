@@ -118,6 +118,21 @@ class SupplierConnections:
     async def prepare(
         self, current: dict | None, changes: dict, *, check: bool = False
     ) -> SourceChange:
+        if (
+            current
+            and current["adapter"] == "fiztech"
+            and changes.keys()
+            - {
+                "enabled",
+                "refresh_interval_hours",
+                "refresh_time",
+                "refresh_weekday",
+                "respect_robots_txt",
+            }
+        ):
+            raise ConnectionSettingsError(
+                "Для серии ФИЗТЕХ доступно управление подключением и расписанием"
+            )
         updated = self.settings(current, changes)
         reset = not current or not same_connection(current, updated)
         if reset:

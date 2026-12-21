@@ -1,7 +1,7 @@
 <!-- app/presentation/templates/suppliers.html -->
 {% extends "base.html" %}
 {% from "listing_progress.html" import progress_rows, next_run %}
-{% from "supplier_form.html" import supplier_editor, extra_source, advanced_source with context %}
+{% from "supplier_form.html" import supplier_editor, extra_source, advanced_source, fiztech_panel with context %}
 {% block action %}
 {% if operator %}<button class="button button--primary" type="button" data-add-supplier>＋ Добавить</button>{% endif %}
 {% endblock %}
@@ -30,8 +30,10 @@
         <span class="muted">Прайсы · {{ row.files|length }} &nbsp; Соглашения · {{ row.agreement_count }}</span>
       </div>
       <div>
-        <span class="badge {% if row.online %}badge--succeeded{% endif %}" data-supplier-connection-badge>
-          {%- if listings -%}
+        <span class="badge {% if row.online and (not row.fiztech or row.fiztech.online == row.fiztech.series|length and not row.fiztech.failed) %}badge--succeeded{% endif %}" data-supplier-connection-badge>
+          {%- if row.fiztech -%}
+            Подключено серий · {{ row.fiztech.online }} из {{ row.fiztech.series|length }}
+          {%- elif listings -%}
             {%- set managed = listings[0] -%}
             {%- if managed.latest_job and managed.latest_job.status in ('queued','running') -%}Обновление каталога
             {%- elif not managed.latest_job and not managed.next_refresh_at -%}Ожидает первого запуска
@@ -86,18 +88,23 @@
           {% endif %}
         </section>
       {% endfor %}
+      {% if row.fiztech %}{{ fiztech_panel(row, main_source) }}{% endif %}
       {% if operator %}
+      {% if not row.fiztech or main_source %}
       {% if listings and not main_source %}<details class="supplier-form__advanced"><summary>Реквизиты и отдельный прайс</summary>{% endif %}
       {{ supplier_editor(row, main_source) }}
       {% if listings and not main_source %}</details>{% endif %}
-      {% for source in sources if source.code not in ('main', 'vi-xlsx') and not source.config.listing %}
+      {% endif %}
+      {% for source in sources if source.code not in ('main', 'vi-xlsx') and not source.config.listing and source.adapter != 'fiztech' %}
       {{ extra_source(row, source) }}
       {% endfor %}
+      {% if not row.fiztech %}
       <details class="supplier-form__advanced">
         <summary>Добавить источник прайса</summary>
         {{ extra_source(row) }}
       </details>
-      {% for source in sources if source.code != 'vi-xlsx' and not source.config.listing %}
+      {% endif %}
+      {% for source in sources if source.code != 'vi-xlsx' and not source.config.listing and source.adapter != 'fiztech' %}
       {{ advanced_source(source) }}
       {% endfor %}
       {% else %}

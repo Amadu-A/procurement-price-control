@@ -22,6 +22,7 @@ from app.infrastructure.database.catalog import (
     like,
     price_observations,
 )
+from app.infrastructure.database.fiztech import thermometer_products
 from app.infrastructure.database.schema import (
     index_changes,
     manufacturers,
@@ -191,6 +192,35 @@ class SpecificationCatalog:
     def __init__(self, engine, agreements):
         self.engine = engine
         self.agreements = agreements
+
+    async def thermometers(self, queries: dict) -> dict:
+        """Собираем все исполнения модели из действующей версии, без сортировки по цене."""
+        # Один пакет на группу. У длинных штоков могут быть ограничения
+        # и при этом ни одной применимой ценовой строки.
+        fields = ("model", "ip", "diameter_mm", "axis", "stem", "orientation", "sleeve_material")
+        groups = defaultdict(list)
+        for key, query in queries.items():
+            groups[tuple((k, query[k]) for k in fields if k in query)].append(key)
+        statements = []
+        for index, terms in enumerate(groups):
+            matches = thermometer_products(dict(terms))
+            statements.append(
+                matches.with_only_columns(
+                    literal(index).label("group_id"),
+                    offers.c.product_id,
+                    offers.c.id.label("offer_id"),
+                    offers.c.original_name,
+                    versions.c.source_terms["thermo"].label("thermo"),
+                )
+            )
+        result = defaultdict(list)
+        async with self.engine.connect() as conn:
+            for start in range(0, len(statements), BATCH_QUERIES):
+                stmt = union_all(*statements[start : start + BATCH_QUERIES])
+                for row in (await conn.execute(stmt)).mappings():
+                    if row["thermo"]:
+                        result[row["group_id"]].append(dict(row))
+        return {key: result[i] for i, ids in enumerate(groups.values()) for key in ids}
 
     async def articles(self, codes: set[str]) -> dict:
         found = await self._article_fields(codes)

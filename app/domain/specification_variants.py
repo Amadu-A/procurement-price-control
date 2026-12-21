@@ -305,6 +305,8 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
     ):
         data[k] = check.get(k, [])
     data["evidence"] = check.get("evidence", {})
+    if "thermo_query" in check:
+        data["thermo_query"] = check["thermo_query"]
     if not value and offer.get("refresh_status") == "withdrawn":
         data["calculation_error"] = "Поставщик отозвал тариф. Актуальной цены нет"
     if not value:

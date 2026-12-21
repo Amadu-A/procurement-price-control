@@ -24,10 +24,27 @@ function connectionData(form) {
 
 function updateBadge(detail) {
     const badge = detail?.querySelector("[data-supplier-connection-badge]");
-    if (!badge || detail.querySelector("[data-listing]")) return;
+    if (!badge || detail.querySelector("[data-listing], [data-fiztech]")) return;
     const online = Boolean(detail.querySelector('[data-connection][data-saved-online="yes"]'));
     badge.classList.toggle("badge--succeeded", online);
     badge.textContent = online ? "Обновление цен подключено" : "Обновление цен не подключено";
+}
+
+function scheduleFields(form) {
+    const fields = form.elements;
+    const period = Number(fields.refresh_interval_hours.value);
+    const calendar = !fields.refresh_interval_hours.disabled && [24,168].includes(period);
+    form.querySelector("[data-calendar]").hidden = !calendar;
+    form.querySelector("[data-weekday]").hidden = period !== 168;
+    fields.refresh_time.disabled = !calendar;
+    fields.refresh_weekday.disabled = !calendar || period !== 168;
+}
+
+function scheduleData(fields) {
+    const data = {refresh_interval_hours: Number(fields.refresh_interval_hours.value)};
+    if (!fields.refresh_time.disabled) data.refresh_time = fields.refresh_time.value;
+    if (!fields.refresh_weekday.disabled) data.refresh_weekday = Number(fields.refresh_weekday.value);
+    return data;
 }
 
 function initializeEditor(form) {
@@ -60,19 +77,11 @@ function initializeEditor(form) {
         status.textContent = text;
     }
 
-    function scheduleFields() {
-        const period = Number(fields.refresh_interval_hours.value);
-        const calendar = !fields.refresh_interval_hours.disabled && [24,168].includes(period);
-        form.querySelector("[data-calendar]").hidden = !calendar;
-        form.querySelector("[data-weekday]").hidden = period !== 168;
-        fields.refresh_time.disabled = !calendar;
-        fields.refresh_weekday.disabled = !calendar || period !== 168;
-    }
-    fields.refresh_interval_hours.addEventListener("change", scheduleFields);
+    fields.refresh_interval_hours.addEventListener("change", () => scheduleFields(form));
 
     function readiness() {
         fields.refresh_interval_hours.disabled = !fields.price_url.value.trim();
-        scheduleFields();
+        scheduleFields(form);
         if (!flag) {
             indicator.disabled = !enabled;
             if (refresh) refresh.disabled = !enabled;
@@ -154,9 +163,7 @@ function initializeEditor(form) {
         event.preventDefault();
         withFeedback(event.submitter, form, async () => {
             const connection = connectionData(form);
-            connection.refresh_interval_hours = connection.url ? Number(fields.refresh_interval_hours.value) : 0;
-            if (!fields.refresh_time.disabled) connection.refresh_time = fields.refresh_time.value;
-            if (!fields.refresh_weekday.disabled) connection.refresh_weekday = Number(fields.refresh_weekday.value);
+            Object.assign(connection, connection.url ? scheduleData(fields) : {refresh_interval_hours: 0});
             let data;
             if (form.hasAttribute("data-supplier-editor")) {
                 data = {connection};
@@ -182,6 +189,123 @@ function initializeEditor(form) {
         message(form, "");
     });
     readiness();
+}
+
+function initializeFiztech(panel) {
+    const card = panel.closest("[data-supplier-details]");
+    const badge = card.querySelector("[data-supplier-connection-badge]");
+    const series = [...panel.querySelectorAll("[data-fiztech-source]")];
+    const controls = panel.querySelectorAll("[data-fiztech-action]");
+    const refresh = panel.querySelector('[data-fiztech-action="refresh"]');
+    const mark = "#fiztech-" + panel.dataset.fiztech;
+    const active = () => series.filter(section => section.dataset.activeJob);
+    let timer;
+    let dirty = false;
+    if (location.hash === mark) card.open = true;
+    if (!refresh) return;
+    document.addEventListener("input", () => { dirty = true; });
+
+    function reload() {
+        history.replaceState(null, "", mark);
+        location.reload();
+    }
+
+    function show(section, selector, text, failed) {
+        const output = section.querySelector(selector);
+        output.textContent = text;
+        output.classList.toggle("supplier-form__error", failed);
+    }
+
+    function track(section, jobId, text, failed = false) {
+        section.dataset.activeJob = jobId || "";
+        const button = section.querySelector("[data-series-refresh]");
+        if (button) button.disabled = Boolean(jobId);
+        refresh.disabled = active().length > 0;
+        show(section, "[data-series-status]", text, failed);
+    }
+
+    async function poll() {
+        clearTimeout(timer);
+        if (!active().length) return;
+        if (!document.hidden && card.open) {
+            try {
+                for (const section of active()) {
+                    const job = await api("/api/v1/jobs/" + section.dataset.activeJob);
+                    if (["running", "queued"].includes(job.status)) {
+                        show(section, "[data-series-status]", job.progress.stage || "В очереди", false);
+                        continue;
+                    }
+                    section.dataset.activeJob = "";
+                    const retry = section.querySelector("[data-series-refresh]");
+                    if (retry) retry.disabled = false;
+                    const ok = job.status === "succeeded";
+                    const result = job.progress.unchanged_file || job.progress.not_modified
+                        ? "Проверено без изменений" : "Прайс принят";
+                    show(section, "[data-series-status]", ok ? result : job.error || "Не обработано", !ok);
+                }
+                if (!active().length) {
+                    refresh.disabled = false;
+                    if (!dirty) reload();
+                    else message(panel, "Обработка завершена. После сохранения изменений обновите страницу для сверки итогов.");
+                    return;
+                }
+            } catch (error) {
+                message(panel, error.message, true);
+            }
+        }
+        timer = setTimeout(poll, 5000);
+    }
+
+    for (const button of controls) {
+        button.addEventListener("click", () => withFeedback(button, panel, async () => {
+            const action = button.dataset.fiztechAction;
+            const check = action === "check";
+            controls.forEach(other => { other.disabled = true; });
+            message(panel, check ? "Проверяем публикации…" : "Ставим серии в очередь…");
+            try {
+                const data = await api("/api/v1/suppliers/" + panel.dataset.fiztech + "/fiztech/" + action, "POST");
+                for (const item of data.results) {
+                    const section = series.find(s => s.dataset.fiztechSource === item.source_id);
+                    if (!section) continue;
+                    if (check) show(section, "[data-series-check]", item.message, !item.ok);
+                    else track(section, item.job_id, item.message, !item.ok);
+                }
+                const ok = data.results.filter(item => item.ok).length;
+                if (check) {
+                    badge.textContent = "Подключено серий · " + ok + " из " + series.length;
+                    badge.classList.toggle("badge--succeeded", ok === series.length);
+                } else {
+                    clearTimeout(timer);
+                    timer = setTimeout(poll, 2000);
+                }
+                message(panel, data.message, ok !== series.length);
+            } finally {
+                controls.forEach(other => { other.disabled = false; });
+            }
+        }).finally(() => { refresh.disabled = active().length > 0; }));
+    }
+    for (const section of series) {
+        const form = section.querySelector("[data-fiztech-schedule]");
+        if (!form) continue;
+        const endpoint = "/api/v1/sources/" + section.dataset.fiztechSource;
+        scheduleFields(form);
+        form.elements.refresh_interval_hours.addEventListener("change", () => scheduleFields(form));
+        form.addEventListener("submit", event => {
+            event.preventDefault();
+            withFeedback(event.submitter, form, async () => {
+                await api(endpoint, "PATCH", scheduleData(form.elements));
+                reload();
+            });
+        });
+        const button = section.querySelector("[data-series-refresh]");
+        button?.addEventListener("click", () => withFeedback(button, form, async () => {
+            const job = await api(endpoint + "/refresh", "POST");
+            track(section, job.id, "В очереди");
+            clearTimeout(timer);
+            timer = setTimeout(poll, 2000);
+        }).finally(() => { button.disabled = Boolean(section.dataset.activeJob); }));
+    }
+    poll();
 }
 
 function initializeListing(section) {
@@ -236,6 +360,7 @@ function initializeListing(section) {
 
 export function initializeSuppliers() {
     document.querySelectorAll("[data-listing]").forEach(initializeListing);
+    document.querySelectorAll("[data-fiztech]").forEach(initializeFiztech);
     const dialog = document.querySelector("[data-supplier-dialog]");
     document.querySelector("[data-add-supplier]")?.addEventListener("click", () => dialog.showModal());
     dialog?.querySelector("[data-cancel-new-supplier]").addEventListener("click", () => dialog.close());

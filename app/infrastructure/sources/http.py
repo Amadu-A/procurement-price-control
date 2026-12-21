@@ -17,6 +17,7 @@ from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
+from unicodedata import normalize
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
 from urllib.robotparser import RobotFileParser
 from uuid import uuid4
@@ -35,6 +36,7 @@ from app.application.source_ports import (
 from app.application.supplier_connections import robots_policy
 from app.application.supplier_enrichment import supplier_origin, supplier_url
 from app.application.supplier_profiles import VI_EXPORT, VI_HOST, vi_cabinet
+from app.infrastructure.sources.fiztech.publication import select_file, series_code
 from app.infrastructure.sources.http_auth import (
     challenge_present,
     document,
@@ -53,6 +55,7 @@ from app.infrastructure.sources.publication import (
 from app.infrastructure.sources.publication import find_link as find_link
 from app.infrastructure.sources.santech.rules import LINK_TEXT, dates
 from app.infrastructure.storage import safe_name
+from app.settings import Settings
 
 _AGENT = "ProcurementPriceControl/1.0"
 _HTML_TYPES = {"text/html", "application/xhtml+xml"}
@@ -179,6 +182,7 @@ class DownloadSession:
         self.origin = supplier_origin(source["url"])
         self.hosts = set(source["config"].get("allowed_hosts", []))
         self.source_id = source.get("id")
+        self.https_only = source.get("adapter") == "fiztech"
         self.exempt_hosts = robots_policy(source["config"])[1]
         self.logged_exceptions = set()
         self.robots = {}
@@ -195,6 +199,8 @@ class DownloadSession:
     def permitted(self, url: str) -> bool:
         if not supplier_url(url) or urlsplit(url).hostname not in self.hosts:
             raise SourceAccessError("Хост источника или перенаправления не разрешён")
+        if self.https_only and urlsplit(url).scheme != "https":
+            raise SourceAccessError("Для публикаций ФИЗТЕХ требуется HTTPS")
         return self.credentials is not None and supplier_origin(url) == self.origin
 
     @contextmanager
@@ -327,6 +333,7 @@ class SupplierHTTP:
         *,
         renderer=None,
         pdf_pages: int = 200,
+        settings: Settings | None = None,
     ) -> None:
         self.timeout = timeout
         self.max_bytes = max_bytes
@@ -334,6 +341,7 @@ class SupplierHTTP:
         self.validate_zip = validate_zip
         self.renderer = renderer
         self.pdf_pages = pdf_pages
+        self.settings = settings
 
     def download(self, source: dict, path: Path, previous: SourceDownload | None) -> SourceDownload:
         url = source["url"]
@@ -357,6 +365,8 @@ class SupplierHTTP:
             return self.resolve_price(session, source, path, previous, Path(directory))
 
     def resolve_price(self, session, source, path, previous, directory) -> SourceDownload:
+        if source["adapter"] == "fiztech":
+            return self.fiztech(session, source, path, previous, directory)
         rules = source["config"].get("auth_form") or {}
         if session.credentials and rules.get("login_path"):
             login_url = urljoin(source["url"], rules["login_path"])
@@ -466,6 +476,43 @@ class SupplierHTTP:
                 raise SourceFormatError("Вместо файла получена HTML-страница", 200)
         raise PriceLinkMissing("Ссылка на прайс не найдена", 200)
 
+    def fiztech(
+        self,
+        session: DownloadSession,
+        source: dict,
+        path: Path,
+        previous: SourceDownload | None,
+        directory: Path,
+    ) -> SourceDownload:
+        """Для проверки подключения и обновления применяется один и тот же выбор серии."""
+        code = series_code(source)
+        if self.settings is None or session.credentials:
+            raise SourceFormatError("Требуется профиль публичной серии ФИЗТЕХ")
+        target = directory / "publication.pdf"
+        listing = self.fetch(session, source["url"], target, None, "publication")
+        if not isinstance(listing, Publication):
+            raise SourceFormatError("Не найдена страница прайсов ФИЗТЕХ", 200)
+        candidate = select_file(
+            listing.body, listing.file.url, code, session.hosts, session.modified
+        )
+        result = self.fetch(session, candidate.url, target, previous, "pdf")
+        if isinstance(result, Publication):
+            raise SourceFormatError("Вместо прайса ФИЗТЕХ получена HTML-страница", 200)
+        if result.not_modified:
+            return replace(
+                result, published_on=candidate.day or (previous and previous.published_on)
+            )
+        from app.infrastructure.sources.fiztech.parser import inspect_pdf
+
+        try:
+            inspect_pdf(target, code, self.settings)
+        except SourceFormatError:
+            raise
+        except ValueError as exc:
+            raise SourceFormatError(str(exc), 200) from exc
+        shutil.copyfile(target, path)
+        return replace(result, published_on=candidate.day)
+
     def publication_links(self, session, result, page, series, directory):
         links = listing(page, result.file.url, series, hosts=session.hosts)
         if not self.renderer or not page.xpath("//script[@src or text()] | //*[@onclick]"):
@@ -531,7 +578,19 @@ class SupplierHTTP:
                         raise SourceAccessError("Ответ поставщика превышает допустимый размер", 200)
                     body.extend(part)
                 return Publication(bytes(body), file)
-            if kind != "xlsx":
+            if kind == "pdf" and (
+                not head.lstrip().startswith(b"%PDF-")
+                or content_type
+                not in {
+                    "",
+                    "application/pdf",
+                    "application/x-pdf",
+                    "application/octet-stream",
+                    "binary/octet-stream",
+                }
+            ):
+                raise SourceFormatError("Ожидался файл PDF ФИЗТЕХ", 200)
+            if kind not in {"xlsx", "pdf"}:
                 raise SourceFormatError(
                     "Получен неподдерживаемый Content-Type или формат прайс-листа", 200
                 )
@@ -551,6 +610,8 @@ class SupplierHTTP:
                 filename = attachment.get_filename() or unquote(
                     urlsplit(origin).path.rsplit("/", 1)[-1]
                 )
+                if kind == "pdf":
+                    filename = normalize("NFC", filename)
                 filename = self.validate_file(path, extension, filename)
             except (SourceFormatError, SourceAccessError):
                 path.unlink(missing_ok=True)

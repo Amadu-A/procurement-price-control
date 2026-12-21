@@ -275,6 +275,33 @@ async def product_drawer(
     )
 
 
+def _series_result(source: dict, job: dict | None) -> dict:
+    """Результат приёмки отделён от проверки ссылки и от сохранённой версии."""
+    status = (job or {}).get("status")
+    progress = (job or {}).get("progress") or {}
+    active = status in ("queued", "running")
+    if active:
+        message = progress.get("stage") or ("В очереди" if status == "queued" else "Обработка")
+    elif status in ("failed", "cancelled") or source.get("last_error"):
+        message = "Ошибка обновления" if status != "cancelled" else "Остановлено"
+        status = "failed"
+    elif status == "succeeded" or source.get("accepted_at"):
+        status = "succeeded"
+        if progress.get("unchanged_file") or progress.get("not_modified"):
+            message = "Проверено без изменений"
+        else:
+            count = progress.get("product_rows")
+            message = "Прайс принят" + (f" · строк в прайсе · {number(count)}" if count else "")
+    else:
+        message = "Ожидает первого запуска"
+    return {
+        "message": message,
+        "status": status,
+        "active_id": job["id"] if active else None,
+        "error": (job or {}).get("error") or source.get("last_error"),
+    }
+
+
 @router.get("/suppliers")
 async def suppliers(request: Request, q: str = Query("", max_length=240)):
     catalog = c(request).catalog
@@ -282,6 +309,24 @@ async def suppliers(request: Request, q: str = Query("", max_length=240)):
     connections = {}
     if rows:
         sources = await catalog.source_list(supplier_ids=[row["id"] for row in rows])
+        managed = [s for s in sources if s.get("adapter") == "fiztech"]
+        if managed:
+            latest = await catalog.latest_source_jobs([s["id"] for s in managed])
+            jobs = {job["source_id"]: job for job in latest}
+            for source in managed:
+                source["result"] = _series_result(source, jobs.get(source["id"]))
+            for row in rows:
+                series = [s for s in managed if s["supplier_id"] == row["id"]]
+                if series:
+                    row["fiztech"] = {
+                        "series": series,
+                        "accepted": sum(s["result"]["status"] == "succeeded" for s in series),
+                        "pending": sum(bool(s["result"]["active_id"]) for s in series),
+                        "online": sum(
+                            bool(s["enabled"] and s.get("connection_ok")) for s in series
+                        ),
+                        "failed": sum(s["result"]["status"] == "failed" for s in series),
+                    }
         for source in sources:
             if source["config"].get("listing"):
                 source["latest_job"] = await c(request).listings.latest(source["id"])

@@ -16,6 +16,7 @@ from app.application.specification_refresh import annotate
 from app.application.timing import timed
 from app.domain.catalog import fingerprint
 from app.domain.characteristics import dictionary
+from app.domain.fiztech_pricing import requested_row, selection
 from app.domain.kpsr_request import requested_mark
 from app.domain.specification_article_codes import requested_codes
 from app.domain.specification_article_matching import decide
@@ -136,7 +137,7 @@ class SpecificationPricing:
                 [(row["row_id"], search_key(row)) for row in rows],
             ]
         )
-        if len(cache) < len(rows):
+        if any(str(row["row_id"]) not in cache for row in rows):
             prior = await self.jobs.recent_extraction(key, self.s.spec_retention_hours)
             if prior:
                 try:
@@ -196,7 +197,24 @@ class SpecificationPricing:
             for row in group
         }
         cache = state.setdefault("features", {})
-        if options["names"]:
+        # У матричных термометров неполная модель не является артикулом.
+        # Выбор по исполнению не должен зависеть от наличия VLM или векторного индекса.
+        thermometer_queries = {
+            str(r["row_id"]): q
+            for r in representatives
+            if (options["names"] or options["articles"]) and (q := requested_row(r))
+        }
+        configured = {}
+        if thermometer_queries:
+            found = await self.catalog.thermometers(thermometer_queries)
+            for r in representatives:
+                rep = str(r["row_id"])
+                if q := thermometer_queries.get(rep):
+                    cache[rep], configured[rep] = selection(r, q, found.get(rep, []))
+            representatives = [
+                r for r in representatives if str(r["row_id"]) not in thermometer_queries
+            ]
+        if options["names"] and representatives:
 
             async def extracted():
                 await persist()
@@ -224,13 +242,21 @@ class SpecificationPricing:
             await self.resolver.document(job, features)
         await stage("Поиск по артикулам")
         if "exact" not in state:
-            state["exact"] = await self.exact(rows, features) if options["articles"] else {}
+            ordinary = [r for r in rows if features_by_row[str(r["row_id"])] not in configured]
+            state["exact"] = (
+                await self.exact(ordinary, features) if options["articles"] and ordinary else {}
+            )
             await persist()
         matched = dict(state["exact"])
         reasons = {}
         by_query = defaultdict(list)
         for r in rows:
             k = str(r["row_id"])
+            if features_by_row[k] in configured:
+                matched.pop(k, None)
+                if match := configured[features_by_row[k]]:
+                    matched[k] = match
+                continue
             decision = features[k].get("article_decision", {})
             if k in matched or decision.get("kind") in {"conflict", "ambiguous", "insufficient"}:
                 continue

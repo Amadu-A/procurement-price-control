@@ -13,6 +13,7 @@ from app.application.import_price import ImportFile
 from app.application.source_ports import SourceDownload, SourceFormatError, SourcePriceList
 from app.domain.xlsx_profile import KFLEX_PROFILE
 from app.infrastructure.database.characteristics import refresh_missing_supplements
+from app.infrastructure.database.fiztech import saved
 from app.infrastructure.database.imports import Publisher, item_key, latest, verify_snapshot
 from app.infrastructure.database.jobs import Conflict, JobRepository
 from app.infrastructure.database.product_identity import catalog_lock
@@ -67,6 +68,22 @@ class ImportStore:
             if source["config"].get("parser") in {CATALOG, KFLEX_PROFILE}:
                 await catalog_lock(conn)
             await self.lock_revision(conn, job, source)
+            if source["adapter"] == "fiztech" and reason == "unchanged_file":
+                path = await asyncio.to_thread(
+                    self.storage.keep,
+                    self.storage.staging(job["id"]),
+                    source["id"],
+                    previous["sha256"],
+                    "undated",
+                    extension="pdf",
+                    previous_path=previous["path"],
+                )
+                if not previous["path"]:
+                    await conn.execute(
+                        update(price_lists)
+                        .where(price_lists.c.id == previous["id"])
+                        .values(path=path, removed_at=None)
+                    )
             await self.mark_unchanged(conn, job, source, previous, download, reason)
 
     async def mark_unchanged(
@@ -213,7 +230,32 @@ class ImportStore:
             report["latest_published_on"] = self.publication_date(previous, file.download)
             if same_file and not report.get("published_on"):
                 report["published_on"] = previous["summary"].get("published_on")
-            if prior_sha and not same_file:
+            rollback = False
+            if source["adapter"] == "fiztech" and previous:
+                rollback = job["actor"] == "fiztech-rollback"
+                if rollback or job["actor"] == "fiztech-reparse":
+                    target = await saved(conn, source["id"], rollback)
+                    if (
+                        not target
+                        or target["sha256"] != file.sha256
+                        or file.sha256 != job["request_sha256"]
+                    ):
+                        raise SourceFormatError("Выбранный оригинал ФИЗТЕХ уже сменился")
+                    report["restored_from"] = str(target["id"])
+                    if rollback:
+                        report["rolled_back_from_sha256"] = previous["sha256"]
+                        report["published_on"] = target["summary"].get("published_on")
+                        report["latest_published_on"] = target["summary"].get("latest_published_on")
+                        for row in parsed.rows:
+                            row["raw"]["document_url"] = target["source_url"]
+                elif previous["summary"].get("rolled_back_from_sha256") == file.sha256:
+                    # Разрешённый возврат к снимку, снятому ручным откатом.
+                    prior_sha = None
+                if not rollback and parsed.counts["edition"] < previous["summary"].get(
+                    "edition", ""
+                ):
+                    raise SourceFormatError("Редакция ФИЗТЕХ старше принятого прайса")
+            if prior_sha and not same_file and not rollback:
                 raise SourceFormatError("Этот файл уже вытеснен более новой версией")
             if (
                 same_file
@@ -241,7 +283,7 @@ class ImportStore:
                     )
             verify_snapshot(parsed, source, previous, retained)
             price_id = uuid4()
-            original = previous if same_file else {}
+            original = previous if same_file else target if rollback else {}
             validator = {
                 "validator_url": original.get("validator_url"),
                 "etag": original.get("etag"),

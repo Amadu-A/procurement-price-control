@@ -64,7 +64,14 @@
         {% elif offer.terms_pack_quantity is not none %}{{ entry('Упаковка','%g'|format(offer.terms_pack_quantity)) }}
         {% elif terms.source_multiple and terms.packaging_kind == 'упак' %}{{ entry('Кратность по прайсу',terms.source_multiple|replace('.',',')) }}{% endif %}
         {{ entry('Категория',offer.source_group_path) }}{{ entry('Оплата',offer.terms_payment_terms) }}{{ entry('Доставка',offer.terms_delivery_terms) }}
-        {% if offer.source_kind != 'openapi' %}
+        {% if terms.fiztech and offer.document_edition %}
+          {{ entry('Редакция прайса',offer.document_edition.split('-')|reverse|join('.')) }}
+          {{ entry('Страницы PDF',offer.pdf_pages|join(', ')) }}
+          {% if terms.thermo and terms.thermo.model_add_rub and terms.thermo.model_add_rub != "0" %}
+            {{ entry('Расчёт за модель',terms.thermo.base_rub ~ ' + ' ~ terms.thermo.model_add_rub ~ ' ₽') }}
+          {% endif %}
+          {% if terms.confirmation %}{{ entry('Цена подтверждена',terms.confirmation.basis) }}{% endif %}
+        {% elif offer.source_kind != 'openapi' %}
           {% set file_date = offer.price_date or offer.catalog_seen %}
           {{ entry('Дата прайса', offer.published_on.split('-')|reverse|join('.') if offer.published_on else file_date.strftime('%d.%m.%Y') if file_date else 'Не указана') }}
         {% endif %}
@@ -73,7 +80,7 @@
         {% if operator %}<button class="button offer-refresh" type="button" data-refresh-offer="/api/v1/sources/{{ offer.source_id }}/offers/{{ offer.id }}/refresh-price" title="Получить у поставщика цены и остаток для SKU {{ offer.sku }}">Уточнить цену</button><div role="status" class="muted" data-quote-status></div>
         {% else %}<a href="/login" class="button offer-refresh" title="Войти как оператор для обновления цены">Войти для обновления цены</a>{% endif %}
       {% endif %}
-      {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">Открыть товар на сайте ↗</a>{% else %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
+      {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>{% else %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
     </section>
     {% else %}
       {% for reference in group.history if reference.reference_only %}

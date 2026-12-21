@@ -14,6 +14,7 @@ from uuid import UUID, uuid4
 from app import term_cli
 from app.application.vi_openapi import BASE, profile
 from app.composition.container import Container
+from app.infrastructure.database import fiztech
 from app.infrastructure.database.characteristics import backfill, inventory
 from app.infrastructure.database.conflict_review import apply_source_updates
 from app.infrastructure.messaging import check
@@ -45,7 +46,7 @@ async def configure_supplier_profiles(container: Container) -> None:
         await adapter.register()
     for ident in await container.catalog.online_source_ids():
         source = await container.catalog.get_source(ident)
-        if source["adapter"] in container.listing_adapters:
+        if source["adapter"] == "fiztech" or source["adapter"] in container.listing_adapters:
             continue
         prepared = await container.connections.prepare(source, {})
         if source["config"] != prepared.values["config"]:
@@ -68,6 +69,21 @@ async def execute(args) -> int:
             output(await term_cli.execute(container, args))
             return 0
         await container.terms.pin()
+        if args.command == "fiztech":
+            if args.action == "register":
+                output(
+                    {
+                        "supplier_id": await fiztech.register(
+                            container.jobs, settings.supplier_timezone
+                        )
+                    }
+                )
+                return 0
+            if not args.series:
+                raise ValueError("Укажите серию ФИЗТЕХ")
+            ident = await fiztech.replay(container, args.series, args.action)
+            output({"job_id": ident})
+            return 0
         if args.command == "connect-vi-openapi":
             config = profile(BASE, {"quote_skus": args.quote_sku})
             output(
@@ -118,10 +134,12 @@ async def execute(args) -> int:
         elif args.command in {"bootstrap", "refresh-santech", "import-santech"}:
             if args.command == "bootstrap" and not settings.bootstrap_santech:
                 await configure_supplier_profiles(container)
+                await fiztech.register(container.jobs, settings.supplier_timezone)
                 return 0
             source = await container.catalog.bootstrap(settings.santech_publication_url)
             if args.command == "bootstrap":
                 await configure_supplier_profiles(container)
+                await fiztech.register(container.jobs, settings.supplier_timezone)
             if args.command == "import-santech":
                 file = args.file
                 if (
@@ -159,6 +177,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="command", required=True)
     term_cli.configure(modes)
+    factory = modes.add_parser("fiztech")
+    factory.add_argument("action", choices=("register", "reparse", "rollback"))
+    factory.add_argument("series", nargs="?", choices=tuple(fiztech.SERIES))
     for name in ("health", "broker", "bootstrap", "refresh-santech", "report"):
         modes.add_parser(name)
     modes.add_parser(

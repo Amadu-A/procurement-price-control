@@ -37,6 +37,7 @@ from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
 from app.domain.catalog import normalized
+from app.domain.fiztech_pricing import requested as thermometer_request
 from app.domain.kpsr import KV, MATERIAL, characteristic
 from app.domain.kpsr_request import FAMILY, requested_mark
 from app.domain.kpsr_request import filters as valve_filters
@@ -45,6 +46,7 @@ from app.domain.source_schedule import PETROVICH, next_check
 from app.domain.specification_quantities import number
 from app.domain.xlsx_profile import KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
 from app.infrastructure.database.catalog_cache import CatalogCache
+from app.infrastructure.database.fiztech import named_products, thermometer_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.product_identity import canonical_id
 from app.infrastructure.database.schema import (
@@ -122,6 +124,8 @@ def price_observations(owner, at=None, *, specification=False):
             price_lists.c.price_date,
             observations.c.source_id.label("observed_source"),
             price_lists.c.summary["published_on"].astext.label("published_on"),
+            raw["edition"].astext.label("document_edition"),
+            raw["pdf_pages"].label("pdf_pages"),
             price_lists.c.summary["price_region"].astext.label("price_region"),
             observations.c.observed_at.label("catalog_seen"),
             *[
@@ -575,6 +579,21 @@ class Catalog:
             return await self.rows(stmt.where(sources.c.supplier_id.in_(supplier_ids)))
         return await self.rows(stmt.limit(300))
 
+    async def latest_source_jobs(self, source_ids) -> list[dict]:
+        return await self.rows(
+            select(
+                jobs.c.id,
+                jobs.c.source_id,
+                jobs.c.status,
+                jobs.c.progress,
+                jobs.c.error,
+                jobs.c.created_at,
+            )
+            .where(jobs.c.source_id.in_(source_ids))
+            .distinct(jobs.c.source_id)
+            .order_by(jobs.c.source_id, jobs.c.created_at.desc())
+        )
+
     async def online_source_ids(self) -> list[UUID]:
         """Перечисляет адресные источники действующих поставщиков для настройки профилей."""
         rows = await self.rows(
@@ -670,6 +689,12 @@ class Catalog:
             await self.check_vi_supplier(conn, supplier_id)
         previous_policy = robots_policy({})
         if change.source_id is None:
+            if await conn.scalar(
+                select(sources.c.id)
+                .where(sources.c.supplier_id == supplier_id, sources.c.adapter == "fiztech")
+                .limit(1)
+            ):
+                raise Conflict("У ФИЗТЕХ выберите одну из четырёх существующих серий")
             ident = uuid4()
             if values.get("refresh_interval_hours"):
                 values["next_refresh_at"] = next_check(values, datetime.now(UTC), self.timezone)
@@ -942,11 +967,15 @@ class Catalog:
                 # Технический отпечаток позиции КПСР может содержать, например,
                 # последовательность 1F. Это не код запорности и не артикул.
                 or_(
-                    and_(~cols[0].like("kpsr-%"), cols[0].ilike(term)),
+                    and_(~cols[0].like("kpsr-%"), ~cols[0].like("fiztech-%"), cols[0].ilike(term)),
                     *(col.ilike(term) for col in cols[1:]),
                 ),
             ),
         ]
+        if query := thermometer_request(q):
+            branches.append(thermometer_products(query))
+        elif (named := named_products(q)) is not None:
+            branches.append(named)
         extra = valve_products(q)
         if extra is not None:
             branches.append(extra)
@@ -1365,6 +1394,8 @@ class Catalog:
                     ).label("last_checked_at"),
                     last_list.c.price_date,
                     last_list.c.published_on,
+                    last_list.c.document_edition,
+                    last_list.c.pdf_pages,
                     last_list.c.price_region,
                     last_list.c.raw_item_code,
                     last_list.c.raw_available_quantity,

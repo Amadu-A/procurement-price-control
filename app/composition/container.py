@@ -63,6 +63,7 @@ from app.infrastructure.sources.ekomera import EkomeraParser
 from app.infrastructure.sources.elcom import ElcomParser
 from app.infrastructure.sources.electropompa import ElectropompaParser
 from app.infrastructure.sources.energy import EnergyParser
+from app.infrastructure.sources.fiztech import parser as fiztech
 from app.infrastructure.sources.gazovik import VERSION as GAZOVIK_VERSION
 from app.infrastructure.sources.gazovik import GazovikParser
 from app.infrastructure.sources.generic import WEB_VERSION, XLSX_VERSION, GenericParser, parse_web
@@ -219,6 +220,7 @@ class Container:
             santech.validate_zip,
             renderer=BrowserPublication(settings.supplier_browser_url),
             pdf_pages=settings.price_pdf_max_pages,
+            settings=settings,
         )
         self.downloader = SourceDownloader(websites, self.vi)
         self.connections = SupplierConnections(
@@ -241,6 +243,8 @@ class Container:
         }
 
         def parse(path, source, checkpoint):
+            if source["adapter"] == "fiztech":
+                return fiztech.parse_pdf(path, source, checkpoint, settings)
             if source["kind"] == "openapi":
                 return parse_catalog(path, source, checkpoint)
             if source["kind"] == "web":
@@ -303,6 +307,8 @@ class Container:
                 return parsed
 
         def algorithm(source: dict) -> str:
+            if source["adapter"] == "fiztech":
+                return fiztech.VERSION
             if parser := equipment.get(source["config"].get("parser")):
                 return parser.version
             if source["kind"] == "openapi":

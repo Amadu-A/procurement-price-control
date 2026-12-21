@@ -141,10 +141,21 @@ class ImportPrice:
                 )
             download = await self.download_file(source, path, conditional)
             if download.not_modified:
+                if source["adapter"] == "fiztech" and (
+                    not conditional or not await self.store.restore_file(previous, path)
+                ):
+                    download = await self.download_file(source, path, None)
+                    if download.not_modified:
+                        raise SourceFormatError("Нет принятого оригинала ФИЗТЕХ для ответа 304")
+            if download.not_modified:
                 if same_profile:
                     await self.store.unchanged(job, source, previous, download, "not_modified")
+                    path.unlink(missing_ok=True)
                     return
-                if not previous or not await self.store.restore_file(previous, path):
+                if not previous or (
+                    source["adapter"] != "fiztech"
+                    and not await self.store.restore_file(previous, path)
+                ):
                     download = await self.download_file(source, path, None)
                     if download.not_modified:
                         raise SourceFormatError(
@@ -168,7 +179,12 @@ class ImportPrice:
                 raise SourceFormatError(
                     "Дата в имени отличается от даты уже принятого файла Лотара"
                 )
-        if same_profile and previous and previous["sha256"] == sha256:
+        if (
+            same_profile
+            and previous
+            and previous["sha256"] == sha256
+            and job.get("actor") != "fiztech-reparse"
+        ):
             await self.store.unchanged(job, source, previous, download, "unchanged_file")
             path.unlink(missing_ok=True)
             return
@@ -184,9 +200,17 @@ class ImportPrice:
 
         await progress(job, stage="Чтение товарных строк")
         parse_start = monotonic()
-        task = asyncio.create_task(
-            asyncio.to_thread(self.parse, path, {**source, "filename": filename}, checkpoint)
-        )
+        context = {**source, "filename": filename}
+        if source["adapter"] == "fiztech":
+            context.update(
+                document_sha256=sha256,
+                document_url=download.url
+                if download
+                else previous.get("source_url")
+                if previous and previous["sha256"] == sha256
+                else None,
+            )
+        task = asyncio.create_task(asyncio.to_thread(self.parse, path, context, checkpoint))
         try:
             while not task.done():
                 done, _ = await asyncio.wait({task}, timeout=2)

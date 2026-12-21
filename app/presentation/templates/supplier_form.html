@@ -1,11 +1,11 @@
 <!-- app/presentation/templates/supplier_form.html -->
-{% macro supplier_fields(row) %}
+{% macro supplier_fields(row, managed=false) %}
 <label>Наименование
   <input name="name" required maxlength="240" value="{{ row.name if row else '' }}" autofocus>
 </label>
 <div class="supplier-form__pair">
   <label>ИНН
-    <input name="inn" inputmode="numeric" pattern="([0-9]{10}|[0-9]{12})" maxlength="12" placeholder="Введите ИНН" value="{{ row.inn or '' if row else '' }}">
+    <input name="inn" inputmode="numeric" pattern="([0-9]{10}|[0-9]{12})" maxlength="12" placeholder="Введите ИНН" value="{{ row.inn or '' if row else '' }}" {% if managed %}readonly{% endif %}>
   </label>
   <label>КПП
     <input name="kpp" inputmode="numeric" pattern="[0-9]{9}" maxlength="9" placeholder="Введите КПП" value="{{ row.kpp or '' if row else '' }}">
@@ -78,6 +78,10 @@
   </fieldset>
   {% endif %}
 </section>
+{{ schedule_fields(source) }}
+{% endmacro %}
+
+{% macro schedule_fields(source) %}
 <label>Автоматическое обновление
   <select name="refresh_interval_hours" {% if not source or not source.url %}disabled{% endif %}>
     {% set hours = source.refresh_interval_hours if source else 0 %}
@@ -107,6 +111,70 @@
   <dt>Последняя ошибка</dt><dd {% if source.last_error %}class="supplier-form__error"{% endif %}>{{ source.last_error or '—' }}</dd>
 </dl>
 <small class="muted">Время · {{ supplier_timezone }} · <a href="/prices">История проверок</a></small>
+{% endif %}
+{% endmacro %}
+
+{% macro fiztech_panel(row, main_source) %}
+{% set group = row.fiztech %}
+<section class="form supplier-form" data-fiztech="{{ row.id }}" aria-label="Обновление прайсов ФИЗТЕХ">
+  <h3>Обновление прайсов</h3>
+  <div>{% if group.failed and group.accepted and not group.pending %}Частично обновлено · {% endif %}Успешно обработано · {{ group.accepted }} из {{ group.series|length }}
+    {% if group.pending %} · В работе · {{ group.pending }}{% endif %}
+    {% if group.failed %}<span class="supplier-form__error"> · Ошибок обновления · {{ group.failed }}</span>{% endif %}
+  </div>
+  {% if operator %}
+  <div class="form__row">
+    <button type="button" class="button" data-fiztech-action="check"
+        title="Проверить публикации и PDF всех серий без приёмки цен">Проверить подключение</button>
+    <button type="button" class="button button--primary" data-fiztech-action="refresh" {% if group.pending %}disabled{% endif %}
+        title="Поставить в очередь все четыре серии без изменения расписания">Обновить прайс</button>
+    <a href="/prices" title="Выбрать серию и загрузить её PDF">Загрузить отдельную серию</a>
+    {% if group.series[0].url %}<a href="{{ group.series[0].url }}" target="_blank" rel="noopener noreferrer">Прайсы на сайте поставщика</a>{% endif %}
+  </div>
+  <output data-message aria-live="polite"></output>
+  {% endif %}
+  {% for source in group.series %}
+  <section class="supplier-form__connection" data-fiztech-source="{{ source.id }}"
+      data-active-job="{{ source.result.active_id or '' }}">
+    <h3>{{ source.name }}</h3>
+    <div role="status" data-series-status {% if source.result.status == 'failed' %}class="supplier-form__error"{% endif %}>
+      {{ source.result.message }}{% if operator and source.result.status == 'failed' and source.result.error %} · {{ source.result.error }}{% endif %}
+    </div>
+    {% if operator %}
+    <div data-series-check class="{{ 'supplier-form__error' if source.connection_ok is sameas false else 'muted' }}">
+      {% if not source.enabled %}Источник отключён
+      {% elif source.connection_ok %}Подключение доступно{% if source.connection_http_status %} · HTTP {{ source.connection_http_status }}{% endif %}
+      {% elif source.connection_ok is sameas false %}{{ source.connection_error or 'Проверка подключения не пройдена' }}
+      {% else %}Подключение ещё не проверено{% endif %}
+    </div>
+    <div class="muted">Следующий запуск · {{ source.next_refresh_at|local_moment(supplier_timezone) ~ ' ' ~ supplier_timezone if source.next_refresh_at else 'Расписание отключено' }}</div>
+    <details class="supplier-form__advanced">
+      <summary>Автоматическое обновление и история</summary>
+      <form class="form supplier-form" data-fiztech-schedule>
+        {{ schedule_fields(source) }}
+        <div class="form__actions">
+          {% if source.enabled %}
+          <button type="button" class="button" data-series-refresh {% if source.result.active_id %}disabled{% endif %}
+              title="Скачать и обработать только эту серию без изменения расписания">{{ 'Повторить обновление' if source.result.status == 'failed' else 'Обновить серию' }}</button>
+          <button type="submit" class="button" title="Изменить только расписание выбранной серии">Сохранить расписание</button>
+          {% endif %}
+        </div>
+        <output data-message aria-live="polite"></output>
+      </form>
+    </details>
+    {% endif %}
+  </section>
+  {% endfor %}
+</section>
+{% if operator and not main_source %}
+<details class="supplier-form__advanced">
+  <summary>Реквизиты поставщика</summary>
+  <form class="form supplier-form" data-json="/api/v1/suppliers/{{ row.id }}" data-method="PATCH">
+    {{ supplier_fields(row, true) }}
+    <button class="button" type="submit" title="Сохранить реквизиты без изменения подключённых серий">Сохранить реквизиты</button>
+    <output data-message aria-live="polite"></output>
+  </form>
+</details>
 {% endif %}
 {% endmacro %}
 

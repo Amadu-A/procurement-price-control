@@ -11,6 +11,7 @@ from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from app.application.source_ports import SourceFormatError
+from app.infrastructure.sources.fiztech.parser import identify
 from app.presentation.responses import (
     CatalogPage,
     ConnectionResult,
@@ -98,6 +99,45 @@ async def create_source(
     return await container.catalog.change_source(
         change, user, supplier_id=supplier_id, code=body.code
     )
+
+
+@router.post("/suppliers/{supplier_id}/fiztech/{action}")
+async def fiztech_group(
+    request: Request, supplier_id: UUID, action: Literal["check", "refresh"]
+) -> dict:
+    user = actor(request)
+    container = c(request)
+    rows = await container.catalog.source_list(supplier_id)
+    results = []
+    for source in rows:
+        if source["adapter"] != "fiztech":
+            continue
+        entry = dict(name=source["name"], source_id=source["id"], ok=False)
+        results.append(entry)
+        try:
+            if action == "check":
+                result = await container.connections.probe(source)
+                recorded = await container.catalog.record_connection(source, result)
+                entry.update(
+                    ok=recorded and result.ok,
+                    message=(
+                        "Настройки изменились, проверьте снова"
+                        if not recorded
+                        else "HTTP 200 · PDF проверен"
+                        if result.ok
+                        else result.error
+                    ),
+                )
+            else:
+                job_id = await container.jobs.enqueue(source["id"], user)
+                entry.update(ok=True, job_id=job_id, message="Задание принято")
+        except (ValueError, LookupError) as error:
+            entry.update(message=str(error))
+    if not results:
+        raise HTTPException(404, "Серии ФИЗТЕХ не найдены")
+    count = sum(item["ok"] for item in results)
+    label = "Проверено" if action == "check" else "Принято заданий"
+    return dict(results=results, message=f"{label} {count} из {len(results)}")
 
 
 @router.get("/sources/{source_id}/products")
@@ -196,6 +236,20 @@ async def upload(
     target = container.storage.staging(ident)
     try:
         sha256 = await save_upload(container, file, target)
+        source = await container.catalog.get_source(source_id)
+        if source["adapter"] == "fiztech":
+            try:
+                code, _ = await asyncio.to_thread(identify, target, container.settings)
+            except SourceFormatError as error:
+                raise HTTPException(422, str(error)) from error
+            if code != source["code"]:
+                choices = await container.catalog.source_list(source["supplier_id"])
+                selected = next(
+                    (x for x in choices if x["adapter"] == "fiztech" and x["code"] == code), None
+                )
+                if selected is None:
+                    raise HTTPException(422, "Не найдена серия для загруженного PDF")
+                source_id = selected["id"]
         accepted = await container.jobs.enqueue(
             source_id,
             user,

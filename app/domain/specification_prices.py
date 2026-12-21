@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 
+from app.domain.fiztech_pricing import evaluate, requested_row
 from app.domain.pricing import (
     HUNDRED,
     applies,
@@ -344,6 +345,33 @@ def price_offer(
         raise PriceUnavailable(
             f"Валюта {offer['currency']} отличается от валюты расчёта {context['comparison_currency']}"
         )
+    formula = ""
+    check = offer.get("technical_match") or {}
+    if (offer.get("source_terms") or {}).get("fiztech"):
+        rules = []
+    if "thermo_query" in check and not (offer.get("source_terms") or {}).get("thermo"):
+        raise PriceUnavailable("Не найдена действующая матрица термометров ФИЗТЕХ")
+    if thermo := (offer.get("source_terms") or {}).get("thermo"):
+        # Повторный расчёт также проверяет сноски действующей версии прайса.
+        query = check.get("thermo_query") or requested_row(row)
+        if not query:
+            raise PriceUnavailable("Не подтверждено исполнение термометра ФИЗТЕХ")
+        verdict = evaluate(query, thermo)
+        if verdict.conflict or verdict.blocked:
+            raise PriceUnavailable(verdict.conflict or verdict.blocked)
+        if verdict.unknown and check.get("match_status", "exact") == "exact":
+            raise PriceUnavailable("Требуется заново проверить исполнение ФИЗТЕХ")
+        if amount := number(offer.get("retail_price")):
+            formula = verdict.formula(amount)
+            # Розничная цена и её представление «без НДС» относятся к одной ячейке матрицы.
+            amount += sum(verdict.additions.values())
+            offer = dict(
+                offer,
+                retail_price=amount,
+                price_without_vat=amount,
+                purchase_price_field="retail_price",
+            )
+        rules = []
     try:
         if offer.get("price_status") in ("invalid", "missing", "on_request"):
             raise PriceUnavailable(
@@ -373,6 +401,8 @@ def price_offer(
         raise PriceUnavailable(base.warning or "Не подтверждена требуемая налоговая база")
     contract = total / units.quantity if kind == "contract" else None
     warnings = [base.warning] if base.warning else []
+    if formula:
+        warnings.append(formula)
     retail_estimate = bool(
         kind == "retail" and (offer.get("source_terms") or {}).get("retail_only")
     )
