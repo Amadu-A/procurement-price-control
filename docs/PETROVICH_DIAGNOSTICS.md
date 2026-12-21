@@ -1,95 +1,82 @@
 <!-- docs/PETROVICH_DIAGNOSTICS.md -->
-# Диагностика одного раздела «Петровича»
+# СТД «Петрович» · проверка без рабочего импорта
 
-Один запуск из корня проекта открывает https://petrovich.ru/catalog/12106/ в новой сессии, в одной вкладке и один раз. Каждый этап запускается отдельно. Скрипт не читает расписание, не ставит задание, не импортирует данные. Из рабочего адаптера вызываются только функции разбора HTML из памяти. Не требуется перезапуск сервисов.
+**При проверке релиза не нажимайте «Обновить каталог» или «Продолжить обход» и не отправляйте POST для рабочего источника.** Полный проход запускает владелец после согласования доступа с поставщиком. [Управление и восстановление](PETROVICH.md).
 
-## Перед началом
+## Состояние службы и источника
 
-Проверьте, что нет активного обхода, до следующего планового запуска достаточно времени и предыдущая проверка не выявила запрет дальнейшего доступа. На aistation для проверки расписания доступна команда чтения.
+Выполняйте команды из корня проекта на Linux. Они не открывают сайт магазина.
+
+```bash
+git rev-parse HEAD
+bash scripts/compose.sh ps
+bash scripts/compose.sh exec -T procurement-api cat BUILD_SHA
+bash scripts/compose.sh exec -T procurement-worker cat BUILD_SHA
+sha256sum examples/petrovich_reestr.json
+bash scripts/compose.sh exec -T procurement-worker sha256sum examples/petrovich_reestr.json
+bash scripts/petrovich-browser.sh ready
+```
+
+Сверьте `revision` с версией приложения и `registry` с SHA-256 исходного реестра. Ответ `ready=true` подтверждает готовность локального обработчика. Поле `busy` показывает, занят ли сеанс. При запуске служба проверяет DOM пустой вкладки `about:blank` и удаляет её профиль. Проверка связи из worker при развёртывании не создаёт задание. При отсутствии сокета проверьте состояние cron, наличие метки `procurement-price-control:petrovich` в crontab пользователя проекта и журнал `.tmp/logs/petrovich-service.log`.
+
+Выполните сверку до обновления и после штатного цикла планировщика. Счётчики относятся только к серии `petrovich`. При обнаружении активного пользовательского задания отложите обновление.
 
 ```bash
 bash scripts/compose.sh exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
 BEGIN READ ONLY;
-SET LOCAL TIME ZONE 'UTC';
-select now(),ss.code,ss.enabled,ss.last_attempt_at,ss.next_refresh_at,ss.last_checked_at,j.status,j.kind,j.created_at,j.finished_at from supplier_sources ss left join processing_jobs j on j.source_id=ss.id where ss.code='petrovich' order by j.created_at desc limit 4; select kind,status,count(*) from processing_jobs where status in ('running','queued') group by 1,2;
+SET LOCAL TIME ZONE 'Europe/Moscow';
+SELECT now(), s.id AS supplier, ss.id AS source, ss.code, ss.enabled, ss.revision,
+       ss.config->>'listing_activated' AS activated, ss.refresh_interval_hours,
+       ss.last_attempt_at, ss.last_checked_at, ss.next_refresh_at, ss.last_error
+FROM supplier_sources ss JOIN suppliers s ON s.id=ss.supplier_id
+WHERE ss.code='petrovich';
+SELECT j.id, j.actor, j.status, j.created_at, j.finished_at,
+       j.progress->>'stage' AS stage, j.progress->>'pages' AS pages
+FROM processing_jobs j JOIN supplier_sources ss ON ss.id=j.source_id
+WHERE ss.code='petrovich' ORDER BY j.created_at DESC LIMIT 5;
+SELECT count(*) AS files, max(p.accepted_at) AS last_publication
+FROM price_lists p JOIN supplier_sources ss ON ss.id=p.source_id
+WHERE ss.code='petrovich';
+SELECT count(DISTINCT o.id) AS offers, count(DISTINCT o.product_id) AS products,
+       count(v.id) AS versions, count(v.retail_price) AS prices
+FROM supplier_offers o JOIN supplier_sources ss ON ss.id=o.source_id
+LEFT JOIN offer_versions v ON v.offer_id=o.id
+WHERE ss.code='petrovich';
+SELECT count(*) AS pending FROM product_index_changes i
+WHERE EXISTS (SELECT 1 FROM supplier_offers o JOIN supplier_sources ss ON ss.id=o.source_id
+              WHERE o.product_id=i.product_id AND ss.code='petrovich');
 COMMIT;
 SQL
 ```
 
-Используйте Python 3.12 с установленными зависимостями проекта и Chrome for Testing соответствующей платформы. Пути ниже соответствуют установкам для контрольного сравнения. Если нужна оконная сессия Linux без физического дисплея, требуется установленный Xvfb. Опция `--headless` меняет режим, фиксируйте это различие. Сохраните заводские настройки сети и чистое состояние сессии. Не указывайте личный профиль.
-
-## 1. Windows, локальный Playwright
-
-```powershell
-$root = Join-Path $PWD '.tmp'
-'temp','logs','reports','pycache','pytest_cache','coverage','ruff_cache','browser' | ForEach-Object { New-Item -ItemType Directory -Force (Join-Path $root $_) | Out-Null }
-$env:TEMP=$env:TMP=$env:TMPDIR="$root/temp"
-$env:PYTHONPYCACHEPREFIX="$root/pycache"
-$env:RUFF_CACHE_DIR="$root/ruff_cache"
-$env:COVERAGE_FILE="$root/coverage/.coverage"
-$env:PYTEST_ADDOPTS="-o cache_dir=.tmp/pytest_cache"
-& .tmp/venv-312/Scripts/python.exe -m scripts.diagnose_petrovich --driver playwright --binary "$env:LOCALAPPDATA/ms-playwright/chromium-1248/chrome-win64/chrome.exe"
-```
-
-## 2. aistation, локальный Playwright
-
-Эта проверка нужна и при успехе в Windows. В конфигурации с изолированной сетью Grid браузер на самом узле позволяет проверить прямой доступ без изменения сети контейнера. Переменные окружения ниже используются и на шаге 4.
+До первого ручного прохода ожидаются `activated=false`, нулевой интервал и пустой следующий срок. Перезапуск не должен создать новый обход, прайс, предложение, цену или задание индексации Петровича. Старый отказ остаётся в журнале. В «Поставщиках» у оператора видна активная кнопка **Обновить каталог** и статус **Ожидает первого запуска**. Для просмотра существующего задания используйте `GET /api/v1/jobs/{job_id}` или команду с UUID из журнала.
 
 ```bash
-mkdir -p .tmp/{temp,pycache,logs,ruff_cache,coverage,pytest_cache,browser,resources,reports/petrovich-diagnostics}
-export PYTHONPATH="$PWD:$PWD/.tmp/venv-312-docker/lib/python3.12/site-packages" PYTHONPYCACHEPREFIX="$PWD/.tmp/pycache" TMPDIR="$PWD/.tmp/temp" TMP="$PWD/.tmp/temp" TEMP="$PWD/.tmp/temp" COVERAGE_FILE="$PWD/.tmp/coverage/.coverage" RUFF_CACHE_DIR="$PWD/.tmp/ruff_cache" PYTEST_ADDOPTS="-o cache_dir=.tmp/pytest_cache"
-PY="$HOME/.local/share/uv/python/cpython-3.12.15-linux-x86_64-gnu/bin/python3.12"
-CHROME="$HOME/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome"
-xvfb-run -a -e .tmp/logs/petrovich-xvfb.log "$PY" -m scripts.diagnose_petrovich --driver playwright --binary "$CHROME" </dev/null
+bash scripts/compose.sh exec -T procurement-api python -m app.cli job "$JOB_ID"
 ```
 
-## 3. Windows, Selenium только при отсутствии списка на шаге 1
+## Изолированные проверки
 
-Используйте совместимый ChromeDriver из Chrome for Testing, распакованный в `.tmp/temp/chromedriver-win64`. Пакет Selenium нужен только для шагов 3 и 4. Устанавливается во временный каталог, вне среды проекта.
+Штатные команды качества — `./ops/check-quality.ps1` в Windows и `bash scripts/test.sh` в Linux. Внешний доступ к магазину для проверки парсера не нужен. Сценарии включают разбор сохранённой разметки, проверку региона, цен, страниц, условий остановки и календаря.
 
-```powershell
-uv pip install --python .tmp/venv-312/Scripts/python.exe --target .tmp/temp/petrovich-selenium 'selenium==4.55.0' --cache-dir .tmp/temp/uv-petrovich
-$env:PYTHONPATH="$PWD/.tmp/temp/petrovich-selenium;$env:PYTHONPATH"
-& .tmp/venv-312/Scripts/python.exe -m scripts.diagnose_petrovich --driver selenium --binary "$env:LOCALAPPDATA/ms-playwright/chromium-1248/chrome-win64/chrome.exe" --chromedriver "$PWD/.tmp/temp/chromedriver-win64/chromedriver.exe"
-```
+Для полной приёмки `tests/test_petrovich_acceptance.py` требуются **отдельные** PostgreSQL, очередь и Qdrant, тестовый браузер и оригинал реестра. Не подставляйте рабочие адреса БД или коллекций. Здесь разрешено нажимать кнопку только в тестовом интерфейсе. Переходы по 2 775 разделам имитируются с управляемым временем. Файл `simulation.json` содержит тип очереди, итоги двух этапов, проверенные ID и расчёты. Повторный разбор сохранённой выборки в тестовой БД не подтверждает текущие цены сайта.
 
-## 4. aistation, Selenium Remote только при отсутствии списка на шаге 2
+## Разграничение ответов сайта
 
-Клиент запускается на узле, Chromium работает в существующем Grid с его штатной сетевой изоляцией. Команда рассчитана на одну частную сеть браузерного сервиса. Внутренний порт соответствует `SUPPLIER_BROWSER_URL` проекта. Не публикуйте его наружу.
+| Наблюдение | Действие |
+|---|---|
+| Первый документ вернул 401 | Дождаться самостоятельного завершения проверки сайта. Нужны ответ 200, московский адрес, подтверждённая сессия и город. |
+| Фоновый 401 для GET профиля | Допускается только для XHR или fetch по точному пути версии профиля на `api.petrovich.ru` при успешно открытом публичном каталоге. |
+| Другой 401, HTTP 403, 429, CAPTCHA, сообщение об отказе | Завершить сеанс. Сохранить код, вид ресурса, этап и срок ожидания, если он задан. Не менять профиль или адрес подключения для повторных попыток. |
+| HTTP 200 без подтверждённого DOM | Не считать пустым разделом. Проверить город, видимый список, явное сообщение о пустой выдаче или навигацию родителя. |
+| Число уникальных кодов расходится со счётчиком сайта | Исключить весь незавершённый раздел из публикации. Проверить `failures`, номер страницы и причину в журнале. |
 
-```bash
-"$HOME/.local/bin/uv" pip install --python "$PY" --target .tmp/temp/petrovich-selenium 'selenium==4.55.0' --cache-dir .tmp/temp/uv-petrovich
-GRID_ID=$(bash scripts/compose.sh ps -q procurement-browser </dev/null)
-GRID_IP=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$GRID_ID")
-test -n "$GRID_IP"
-export SUPPLIER_BROWSER_URL="http://$GRID_IP:4444"
-export PYTHONPATH="$PWD/.tmp/temp/petrovich-selenium:$PYTHONPATH"
-"$PY" -m scripts.diagnose_petrovich --driver selenium --grid </dev/null
-```
+## Контроль четырёх разделов
 
-## 5. aistation, локальный ChromeDriver в Xvfb
+Для этой редакции разрешённый контроль уже выполнен. **Не повторяйте его после отказа.** В единственной проверке новой службы на aistation 21.12.2026 запрос XHR `POST moscow.petrovich.ru/__qrator/validate` получил HTTP 403 на этапе открытия московской сессии. До первого раздела браузер не дошёл. Причина решения на стороне поставщика неизвестна. Для обращения в поддержку укажите время, домен, путь, метод и статус. Не передавайте cookies, заголовки авторизации, личный профиль или полный сетевой журнал.
 
-Это самостоятельный эксперимент для заранее согласованного свободного окна. Проверьте расписание перед переходом. Рабочие контейнеры не требуются для запуска браузера. Используйте окружение хоста из шага 2, отдельную установку Selenium и ChromeDriver из Chrome for Testing для Linux той же версии, что и Chrome. Проверяйте версии с помощью `--version`. Переменную `DRIVER` задайте путём к распакованному исполняемому файлу. Не задавайте `--grid`, `--headless` и пользовательский профиль.
+В более раннем исследовании в отдельной сессии сайт открыл пять страниц. В разделах 12106, 12104 и 94777250 тогда нашлись 40, 16 и 4 товара соответственно. Раздел 245635348 показал навигацию. Эти результаты не доказывают доступность новой сессии или разрешение на еженедельную обработку всего реестра.
 
-До живой проверки выполните тесты ниже. Для проверки окна без сети можно в отдельном процессе Python временно направить переменную модуля `TARGET` на `file:`-адрес локальной фикстуры, поместить разметку 603758 внутрь `#product-list-content` и вызвать `main()`. В отчёте должны быть одно окно, события документа, код 603758 и две цены. Для штатного CLI адрес фиксирован. Команда одного разрешённого живого запуска выглядит так.
+Режим `--four-sections` модуля `scripts.check_petrovich_moscow` предназначен исключительно для отдельно разрешённой проверки в изолированном окружении. Клиент и служба ограничивают контроль этими четырьмя ID и пагинацией. Рабочие БД, очередь, хранилище прайсов и Qdrant не подключаются. В каталоге отчётов `.tmp/reports/petrovich-production/` маркер `sample-started` защищает от повторного запуска. В `live.json` сохраняются статусы, этапы, длительность и доступные признаки оформления цен. В `sample.json` попадают только полученные строки. Отсутствие строк при отказе не свидетельствует об отсутствии товаров или цен у поставщика.
 
-```bash
-xvfb-run -a "$PY" scripts/diagnose_petrovich.py --driver selenium --binary "$CHROME" --chromedriver "$DRIVER" --wait-seconds 15 </dev/null
-```
-
-ChromeDriver включает пассивный журнал до единственного вызова get. Для локального запуска браузер использует чистый временный профиль внутри каталога диагностики в `.tmp/`. Закрытие WebDriver и удаление каталога выполняются и при исключении. Временную установку Selenium и драйвера удаляйте только при подтверждённом владении ей. Существующие браузеры, чужие профили и каталоги не трогайте.
-
-Время в `since_navigation_s` измерено от возврата get до начала соответствующего чтения DOM. При `--wait-seconds 15` сохраняются `dom`, `at_10s` и `after`. Чтение и разбор промежуточного состояния входят в общую выдержку. Поле `wait_s` отражает фактическую выдержку. Статусы главных документов и автоматических переходов приведены в `documents` и `automatic_documents`. Признак `qrator.observed` означает, что измерен статус ответа validate. Отсутствие результата проверки, пустая страница и ошибка DNS сами по себе не подтверждают отказ сайта. При окончательном отказе не повторяйте навигацию.
-
-## Интерпретация и проверка
-
-- Навигация ограничена 30 с. Первый замер выполняется после DOMContentLoaded (у WebDriver — eager) либо по ошибке. Затем страница работает без взаимодействия в течение указанного числа секунд, по умолчанию 10. Самостоятельные запросы и перенаправления страницы записываются отдельно. При 429 соблюдайте Retry-After. При прямом запрете дальнейшего доступа прекратите соответствующие проверки. Не повторяйте навигацию при отказе и не взаимодействуйте с CAPTCHA или формой входа.
-- В `.tmp/reports/petrovich-diagnostics/<система>-<драйвер>-<UTC>/` лежат result.json, events.json, screen.png при доступности снимка и fragment.html с очищенным фрагментом первой карточки либо заголовком и видимым текстом страницы. Время t отсчитывается от старта браузерного сценария. Значение null для status означает отсутствие измеренного HTTP-статуса. Признак pending помечает запросы без ответа или ошибки к завершению наблюдения, для них указано время начала запроса. Проверьте снимок перед передачей. Журнал исключает параметры URL, полные заголовки, тела запросов и сообщения консоли. Диагностические признаки короткого ответа 403 в Playwright извлекаются из уже полученного ответа.
-- Сопоставьте dom и after. Счётчик count показывает число узлов в списке, visible — узлы с геометрией без скрытой видимости, unique_codes — число разных цифровых кодов. Для успеха проверьте видимые коды, фрагмент и примеры реальных товаров. analysis.parsed показывает результат item, analysis.moscow — отдельный результат extract с проверкой региона, страницы и пагинации. Город без подтверждения не приравнивается к Москве. Ноль карточек при 200 не доказывает доступность.
-- Синтаксис и тесты не требуют доступа к сайту.
-
-```powershell
-& .tmp/venv-312/Scripts/python.exe -m compileall -q scripts/diagnose_petrovich.py tests/test_diagnose_petrovich.py
-& .tmp/venv-312/Scripts/ruff.exe check scripts/diagnose_petrovich.py tests/test_diagnose_petrovich.py
-& .tmp/venv-312/Scripts/python.exe -m pytest -q tests/test_diagnose_petrovich.py tests/test_petrovich.py
-```
+Прежний инструмент `scripts/diagnose_petrovich.py` исследовал один раздел на исходном домене. Он открывает сайт при запуске. Для проверки московской службы и при отказе в доступе не используйте его как запасной способ получения данных.

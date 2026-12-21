@@ -8,7 +8,14 @@ from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.domain.catalog import fingerprint
-from app.domain.source_schedule import next_check, retry_time
+from app.domain.source_schedule import (
+    PETROVICH,
+    activates_weekly,
+    current_listing,
+    listing_parameters,
+    next_check,
+    retry_time,
+)
 from app.domain.xlsx_profile import KPSR_PROFILE
 from app.infrastructure.database.schema import (
     jobs,
@@ -80,6 +87,11 @@ class JobRepository:
             )
             if not source:
                 raise NotFound("Источник не найден")
+            if source["adapter"] == PETROVICH:
+                if bootstrap or actor != "operator" or (idempotency_key or "").startswith("spec-"):
+                    raise Conflict("Обход каталога запускается оператором на странице поставщика")
+                if not source["config"].get("parser_version"):
+                    raise Conflict("Дождитесь регистрации обновлённого профиля каталога")
             if offer_id is not None:
                 if source["kind"] != "openapi" or not await conn.scalar(
                     select(offers.c.id).where(
@@ -199,11 +211,25 @@ class JobRepository:
         params = {}
         retry = None
         if source and source["config"].get("listing"):
-            params = {"listing": True, "retry_revision": source["revision"]}
+            params = listing_parameters(source)
+            if source["adapter"] == PETROVICH and not current_listing(
+                source, {"parameters": params, "actor": actor}
+            ):
+                raise Conflict("Расписание ожидает первой полной ручной загрузки")
             retry = await conn.scalar(
                 select(func.max(jobs.c.retry_at)).where(
                     jobs.c.source_id == source_id, jobs.c.retry_at > now()
                 )
+            )
+        progress = (
+            {"stage": "Ожидание срока поставщика", "retry_at": retry.isoformat()}
+            if retry
+            else {"stage": "Ожидает обработки"}
+        )
+        if source and source["adapter"] == PETROVICH:
+            progress.update(
+                region=source["config"]["price_region"],
+                categories=source["config"]["registry"]["categories"],
             )
         await conn.execute(
             insert(jobs).values(
@@ -218,9 +244,7 @@ class JobRepository:
                 status="queued",
                 received_at=received_at,
                 request_sha256=request_sha256,
-                progress={"stage": "Ожидание срока поставщика", "retry_at": retry.isoformat()}
-                if retry
-                else {"stage": "Ожидает обработки"},
+                progress=progress,
             )
         )
         await conn.execute(insert(outbox).values(job_id=ident))
@@ -274,7 +298,7 @@ class JobRepository:
         )
 
     async def _schedule_listing(self, conn: AsyncConnection, source, moment: datetime) -> datetime:
-        """После общего отказа продолжаем с контрольной точки, если реестр не менялся."""
+        """У Петровича новый срок всегда начинает отдельный снимок текущей недели."""
         last = (
             (
                 await conn.execute(
@@ -290,6 +314,7 @@ class JobRepository:
         )
         if (
             last
+            and source["adapter"] != PETROVICH
             and last["status"] == "failed"
             and last["parameters"].get("listing")
             and last["parameters"].get("retry_revision") == source["revision"]
@@ -312,7 +337,13 @@ class JobRepository:
                 (
                     await conn.execute(
                         select(sources)
-                        .where(sources.c.next_refresh_at <= moment, sources.c.enabled, ~active)
+                        .where(
+                            sources.c.next_refresh_at <= moment,
+                            sources.c.enabled,
+                            ~active,
+                            (sources.c.adapter != PETROVICH)
+                            | sources.c.config.contains({"listing_activated": True}),
+                        )
                         .order_by(sources.c.next_refresh_at)
                         .limit(10)
                         .with_for_update(skip_locked=True)
@@ -343,20 +374,71 @@ class JobRepository:
                 queued += 1
             return queued
 
+    @staticmethod
+    async def discard_obsolete_listing(conn: AsyncConnection, source, job) -> bool:
+        """Проверка после захвата строки источника. Действующую аренду не отзываем."""
+        if source["adapter"] != PETROVICH or current_listing(source, job):
+            return False
+        error = "Устаревшее задание каталога. Требуется новый запуск оператором"
+        await conn.execute(
+            update(jobs)
+            .where(jobs.c.id == job["id"])
+            .values(
+                status="failed",
+                error=error,
+                finished_at=func.clock_timestamp(),
+                lease_token=None,
+                lease_until=None,
+                updated_at=func.clock_timestamp(),
+                progress={**job["progress"], "stage": "Обход не запускался", "error": error},
+            )
+        )
+        await conn.execute(
+            update(outbox).where(outbox.c.job_id == job["id"]).values(sent_at=func.now())
+        )
+        await log(
+            conn,
+            "price_import",
+            job["actor"],
+            "failed",
+            job_id=job["id"],
+            source_id=job["source_id"],
+            details={"error": error},
+        )
+        return True
+
     async def claim(self, job_id: UUID) -> tuple[dict, dict] | None:
         token = uuid4()
         async with self.engine.begin() as conn:
             source_id = await conn.scalar(select(jobs.c.source_id).where(jobs.c.id == job_id))
+            source = None
             if source_id is not None:
-                await self.lock_source(conn, source_id)
-            kind = await conn.scalar(select(sources.c.kind).where(sources.c.id == source_id))
-            listing = (
-                await conn.scalar(
-                    select(jobs.c.parameters["listing"].as_boolean()).where(jobs.c.id == job_id)
+                source = (
+                    (
+                        await conn.execute(
+                            select(sources).where(sources.c.id == source_id).with_for_update()
+                        )
+                    )
+                    .mappings()
+                    .one()
                 )
-                if kind == "web"
-                else False
-            )
+            kind = source["kind"] if source else None
+            listing = False
+            if kind == "web":
+                pending = (
+                    (
+                        await conn.execute(
+                            select(jobs)
+                            .where(jobs.c.id == job_id, jobs.c.status == "queued")
+                            .with_for_update()
+                        )
+                    )
+                    .mappings()
+                    .one_or_none()
+                )
+                if not pending or await self.discard_obsolete_listing(conn, source, pending):
+                    return None
+                listing = pending["parameters"].get("listing")
             timeout = self.vi_timeout if kind == "openapi" else self.timeout
             job = (
                 (
@@ -373,6 +455,7 @@ class JobRepository:
                             retry_at=None,
                             attempts=jobs.c.attempts + 1,
                             started_at=func.coalesce(jobs.c.started_at, func.now()),
+                            updated_at=func.clock_timestamp(),
                             lease_until=func.clock_timestamp() + LISTING_LEASE
                             if listing
                             else now() + timedelta(seconds=timeout + 60),
@@ -436,6 +519,7 @@ class JobRepository:
                             jobs.c.progress,
                             jobs.c.created_at,
                             jobs.c.started_at,
+                            jobs.c.updated_at,
                             jobs.c.finished_at,
                         ).where(jobs.c.id == job_id, jobs.c.source_id.is_not(None))
                     )
@@ -481,6 +565,11 @@ class JobRepository:
         async with self.engine.begin() as conn:
             await self.lock_source(conn, job["source_id"])
             await self.lock_active(conn, job)
+            progress = {
+                "stage": f"Ожидание повтора {job['attempts']} из 2",
+                "retry_at": deadline.isoformat(),
+                "reason": error,
+            }
             await conn.execute(
                 update(jobs)
                 .where(jobs.c.id == job["id"])
@@ -491,11 +580,9 @@ class JobRepository:
                     lease_token=None,
                     lease_until=None,
                     updated_at=func.now(),
-                    progress={
-                        "stage": f"Ожидание повтора {job['attempts']} из 2",
-                        "retry_at": deadline.isoformat(),
-                        "reason": error,
-                    },
+                    progress=jobs.c.progress.concat(progress)
+                    if job["parameters"].get("listing")
+                    else progress,
                 )
             )
             await conn.execute(
@@ -523,8 +610,20 @@ class JobRepository:
         )
         scheduled = source["next_refresh_at"]
         moment = now()
-        if scheduled and scheduled <= moment:
-            # Не догоняем пропущенную неделю сразу после долгого обхода или отказа.
+        if not error and summary and activates_weekly(source, job, summary):
+            calendar = dict(source, refresh_interval_hours=168)
+            scheduled = next_check(calendar, moment, self.timezone)
+            await conn.execute(
+                update(sources)
+                .where(sources.c.id == source["id"])
+                .values(
+                    refresh_interval_hours=168,
+                    next_refresh_at=scheduled,
+                    config={**source["config"], "listing_activated": True},
+                )
+            )
+        elif scheduled and scheduled <= moment and (source["adapter"] != PETROVICH or error):
+            # После отказа не инициируем немедленный повтор из-за старого срока.
             scheduled = next_check(source, moment, self.timezone)
             await conn.execute(
                 update(sources)
@@ -539,7 +638,7 @@ class JobRepository:
                 )
             ).one()
             report.update(details, error=error)
-            if scheduled and retry_at:
+            if scheduled and retry_at and source["adapter"] != PETROVICH:
                 scheduled = max(scheduled, retry_at)
         report["next_refresh_at"] = scheduled.isoformat() if scheduled else None
         return report
@@ -589,7 +688,7 @@ class JobRepository:
                 connection_http_status=summary.get("http_status") if error else 200,
                 connection_error=changes["last_error"],
             )
-        if not error:
+        if not error and not (listing and summary.get("incomplete")):
             changes["last_checked_at"] = func.clock_timestamp()
         if job["source_id"] and job["kind"] != "offer_quote":
             await conn.execute(
@@ -651,7 +750,24 @@ class JobRepository:
                 if stale is None:
                     continue
                 job = dict(stale)
-                if job["attempts"] >= 3 and not job["parameters"].get("listing"):
+                source = None
+                if job["source_id"]:
+                    source = (
+                        (
+                            await conn.execute(
+                                select(sources).where(sources.c.id == job["source_id"])
+                            )
+                        )
+                        .mappings()
+                        .one()
+                    )
+                    if await self.discard_obsolete_listing(conn, source, job):
+                        continue
+                if job["attempts"] >= 3 and (
+                    not job["parameters"].get("listing")
+                    or source
+                    and source["adapter"] == PETROVICH
+                ):
                     await self.finish(conn, job, error="Истекло время работы обработчика")
                 else:
                     if job["parameters"].get("listing"):
@@ -664,6 +780,7 @@ class JobRepository:
                             lease_token=None,
                             lease_until=None,
                             progress={**job["progress"], "stage": "Повтор после прерывания"},
+                            updated_at=func.clock_timestamp(),
                         )
                     )
                     await conn.execute(

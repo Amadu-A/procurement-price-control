@@ -1,5 +1,6 @@
 <!-- app/presentation/templates/journal.html -->
 {% extends "base.html" %}
+{% from "listing_progress.html" import progress_rows, next_run %}
 {% block content %}
 <div class="panel table-scroll">
   <table class="data-table">
@@ -7,9 +8,9 @@
     <tbody>
       {% for row in rows %}
         {% set data = row.details %}
-        {% set crawl = row.listing and (row.active_status or (row.action == 'price_import' and row.result in ('succeeded', 'failed'))) %}
+        {% set crawl = row.listing and (row.active_status or row.action == 'listing_cancel' or (row.action == 'price_import' and row.result in ('succeeded', 'failed'))) %}
         <tr>
-          <td>{{ row.created_at.strftime('%d.%m.%Y %H:%M') }}</td>
+          <td>{{ row.created_at|local_moment('Europe/Moscow') ~ ' МСК' if crawl else row.created_at.strftime('%d.%m.%Y %H:%M') }}</td>
           <td>{{ 'Обход каталога' if crawl else row.action }}</td>
           <td>{{ row.supplier_name or '—' }}</td>
           <td>{{ row.source_name or '—' }}</td>
@@ -24,23 +25,16 @@
           </td>
           <td>
             {% if crawl %}
-              {% if data.categories is defined %}
-                <strong>Категорий пройдено {{ data.completed|default(0) }} из {{ data.categories }}</strong>
-                <div>Страниц · {{ data.pages|default(0) }} · Ошибок категорий · {{ data.failed_categories|default(0) }}</div>
-                <div>Уникальных кодов · {{ data.unique_codes|default(0) }} · Дублей · {{ data.duplicates|default(0) }}</div>
-              {% endif %}
+              {{ progress_rows(data, row.job_id, row.started_at, row.updated_at) }}
               {% if data.new_offers is defined %}
                 <div>Новых предложений · {{ data.new_offers }} · Изменённых · {{ data.changed_items|default('—') }}</div>
               {% endif %}
               {% if data.current_url %}
-                <div>Категория {{ data.current_category }} · Страница {{ data.current_page }}{% if data.region %} · {{ data.region }}{% endif %}</div>
                 <div>{{ data.current_url }}</div>
               {% endif %}
               {% if data.network and data.network.bytes is defined %}<div>Получено · {{ data.network.bytes }} байт</div>{% endif %}
               {% if data.error %}<div>{{ data.error }}</div>{% endif %}
-              {% if row.next_refresh_at %}
-                <div class="muted">Следующий запуск · {{ row.next_refresh_at|local_moment(supplier_timezone) }} {{ supplier_timezone }}</div>
-              {% endif %}
+              {{ next_run(row.next_refresh_at) }}
             {% endif %}
             {% if data %}
               <details>

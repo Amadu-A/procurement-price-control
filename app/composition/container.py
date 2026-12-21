@@ -349,10 +349,9 @@ class Container:
         self.listing_adapters = {
             petrovich.KEY: petrovich.Petrovich(
                 self.listings,
-                settings.supplier_browser_url,
+                settings.petrovich_socket,
                 settings.http_timeout_seconds,
                 settings.petrovich_price_region,
-                settings.petrovich_gold_organization_guid,
             )
         }
         self.import_price = ImportPrice(

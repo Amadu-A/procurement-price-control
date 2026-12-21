@@ -207,11 +207,24 @@ function initializeListing(section) {
                     return;
                 }
                 const p = job.progress;
-                section.querySelector("[data-listing-progress]").textContent = [
-                    p.stage, "Категорий " + (p.completed || 0) + " из " + (p.categories || "—"),
-                    "Страниц " + (p.pages || 0), "Кодов " + (p.unique_codes || 0),
-                    "Ошибок " + (p.failed_categories || 0), (p.elapsed_seconds || 0) + " с",
-                ].join(" · ");
+                section.querySelector("[data-listing-progress]").textContent = p.stage;
+                section.querySelector("[data-listing-count]").textContent =
+                    "Категорий пройдено " + (p.completed || 0) + " из " + (p.categories || "—");
+                for (const metric of section.querySelectorAll("[data-listing-metric]")) {
+                    const key = metric.dataset.listingMetric;
+                    if (p[key] != null) metric.textContent = p[key];
+                }
+                for (const stamp of section.querySelectorAll("[data-listing-date]")) {
+                    const value = job[stamp.dataset.listingDate];
+                    if (value) stamp.textContent = new Date(value).toLocaleString("ru-RU", {
+                        timeZone: "Europe/Moscow", dateStyle: "short", timeStyle: "medium",
+                    });
+                }
+                const estimate = section.querySelector("[data-listing-estimate]");
+                estimate.hidden = !p.estimated_seconds_left;
+                if (!estimate.hidden) {
+                    estimate.querySelector("span").textContent = Math.ceil(p.estimated_seconds_left / 60);
+                }
             }
         } catch (error) {
             message(section, error.message, true);

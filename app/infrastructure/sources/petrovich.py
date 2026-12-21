@@ -6,36 +6,29 @@ import hashlib
 import json
 import logging
 import re
-import shutil
-import socket
-import tempfile
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from time import monotonic
-from urllib.parse import unquote, urljoin, urlsplit
-from uuid import UUID
+from urllib.parse import urljoin
 
-import httpx
 from lxml import html
 from playwright.async_api import Error as BrowserError
 from playwright.async_api import TimeoutError as BrowserTimeout
-from playwright.async_api import async_playwright
 
 from app.application.source_ports import SourceAccessError, SourceFormatError, SourcePriceList
 from app.domain.xlsx_profile import normalize_unit
-from app.infrastructure.sources.browser import _FLAGS
-from app.infrastructure.sources.http import PinnedTransport, retry_delay
+from app.infrastructure.sources.http import retry_delay
 
 logger = logging.getLogger(__name__)
 SITE = "https://petrovich.ru/"
 KEY = "petrovich"
 REGISTRY = Path("examples/petrovich_reestr.json")
-VERSION = "petrovich-list-1"
-GOLD = "Gold · только для владельца карты"
+VERSION = "petrovich-list-2"
+MOSCOW = "https://moscow.petrovich.ru/"
 ROOT = "#product-list-content"
 CONTENT = ROOT + " > div.ptui_loadable-content.ptui_loadable-content--part_root.catalog-loader"
 CARD = '[data-test="catalog-listing-item"][data-item-code]'
@@ -94,11 +87,12 @@ def profile(meta, region="Москва"):
         url=SITE + "catalog/",
         enabled=True,
         full_catalog=False,
-        refresh_interval_hours=168,
+        refresh_interval_hours=0,
         refresh_time="00:05",
         refresh_weekday=5,
         config=dict(
             parser=KEY,
+            parser_version=VERSION,
             listing=True,
             structured_only=True,
             registry=meta,
@@ -118,62 +112,193 @@ def content(node, key):
     return clean(parts[0].text_content()) if parts else ""
 
 
-def money(node, key):
-    prices = node.xpath(".//*[@data-test=$key]", key=key)
-    values = set()
-    for block in prices:
-        if block.xpath("""ancestor-or-self::*[self::s or self::del or self::strike or
-            @data-line-through='true' or @data-line-through-only-digits='true'
-            or contains(@style,'line-through') or @hidden or @aria-hidden='true']"""):
+_PRICE = (
+    "@data-test='product-retail-price' or @data-test='product-gold-price' "
+    "or @data-test='product-price' or @data-test='product-main-price'"
+)
+_CONDITIONAL = re.compile(
+    r"\b(?:(?:по|с)\s+(?:(?:клубной|золотой|дисконтной)\s+)?карт(?:е|ой)"
+    r"|(?:владельцев|держателей)\s+(?:(?:клубной|золотой|дисконтной)\s+)?карт(?:ы)?"
+    r"|(?:только\s+)?для\s+(?:участников|членов)\s+клуба|клубная\s+цена"
+    r"|по\s+промокоду|при\s+покупке\s+от\s+\d+|только\s+для\s+юрлиц)\b",
+    re.I,
+)
+_ABSENT = re.compile(r"(?:нет в наличии|по запросу|снят с продажи|нет цены)", re.I)
+
+
+def _hidden(el):
+    """Учитываем и снимок отрисовки Chromium, и явные признаки в исходной разметке."""
+    style = (el.get("style") or "").lower().replace(" ", "")
+    return (
+        "hidden" in el.attrib
+        or "display:none" in style
+        or "visibility:hidden" in style
+        or el.get("aria-hidden") == "true"
+        or el.get("data-ppc-hidden") == "true"
+        or (
+            el.get("data-tab-active") == "false"
+            and (el.get("data-test") or "").endswith("-content")
+        )
+    )
+
+
+def _discarded(el):
+    return (
+        el.tag in {"del", "s", "strike"}
+        or "line-through" in (el.get("style") or "").lower()
+        or el.get("data-test") in {"product-benefit", "product-old-price", "product-saving"}
+        or any(
+            el.get(key) == "true"
+            for key in (
+                "data-line-through",
+                "data-line-through-only-digits",
+                "data-ppc-struck",
+            )
+        )
+    )
+
+
+def _caption(block, card):
+    """Вторая цена может иметь собственные условия. Читаем подпись только этой группы."""
+    group = block
+    for parent in block.iterancestors():
+        if parent is card or len(parent.xpath(f".//*[{_PRICE}]")) > 1:
+            break
+        group = parent
+        if "--part_priceBlock" in (group.get("class") or ""):
+            break
+
+    def labels(el):
+        if _hidden(el) or _discarded(el) or el.tag in {"script", "style"}:
+            return
+        yield from (el.text or "", el.get("aria-label", ""), el.get("title", ""))
+        for child in el:
+            yield from labels(child)
+            yield child.tail or ""
+
+    parts = list(labels(group))
+    previous = group.getprevious()
+    if previous is not None and not previous.xpath(f"descendant-or-self::*[{_PRICE}]"):
+        if previous.tag in {"label", "span", "small", "div"} or "label" in (
+            previous.get("data-test") or ""
+        ):
+            parts.extend(labels(previous))
+    return clean(" ".join(parts))
+
+
+def _prominence(span, block):
+    """Размер и насыщенность в браузере. Для сохранённого HTML есть типографика сайта."""
+    size = span.get("data-ppc-font-size") or block.get("data-ppc-font-size")
+    if size and re.fullmatch(r"\d+(\.\d+)?", size):
+        weight = span.get("data-ppc-weight") or block.get("data-ppc-weight", "400")
+        return Decimal(size), int(weight) if weight.isdecimal() else 400
+    style = (span.get("style") or "") + ";" + (block.get("style") or "")
+    explicit = re.search(r"font-size:\s*(\d+(?:\.\d+)?)px", style)
+    classes = block.get("class") or ""
+    level = re.search(r"common-h(\d+)", classes)
+    bold = "bold" in classes or re.search(r"font-weight:\s*(bold|[6-9]00)", style)
+    if explicit:
+        return Decimal(explicit[1]), 700 if bold else 400
+    return 10 - int(level[1]) if level else 0, 700 if bold else 400
+
+
+def public_price(node):
+    """Выбираем действующую публичную цену за выбранную единицу, без пересчёта выгоды."""
+    candidates = {}
+    absence = False
+    blocks = node.xpath(f".//*[{_PRICE}][not(.//*[{_PRICE}])]")
+    for block in blocks:
+        if any(_hidden(el) for el in (block, *block.iterancestors())):
             continue
-        texts = block.xpath(
+        if any(_discarded(el) for el in (block, *block.iterancestors())) or _CONDITIONAL.search(
+            _caption(block, node)
+        ):
+            absence = True
+            continue
+        spans = block.xpath(
             ".//*[contains(concat(' ',normalize-space(@class),' '),' price-r__text ')]"
         )
-        if not texts and clean(block.text_content()) not in ("", "—", "Нет цены", "По запросу"):
-            raise SourceFormatError(f"Изменилась разметка {key}")
-        for span in texts:
-            if span.xpath(
-                ".//s|.//del|.//strike|ancestor::s|ancestor::del|ancestor::strike"
-            ) or "line-through" in span.get("style", ""):
+        if not spans:
+            if clean(block.text_content()) in ("—", "-", "Нет цены", "По запросу"):
+                absence = True
+                continue
+            if len(block):
+                raise SourceFormatError("Изменилась разметка цены")
+            spans = [block]
+        for span in spans:
+            if any(_hidden(el) for el in (span, *span.iterancestors())):
+                continue
+            if any(_discarded(el) for el in (span, *span.iterancestors())) or span.xpath(
+                ".//s|.//del|.//strike"
+            ):
+                absence = True
                 continue
             raw = clean(span.text_content()).removesuffix("₽").strip()
-            if raw in ("", "—", "-", "По запросу"):
+            if raw in ("—", "-", "По запросу", "Нет цены"):
+                absence = True
                 continue
             if not re.fullmatch(r"(?:\d{1,15}|\d{1,3}(?: \d{3}){1,4})(?:[,.]\d{1,2})?", raw):
-                raise SourceFormatError(f"Некорректная цена {key}")
+                raise SourceFormatError("Некорректная цена")
             amount = Decimal(raw.replace(" ", "").replace(",", "."))
             if amount:
-                values.add(amount)
-    if len(values) > 1:
-        raise SourceFormatError(f"Несколько активных цен {key}")
-    return format(values.pop(), ".2f") if values else None
+                rank = _prominence(span, block)
+                candidates.setdefault(rank, set()).add(amount)
+            else:
+                absence = True
+    if not candidates:
+        if (
+            absence
+            or node.xpath(".//*[@data-test='product-no-price' or @data-availability='unavailable']")
+            or _ABSENT.search(node.text_content())
+        ):
+            return None
+        raise SourceFormatError("Не подтверждено отсутствие цены")
+    main = candidates[max(candidates)]
+    if len(main) != 1:
+        raise SourceFormatError("Невозможно определить основную цену")
+    return format(main.pop(), ".2f")
 
 
 def parameters(node):
+    """Сохраняем исходную пару с единицей. Справочник обрабатывает её при публикации."""
     pairs = []
     for field in node.xpath(".//*[@data-test='product-description']/span"):
-        name = clean(field.text_content()).removesuffix(":").rstrip()
+        label = field.text_content()
+        previous = field.getprevious()
+        if previous is not None and previous.tag != "br" and not clean(label).endswith(":"):
+            continue
+        name = clean(label).removesuffix(":").rstrip()
         value = field.tail or ""
         for sibling in field.itersiblings():
-            if sibling.tag in ("br", "span"):
+            if sibling.tag == "br" or (
+                sibling.tag == "span" and clean(sibling.text_content()).endswith(":")
+            ):
                 break
             value += sibling.text_content() + (sibling.tail or "")
         if name and clean(value):
-            pairs.append({"name": name, "value": clean(value)})
+            pairs.append({"name": name, "value": clean(value), "raw": label + value})
     return pairs
 
 
 _UNITS = {
     "штуку": "шт.",
     "штука": "шт.",
+    "штук": "шт.",
     "метр": "м",
+    "метра": "м",
+    "метров": "м",
     "погонный метр": "м",
     "квадратный метр": "м²",
+    "кв. м": "м²",
+    "кв.м": "м²",
     "м2": "м²",
     "кубический метр": "м³",
+    "куб. м": "м³",
+    "куб.м": "м³",
     "м3": "м³",
-    "упаковку": "уп.",
-    "упаковка": "уп.",
+    "упаковку": "упак.",
+    "упаковка": "упак.",
+    "уп.": "упак.",
     "рулон": "рул.",
     "комплект": "компл.",
     "лист": "лист",
@@ -192,17 +317,35 @@ def sale_unit(node):
     selected = [u for u in units if u.get("data-tab-active") == "true"]
     if not selected and len(units) == 1 and units[0].get("data-tab-disabled") == "true":
         selected = units
-    text = re.sub(r"^(?:цена\s+)?за\s*", "", label, flags=re.I).strip()
-    if selected:
-        text = clean(selected[0].text_content()) or text
+    if units and len(selected) != 1:
+        return label, None, None
+    text = clean(selected[0].text_content()) if selected else label
+    text = re.sub(r"^(?:цена\s+)?за\s*", "", text, flags=re.I).strip()
     if not text:
         return label, None, None
-    match = re.fullmatch(r"(?:(\d+(?:[,.]\d+)?)\s*)?(.+)", text)
+    match = re.fullmatch(r"(?:(\d{1,15}(?:[,.]\d{1,8})?)\s*)?(.+)", text)
     part = match[2].casefold()
     unit = _UNITS.get(part) or normalize_unit(part)
-    if unit not in {*_UNITS.values(), "м", "т", "л", "м²", "м³", "м.п.", "пог. м"}:
-        unit = None
-    return "За " + text, unit, (match[1] or "1").replace(",", ".") if unit else None
+    quantity = (match[1] or "1").replace(",", ".")
+    if unit not in {*_UNITS.values(), "м", "т", "л", "м²", "м³", "м.п.", "пог. м"} or not Decimal(
+        quantity
+    ):
+        return "За " + text, None, None
+    return "За " + text, unit, quantity
+
+
+def product_url(node, code):
+    links = node.xpath(".//*[@data-test='product-link']/@href") or node.xpath(
+        ".//*[@data-test='product-title']/ancestor::a[1]/@href"
+    )
+    canonical = MOSCOW + f"product/{code}/"
+    if not links:
+        raise SourceFormatError(f"Нет ссылки на товар {code}")
+    for raw in links:
+        href = raw.split("?")[0].split("#")[0]
+        if not re.fullmatch(rf"(?:{re.escape(MOSCOW)}|/?)product/{code}/?", href):
+            raise SourceFormatError(f"Ссылка не соответствует коду {code}")
+    return canonical
 
 
 def item(node):
@@ -211,51 +354,31 @@ def item(node):
     name = content(node, "product-title")
     if not re.fullmatch(r"[0-9]+", code) or (printed and printed != code) or not name:
         raise SourceFormatError("В списке отсутствует название или не совпадает код товара")
-    links = node.xpath(".//*[@data-test='product-link']/@href") or node.xpath(
-        ".//*[@data-test='product-title']/ancestor::a[1]/@href"
-    )
-    url = urljoin(SITE, links[0]).split("?")[0].split("#")[0] if links else None
-    if url and url.rstrip("/") != SITE + "product/" + code:
-        raise SourceFormatError(f"Ссылка не соответствует коду {code}")
     label, unit, quantity = sale_unit(node)
-    params = parameters(node)
-    retail = money(node, "product-retail-price")
-    gold = money(node, "product-gold-price")
-    if (
-        not retail
-        and not gold
-        and not node.xpath(
-            ".//*[@data-test='product-retail-price' or @data-test='product-gold-price' "
-            "or @data-test='product-no-price' or @data-availability='unavailable']"
-        )
-        and not re.search(
-            r"нет в наличии|по запросу|снят с продажи|нет цены", node.text_content(), re.I
-        )
-    ):
-        raise SourceFormatError(f"Не подтверждено отсутствие цены у {code}")
+    availability = set(node.xpath(".//@data-availability"))
     return dict(
         code=code,
         name=name,
-        url=url,
-        param=params,
+        url=product_url(node, code),
+        param=parameters(node),
         unit=unit,
         unit_label=label,
         price_quantity=quantity,
-        observed_tariffs=[
-            key
-            for key in ("retail", "gold")
-            if node.xpath(".//*[@data-test=$key]", key=f"product-{key}-price")
-            or not (retail or gold)
-        ],
-        retail=retail,
-        gold=gold,
+        availability=(
+            True
+            if availability == {"available"}
+            else False
+            if availability == {"unavailable"}
+            else None
+        ),
+        retail=public_price(node),
     )
 
 
 def row(data, index, config):
-    """Проецируем артикул из самостоятельного поля, никогда из кода заказа."""
-    params = {e["name"].casefold(): e["value"] for e in data["param"]}
-    retail, gold = data["retail"], data["gold"]
+    """Код магазина — ключ предложения. Артикул и MPN берём из отдельных полей."""
+    params = {e["name"].casefold(): e["value"] for e in reversed(data["param"])}
+    retail = data["retail"]
     terms = {
         "retail_only": True,
         "price_labels": {"listed_price": "Розничная цена"},
@@ -264,13 +387,16 @@ def row(data, index, config):
     }
     if not data["unit"]:
         terms["unconfirmed_price_unit"] = True
-    if gold:
-        terms["additional_prices"] = {GOLD: gold}
-        if org := config.get("gold_organization_guid"):
-            terms["conditional_tariff"] = {"organization_guid": str(UUID(org)), "label": GOLD}
     article = params.get("артикул производителя") or params.get("артикул")
     pack = params.get("количество в упаковке", "")
-    pack_match = re.fullmatch(r"(\d+)\s*шт\.?", pack, re.I) if data["unit"] == "шт." else None
+    count = re.fullmatch(r"([1-9]\d{0,14})\s*(?:шт\.?|штук[аи]?)", pack, re.I)
+    pack_quantity = None
+    if count and data["unit"] in ("шт.", "упак."):
+        pack_quantity = count[1]
+        if data["unit"] == "шт.":
+            terms["pack_informational"] = True
+        else:
+            terms["package_conversion"] = dict(unit="упак.", content_unit="шт.", quantity=count[1])
     values = dict(
         name=data["name"],
         sku=data["code"],
@@ -285,13 +411,13 @@ def row(data, index, config):
         unit=data["unit"],
         price_unit=data["unit"],
         price_quantity=data["price_quantity"],
-        pack_quantity=pack_match[1] if pack_match else None,
+        pack_quantity=pack_quantity,
         currency="RUB",
         vat_mode="unknown",
         listed_price=retail,
         retail_price=retail,
-        price_flags={"retail_price": "numeric" if retail or gold else "missing"},
-        is_available_in_source=bool(retail or gold),
+        price_flags={"retail_price": "numeric" if retail else "missing"},
+        is_available_in_source=data.get("availability") is not False,
         category_path=data["category_path"],
     )
     return dict(
@@ -359,50 +485,11 @@ def pagination(fragment, category, number):
     return None
 
 
-def permitted(url, resource, navigation=None):
-    """Документы строго по реестру. Ресурсы только с HTTPS-узлов самого магазина и его статики."""
-    try:
-        addr = urlsplit(url)
-        host = addr.hostname or ""
-        if addr.scheme != "https" or addr.port not in (443, None) or addr.username is not None:
-            return False
-    except ValueError:
-        return False
-    if not any(
-        host == base or host.endswith("." + base) for base in ("petrovich.ru", "p-static.ru")
-    ):
-        return False
-    path = unquote(unquote(addr.path)).lower().replace("\\", "/")
-    if "/product/" in path or "robots.txt" in path or ".." in path:
-        return False
-    if resource == "document":
-        return url == navigation
-    return resource in {
-        "stylesheet",
-        "script",
-        "image",
-        "font",
-        "xhr",
-        "fetch",
-        "other",
-        "manifest",
-    }
-
-
-def allowed_redirect(url, destination):
-    """По редиректу допустим тот же узел HTTPS и тот же номер страницы."""
-    if not permitted(destination, "fetch"):
-        return False
-    old, new = urlsplit(url), urlsplit(destination)
-    return (
-        old.netloc == new.netloc
-        and old.path.rstrip("/") == new.path.rstrip("/")
-        and (
-            old.query == new.query
-            or old.path.startswith("/catalog/")
-            and {old.query, new.query} == {"", "p=0"}
-        )
-    )
+def moscow_category(category):
+    base = f"catalog/{category.external_id}/"
+    if not category.external_id.isdecimal() or category.url not in (SITE + base, MOSCOW + base):
+        raise SourceFormatError("Раздел не соответствует реестру")
+    return replace(category, url=MOSCOW + base)
 
 
 class Stop(SourceAccessError):
@@ -414,212 +501,69 @@ class NavigationError(SourceFormatError):
 
 
 class Network:
+    """Состояние одной сессии. Публичный каталог не требует входа в профиль."""
+
     def __init__(self, timeout):
         self.timeout = timeout
-        self.slots = asyncio.Semaphore(14)
         self.navigation = {}
+        self.failures = {}
         self.stopped = None
         self.report = Counter()
-        self.documents = []
-        self.failures = {}
         self.owner = None
+        self.main_status = None
 
-    def request(self, url, method, headers, body, remaining=2):
-        # Один запрос без автоматического следования Location. IP проверяет общий транспорт.
-        with httpx.Client(
-            transport=PinnedTransport(), timeout=self.timeout, trust_env=False
-        ) as client:
-            with client.stream(method, url, headers=headers, content=body) as response:
-                status = response.status_code
-                if status in (403, 429):
-                    return status, dict(response.headers), b""
-                if status in (301, 302, 303, 307, 308):
-                    destination = urljoin(url, response.headers.get("location", ""))
-                    if (
-                        not remaining
-                        or self.stopped
-                        or method != "GET"
-                        or not allowed_redirect(url, destination)
-                        or url == destination
-                    ):
-                        raise SourceFormatError("Перенаправление вне разрешённого адреса", status)
-                    return self.request(destination, method, headers, body, remaining - 1)
-                data = bytearray()
-                start = monotonic()
-                for chunk in response.iter_bytes(65536):
-                    if len(data) + len(chunk) > 12 * 1024**2 or monotonic() - start > self.timeout:
-                        raise SourceFormatError("Превышен лимит загрузки ресурса")
-                    data.extend(chunk)
-                fields = {
-                    k: v
-                    for k, v in response.headers.items()
-                    if k
-                    not in (
-                        "content-encoding",
-                        "content-length",
-                        "connection",
-                        "transfer-encoding",
-                        "link",
-                        "set-cookie",
-                    )
-                }
-                cookies = response.headers.get_list("set-cookie")
-                if cookies:
-                    fields["set-cookie"] = "\n".join(cookies)
-                return status, fields, bytes(data)
 
-    async def route(self, route):
-        req = route.request
+class BrowserChannel:
+    """По UNIX-сокету передаются только команды каталога и результаты разбора."""
+
+    def __init__(self, reader, writer, network):
+        self.reader = reader
+        self.writer = writer
+        self.network = network
+        self.url = ""
+
+    def is_closed(self):
+        return self.reader.at_eof() or self.writer.is_closing()
+
+    async def request(self, **request):
         try:
-            page = req.frame.page
-            typ = req.resource_type
-            headers = await req.all_headers()
-            if (
-                self.stopped
-                or req.method not in {"GET", "POST", "OPTIONS", "HEAD"}
-                or not permitted(req.url, typ, self.navigation.get(page))
-                or typ == "document"
-                and (req.frame != page.main_frame or req.method != "GET")
-                or "prefetch" in (headers.get("purpose", "") + headers.get("sec-purpose", ""))
-            ):
-                self.report["blocked"] += 1
-                return await route.abort()
-            async with self.slots:
-                if self.stopped:
-                    return await route.abort()
-                if typ == "document":
-                    self.documents.append(req.url)
-                self.report[typ] += 1
-                if "/product/" in unquote(urlsplit(req.url).path):
-                    self.report["products"] += 1
-                for field in ("host", "content-length", "accept-encoding", "connection"):
-                    headers.pop(field, None)
-                code, fields, data = await asyncio.to_thread(
-                    self.request, req.url, req.method, headers, req.post_data_buffer
-                )
-                self.report[str(code)] += 1
-                self.report["bytes"] += len(data)
-                if self.stopped:
-                    return await route.abort()
-                if code in (403, 429):
-                    addr = urlsplit(req.url)
-                    path = (
-                        addr.path if addr.path == "/__qrator/validate" or typ == "document" else ""
-                    )
-                    address = self.navigation.get(page, SITE)
-                    self.stopped = Stop(
-                        f"Петрович · HTTP {code} · {typ} · {req.method} {addr.hostname}{path} · {address}",
-                        code,
-                        temporary=False,
-                        retry_after=retry_delay(fields["retry-after"])
-                        if fields.get("retry-after")
-                        else 0,
-                    )
-                    return await route.abort()
-                # При 401 сервер может выдать исполняемую промежуточную страницу проверки.
-                await route.fulfill(status=code, headers=fields, body=data)
-        except (
-            BrowserError,
-            SourceAccessError,
-            SourceFormatError,
-            httpx.HTTPError,
-            ValueError,
-        ) as exc:
-            self.report["failed"] += 1
-            if req.resource_type == "document":
-                if isinstance(exc.__cause__, socket.gaierror) and not self.stopped:
-                    self.stopped = Stop("Петрович · ошибка DNS при открытии категории")
-                self.failures[req.url] = (
-                    exc
-                    if isinstance(exc, (SourceAccessError, SourceFormatError))
-                    else SourceAccessError(
-                        "Ошибка получения страницы · " + type(exc).__name__,
-                        temporary=isinstance(exc, (httpx.TimeoutException, httpx.NetworkError)),
-                    )
-                )
-            with suppress(BrowserError):
-                await route.abort()
-
-
-_OWNER = re.compile(r"petrovich:([a-f0-9]{32}):([a-f0-9]{32})")
-
-
-def artifact_path(owner):
-    if not _OWNER.fullmatch(owner):
-        raise SourceFormatError("Неверная метка сеанса каталога")
-    return Path(tempfile.gettempdir()) / owner.replace(":", "-")
-
-
-def remove_artifacts(path):
-    if path and path.is_dir() and not path.is_symlink():
-        try:
-            shutil.rmtree(path)
-        except OSError as exc:
-            logger.warning("Отложена очистка каталога Playwright (%s)", type(exc).__name__)
+            async with asyncio.timeout(self.network.timeout + 55):
+                self.writer.write(json.dumps(request).encode() + b"\n")
+                await self.writer.drain()
+                length = int.from_bytes(await self.reader.readexactly(4))
+                if not 0 < length <= 16_000_000:
+                    raise Stop("Некорректный размер ответа браузера")
+                result = json.loads(await self.reader.readexactly(length))
+        except (OSError, EOFError, ValueError, TimeoutError) as exc:
+            raise Stop("Потеряно соединение с браузером Петровича") from exc
+        self.network.report.update(result.get("metrics", {}))
+        if error := result.get("error"):
+            if result.get("format"):
+                raise SourceFormatError(error)
+            exc = SourceAccessError if result.get("temporary") else Stop
+            raise exc(
+                error,
+                result.get("status"),
+                temporary=exc is SourceAccessError,
+                retry_after=result.get("retry_after", 0),
+            )
+        return result
 
 
 @asynccontextmanager
-async def tabs(grid, network):
-    """Используем существующий изолированный Grid. CDP сам не продлевает сессию WebDriver."""
-    url = grid.rstrip("/")
-    caps = {"browserName": "chrome", "goog:chromeOptions": {"args": _FLAGS}}
-    artifacts = artifact_path(network.owner) if network.owner else None
-    if network.owner:
-        caps["se:name"] = network.owner
-        caps["goog:chromeOptions"]["args"] = [*_FLAGS, "--ppc-listing"]
-    async with httpx.AsyncClient(base_url=url, timeout=network.timeout, trust_env=False) as client:
-        response = await client.post("/session", json={"capabilities": {"alwaysMatch": caps}})
-        response.raise_for_status()
-        ident = response.json()["value"]["sessionId"]
-
-        async def keep():
-            while True:
-                await asyncio.sleep(20)
-                try:
-                    (await client.get(f"/session/{ident}/window/handles")).raise_for_status()
-                except httpx.HTTPError:
-                    network.stopped = Stop("Прервана сессия Chromium")
-                    return
-
-        pulse = asyncio.create_task(keep())
-        try:
-            async with async_playwright() as pw:
-                browser = await pw.chromium.connect_over_cdp(
-                    url.replace("http", "ws", 1) + f"/session/{ident}/se/cdp",
-                    timeout=network.timeout * 1000,
-                    artifacts_dir=artifacts,
-                )
-                context = await browser.new_context(
-                    service_workers="block", accept_downloads=False, locale="ru-RU"
-                )
-                try:
-                    await context.route("**/*", network.route)
-                    yield [await context.new_page()]
-                finally:
-                    for resource in (context, browser):
-                        try:
-                            async with asyncio.timeout(5):
-                                await resource.close()
-                        except (TimeoutError, BrowserError):
-                            logger.warning("Завершение вкладки передано Grid")
-        finally:
-            pulse.cancel()
-            with suppress(asyncio.CancelledError):
-                await pulse
-            try:
-                await close_session(client, ident)
-            except httpx.HTTPError:
-                logger.warning("Grid не подтвердил закрытие каталога. Очистка будет повторена")
-            finally:
-                remove_artifacts(artifacts)
-
-
-async def close_session(client, ident):
-    if not re.fullmatch(r"[a-zA-Z0-9-]+", ident):
-        raise SourceFormatError("Неверный идентификатор сеанса Grid")
-    response = await client.delete(f"/session/{ident}", timeout=6)
-    if response.status_code != 404:
-        response.raise_for_status()
+async def tabs(browser, network):
+    try:
+        reader, writer = await asyncio.open_unix_connection(browser)
+    except OSError as exc:
+        raise Stop("Браузер Петровича недоступен") from exc
+    try:
+        page = BrowserChannel(reader, writer, network)
+        await page.request(action="open", owner=network.owner, version=VERSION)
+        yield [page]
+    finally:
+        writer.close()
+        with suppress(OSError):
+            await writer.wait_closed()
 
 
 _OBSERVE = r"""([root, fallback, selector, final]) => {
@@ -631,7 +575,7 @@ _OBSERVE = r"""([root, fallback, selector, final]) => {
     const captcha = find(document, '[data-test="captcha"],iframe[src*="captcha"],#captcha,form[action*="captcha"]').length > 0
         || /captcha|подтвердите,? что вы (не робот|человек)/i.test(document.title)
         || (!cards.length && /введите код с картинки|вы не робот|подтвердите,? что вы человек/i.test(document.body?.innerText || ''));
-    const refused = !cards.length && /доступ (временно )?(ограничен|запрещен)|access denied/i.test(document.title + ' ' + document.body?.innerText);
+    const refused = !cards.length && /в доступе отказано|доступ (временно )?(ограничен|запрещ[её]н)|access denied/i.test(document.title + ' ' + document.body?.innerText);
     if (refused) return {refused};
     if (!final) {
         if (cards.length) cards[cards.length - 1].scrollIntoView({block:'end'});
@@ -644,10 +588,28 @@ _OBSERVE = r"""([root, fallback, selector, final]) => {
     const area = document.querySelector('main') || document.body;
     const found = area?.innerText.match(/найдено\s*:?\s*(\d+(?:[ \u00a0\u202f]\d{3})*)/i);
     const total = found ? Number(found[1].replace(/\s/g,'')) : null;
+    // Оформление из CSS может отсутствовать в outerHTML. Метки ставим только на копии.
+    const renderedCard = card => {
+        const copy = card.cloneNode(true);
+        const selector = '.price-r__text,[data-test="product-price"],[data-test="product-main-price"],[data-test="product-retail-price"],[data-test="product-gold-price"]';
+        const targets = copy.querySelectorAll(selector);
+        card.querySelectorAll(selector).forEach((price, i) => {
+            const sample = targets[i], style = getComputedStyle(price);
+            sample.dataset.ppcFontSize = String(parseFloat(style.fontSize));
+            sample.dataset.ppcWeight = String(parseFloat(style.fontWeight));
+            if (!visible(price) && style.display !== 'contents') sample.dataset.ppcHidden = 'true';
+            for (let n = price; n && n !== card; n = n.parentElement) {
+                const s = getComputedStyle(n);
+                if (s.opacity === '0' || s.display === 'none') sample.dataset.ppcHidden = 'true';
+                if (s.textDecorationLine.includes('line-through')) sample.dataset.ppcStruck = 'true';
+            }
+        });
+        return copy.outerHTML;
+    };
     return {captcha, cities, total,
         busy:!!loader && (loader.getAttribute('aria-busy')==='true' || loader.matches('.ptui_loadable-content--loading_true,.ptui_loadable-content--loading')
             || find(list,'[aria-busy="true"],[data-test="loader"],.ptui_loadable-content__loader,.ptui_spinner').length > 0),
-        cards:cards.map(c => c.outerHTML),
+        cards:cards.map(renderedCard),
         pagination:pages?.outerHTML || '',
         empty:!!area && /товаров (по вашему запросу )?не найдено|в (этом разделе|этой категории) (пока )?нет товаров/i.test(area.innerText),
         children:!!area && find(area,'[data-test*="subcategor"] a[href^="/catalog/"], [data-test*="categor"] a[href^="/catalog/"]').length > 0
@@ -704,7 +666,7 @@ def extract(data, category, number, region, previous):
     codes = {i["code"] for i in items}
     if not codes or codes <= previous:
         raise SourceFormatError("Повтор списка без продвижения")
-    return "products", following, items
+    return ("mixed" if category.parent and data.get("children") else "products"), following, items
 
 
 class Crawl:
@@ -722,6 +684,21 @@ class Crawl:
         network = self.network
         if network.stopped:
             raise network.stopped
+        if target != "button" and page_number(category, target) != number:
+            raise SourceFormatError("Разрыв последовательности страниц")
+        if isinstance(page, BrowserChannel):
+            result = await page.request(
+                action="page", category=category.external_id, number=number, target=target
+            )
+            page.url = result["url"]
+            actual = page_number(category, page.url)
+            if actual != number and not (target == "button" and actual < number):
+                raise SourceFormatError("Изменился адрес категории")
+            self.page_total = result["total"]
+            rows = result["items"]
+            if rows and {r["code"] for r in rows} <= previous:
+                raise SourceFormatError("Повтор списка без продвижения")
+            return result["state"], result["next"], rows
         timeout = network.timeout * 1000
         response = None
         if target == "button":
@@ -755,17 +732,17 @@ class Crawl:
             raise SourceAccessError("Исчерпано время ожидания DOM", temporary=True) from None
         if network.stopped:
             raise network.stopped
-        if (
-            response
-            and response.status == 401
-            and not (data["cards"] or data["empty"] or data["children"])
-        ):
+        if response and response.status == 401 and network.main_status != 200:
             raise Stop(
                 "Петрович · HTTP 401 · проверка не открыла каталог",
                 401,
                 retry_after=retry_delay(response.headers.get("retry-after"))
                 if response.headers.get("retry-after")
                 else 0,
+            )
+        if network.main_status in (401, 403, 429):
+            raise Stop(
+                f"HTTP {network.main_status} · документ", network.main_status, temporary=False
             )
         self.page_total = data.get("total")
         actual = page_number(category, page.url)
@@ -850,11 +827,16 @@ class Crawl:
                 entry = dict(
                     number=number,
                     state=state,
+                    category=category.external_id,
+                    priced=[p["code"] for p in items if p["retail"] is not None],
                     next=following,
                     codes=codes,
                     observed_at=stamp,
                     url=page.url,
                     total=total,
+                    end_reason=None
+                    if following
+                    else ("site_count" if total is not None else state if not items else "no_next"),
                 )
                 await self.save(category.external_id, entry, items)
                 history.append(entry)
@@ -866,7 +848,8 @@ class Crawl:
     async def run(self, pages, categories, checkpoints):
         page = pages[0]
         consecutive = 0
-        for category in categories:
+        for source_category in categories:
+            category = moscow_category(source_category)
             history = checkpoints.setdefault(category.external_id, [])
             if history and not history[-1]["next"]:
                 continue
@@ -885,6 +868,8 @@ class Crawl:
                 entry = dict(
                     number=len(history) + 1,
                     state="error",
+                    category=category.external_id,
+                    observed_at=datetime.now(UTC).isoformat(),
                     next=None,
                     codes=[],
                     url=self.requested_url,
@@ -906,59 +891,45 @@ class Rows:
 
 
 def consolidate(records):
-    """Вход отсортирован по времени, каждая строка уже проверена. Отсутствие цены явно."""
-    last = records[-1].copy()
-    last["categories"] = list(dict.fromkeys(r["category"] for r in records))
+    """Последнее наблюдение задаёт цену и единицу вместе. Разделы храним все."""
+    ordered = sorted(records, key=lambda r: (r["observed_at"], r["category"], r["page"]))
+    last = ordered[-1].copy()
+    last["categories"] = list(dict.fromkeys(r["category"] for r in ordered))
     last["locations"] = [
-        {k: r[k] for k in ("category_url", "page", "observed_at")} for r in records
+        {k: r[k] for k in ("category_url", "page", "observed_at")} for r in ordered
     ]
-    conflicts = {}
-    for tariff in ("retail", "gold"):
-        # Пропуск блока тарифа в другой категории отличается от явно снятой цены.
-        for r in reversed(records):
-            if (r.get("unit"), r.get("price_quantity")) != (
-                last.get("unit"),
-                last.get("price_quantity"),
-            ):
-                break
-            if tariff in r.get("observed_tariffs", ("retail", "gold")):
-                last[tariff] = r[tariff]
-                break
-        amounts = list(dict.fromkeys(r[tariff] for r in records if r[tariff]))
-        if len(amounts) > 1:
-            conflicts[tariff] = amounts
-    if conflicts:
-        last["price_conflicts"] = conflicts
+    if len(ordered) > 1:
+        params = {}
+        for r in reversed(ordered):
+            for fact in r["param"]:
+                params.setdefault((fact["name"], fact["value"], fact.get("unit")), fact)
+        last["param"] = list(params.values())
+    prices = {(r["retail"], r["unit"], r["price_quantity"]) for r in ordered}
+    if len(prices) > 1:
+        last["price_conflicts"] = {
+            "retail": [
+                dict(
+                    amount=r["retail"],
+                    unit=r["unit"],
+                    quantity=r["price_quantity"],
+                    url=r["category_url"],
+                    page=r["page"],
+                    observed_at=r["observed_at"],
+                )
+                for r in ordered
+            ]
+        }
     return last
 
 
 class Petrovich:
-    def __init__(self, store, grid, timeout, region, gold_org):
-        self.region, self.gold_org = region, str(gold_org)
-        self.store, self.grid, self.timeout = store, grid, timeout
+    def __init__(self, store, browser, timeout, region):
+        self.region = region
+        self.store, self.browser, self.timeout = store, browser, timeout
 
     async def cleanup(self):
-        """Удаляем только сеансы этого источника после отзыва их конкретной аренды."""
-        for path in Path(tempfile.gettempdir()).glob("petrovich-*-*"):
-            owner = _OWNER.fullmatch(path.name.replace("-", ":"))
-            if (
-                owner
-                and path == artifact_path(owner[0])
-                and await self.store.orphaned(UUID(owner[1]), UUID(owner[2]))
-            ):
-                remove_artifacts(path)
-        async with httpx.AsyncClient(
-            base_url=self.grid.rstrip("/"), timeout=5, trust_env=False
-        ) as client:
-            response = await client.get("/status")
-            response.raise_for_status()
-            for node in response.json()["value"]["nodes"]:
-                for slot in node["slots"]:
-                    session = slot.get("session") or {}
-                    name = session.get("capabilities", {}).get("se:name", "")
-                    owner = _OWNER.fullmatch(str(name))
-                    if owner and await self.store.orphaned(UUID(owner[1]), UUID(owner[2])):
-                        await close_session(client, session["sessionId"])
+        """Жизненным циклом Chromium владеет служба хоста. Разрыв сокета закрывает сессию."""
+        return None
 
     async def register(self):
         if not REGISTRY.is_file():
@@ -967,14 +938,18 @@ class Petrovich:
             return None
         meta, _ = registry()
         settings = profile(meta, self.region)
-        settings["config"]["gold_organization_guid"] = self.gold_org
         return await self.store.register(KEY, "СТД «Петрович»", SITE, settings)
 
     async def snapshot(self, job, source, path, progress):
         meta, categories = registry()
         config = source["config"]
         region = config.get("price_region") or "Москва"
-        if config["registry"]["sha256"] != meta["sha256"] or source["full_catalog"]:
+        if (
+            region != "Москва"
+            or config.get("parser_version") != VERSION
+            or config["registry"]["sha256"] != meta["sha256"]
+            or source["full_catalog"]
+        ):
             raise SourceFormatError("Изменились реестр или профиль неполного каталога")
         checkpoints = await self.store.checkpoints(job)
         network = Network(self.timeout)
@@ -986,42 +961,70 @@ class Petrovich:
             completed=0,
             unique_codes=0,
             pages=0,
+            retail_prices=0,
+            missing_prices=0,
             duplicates=0,
         )
         failures = []
         current = {}
+        without_counter = {}
+
+        priced = set()
 
         def record(entry, earlier):
             if entry["state"] == "error":
                 counts["failed_categories"] += 1
-                if len(failures) < 12:
+                if len(failures) < len(categories):
                     failures.append(
-                        {"url": entry["url"], "page": entry["number"], "error": entry["error"]}
+                        {
+                            "category": entry["category"],
+                            "url": entry["url"],
+                            "page": entry["number"],
+                            "error": entry["error"],
+                        }
                     )
                 return
             counts["pages"] += 1
             if entry["next"]:
                 return
             counts["completed"] += 1
+            if entry.get("total") is None:
+                counts["without_total"] += 1
+                if entry.get("category"):
+                    without_counter[entry["category"]] = entry.get("end_reason", entry["state"])
             counts[entry["state"] + "_categories"] += 1
             # В публикацию и итоговое число кодов входят лишь полностью пройденные разделы.
             for mark in (*earlier, entry):
                 counts["duplicates"] += len(mark["codes"]) + len(seen)
                 seen.update(mark["codes"])
+                priced.update(mark.get("priced", []))
                 counts["duplicates"] -= len(seen)
             counts["unique_codes"] = len(seen)
+            counts["retail_prices"] = len(priced)
+            counts["missing_prices"] = len(seen) - len(priced)
 
         for history in checkpoints.values():
             if history:
                 counts["pages"] += len(history) - 1
                 record(history[-1], history[:-1])
 
+        start = monotonic()
+        already = counts["completed"]
+
         def status(stage):
+            advanced = counts["completed"] - already
             return dict(
                 counts,
                 **current,
                 stage=stage,
                 region=region,
+                estimated_seconds_left=int(
+                    (monotonic() - start)
+                    * (len(categories) - counts["completed"] - len(failures))
+                    / advanced
+                )
+                if advanced
+                else None,
                 incomplete=bool(failures),
                 failures=failures,
                 network=dict(network.report),
@@ -1045,20 +1048,22 @@ class Petrovich:
         await progress(job, **status("Открытие каталога"))
         if counts["completed"] + counts["failed_categories"] < len(categories):
             try:
-                async with tabs(self.grid, network) as pages:
+                async with tabs(self.browser, network) as pages:
                     await Crawl(network, region, save, before=before).run(
                         pages, categories, checkpoints
                     )
             except Stop as exc:
                 await self.store.blocked(job, exc, network.report)
                 raise
-            except (BrowserError, httpx.HTTPError) as exc:
+            except BrowserError as exc:
                 raise SourceAccessError("Прервано соединение с Chromium", temporary=True) from exc
         if not seen:
             raise SourceFormatError("Нет подтверждённых товаров. Предыдущий каталог сохранён")
         seen.clear()
+        priced.clear()
         checkpoints.clear()
         await progress(job, **status("Формирование снимка"))
+        counts["retail_prices"] = counts["missing_prices"] = 0
         with path.open("w", encoding="utf-8", newline="\n") as out:
             out.write(
                 json.dumps(dict(registry=meta, region=region, version=VERSION), ensure_ascii=False)
@@ -1068,12 +1073,13 @@ class Petrovich:
                 data = consolidate(group)
                 counts["price_discrepancies"] += int("price_conflicts" in data)
                 counts["retail_prices"] += int(bool(data["retail"]))
-                counts["gold_prices"] += int(bool(data["gold"]))
+                counts["missing_prices"] += int(not data["retail"])
                 counts["product_rows"] += 1
                 out.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
         if counts["product_rows"] != counts["unique_codes"]:
             raise SourceFormatError("Не совпало число кодов в снимке и на страницах")
         report = status("Неполный обход" if failures else "Обход завершён")
+        report["categories_without_counter"] = without_counter
         return SourcePriceList(
             None,
             Rows(path, config),

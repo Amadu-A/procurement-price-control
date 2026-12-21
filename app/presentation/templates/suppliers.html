@@ -1,5 +1,6 @@
 <!-- app/presentation/templates/suppliers.html -->
 {% extends "base.html" %}
+{% from "listing_progress.html" import progress_rows, next_run %}
 {% from "supplier_form.html" import supplier_editor, extra_source, advanced_source with context %}
 {% block action %}
 {% if operator %}<button class="button button--primary" type="button" data-add-supplier>＋ Добавить</button>{% endif %}
@@ -33,6 +34,8 @@
           {%- if listings -%}
             {%- set managed = listings[0] -%}
             {%- if managed.latest_job and managed.latest_job.status in ('queued','running') -%}Обновление каталога
+            {%- elif not managed.latest_job and not managed.next_refresh_at -%}Ожидает первого запуска
+            {%- elif managed.latest_job and managed.latest_job.status == 'cancelled' -%}Обход остановлен
             {%- elif managed.last_error -%}Проверьте результат обхода
             {%- elif managed.connection_ok -%}Обновление цен подключено
             {%- else -%}Обновление по расписанию{%- endif -%}
@@ -58,27 +61,25 @@
         {% set running = last and last.status in ('queued','running') %}
         <section class="form supplier-form" data-listing="{{ source.id }}" data-active-job="{{ last.id if running else '' }}">
           <h3>{{ source.name }}</h3>
-          <div>{{ source.config.price_region }} · {{ source.config.registry.categories|number }} категорий · по субботам в {{ source.refresh_time }} ({{ supplier_timezone }})</div>
-          <div>Следующий запуск · {{ source.next_refresh_at|local_moment(supplier_timezone) }}</div>
-          <div aria-live="polite" data-listing-progress>
-            {{ progress.stage or 'Ожидает первого запуска' }}
-            {% if last %} · Категорий {{ progress.completed|default(0) }} из {{ source.config.registry.categories }} · Страниц {{ progress.pages|default(0) }} · Кодов {{ progress.unique_codes|default(0) }} · Ошибок {{ progress.failed_categories|default(0) }} · {{ progress.elapsed_seconds|default(0) }} с{% endif %}
-          </div>
-          {% if last and last.status == 'succeeded' %}
-            <div>Новых предложений {{ progress.new_offers }} · С изменениями {{ progress.changed_items }} · Создано карточек {{ progress.new_products }}</div>
+          <div>{{ source.config.price_region }} · {{ source.config.registry.categories|number }} категорий{% if source.next_refresh_at %} · по субботам в {{ source.refresh_time }} МСК{% endif %}</div>
+          {{ next_run(source.next_refresh_at, source.refresh_time) }}
+          <strong aria-live="polite" data-listing-progress>{{ progress.stage or ('Обновление по расписанию' if source.next_refresh_at else 'Ожидает первого запуска') }}</strong>
+          {% if last %}
+            {{ progress_rows(progress, last.id, last.started_at, last.updated_at) }}
+            {% if last.status == 'succeeded' %}
+              <div>Новых предложений {{ progress.new_offers }} · С изменениями {{ progress.changed_items }} · Создано карточек {{ progress.new_products }}</div>
+            {% endif %}
+            {% if not running and (progress.incomplete or last.error) %}<div class="supplier-form__error">Неполный обход · {{ last.error or (progress.stage if last.status == 'cancelled' else source.last_error) or progress.stage }}</div>{% endif %}
           {% endif %}
-          {% if progress.incomplete or (last and last.error) %}<div class="supplier-form__error">Неполный обход · {{ last.error or source.last_error or progress.stage }}</div>{% endif %}
-          {% if progress.retry_at %}<div>Повтор возможен после {{ progress.retry_at }}</div>{% endif %}
-          {% if progress.failures %}<details><summary>Ошибки категорий</summary>{% for failure in progress.failures %}<p>{{ failure.url }} · стр. {{ failure.page }} · {{ failure.error }}</p>{% endfor %}</details>{% endif %}
           {% if operator %}
           <div class="form__row">
             {% if running %}
             <button type="button" class="button" data-listing-action="/jobs/{{ last.id }}/listing/cancel" title="Остановить сбор и сохранить полученные страницы">Остановить обход</button>
             {% else %}
-            {% if last and last.status in ('cancelled','failed') %}
+            {% if last and (last.status in ('cancelled','failed') or progress.incomplete) %}
             <button type="button" class="button" data-listing-action="/jobs/{{ last.id }}/listing/resume" title="Продолжить сохранённое задание с незавершённых страниц">Продолжить обход</button>
             {% endif %}
-            <button type="button" class="button button--primary" data-listing-action="/sources/{{ source.id }}/refresh" title="Начать новый полный обход только этого источника без изменения расписания">Обновить каталог</button>
+            <button type="button" class="button button--primary" data-listing-action="/sources/{{ source.id }}/refresh" title="Начать сбор всех разделов. После первой полной загрузки включится еженедельное обновление">Обновить каталог</button>
             {% endif %}
           </div>
           <p data-message role="status"></p>

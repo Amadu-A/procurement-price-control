@@ -3,11 +3,9 @@
 
 import asyncio
 import json
-import socket
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
-import httpx
 import pytest
 
 from app.infrastructure.sources import petrovich as p
@@ -58,108 +56,6 @@ def test_registry_validates_repeated_pairs_before_skipping(tmp_path):
         p.registry(path)
 
 
-@pytest.fixture
-def browser_request():
-    page = Page()
-    page.main_frame = SimpleNamespace(page=page)
-    network = p.Network(10)
-    network.navigation[page] = CAT.url
-
-    async def deliver(url, resource="document", method="GET"):
-        req = SimpleNamespace(
-            frame=page.main_frame,
-            resource_type=resource,
-            url=url,
-            method=method,
-            all_headers=AsyncMock(return_value={}),
-            post_data_buffer=None,
-        )
-        route = SimpleNamespace(request=req, fulfill=AsyncMock(), abort=AsyncMock())
-        await network.route(route)
-        return route
-
-    return network, deliver
-
-
-async def test_dns_stops_without_another_request(monkeypatch, browser_request):
-    resolve = MagicMock(side_effect=socket.gaierror(socket.EAI_NONAME, "DNS"))
-    monkeypatch.setattr(socket, "getaddrinfo", resolve)
-    network, deliver = browser_request
-    for _ in range(2):
-        request = await deliver(CAT.url)
-        request.abort.assert_awaited_once()
-    resolve.assert_called_once()
-    assert isinstance(network.stopped, p.Stop) and "DNS" in str(network.stopped)
-
-
-async def test_network_forwards_401_and_stops_on_final_refusal(monkeypatch, browser_request):
-    verification = p.SITE + "__qrator/validate"
-    challenge = b"<html>check in progress</html>"
-    sent = []
-
-    def handle(request):
-        sent.append((request.method, str(request.url)))
-        if request.method == "GET":
-            return httpx.Response(401, content=challenge, headers={"content-type": "text/html"})
-        return httpx.Response(403, headers={"retry-after": "600"})
-
-    monkeypatch.setattr(p, "PinnedTransport", lambda: httpx.MockTransport(handle))
-    network, deliver = browser_request
-    first = await deliver(CAT.url)
-    assert network.stopped is None
-    response = first.fulfill.await_args.kwargs
-    assert response["status"] == 401 and response["body"] == challenge
-    assert response["headers"]["content-type"] == "text/html"
-    first.abort.assert_not_awaited()
-
-    refused = await deliver(verification, "xhr", "POST")
-    refused.abort.assert_awaited_once()
-    assert network.stopped.http_status == 403
-    assert "POST petrovich.ru/__qrator/validate" in str(network.stopped)
-    assert network.stopped.retry_after == 600 and not network.stopped.temporary
-    blocked = await deliver(CAT.url)
-    blocked.abort.assert_awaited_once()
-    assert sent == [("GET", CAT.url), ("POST", verification)]
-    assert network.report["401"] == network.report["403"] == 1
-
-
-@pytest.mark.parametrize("error", [None, asyncio.CancelledError, TimeoutError, p.Stop])
-async def test_single_grid_tab_and_close(monkeypatch, error):
-    session = "b" * 32
-    requests = []
-
-    def handle(request):
-        requests.append((request.method, request.url.path))
-        return httpx.Response(200, json={"value": {"sessionId": session}})
-
-    client = httpx.AsyncClient
-    monkeypatch.setattr(
-        p.httpx, "AsyncClient", lambda **kw: client(**kw, transport=httpx.MockTransport(handle))
-    )
-    page = Page()
-    context = MagicMock(new_page=AsyncMock(return_value=page), route=AsyncMock(), close=AsyncMock())
-    browser = MagicMock(new_context=AsyncMock(return_value=context), close=AsyncMock())
-    manager = MagicMock()
-    manager.__aenter__.return_value.chromium.connect_over_cdp = AsyncMock(return_value=browser)
-    monkeypatch.setattr(p, "async_playwright", lambda: manager)
-
-    async def open_session():
-        async with p.tabs("http://grid.example", p.Network(10)) as tabs:
-            assert tabs == [page]
-            if error:
-                raise error("Остановка")
-
-    if error:
-        with pytest.raises(error):
-            await open_session()
-    else:
-        await open_session()
-    context.new_page.assert_awaited_once()
-    context.close.assert_awaited_once()
-    browser.close.assert_awaited_once()
-    assert requests == [("POST", "/session"), ("DELETE", f"/session/{session}")]
-
-
 @pytest.mark.parametrize(
     "real",
     [
@@ -176,6 +72,7 @@ async def test_single_grid_tab_and_close(monkeypatch, error):
 async def test_two_weekly_runs_and_midpoint_crash(tmp_path, monkeypatch, real):
     path = p.REGISTRY if real else synthetic(tmp_path / "registry.json")
     expected = list(dict.fromkeys(urls(json.loads(path.read_bytes())["nodes"])))
+    expected = [url.replace(p.SITE, p.MOSCOW) for url in expected]
     assert len(expected) == (2775 if real else 5)
     midpoint = len(expected) // 2
     active = maximum = 0
@@ -322,60 +219,3 @@ async def test_temporary_error_retries_only_current_page(monkeypatch):
     assert page.opened == [CAT.url, *([CAT.url + "?p=1"] * 3)]
     assert [call.args[1] for call in observed.await_args_list] == [10, 6]
     assert [call.args[1]["number"] for call in save.await_args_list] == [1, 2]
-
-
-async def test_grid_cleanup_checks_owner_and_retries(monkeypatch):
-    from uuid import uuid4
-
-    job, token = uuid4(), uuid4()
-    name = f"petrovich:{job.hex}:{token.hex}"
-    slots = [{"session": None}]
-    for ident, owner in (("ours", name), ("other", "other"), ("invalid", "petrovich:broken")):
-        slots.append({"session": {"sessionId": ident, "capabilities": {"se:name": owner}}})
-    refused = True
-    paths = []
-
-    def handle(request):
-        if request.method == "GET":
-            assert request.url.path == "/status"
-            return httpx.Response(200, json={"value": {"nodes": [{"slots": slots}]}})
-        paths.append(request.url.path)
-        return httpx.Response(503 if refused else 200)
-
-    client = httpx.AsyncClient
-    monkeypatch.setattr(
-        p.httpx, "AsyncClient", lambda **kw: client(**kw, transport=httpx.MockTransport(handle))
-    )
-    store = SimpleNamespace(orphaned=AsyncMock(side_effect=[False, True, True]))
-    adapter = p.Petrovich(store, "http://grid.example", 10, "Москва", "")
-    await adapter.cleanup()
-    store.orphaned.assert_awaited_once_with(job, token)
-    assert paths == []
-    with pytest.raises(httpx.HTTPStatusError):
-        await adapter.cleanup()
-    refused = False
-    await adapter.cleanup()
-    assert paths == ["/session/ours", "/session/ours"]
-
-
-async def test_artifacts_belong_to_expired_lease(tmp_path, monkeypatch):
-    from uuid import uuid4
-
-    job, token = uuid4(), uuid4()
-    monkeypatch.setattr(p.tempfile, "gettempdir", lambda: str(tmp_path))
-    owned = p.artifact_path(f"petrovich:{job.hex}:{token.hex}")
-    owned.mkdir()
-    (owned / "test.txt").write_text("ok", encoding="utf-8")
-    foreign = tmp_path / "petrovich-other-test"
-    foreign.mkdir()
-
-    client = httpx.AsyncClient
-    transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"value": {"nodes": []}}))
-    monkeypatch.setattr(p.httpx, "AsyncClient", lambda **kw: client(**kw, transport=transport))
-    store = SimpleNamespace(orphaned=AsyncMock(side_effect=[False, True]))
-    adapter = p.Petrovich(store, "http://grid.example", 10, "Москва", "")
-    await adapter.cleanup()
-    assert owned.is_dir()
-    store.orphaned.assert_awaited_once_with(job, token)
-    await adapter.cleanup()
-    assert not owned.exists() and foreign.is_dir()

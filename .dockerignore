@@ -2,6 +2,7 @@
 .git
 .env
 .tmp
+.runtime
 data
 examples/*
 !examples/petrovich_reestr.json

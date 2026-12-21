@@ -41,7 +41,7 @@ from app.domain.kpsr import KV, MATERIAL, characteristic
 from app.domain.kpsr_request import FAMILY, requested_mark
 from app.domain.kpsr_request import filters as valve_filters
 from app.domain.ld_fittings import ld_source_key
-from app.domain.source_schedule import next_check
+from app.domain.source_schedule import PETROVICH, next_check
 from app.domain.specification_quantities import number
 from app.domain.xlsx_profile import KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
 from app.infrastructure.database.catalog_cache import CatalogCache
@@ -1578,6 +1578,17 @@ class Catalog:
             )
             .join(sources, jobs.c.source_id == sources.c.id)
             .join(suppliers, suppliers.c.id == sources.c.supplier_id)
+            # Отказ до первой страницы прежней версии остаётся в журнале операций.
+            .where(
+                ~and_(
+                    sources.c.adapter == PETROVICH,
+                    jobs.c.status == "failed",
+                    func.coalesce(jobs.c.progress["pages"].astext, "0") == "0",
+                    jobs.c.parameters["parser_version"].astext.is_distinct_from(
+                        sources.c.config["parser_version"].astext
+                    ),
+                )
+            )
             .order_by(jobs.c.created_at.desc())
             .limit(limit)
         )
@@ -1610,6 +1621,7 @@ class Catalog:
                 suppliers.c.name.label("supplier_name"),
                 jobs.c.started_at,
                 jobs.c.finished_at,
+                jobs.c.updated_at,
                 listing.label("listing"),
                 active.c.status.label("active_status"),
                 active.c.progress,
@@ -1631,18 +1643,17 @@ class Catalog:
             progress = row.pop("progress")
             retry_at = row.pop("retry_at")
             if not row["listing"]:
-                for key in ("listing", "next_refresh_at", "active_status"):
+                for key in ("listing", "next_refresh_at", "active_status", "updated_at"):
                     row.pop(key)
                 continue
             if row["active_status"]:
-                due = retry_at or row["next_refresh_at"]
-                row["next_refresh_at"] = due
+                due = row["next_refresh_at"]
                 row["details"] = {
                     **row["details"],
                     **progress,
                     "job_status": row["active_status"],
                     "next_refresh_at": due.isoformat() if due else None,
                 }
-            elif row["listing"] and (scheduled := row["details"].get("next_refresh_at")):
-                row["next_refresh_at"] = datetime.fromisoformat(scheduled)
+                if retry_at:
+                    row["details"]["retry_at"] = retry_at.isoformat()
         return rows

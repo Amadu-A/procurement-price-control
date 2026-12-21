@@ -158,8 +158,8 @@ async def refresh(
 async def control_listing(
     request: Request, job_id: UUID, action: Literal["cancel", "resume"]
 ) -> JobAccepted:
-    await c(request).listings.control(job_id, actor(request), resume=action == "resume")
-    return job_link(job_id)
+    ident = await c(request).listings.control(job_id, actor(request), resume=action == "resume")
+    return job_link(ident)
 
 
 async def save_upload(container, file: UploadFile, target: Path) -> str:

@@ -139,7 +139,7 @@ def test_offline_prices_and_region():
     info = summary["analysis"]
     assert info["parsed"] == 1 and info["moscow"]["status"] == "rejected"
     item = info["examples"][0]
-    assert item["code"] == "603758" and item["retail"] == "517.00" and item["gold"] == "502.00"
+    assert item["code"] == "603758" and item["retail"] == "502.00" and "gold" not in item
     assert len(item["param"]) == 7 and not item["missing"]
 
 

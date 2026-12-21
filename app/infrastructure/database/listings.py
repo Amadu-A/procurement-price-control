@@ -6,13 +6,15 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, or_, select, text, update
+from sqlalchemy import delete, func, insert, or_, select, text, update
 
-from app.domain.source_schedule import next_check
+from app.domain.source_schedule import PETROVICH, current_listing, expired_checkpoint, next_check
 from app.infrastructure.database.jobs import LISTING_LEASE, Conflict, NotFound, log, now
 from app.infrastructure.database.schema import (
+    index_changes,
     jobs,
     listing_pages,
+    offers,
     outbox,
     sources,
     suppliers,
@@ -85,6 +87,14 @@ class Listings:
                 .mappings()
                 .one_or_none()
             )
+            if profile["adapter"] == PETROVICH:
+                # Маркер принадлежит этой серии. Шаблон и прежний срок не активируют план.
+                activated = bool(old and old["config"].get("listing_activated") is True)
+                profile = {
+                    **profile,
+                    "refresh_interval_hours": 168 if activated else 0,
+                    "config": {**profile["config"], "listing_activated": activated},
+                }
             if old:
                 if (
                     old["adapter"] != profile["adapter"]
@@ -96,17 +106,41 @@ class Listings:
                     raise Conflict(
                         "Изменение региона действующей серии требует отдельной сверки остатков"
                     )
+                changes = {}
                 if old["config"] != profile["config"]:
-                    if await conn.scalar(
-                        select(jobs.c.id).where(
-                            jobs.c.source_id == old["id"], jobs.c.status.in_(("running", "queued"))
+                    changes.update(config=profile["config"], revision=old["revision"] + 1)
+                if profile["adapter"] == PETROVICH:
+                    if old["refresh_interval_hours"] != profile["refresh_interval_hours"]:
+                        changes.update(
+                            refresh_interval_hours=profile["refresh_interval_hours"],
+                            next_refresh_at=next_check(profile, now(), self.queue.timezone),
                         )
-                    ):
-                        raise Conflict("Реестр изменился во время обхода")
+                if changes:
+                    active = (
+                        (
+                            await conn.execute(
+                                select(jobs)
+                                .where(
+                                    jobs.c.source_id == old["id"],
+                                    jobs.c.status.in_(("running", "queued")),
+                                )
+                                .with_for_update()
+                            )
+                        )
+                        .mappings()
+                        .one_or_none()
+                    )
+                    if active:
+                        expired = active["lease_until"] and active["lease_until"] < now()
+                        legacy_plan = (
+                            active["status"] == "queued" and active["actor"] == "scheduler"
+                        )
+                        if not (
+                            expired or legacy_plan
+                        ) or not await self.queue.discard_obsolete_listing(conn, old, active):
+                            raise Conflict("Реестр изменился во время обхода")
                     await conn.execute(
-                        update(sources)
-                        .where(sources.c.id == old["id"])
-                        .values(config=profile["config"], revision=old["revision"] + 1)
+                        update(sources).where(sources.c.id == old["id"]).values(**changes)
                     )
                 return old["id"]
             ident = uuid4()
@@ -129,7 +163,8 @@ class Listings:
             return ident
 
     async def checkpoints(self, job):
-        async with self.engine.connect() as conn:
+        """При восстановлении перечитываем раздел целиком, если устарела хоть одна страница."""
+        async with self.engine.begin() as conn:
             history = defaultdict(list)
             for key, entry in await conn.execute(
                 select(listing_pages.c.category, listing_pages.c.checkpoint)
@@ -137,6 +172,23 @@ class Listings:
                 .order_by(listing_pages.c.category, listing_pages.c.number)
             ):
                 history[key].append(entry)
+            if job.get("parameters", {}).get("registry_sha256"):
+                moment = now()
+                expired = [
+                    key
+                    for key, entries in history.items()
+                    if any(expired_checkpoint(mark, moment) for mark in entries)
+                ]
+                if expired:
+                    await self.queue.lock_active(conn, job)
+                    await conn.execute(
+                        delete(listing_pages).where(
+                            listing_pages.c.job_id == job["id"],
+                            listing_pages.c.category.in_(expired),
+                        )
+                    )
+                    for key in expired:
+                        del history[key]
             return history
 
     @asynccontextmanager
@@ -295,20 +347,88 @@ class Listings:
 
     async def latest(self, source_id):
         async with self.engine.connect() as conn:
-            ident = await conn.scalar(
-                select(jobs.c.id)
-                .where(jobs.c.source_id == source_id)
-                .order_by(jobs.c.created_at.desc())
-                .limit(1)
+            source = (
+                (await conn.execute(select(sources).where(sources.c.id == source_id)))
+                .mappings()
+                .one()
             )
-        return await self.queue.get(ident) if ident else None
+            last = (
+                (
+                    await conn.execute(
+                        select(jobs)
+                        .where(jobs.c.source_id == source_id)
+                        .order_by(jobs.c.created_at.desc())
+                        .limit(1)
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if not last or not current_listing(source, last):
+                return None
+            progress = dict(last["progress"])
+            if last["status"] == "succeeded" and source["adapter"] == PETROVICH:
+                # Считаем всю очередь активной серии, в том числе после сбоя Qdrant.
+                progress["index_pending"] = await conn.scalar(
+                    select(func.count(func.distinct(index_changes.c.product_id)))
+                    .select_from(index_changes)
+                    .join(offers, offers.c.product_id == index_changes.c.product_id)
+                    .where(offers.c.source_id == source_id)
+                )
+            visible = (
+                "id",
+                "source_id",
+                "filename",
+                "status",
+                "error",
+                "created_at",
+                "started_at",
+                "updated_at",
+                "finished_at",
+            )
+            return {**{key: last[key] for key in visible}, "progress": progress}
+
+    async def _continue_partial(self, conn, source, last, actor):
+        """У частично принятого прайса уже занят job_id. Переносим только завершённые разделы."""
+        ident = uuid4()
+        await self.queue.queue_job(conn, ident, source["id"], actor, source=source)
+        await conn.execute(
+            text("""
+            WITH complete AS (
+                SELECT category FROM listing_pages WHERE job_id=:previous GROUP BY category
+                HAVING bool_and(checkpoint->>'state'<>'error') AND count(*)=max(number)
+                AND max(number)=max(number) FILTER (WHERE checkpoint->>'next' IS NULL)
+            )
+            UPDATE listing_pages SET job_id=:next_id
+            WHERE job_id=:previous AND category IN (SELECT category FROM complete)
+        """),
+            {"previous": last["id"], "next_id": ident},
+        )
+        await log(
+            conn,
+            "listing_resume",
+            actor,
+            "succeeded",
+            job_id=ident,
+            source_id=source["id"],
+            details={"previous_job_id": str(last["id"])},
+        )
+        return ident
 
     async def control(self, ident, actor, resume):
         async with self.engine.begin() as conn:
             source_id = await conn.scalar(select(jobs.c.source_id).where(jobs.c.id == ident))
             if not source_id:
                 raise NotFound("Обход не найден")
-            revision = await self.queue.lock_source(conn, source_id)
+            source = (
+                (
+                    await conn.execute(
+                        select(sources).where(sources.c.id == source_id).with_for_update()
+                    )
+                )
+                .mappings()
+                .one()
+            )
             last = (
                 (
                     await conn.execute(
@@ -322,39 +442,50 @@ class Listings:
                 .mappings()
                 .one()
             )
-            if last["id"] != ident or not last["parameters"].get("listing"):
-                raise Conflict("Можно управлять только последним обходом")
+            if last["id"] != ident or not current_listing(source, last):
+                raise Conflict("Можно управлять только последним совместимым обходом")
             if resume:
-                if (
-                    last["status"] not in ("failed", "cancelled")
-                    or revision != last["parameters"]["retry_revision"]
-                ):
-                    raise Conflict("Профиль изменён или обход не остановлен")
+                if not source["enabled"] or not source["url"]:
+                    raise Conflict("Обновление для источника не подключено")
                 if last["retry_at"] and last["retry_at"] > now():
                     raise Conflict("Срок ожидания поставщика ещё не истёк")
+                if last["status"] == "succeeded" and last["progress"].get("incomplete"):
+                    return await self._continue_partial(conn, source, last, actor)
+                if last["status"] not in ("failed", "cancelled"):
+                    raise Conflict("Обход не остановлен")
                 await self.queue.resume_listing(conn, last, actor)
-                return
-            else:
-                if last["status"] not in ("running", "queued"):
-                    raise Conflict("Обход уже завершён")
+                return ident
+            if last["status"] not in ("running", "queued"):
+                raise Conflict("Обход уже завершён")
+            if (
+                source["adapter"] == PETROVICH
+                and source["next_refresh_at"]
+                and source["next_refresh_at"] <= now()
+            ):
+                # Пропущенный срок не должен немедленно возобновить отменённый проход.
                 await conn.execute(
-                    update(jobs)
-                    .where(jobs.c.id == ident)
-                    .values(
-                        status="cancelled",
-                        lease_until=None,
-                        lease_token=None,
-                        finished_at=now(),
-                        progress={
-                            **last["progress"],
-                            "stage": "Остановлено оператором",
-                            "incomplete": True,
-                        },
-                    )
+                    update(sources)
+                    .where(sources.c.id == source_id)
+                    .values(next_refresh_at=next_check(source, now(), self.queue.timezone))
                 )
-                await conn.execute(
-                    update(outbox).where(outbox.c.job_id == ident).values(sent_at=now())
+            progress = {
+                **last["progress"],
+                "stage": "Остановлено оператором",
+                "incomplete": True,
+            }
+            await conn.execute(
+                update(jobs)
+                .where(jobs.c.id == ident)
+                .values(
+                    status="cancelled",
+                    lease_until=None,
+                    lease_token=None,
+                    finished_at=now(),
+                    updated_at=func.clock_timestamp(),
+                    progress=progress,
                 )
+            )
+            await conn.execute(update(outbox).where(outbox.c.job_id == ident).values(sent_at=now()))
             await log(
                 conn,
                 "listing_cancel",
@@ -362,4 +493,6 @@ class Listings:
                 "succeeded",
                 job_id=ident,
                 source_id=source_id,
+                details=progress,
             )
+            return ident

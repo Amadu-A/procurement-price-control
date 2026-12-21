@@ -1,0 +1,47 @@
+<!-- app/presentation/templates/listing_progress.html -->
+{% macro progress_rows(data, job_id, started_at, updated_at) %}
+<div class="muted">Задание {{ job_id }} · {{ data.region or 'Москва' }}</div>
+<div>
+  Начало · <span data-listing-date="started_at">{{ started_at|local_moment('Europe/Moscow') }}</span> МСК ·
+  Данные на <span data-listing-date="updated_at">{{ updated_at|local_moment('Europe/Moscow') }}</span> МСК
+</div>
+<div>
+  Раздел <span data-listing-metric="current_category">{{ data.current_category|default('—') }}</span> ·
+  Страница <span data-listing-metric="current_page">{{ data.current_page|default('—') }}</span>
+</div>
+<div>
+  <strong data-listing-count>Категорий пройдено {{ data.completed|default(0) }} из {{ data.categories|default('—') }}</strong> ·
+  Страниц · <span data-listing-metric="pages">{{ data.pages|default(0) }}</span> ·
+  Ошибок категорий · <span data-listing-metric="failed_categories">{{ data.failed_categories|default(0) }}</span>
+</div>
+<div>
+  Уникальных кодов · <span data-listing-metric="unique_codes">{{ data.unique_codes|default(0) }}</span> ·
+  Дублей · <span data-listing-metric="duplicates">{{ data.duplicates|default(0) }}</span>
+</div>
+<div>
+  С розничной ценой · <span data-listing-metric="retail_prices">{{ data.retail_prices|default('—') }}</span> ·
+  Без цены · <span data-listing-metric="missing_prices">{{ data.missing_prices|default('—') }}</span>
+</div>
+<div data-listing-estimate {% if not data.estimated_seconds_left or data.error or data.incomplete %}hidden{% endif %}>
+  Осталось примерно <span>{{ ((data.estimated_seconds_left or 0) / 60)|round(0, 'ceil')|int }}</span> мин
+</div>
+{% if data.price_list_id %}
+  <div>Публикация · {{ 'без изменений' if data.unchanged_file else 'принята частично' if data.incomplete else 'принята' }}</div>
+  <div>Индексация · передано в очередь {{ data.index_changes|default('—') }} карточек{% if data.index_pending is defined %} · в ожидании по источнику {{ data.index_pending }}{% endif %}</div>
+{% endif %}
+{% if data.retry_at %}<div>Повтор возможен после {{ data.retry_at|local_moment('Europe/Moscow') }} МСК</div>{% endif %}
+{% if data.failures %}
+  <details>
+    <summary>Ошибки категорий</summary>
+    {% for failure in data.failures %}<p>{{ failure.category or failure.url }} · стр. {{ failure.page }} · {{ failure.error }}</p>{% endfor %}
+  </details>
+{% endif %}
+{% endmacro %}
+
+{% macro next_run(moment, clock='00:05') %}
+{% if moment %}
+  <div>Следующий запуск · {{ moment|local_moment('Europe/Moscow') }} МСК</div>
+{% else %}
+  <div>После первой полной загрузки — по субботам в {{ clock }} МСК</div>
+{% endif %}
+{% endmacro %}

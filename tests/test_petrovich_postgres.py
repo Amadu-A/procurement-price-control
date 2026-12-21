@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import func, select, update
@@ -47,11 +48,25 @@ async def index(container, ids):
     vectors.url = f"http://127.0.0.1:{port}"
     container.indexing.models = Embedding()
     await vectors.ensure(name, dict(size=2, model="test", preparation="test", probe=[1.0, 0.0]))
+    await vectors.switch(name + "_active", name)
     assert await container.indexing.batch(name, ids, 2) == 2
     assert await container.indexing.batch(name, ids, 2) == 0
     results = await vectors.search(name, [[1.0, 0.0], [0.0, 1.0]], 1)
     assert [r[0][0] for r in results] == ids
     return name
+
+
+async def reconcile(container, target, rows, expected):
+    """Сверяем все UUID снимка, включая карточки других поставщиков, и поисковые отпечатки."""
+    ids = sorted({str(row.product_id) for row in rows.values()})
+    assert await container.indexing.batch(target, ids, 2) == expected
+    assert await container.vectors.alias_target(target + "_active") == target
+    cards = await container.spec_catalog.cards(ids)
+    assert set(cards) == set(ids)
+    assert await container.vectors.fingerprints(target, ids) == {
+        pid: card["fingerprint"] for pid, card in cards.items()
+    }
+    print("Сверка ID каталога и Qdrant", ids, "изменено точек", expected)
 
 
 async def scheduled(c, sid):
@@ -141,7 +156,7 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
             }
 
     foreign = (await state(UUID(other["id"])))["001"]
-    cats = [CAT, p.Category("2", "Подборка", p.SITE + "catalog/2/", ("Подборка",))]
+    cats = [CAT, p.Category("2", "Подборка", p.MOSCOW + "catalog/2/", ("Подборка",))]
     meta = dict(sha256="unit", categories=2, complete=False)
     monkeypatch.setattr(p, "registry", lambda: (meta, cats))
     profile = p.profile(meta)
@@ -149,16 +164,18 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     assert sid == await c.listings.register(p.KEY, "СТД «Петрович»", p.SITE, profile)
     html = (await client.get("/suppliers", params=dict(q="Петрович"))).text
     assert "Петрович · каталог сайта" in html and "Обновить каталог" in html
-    assert "Обновление по расписанию" in html and "Обновление цен не подключено" not in html
+    assert "Ожидает первого запуска" in html and "Обновление цен не подключено" not in html
     assert await c.listings.latest(sid) is None
-    queued_id = await scheduled(c, sid)
+    assert not await c.jobs.schedule_due()
     url = f"/api/v1/sources/{sid}/refresh"
-    ident = UUID(ok(await client.post(url), 202)["id"])
-    assert ident == queued_id
+    clicks = await asyncio.gather(client.post(url), client.post(url))
+    ident = UUID(ok(clicks[0], 202)["id"])
+    assert ident == UUID(ok(clicks[1], 202)["id"])
     claimed, other_claim = await asyncio.gather(c.jobs.claim(ident), c.jobs.claim(ident))
     assert bool(claimed) != bool(other_claim)
     job, source = claimed or other_claim
-    assert source["id"] == sid and source["next_refresh_at"] > datetime.now(UTC)
+    assert source["id"] == sid and source["next_refresh_at"] is None
+    assert not source["config"]["listing_activated"]
     mark = dict(number=1, state="products", url=CAT.url, codes=["603758"], next=None)
 
     def product(code, name=None):
@@ -174,7 +191,7 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
             data.update(
                 name=name,
                 code=code,
-                url=p.SITE + f"product/{code}/",
+                url=p.MOSCOW + f"product/{code}/",
                 param=[
                     dict(name="Бренд", value=tag),
                     dict(name="Производитель", value=tag),
@@ -195,12 +212,14 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
         elapsed_seconds=27750,
         network={"bytes": 5056},
     )
-    await c.listings.save(job, CAT.external_id, mark, [product("603758")], progress)
+    first_pipe = product("603758")
+    mark["observed_at"] = first_pipe["observed_at"]
+    await c.listings.save(job, CAT.external_id, mark, [first_pipe], progress)
     active = ok(await client.get("/api/v1/operations"))[0]
     assert active["job_id"] == str(ident) and active["details"]["current_url"] == CAT.url
     html = (await client.get("/journal")).text
     assert "Категорий пройдено 1 из 2" in html and "7:42:30" in html
-    assert "5056 байт" in html and "Следующий запуск" in html and CAT.url in html
+    assert "5056 байт" in html and CAT.url in html
     job = await restart(c, job, mark, monkeypatch)
     base = f"/api/v1/jobs/{ident}"
     ok(await client.post(base + "/listing/cancel"), 202)
@@ -217,11 +236,11 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
         yield [type("Tab", (), {"url": CAT.url})()]
 
     async def open_page(self, page, category, *args):
-        if cycle == 6 and category != CAT:
+        if cycle == 6 and category.external_id != CAT.external_id:
             raise p.Stop("Ограничение частоты", 429, temporary=False, retry_after=3600)
         visited.append(category.external_id)
         page.url = category.url
-        if category == CAT:
+        if category.external_id == CAT.external_id:
             if cycle == 4:
                 raise p.SourceFormatError("Ошибка разметки")
             return "products", None, [dict(product("603758"), retail="535.00")]
@@ -246,7 +265,7 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
                     {"name": "Бренд", "value": tag + "NEW"},
                 ],
             )
-            batch[-1].update(retail=None, gold=None)
+            batch[-1].update(retail=None, availability=False)
         return "products", None, batch
 
     monkeypatch.setattr(p, "tabs", tabs)
@@ -258,6 +277,13 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
         return result["progress"], await state(sid)
 
     first, before = await run(ident)
+    activated = await c.catalog.get_source(sid)
+    assert activated["config"]["listing_activated"] and activated["refresh_interval_hours"] == 168
+    next_slot = activated["next_refresh_at"]
+    assert next_slot > datetime.now(UTC)
+    assert next_slot.astimezone(ZoneInfo("Europe/Moscow")).strftime("%w %H:%M") == "6 00:05"
+    assert sid == await c.listings.register(p.KEY, "СТД «Петрович»", p.SITE, profile)
+    assert (await c.catalog.get_source(sid))["next_refresh_at"] == next_slot
     assert "Новых предложений · 3" in (await client.get("/journal")).text
     assert visited == ["2"]
     assert (
@@ -265,9 +291,28 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     )
     assert before["0001"].product_id == foreign.product_id
     assert before["603758"].retail_price == 518
+    print(
+        "Единая тестовая карточка",
+        foreign.product_id,
+        "предложения Петровича и другого поставщика",
+        before["0001"].id,
+        foreign.id,
+    )
+    async with c.engine.connect() as conn:
+        details = await conn.scalar(
+            select(operations.c.details).where(
+                operations.c.source_id == sid, operations.c.action == "listing_discrepancy"
+            )
+        )
+        conflict = details["amounts"]["603758"]
+        assert conflict["selected"] == "518.00"
+        assert conflict["category_url"] == cats[1].url and conflict["observed_at"]
+        assert conflict["page"] == 1 and conflict["unit"] == "шт." and conflict["quantity"] == "1"
+        assert len(conflict["observations"]["retail"]) == 2
     ids = [str(before["603758"].product_id), str(foreign.product_id)]
     if os.getenv("PPC_TEST_QDRANT_PORT"):
         target = await index(c, ids)
+        await reconcile(c, target, before, 1)
 
     async def marks():
         async with c.engine.connect() as conn:
@@ -297,6 +342,7 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     assert after["603758"].retail_price == 535 and after["0002"].original_name == "Исполнение Б"
     if os.getenv("PPC_TEST_QDRANT_PORT"):
         assert await c.indexing.batch(target, ids, 2) == 0
+        await reconcile(c, target, after, 2)
 
     assert await marks() == previous_marks
     planner = c.identity.plan
@@ -308,6 +354,9 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     cycle = 3
     third, again = await run(await c.jobs.enqueue(sid, "operator"))
     assert third["new_versions"] == third["changed_items"] == 0 and len(again) == 4
+    assert third["index_changes"] == 0
+    if os.getenv("PPC_TEST_QDRANT_PORT"):
+        await reconcile(c, target, again, 0)
     cycle = 4
     partial, final = await run(await c.jobs.enqueue(sid, "operator"))
     assert partial["incomplete"] and partial["failed_categories"] == 1
@@ -373,20 +422,20 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     assert (await c.catalog.get_source(sid))["connection_http_status"] == 429
     assert (await client.post(f"/api/v1/jobs/{failed_id}/listing/resume")).status_code == 409
     assert await c.jobs.schedule_due() == 0
-    assert await scheduled(c, sid) == failed_id
-    deferred = await c.jobs.enqueue(sid, "operator")
-    assert deferred == failed_id and await c.jobs.claim(deferred) is None
     async with c.engine.begin() as conn:
         await conn.execute(
             update(jobs)
-            .where(jobs.c.id == deferred)
+            .where(jobs.c.id == failed_id)
             .values(retry_at=datetime.now(UTC) - timedelta(seconds=1))
         )
+    assert ok(await client.post(f"/api/v1/jobs/{failed_id}/listing/resume"), 202)["id"] == str(
+        failed_id
+    )
     cycle = 5
     visited.clear()
-    resumed, active = await c.jobs.claim(deferred)
+    resumed, active = await c.jobs.claim(failed_id)
     await run_listing(c, resumed, active)
-    assert visited == ["2"] and (await c.jobs.get(deferred))["status"] == "succeeded"
+    assert visited == ["2"] and (await c.jobs.get(failed_id))["status"] == "succeeded"
     assert not await c.listings.checkpoints(resumed)
     print(
         "Снимки",

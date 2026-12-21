@@ -69,7 +69,9 @@ class ImportStore:
             await self.lock_revision(conn, job, source)
             await self.mark_unchanged(conn, job, source, previous, download, reason)
 
-    async def mark_unchanged(self, conn, job, source, previous, download, reason) -> None:
+    async def mark_unchanged(
+        self, conn, job, source, previous, download, reason, *, listing_counts=None
+    ) -> None:
         snapshot = dict(previous["summary"])
         if download:
             if download.published_on:
@@ -85,6 +87,11 @@ class ImportStore:
                 )
             )
         summary = {**snapshot, reason: True}
+        if listing_counts is not None:
+            # Последний пропуск мог оказаться разделом без товаров. Даже при
+            # прежнем JSONL оцениваем полноту по текущему проходу.
+            summary.update(listing_counts, index_changes=0, reassigned_offers=0)
+            await self.clear_listings(conn, job, summary)
         if source["config"].get("parser") in {CATALOG, KFLEX_PROFILE}:
             summary["refreshed_characteristics"] = await refresh_missing_supplements(
                 conn, previous["id"], source["config"]["parser"]
@@ -101,6 +108,14 @@ class ImportStore:
             merged_products=0,
         )
         await self.jobs.finish(conn, job, summary=summary)
+
+    @staticmethod
+    async def clear_listings(conn, job, summary):
+        """При неполной публикации сохраняем страницы последнего прохода для продолжения."""
+        obsolete = select(jobs.c.id).where(jobs.c.source_id == job["source_id"])
+        if summary.get("incomplete"):
+            obsolete = obsolete.where(jobs.c.id != job["id"])
+        await conn.execute(delete(listing_pages).where(listing_pages.c.job_id.in_(obsolete)))
 
     @staticmethod
     def publication_date(previous, download: SourceDownload | None) -> str | None:
@@ -194,6 +209,7 @@ class ImportStore:
                 .limit(1)
             )
             same_file = bool(previous and previous["sha256"] == file.sha256)
+            listing = source["config"].get("listing")
             report["latest_published_on"] = self.publication_date(previous, file.download)
             if same_file and not report.get("published_on"):
                 report["published_on"] = previous["summary"].get("published_on")
@@ -204,10 +220,15 @@ class ImportStore:
                 and previous["summary"].get("import_profile_hash") == report["import_profile_hash"]
             ):
                 await self.mark_unchanged(
-                    conn, job, source, previous, file.download, "unchanged_file"
+                    conn,
+                    job,
+                    source,
+                    previous,
+                    file.download,
+                    "unchanged_file",
+                    listing_counts=parsed.counts if listing else None,
                 )
                 return
-            listing = source["config"].get("listing")
             retained = {} if listing else await self.retained_identity(conn, previous, parsed)
             if same_file:
                 await self.verify_reprocessed_keys(conn, previous, parsed)
@@ -295,13 +316,7 @@ class ImportStore:
                 )
             )
             if listing:
-                await conn.execute(
-                    delete(listing_pages).where(
-                        listing_pages.c.job_id.in_(
-                            select(jobs.c.id).where(jobs.c.source_id == source["id"])
-                        )
-                    )
-                )
+                await self.clear_listings(conn, job, summary)
             await self.jobs.finish(conn, job, summary=summary)
 
     async def rotate(self, source_id) -> None:

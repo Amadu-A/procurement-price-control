@@ -4,6 +4,63 @@
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+PETROVICH = "petrovich"
+MOSCOW_TIMEZONE = "Europe/Moscow"
+
+
+def listing_parameters(source) -> dict:
+    """Версия обхода связывает продолжение и восстановление с текущим профилем."""
+    params = {"listing": True, "retry_revision": source["revision"]}
+    if source["adapter"] == PETROVICH:
+        config = source["config"]
+        params.update(
+            parser_version=config.get("parser_version"),
+            registry_sha256=config["registry"]["sha256"],
+            price_region=config["price_region"],
+        )
+    return params
+
+
+def current_listing(source, job) -> bool:
+    """Прежний плановый отказ и старое задание не открывают доступ к новому обходу."""
+    if not source["config"].get("listing") or not job["parameters"].get("listing"):
+        return False
+    if source["adapter"] == PETROVICH:
+        if not source["config"].get("parser_version"):
+            return False
+        if job["actor"] != "operator" and not (
+            job["actor"] == "scheduler" and source["config"].get("listing_activated") is True
+        ):
+            return False
+    return all(job["parameters"].get(k) == v for k, v in listing_parameters(source).items())
+
+
+def activates_weekly(source, job, report) -> bool:
+    """Только полная публикация по инициативе оператора включает календарь."""
+    config = source["config"]
+    if source["adapter"] != PETROVICH or config.get("listing_activated") is True:
+        return False
+    registry = config["registry"]
+    return bool(
+        job["actor"] == "operator"
+        and current_listing(source, job)
+        and report.get("incomplete") is False
+        and report.get("failed_categories") == 0
+        and report.get("categories") == report.get("completed") == registry["categories"]
+        and report.get("registry", {}).get("sha256") == registry["sha256"]
+        and report.get("product_rows", 0) > 0
+        and (report.get("price_list_id") or report.get("unchanged_file"))
+    )
+
+
+def expired_checkpoint(entry: dict, now: datetime) -> bool:
+    """Неизвестное время наблюдения не позволяет безопасно продолжить снимок."""
+    try:
+        observed = datetime.fromisoformat(entry["observed_at"])
+    except (KeyError, TypeError, ValueError):
+        return True
+    return observed.tzinfo is None or observed <= now - timedelta(days=7)
+
 
 def next_check(source, now: datetime, timezone: str) -> datetime | None:
     """Пропускает уже прошедшие слоты, включая второй час при переводе часов назад."""
@@ -12,7 +69,7 @@ def next_check(source, now: datetime, timezone: str) -> datetime | None:
         return None
     if hours not in (24, 168):
         return now + timedelta(hours=hours)
-    zone = ZoneInfo(timezone)
+    zone = ZoneInfo(MOSCOW_TIMEZONE if source.get("adapter") == PETROVICH else timezone)
     day = now.astimezone(zone).date()
     if hours == 168:
         day += timedelta(days=(source["refresh_weekday"] - day.weekday()) % 7)

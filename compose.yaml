@@ -99,7 +99,7 @@ x-runtime: &runtime
     UPLOAD_MAX_CELLS: ${UPLOAD_MAX_CELLS}
     SUPPLIER_TIMEZONE: ${SUPPLIER_TIMEZONE}
     PETROVICH_PRICE_REGION: ${PETROVICH_PRICE_REGION}
-    PETROVICH_GOLD_ORGANIZATION_GUID: ${PETROVICH_GOLD_ORGANIZATION_GUID:-}
+    PETROVICH_SOCKET: ${PETROVICH_SOCKET}
     HTTP_TIMEOUT_SECONDS: ${HTTP_TIMEOUT_SECONDS}
     SUPPLIER_BROWSER_URL: ${SUPPLIER_BROWSER_URL}
     PRICE_PDF_MAX_PAGES: ${PRICE_PDF_MAX_PAGES}
@@ -181,6 +181,9 @@ services:
 
   procurement-worker:
     <<: *runtime
+    volumes:
+      - catalog_files:${DATA_DIR}
+      - ./.runtime/petrovich:/run/ppc-petrovich:ro
     restart: unless-stopped
     command: ["python", "-m", "app.workers.imports"]
     depends_on:

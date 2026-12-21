@@ -3,6 +3,7 @@
 
 from collections import Counter
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from itertools import batched
 from time import perf_counter
@@ -248,6 +249,17 @@ class SavedVersion(NamedTuple):
     description: int
 
 
+def listing_time(row: dict) -> datetime:
+    """Дата подтверждения товара на странице, включая возобновлённые обходы."""
+    try:
+        moment = datetime.fromisoformat(row["raw"]["observed_at"])
+    except (KeyError, ValueError, TypeError) as error:
+        raise SourceFormatError("Неизвестно время наблюдения товара в каталоге") from error
+    if moment.utcoffset() is None:
+        raise SourceFormatError("Время наблюдения товара в каталоге без часового пояса")
+    return moment
+
+
 class Publisher:
     def __init__(
         self,
@@ -277,7 +289,14 @@ class Publisher:
                 offers.c.supplier_id == source["supplier_id"], offers.c.is_available_in_source
             )
         )
-        return {**parsed.counts, **counts}
+        # Триггеры обновляют одну запись на карточку. Считаем только записи этой
+        # публикации до COMMIT, пока их не может забрать обработчик индекса.
+        counts["index_changes"] = await conn.scalar(
+            text(
+                "SELECT count(*) FROM product_index_changes WHERE xmin = pg_current_xact_id()::xid"
+            )
+        )
+        return {**parsed.counts, **counts, "price_region": source["config"]["price_region"]}
 
     async def listing_plan(self, conn, source, incoming, rows, price_id):
         """Для уже известного описания сохраняем привязку без нового сопоставления."""
@@ -286,8 +305,7 @@ class Publisher:
             for r in await conn.execute(
                 text("""
             SELECT o.source_item_key,o.product_id,o.is_available_in_source,
-                   old.payload->'_identity' AS facts,old.payload->'param' AS params,
-                   old.payload#>'{source_terms,additional_prices}' AS extra
+                   old.payload->'_identity' AS facts,old.payload->'param' AS params
             FROM supplier_offers o LEFT JOIN LATERAL (
                 SELECT i.original_payload AS payload FROM price_list_items i
                 WHERE i.offer_id=o.id AND i.source_id=o.source_id AND i.is_primary AND i.price_list_id IS NOT NULL
@@ -306,11 +324,17 @@ class Publisher:
             row = data[key[1]]
             if previous:
                 row["parameters_changed"] = previous.params != row["raw"].get("param")
-                row["extra_price_changed"] = previous.extra != row["raw"]["source_terms"].get(
-                    "additional_prices"
-                )
             if differences := row["raw"].get("price_conflicts"):
-                conflicts[key[1]] = differences
+                conflicts[key[1]] = {
+                    "observations": differences,
+                    "decision": "Принята цена с единицей последнего наблюдения",
+                    "selected": row["values"].get("retail_price"),
+                    "unit": row["values"].get("price_unit"),
+                    "quantity": row["values"].get("price_quantity"),
+                    "category_url": row["raw"]["category_url"],
+                    "page": row["raw"]["page"],
+                    "observed_at": row["raw"]["observed_at"],
+                }
             if previous is None or previous.facts != facts:
                 pending.append((key, facts, context))
             else:
@@ -431,6 +455,7 @@ class Publisher:
                         "price_list_id": price_id,
                         "offer_id": links[item_key(row)][0],
                         "offer_version_id": links[item_key(row)][1],
+                        **({"observed_at": listing_time(row)} if listing else {}),
                         "sheet_name": row["sheet"],
                         "row_number": row["row"],
                         "source_item_key": item_key(row),
@@ -579,6 +604,7 @@ class Publisher:
     ) -> None:
         if current is None:
             current = await self.saved_versions(conn, source["id"], [item_key(row) for row in rows])
+        listing = source["config"].get("listing")
         new_offers, new_versions, updates = [], [], []
         for row in rows:
             val = row["values"]
@@ -605,9 +631,14 @@ class Publisher:
                 "source_group_path": " / ".join(val.get("category_path", [])) or None,
                 "product_url": val.get("info_url"),
             }
+            if listing:
+                offer_values["last_seen_at"] = listing_time(row)
             if not old:
                 new_offers.append(offer_values)
-            commercial = price_record(val, "web" if source["kind"] == "web" else "price_list")
+            # Опубликованный JSONL — локальный прайс. Тип web направляет утверждение
+            # спецификации на повторную проверку интернет-страницы продавца.
+            direct_web = source["kind"] == "web" and not listing
+            commercial = price_record(val, "web" if direct_web else "price_list")
             if row["raw"].get("source_terms"):
                 commercial["source_terms"] = row["raw"]["source_terms"]
             descriptive = {
@@ -644,10 +675,7 @@ class Publisher:
                     or description != old.description
                     or row.get("parameters_changed", False)
                 )
-                totals["price_changes"] += int(
-                    tuple(commercial[k] for k in _PRICES) != old.prices
-                    or row.get("extra_price_changed", False)
-                )
+                totals["price_changes"] += int(tuple(commercial[k] for k in _PRICES) != old.prices)
             if old and old.value_hash == signature:
                 version_id = old.version_id
                 totals["unchanged_prices"] += 1
@@ -661,6 +689,7 @@ class Publisher:
                         "id": version_id,
                         "offer_id": ident,
                         "value_hash": signature,
+                        **({"created_at": offer_values["last_seen_at"]} if listing else {}),
                         **commercial,
                     }
                 )
@@ -691,7 +720,7 @@ class Publisher:
                 index_elements=[offers.c.id],
                 set_={
                     **{f: statement.excluded[f] for f in editable},
-                    "last_seen_at": func.now(),
+                    "last_seen_at": statement.excluded.last_seen_at if listing else func.now(),
                     "updated_at": func.now(),
                 },
             )

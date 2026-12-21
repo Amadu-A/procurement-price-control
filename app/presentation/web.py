@@ -2,6 +2,7 @@
 """Серверные страницы для каталога и рабочих операций."""
 
 from base64 import b64encode
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
@@ -16,6 +17,7 @@ from pydantic import BeforeValidator
 
 from app.domain.catalog import normalized
 from app.domain.characteristics import NUM, RANGE
+from app.domain.source_schedule import PETROVICH
 from app.domain.specification_prices import money as rounded_money
 from app.presentation.catalog_api import c
 from app.presentation.onec_kit import build_sha, package
@@ -88,6 +90,11 @@ def characteristic_value(fact: dict) -> str:
 
 
 def local_moment(value, timezone: str) -> str:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return "—"
     return value.astimezone(ZoneInfo(timezone)).strftime("%d.%m.%Y %H:%M") if value else "—"
 
 
@@ -291,12 +298,19 @@ async def suppliers(request: Request, q: str = Query("", max_length=240)):
 @router.get("/prices")
 async def prices(request: Request):
     catalog = c(request).catalog
+    operator = request.session.get("operator")
+    owners = await catalog.supplier_choices() if operator else []
+    sources = await catalog.source_choices() if operator else []
+    # Запуск обхода доступен в карточке. Отдельные прайсы того же поставщика остаются здесь.
+    managed = {r["supplier_id"] for r in sources if r.get("parser") == PETROVICH}
+    choices = [r for r in sources if r.get("parser") != PETROVICH]
+    managed.difference_update(r["supplier_id"] for r in choices)
     return page(
         request,
         "prices",
         "Прайсы",
-        suppliers=await catalog.supplier_choices() if request.session.get("operator") else [],
-        sources=await catalog.source_choices() if request.session.get("operator") else [],
+        suppliers=[r for r in owners if r["id"] not in managed],
+        sources=choices,
         jobs=await catalog.job_list(),
     )
 

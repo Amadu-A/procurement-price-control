@@ -144,7 +144,7 @@ def offline(data: dict) -> dict:
     samples = list(goods.values())[:3]
     for sample in samples:
         sample["missing"] = [
-            key for key in ("name", "url", "unit", "retail", "gold", "param") if not sample.get(key)
+            key for key in ("name", "url", "unit", "retail", "param") if not sample.get(key)
         ]
     return dict(
         parsed=valid,
@@ -152,7 +152,6 @@ def offline(data: dict) -> dict:
         errors=dict(issues),
         moscow=full,
         with_retail=sum(bool(v["retail"]) for v in goods.values()),
-        with_gold=sum(bool(v["gold"]) for v in goods.values()),
         examples=samples,
     )
 

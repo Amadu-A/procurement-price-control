@@ -56,6 +56,9 @@ PY
 fi
 
 "${compose[@]}" build procurement-api
+if [[ -f examples/petrovich_reestr.json ]]; then
+    bash scripts/petrovich-browser.sh install
+fi
 # Миграции выполняет штатный контейнер API перед открытием HTTP.
 "${compose[@]}" up -d --wait postgres
 "${compose[@]}" up -d procurement-qdrant
@@ -82,6 +85,27 @@ else:
     raise SystemExit("API не открыл HTTP после миграций")
 PY
 "${compose[@]}" up -d --wait procurement-api procurement-worker
+if [[ -f examples/petrovich_reestr.json ]]; then
+    "${compose[@]}" exec -T procurement-worker python - <<'PY'
+import asyncio
+from pathlib import Path
+from app.infrastructure.sources import petrovich as p
+from app.settings import Settings
+
+async def verify():
+    reader, writer = await asyncio.open_unix_connection(Settings().petrovich_socket)
+    try:
+        info = await p.BrowserChannel(reader, writer, p.Network(5)).request(action="blank",version=p.VERSION)
+        if not (info["ready"] and info["registry"]==p.registry()[0]["sha256"]
+                and info["revision"]==Path("BUILD_SHA").read_text().strip()):
+            raise RuntimeError("Обработчик каталога не готов")
+        print("Петрович · браузер готов, реестр и версия подтверждены")
+    finally:
+        writer.close()
+        await writer.wait_closed()
+asyncio.run(asyncio.wait_for(verify(), 50))
+PY
+fi
 if ! "${compose[@]}" up -d --wait --wait-timeout 90 procurement-browser; then
     printf 'Chromium недоступен. Динамические публикации потребуют повторного обновления.\n' >&2
 fi
