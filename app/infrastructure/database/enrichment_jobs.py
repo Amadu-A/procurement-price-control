@@ -10,8 +10,14 @@ from sqlalchemy import text
 from app.domain.catalog_characteristics import triplet
 from app.domain.catalog_enrichment import PROMPT_VERSION, VALIDATION_VERSION
 from app.domain.characteristics import dictionary
+from app.infrastructure.database.active_offers import active_offer_sql
 from app.infrastructure.database.characteristics import refresh_products
-from app.infrastructure.database.enrichment_inputs import ELIGIBLE, inputs, next_products
+from app.infrastructure.database.enrichment_inputs import (
+    ELIGIBLE,
+    OFFER_TABLES,
+    inputs,
+    next_products,
+)
 from app.infrastructure.database.jobs import Conflict, log
 from app.infrastructure.database.product_identity import catalog_lock
 
@@ -67,10 +73,11 @@ async def add_items(conn, jid, ids):
 async def enqueue_selective(conn, price_id):
     """Включает также новые предложения на старых карточках, не ставит в очередь смену цены."""
     ids = await conn.scalars(
-        text("""
-        SELECT DISTINCT o.product_id FROM price_list_items i
-        JOIN supplier_offers o ON o.id=i.offer_id
-        WHERE i.price_list_id=:price AND i.is_primary AND o.is_available_in_source
+        text(f"""
+        SELECT DISTINCT o.product_id FROM {OFFER_TABLES}
+        JOIN products p ON p.id=o.product_id
+        JOIN price_list_items i ON i.offer_id=o.id AND i.source_id=o.source_id
+        WHERE i.price_list_id=:price AND i.is_primary AND {active_offer_sql()}
           AND i.original_payload->>'needs_enrichment'='true'
           AND (o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale')
     """),
@@ -122,10 +129,12 @@ async def invalidate_changed(conn, source_id):
     while True:
         rows = (
             await conn.execute(
-                text("""SELECT id,product_id FROM supplier_offers WHERE source_id=:source
-            AND characteristic_extraction IS NOT NULL AND NOT (characteristic_extraction ? 'stale')
-            AND is_available_in_source AND (CAST(:after AS uuid) IS NULL OR id>:after)
-            ORDER BY id LIMIT 500"""),
+                text(f"""SELECT o.id,o.product_id FROM {OFFER_TABLES}
+            JOIN products p ON p.id=o.product_id
+            WHERE o.source_id=:source AND {active_offer_sql()}
+            AND o.characteristic_extraction IS NOT NULL AND NOT (o.characteristic_extraction ? 'stale')
+            AND (CAST(:after AS uuid) IS NULL OR o.id>:after)
+            ORDER BY o.id LIMIT 500"""),
                 dict(source=source_id, after=after),
             )
         ).all()

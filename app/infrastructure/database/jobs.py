@@ -17,6 +17,7 @@ from app.domain.source_schedule import (
     retry_time,
 )
 from app.domain.xlsx_profile import KPSR_PROFILE
+from app.infrastructure.database.active_offers import active_offer
 from app.infrastructure.database.schema import (
     jobs,
     listing_pages,
@@ -24,8 +25,10 @@ from app.infrastructure.database.schema import (
     operations,
     outbox,
     price_lists,
+    products,
     requests,
     sources,
+    suppliers,
 )
 
 LISTING_LEASE = timedelta(seconds=120)
@@ -94,10 +97,14 @@ class JobRepository:
                     raise Conflict("Дождитесь регистрации обновлённого профиля каталога")
             if offer_id is not None:
                 if source["kind"] != "openapi" or not await conn.scalar(
-                    select(offers.c.id).where(
+                    select(offers.c.id)
+                    .join(products, products.c.id == offers.c.product_id)
+                    .join(sources, sources.c.id == offers.c.source_id)
+                    .join(suppliers, suppliers.c.id == offers.c.supplier_id)
+                    .where(
+                        active_offer(),
                         offers.c.id == offer_id,
                         offers.c.source_id == source_id,
-                        offers.c.is_available_in_source,
                         offers.c.sku == offers.c.source_item_key,
                     )
                 ):

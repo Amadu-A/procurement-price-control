@@ -8,7 +8,9 @@ from uuid import uuid4
 from sqlalchemy import text
 
 from app.domain.characteristics import dictionary, key
+from app.infrastructure.database.active_offers import active_offer_sql
 from app.infrastructure.database.characteristics import refresh_products
+from app.infrastructure.database.enrichment_inputs import ACTIVE_FOR_PRODUCT
 from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.term_registry import dump
 
@@ -23,8 +25,10 @@ async def cohort(conn):
         return pinned
     ids = list(
         await conn.scalars(
-            text("""SELECT DISTINCT z.product_id FROM supplier_sources s CROSS JOIN LATERAL
-      (SELECT o.product_id FROM supplier_offers o WHERE o.source_id=s.id AND o.is_available_in_source LIMIT 14) z WHERE s.enabled""")
+            text(f"""SELECT DISTINCT z.product_id FROM supplier_sources src
+      JOIN suppliers s ON s.id=src.supplier_id CROSS JOIN LATERAL
+      (SELECT o.product_id FROM supplier_offers o JOIN products p ON p.id=o.product_id
+       WHERE o.source_id=src.id AND {active_offer_sql()} LIMIT 14) z""")
         )
     )
     for clause in (
@@ -37,7 +41,7 @@ async def cohort(conn):
             ids.extend(
                 await conn.scalars(
                     text(
-                        "SELECT p.id FROM products p WHERE p.archived_at IS NULL AND "
+                        f"SELECT p.id FROM products p WHERE p.archived_at IS NULL AND EXISTS ({ACTIVE_FOR_PRODUCT}) AND "
                         + clause
                         + " ORDER BY p.id LIMIT 140"
                     )
@@ -83,10 +87,8 @@ async def select_batch(conn, selector, after):
         parts.append("p.id>=:lo")
     if args["hi"]:
         parts.append("p.id<=:hi")
-    if args["source"]:
-        parts.append(
-            "EXISTS(SELECT FROM supplier_offers o WHERE o.product_id=p.id AND o.source_id=:source AND o.is_available_in_source)"
-        )
+    source_filter = " AND o.source_id=:source" if args["source"] else ""
+    parts.append(f"EXISTS ({ACTIVE_FOR_PRODUCT}{source_filter})")
     if args["ids"] is not None:
         parts.append("p.id=ANY(CAST(:ids AS uuid[]))")
     fields = (

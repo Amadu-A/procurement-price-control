@@ -10,13 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.domain.catalog import fingerprint, json_value
 from app.domain.pricing import applies
-from app.infrastructure.database.catalog import current_source
+from app.infrastructure.database.active_offers import active_offer
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.schema import (
     mappings,
     observations,
     offers,
+    products,
     requests,
     reviews,
     sources,
@@ -170,13 +171,13 @@ class OneCRepository:
                             *[c for c in versions.c if c.name != "offer_id"],
                         )
                         .join(versions, offers.c.current_version_id == versions.c.id)
+                        .join(products, offers.c.product_id == products.c.id)
                         .join(sources, offers.c.source_id == sources.c.id)
                         .join(suppliers, offers.c.supplier_id == suppliers.c.id)
                         .where(
-                            current_source(),
+                            active_offer(),
                             offers.c.id.in_([line["offer_id"] for line in data["lines"]]),
                             offers.c.supplier_id == data["supplier_id"],
-                            offers.c.is_available_in_source.is_(True),
                         )
                     )
                 )
@@ -245,13 +246,13 @@ class OneCRepository:
                     (
                         await conn.execute(
                             select(offers.c.id, offers.c.current_version_id)
+                            .join(products, offers.c.product_id == products.c.id)
                             .join(sources, offers.c.source_id == sources.c.id)
                             .join(suppliers, offers.c.supplier_id == suppliers.c.id)
                             .where(
-                                current_source(),
+                                active_offer(),
                                 offers.c.id.in_(required),
                                 offers.c.supplier_id == row["supplier_id"],
-                                offers.c.is_available_in_source.is_(True),
                             )
                             .with_for_update(of=offers)
                         )

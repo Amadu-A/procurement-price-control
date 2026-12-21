@@ -127,13 +127,8 @@
       {% endif %}
       {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech or terms.adl %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>{% elif not terms.adl %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
     </section>
-    {% else %}
-      {% for reference in group.history if reference.reference_only %}
-      <p class="muted">Справочно · прежний XLSX</p>
-      {{ display_quote(reference.quote) }}
-      {% else %}<p class="muted">Отсутствует в текущем прайсе</p>{% endfor %}
     {% endfor %}
-    <details data-history><summary title="Посмотреть наблюдения всех источников поставщика">История цен</summary>
+    <details data-history><summary title="Посмотреть историю действующих предложений поставщика">История цен</summary>
       {% for offer in group.history %}<span hidden data-history-offer="{{ offer.id }}" data-source-name="{{ offer.source_name }}" data-sku="{{ offer.sku or '' }}"></span>{% endfor %}
       <div data-history-content aria-live="polite"></div>
     </details>

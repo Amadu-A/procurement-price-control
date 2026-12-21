@@ -221,6 +221,43 @@ class SpecificationNames:
         for i in range(0, len(pending), size):
             await part(pending[i : i + size])
 
+    async def _active_vectors(
+        self,
+        collection: str,
+        vectors: list[list[float]],
+        cards: dict[str, dict],
+        ranked: list[list[tuple[str, float]]],
+    ) -> None:
+        """Добираем соседей только для неполных строк, сохраняя порядок и оценки Qdrant."""
+        limit = self.settings.spec_top_k
+        pending = list(range(len(vectors)))
+        offset, size = 0, limit
+        seen = [set() for _ in vectors]
+        while pending:
+            pages = await self.index.search(
+                collection, [vectors[i] for i in pending], size, offset=offset
+            )
+            # В индексе допустимы ещё не обновлённые точки. Проверка всегда в PostgreSQL.
+            ids = {pid for page in pages for pid, _ in page} - cards.keys()
+            if ids:
+                cards.update(await self.catalog.cards(ids, structured=True))
+            refill = []
+            for i, page in zip(pending, pages, strict=True):
+                previous = len(seen[i])
+                for pid, score in page:
+                    if pid in seen[i]:
+                        continue
+                    seen[i].add(pid)
+                    if pid in cards:
+                        ranked[i].append((pid, score))
+                        if len(ranked[i]) == limit:
+                            break
+                if len(ranked[i]) < limit and len(page) == size and len(seen[i]) > previous:
+                    refill.append(i)
+            pending = refill
+            offset += size
+            size = min(size * 2, 512)
+
     @timed
     async def match(self, rows, features, collection):
         results = {}
@@ -248,10 +285,11 @@ class SpecificationNames:
                     },
                 }
             ranked = [[] for _ in selected]
+            cards = {}
             if collection:
                 try:
                     vectors = await self.models.embed(texts)
-                    ranked = await self.index.search(collection, vectors, self.settings.spec_top_k)
+                    await self._active_vectors(collection, vectors, cards, ranked)
                 except (SearchUnavailable, TimeoutError):
                     for row in selected:
                         features[str(row["row_id"])]["vector_error"] = True
@@ -270,7 +308,6 @@ class SpecificationNames:
                     "technical": len(channels[":technical"]),
                 }
 
-            cards = {}
             for attempt in range(2):
                 if not additional:
                     break
@@ -291,8 +328,9 @@ class SpecificationNames:
                 for row, k, candidates, fresh in active:
                     previous = features[k].get("candidates", []) if attempt else []
                     # Не разрешаем расширению скрыть неоднозначность первой выдачи.
+                    pool = candidates if previous else fresh
                     choice, report = evaluate(
-                        row, features[k], candidates if previous else fresh, cards
+                        row, features[k], [pair for pair in pool if pair[0] in cards], cards
                     )
                     features[k]["candidates"] = report
                     features[k]["searched"] = True

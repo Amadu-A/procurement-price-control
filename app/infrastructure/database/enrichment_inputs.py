@@ -6,24 +6,29 @@ from sqlalchemy import text
 from app.domain.catalog_characteristics import raw_parameters
 from app.domain.catalog_enrichment import input_hash
 from app.domain.characteristics import key
+from app.infrastructure.database.active_offers import active_offer_sql
 
-OTHER = """s.archived_at IS NULL AND NOT EXISTS
+OFFER_TABLES = """supplier_offers o JOIN suppliers s ON s.id=o.supplier_id
+    JOIN supplier_sources src ON src.id=o.source_id"""
+ACTIVE_FOR_PRODUCT = f"SELECT 1 FROM {OFFER_TABLES} WHERE {active_offer_sql()}"
+# Для эталонной номенклатуры по-прежнему достаточно структурированных полей без VLM.
+OTHER = """NOT EXISTS
     (SELECT 1 FROM supplier_sources vi WHERE vi.supplier_id=o.supplier_id AND vi.adapter='vi_openapi')
-    AND NOT EXISTS (SELECT 1 FROM supplier_sources src WHERE src.id=o.source_id
-                    AND src.config->>'structured_only'='true')"""
+    AND src.config->>'structured_only' IS DISTINCT FROM 'true'"""
 ELIGIBLE = f"""p.archived_at IS NULL AND EXISTS
-    (SELECT 1 FROM supplier_offers o JOIN suppliers s ON s.id=o.supplier_id WHERE o.product_id=p.id
-     AND o.is_available_in_source AND {OTHER} AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid)))
+    ({ACTIVE_FOR_PRODUCT} AND {OTHER} AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid)))
     AND NOT (coalesce(p.attributes#>>'{{characteristic_provenance,authoritative}}','false')='true'
+             AND EXISTS ({ACTIVE_FOR_PRODUCT}
+                 AND o.supplier_id::text=p.attributes#>>'{{characteristic_provenance,reference_group,0}}'
+                 AND coalesce(nullif(o.sku,''),o.id::text)=p.attributes#>>'{{characteristic_provenance,reference_group,1}}')
              AND CASE WHEN p.attributes->'characteristic_provenance' ? 'text_names'
                  THEN EXISTS (SELECT 1 FROM jsonb_array_elements(p.attributes->'characteristics') f
                    WHERE f->>'name' <> 'Единица измерения' AND NOT
                    ((p.attributes#>'{{characteristic_provenance,text_names}}') ? (f->>'name')))
                  ELSE p.attributes @? '$.characteristics[*] ? (@.name != "Единица измерения")' END)"""
-UNPROCESSED = """NOT EXISTS (SELECT 1 FROM supplier_offers done WHERE done.product_id=p.id
-    AND done.is_available_in_source AND done.characteristic_extraction IS NOT NULL
-    AND NOT EXISTS (SELECT 1 FROM supplier_sources src WHERE src.id=done.source_id AND src.config->>'structured_only'='true')
-    AND NOT (done.characteristic_extraction ? 'stale'))"""
+UNPROCESSED = f"""NOT EXISTS ({ACTIVE_FOR_PRODUCT}
+    AND o.characteristic_extraction IS NOT NULL AND src.config->>'structured_only' IS DISTINCT FROM 'true'
+    AND NOT (o.characteristic_extraction ? 'stale'))"""
 
 CATEGORY = """CASE WHEN p.name ~* 'флан(ец|цы)' THEN 'фланцы'
     WHEN p.name ~* 'манометр|термометр|измерител|счетчик|счётчик' THEN 'приборы'
@@ -59,17 +64,17 @@ async def inputs(conn, ids, supplier=None, *, offer_ids=None, selective_only=Fal
         o.mpn_raw mpn,o.original_brand brand,o.original_manufacturer manufacturer,o.source_group_path category,
         obs.description,obs.params,o.characteristic_extraction previous,
         CASE WHEN CAST(:offer_ids AS uuid[]) IS NOT NULL THEN o.id END o_key
-        FROM products p JOIN supplier_offers o ON o.product_id=p.id
-        JOIN suppliers s ON s.id=o.supplier_id
+        FROM {OFFER_TABLES} JOIN products p ON o.product_id=p.id
         LEFT JOIN LATERAL (SELECT coalesce(i.original_payload->'_identity'->>'technical_characteristics',
             i.original_payload->>'technical_characteristics',i.original_payload->>'description') description,
             i.original_payload->'param' params, (i.original_payload->>'needs_enrichment'='true') IS TRUE requested
-            FROM price_list_items i WHERE i.offer_id=o.id AND i.is_primary AND i.price_list_id IS NOT NULL
+            FROM price_list_items i WHERE i.offer_id=o.id AND i.source_id=o.source_id
+            AND i.is_primary AND i.price_list_id IS NOT NULL
             ORDER BY i.id DESC LIMIT 1) obs ON true
-        WHERE p.id=ANY(CAST(:ids AS uuid[])) AND p.archived_at IS NULL
+        WHERE p.id=ANY(CAST(:ids AS uuid[])) AND {active_offer_sql()}
         AND ({PENDING} OR (obs.requested AND CAST(:offer_ids AS uuid[]) IS NOT NULL)
              OR (NOT :selective_only AND {ELIGIBLE}))
-        AND {OTHER} AND o.is_available_in_source
+        AND {OTHER}
         AND (CAST(:offer_ids AS uuid[]) IS NULL OR o.id=ANY(CAST(:offer_ids AS uuid[])))
         AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid))
         ORDER BY o.product_id,o_key,{PENDING} DESC NULLS LAST,(o.characteristic_extraction IS NOT NULL) DESC,length(o.original_name) DESC,o.id""")

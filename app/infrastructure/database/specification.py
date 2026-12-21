@@ -12,13 +12,14 @@ from sqlalchemy import case, delete, func, literal, or_, select, text, true, tup
 from app.application.supplier_enrichment import product_url
 from app.application.vi_openapi import MOSCOW
 from app.domain.catalog import fingerprint
+from app.domain.catalog_characteristics import visible_attributes
 from app.domain.ld_fittings import ld_source_key
 from app.domain.specification_article_codes import DASHES, article, spellings, title_key
 from app.domain.specification_candidates import index_spellings, token_pattern
 from app.domain.xlsx_profile import ZENON_SKU
+from app.infrastructure.database.active_offers import active_offer, has_active_offer, offer_tables
 from app.infrastructure.database.catalog import (
     AdlPrices,
-    current_source,
     ld_fitting_products,
     like,
     price_observations,
@@ -44,7 +45,7 @@ def candidate_query(plan, slot: int = 0):
     # Сначала GIN ограничивает набор карточек, затем проверяем границы и читаем их JSONB.
     candidates = (
         select(products.c.id, products.c.name, products.c.attributes)
-        .where(products.c.archived_at.is_(None), indexed)
+        .where(products.c.archived_at.is_(None), indexed, has_active_offer(products.c.id))
         .cte(f"candidate_{slot}")
         .prefix_with("MATERIALIZED")
     )
@@ -92,19 +93,22 @@ def strategy_query(plan: dict, slot: int = 0):
 
     # Включаем имена действующих предложений, даже если заголовок карточки сокращён.
     suppliers_found = (
-        select(offers.c.product_id.label("id"), offers.c.original_name.label("name"))
-        .where(offers.c.is_available_in_source.is_(True), contains_term(indexed))
-        .cte(f"supplier_{slot}")
-        .prefix_with("MATERIALIZED")
+        select(
+            offers.c.product_id.label("id"),
+            offers.c.original_name.label("name"),
+            products.c.attributes,
+        )
+        .select_from(offer_tables())
+        .where(active_offer(), contains_term(indexed))
     )
     seeds = (
         union_all(
             select(products.c.id, products.c.name, products.c.attributes).where(
-                products.c.archived_at.is_(None), contains_term(products.c.name)
+                products.c.archived_at.is_(None),
+                contains_term(products.c.name),
+                has_active_offer(products.c.id),
             ),
-            select(products.c.id, suppliers_found.c.name, products.c.attributes)
-            .join(suppliers_found, suppliers_found.c.id == products.c.id)
-            .where(products.c.archived_at.is_(None)),
+            suppliers_found,
         )
         .cte(f"seed_{slot}")
         .prefix_with("MATERIALIZED")
@@ -159,8 +163,9 @@ def profile_query(plan, slot: int = 0):
     def branch(terms, limit, field):
         found = (
             select(offers.c.product_id.label("pid"), offers.c.original_name.label("title"))
+            .select_from(offer_tables())
             .where(
-                offers.c.is_available_in_source.is_(True),
+                active_offer(),
                 or_(*(idx.ilike(like(seed), escape="\\") for seed in terms)),
             )
             .cte(f"profile_{slot}_{field}")
@@ -233,12 +238,12 @@ class SpecificationCatalog:
                 for start in range(0, len(skus), 512):
                     query = (
                         select(offers.c.sku, offers.c.product_id)
-                        .join_from(offers, sources, sources.c.id == offers.c.source_id)
+                        .select_from(offer_tables())
                         .where(
                             sources.c.config["parser"].astext == "zenon_xlsx",
                             offers.c.source_item_key.in_(skus[start : start + 512]),
                             offers.c.source_item_key == offers.c.sku,
-                            offers.c.is_available_in_source,
+                            active_offer(),
                         )
                     )
                     for sku, pid in await conn.execute(query):
@@ -263,13 +268,9 @@ class SpecificationCatalog:
                             found[article(spelling)].add(str(ident))
                 for col in (products.c.mpn, offers.c.mpn_raw, offers.c.supplier_article):
                     code = func.spec_article(col)
-                    stmt = select(code, products.c.id).where(
-                        col.is_not(None), code.in_(keys), products.c.archived_at.is_(None)
-                    )
+                    stmt = select(code, products.c.id).where(col.is_not(None), code.in_(keys))
                     if col.table is offers:
-                        stmt = stmt.join_from(
-                            products, offers, offers.c.product_id == products.c.id
-                        ).where(offers.c.is_available_in_source)
+                        stmt = stmt.select_from(offer_tables()).where(active_offer())
                         if col is offers.c.supplier_article:
                             stmt = stmt.where(
                                 or_(
@@ -279,6 +280,10 @@ class SpecificationCatalog:
                                     & col.is_distinct_from(offers.c.jde_number),
                                 )
                             )
+                    else:
+                        stmt = stmt.where(
+                            products.c.archived_at.is_(None), has_active_offer(products.c.id)
+                        )
                     for key, ident in await conn.execute(stmt):
                         found[article(key)].add(str(ident))
         return found
@@ -293,6 +298,7 @@ class SpecificationCatalog:
                 select(literal(code), products.c.id)
                 .where(
                     products.c.archived_at.is_(None),
+                    has_active_offer(products.c.id),
                     products.c.name.op("~*")(rf"(?<!{edge}){pattern}(?!{edge})"),
                 )
                 .limit(51)
@@ -399,8 +405,7 @@ class SpecificationCatalog:
                     if structured:
                         result[key].update(
                             offer_facts=[],
-                            common=attrs.get("characteristics", []),
-                            provenance=attrs.get("characteristic_provenance", {}),
+                            attributes=attrs,
                         )
                 for row in (
                     await conn.execute(
@@ -421,9 +426,8 @@ class SpecificationCatalog:
                                 )
                             ).label("sku_owner"),
                         )
-                        .join_from(offers, sources, sources.c.id == offers.c.source_id)
-                        .join_from(offers, suppliers, suppliers.c.id == offers.c.supplier_id)
-                        .where(offers.c.product_id.in_(batch), offers.c.is_available_in_source)
+                        .select_from(offer_tables())
+                        .where(offers.c.product_id.in_(batch), active_offer())
                         .order_by(offers.c.id)
                     )
                 ).mappings():
@@ -448,9 +452,22 @@ class SpecificationCatalog:
                         for k, c in (("articles", "supplier_article"), ("names", "original_name")):
                             if row[c] and row[c] not in card[k]:
                                 card[k].append(row[c])
+        if structured:
+            active = {key: card for key, card in result.items() if card["offer_facts"]}
+            for card in active.values():
+                attrs = visible_attributes(
+                    card.pop("attributes"), {offer["id"] for offer in card["offer_facts"]}
+                )
+                card.update(
+                    common=attrs.get("characteristics", []),
+                    provenance=attrs.get("characteristic_provenance", {}),
+                )
+                if "characteristic_text" not in attrs:
+                    card.pop("characteristic_text", None)
+            return active
+        # Индекс хранит UUID неархивных карточек даже при временной потере всех предложений.
         for card in result.values():
-            if not structured:
-                card["fingerprint"] = fingerprint(card)
+            card["fingerprint"] = fingerprint(card)
         return result
 
     async def supplier_rules(self, conn, suppliers: set[str]) -> dict:
@@ -512,19 +529,13 @@ class SpecificationCatalog:
                         sources.c.config["region_id"].astext.label("region_id"),
                     )
                     .select_from(
-                        offers.join(products, products.c.id == offers.c.product_id)
-                        .join(suppliers, offers.c.supplier_id == suppliers.c.id)
-                        .join(sources, offers.c.source_id == sources.c.id)
-                        .join(versions, offers.c.current_version_id == versions.c.id)
+                        offer_tables().join(versions, offers.c.current_version_id == versions.c.id)
                     )
                     .outerjoin(listed, true())
                     .outerjoin(api, true())
                     .where(
                         offers.c.product_id.in_(keys[offset : offset + 512]),
-                        products.c.archived_at.is_(None),
-                        suppliers.c.archived_at.is_(None),
-                        offers.c.is_available_in_source,
-                        current_source(),
+                        active_offer(),
                     )
                 )
                 if connection is not None:

@@ -3,7 +3,6 @@ import {api} from "./api.js";
 
 export function initializeCatalog() {
     const multi = document.querySelector('.filter input[name="multi_supplier"]');
-    multi?.addEventListener("change", () => multi.form.requestSubmit());
     const table = document.querySelector("[data-catalog]");
     const host = document.querySelector("[data-catalog-drawer]");
     if (!host) return;
@@ -11,6 +10,18 @@ export function initializeCatalog() {
     let active = new URL(location.href).searchParams.get("product");
     let controller;
     let trigger;
+
+    // Передаём выбор отдельно от прямой ссылки, чтобы заново получить список и счётчик.
+    multi?.addEventListener("change", () => {
+        if (active) {
+            const keep = document.createElement("input");
+            keep.type = "hidden";
+            keep.name = "keep";
+            keep.value = active;
+            multi.form.append(keep);
+        }
+        multi.form.requestSubmit();
+    });
 
     function listUrl() {
         const url = new URL(location.href);
@@ -79,7 +90,7 @@ export function initializeCatalog() {
         line.scrollIntoView({block: "center"});
     }
 
-    async function render(id) {
+    async function render(id, restore = false) {
         controller?.abort();
         active = id;
         const request = new AbortController();
@@ -93,6 +104,7 @@ export function initializeCatalog() {
                 if (listing.searchParams.has(key)) endpoint.searchParams.set(key, listing.searchParams.get(key));
             }
             const response = await fetch(endpoint, {signal: request.signal});
+            if (restore && response.status === 404 && active === id) return close(false);
             if (!response.ok) throw new Error();
             const html = await response.text();
             if (request.signal.aborted || active !== id) return;
@@ -100,12 +112,13 @@ export function initializeCatalog() {
             const drawer = doc.querySelector("aside#offers[data-product-id]");
             const template = doc.querySelector("template[data-current-catalog-row]");
             if (!drawer || !template) throw new Error();
+            if (restore && !template.content.querySelector("tr[data-product-id]")) return close(false);
             const canonical = drawer.dataset.productId;
             const url = new URL(listing);
             url.searchParams.set("product", canonical);
             url.hash = "offers";
             synchronizeRow(id, canonical, template, url);
-            if (id !== canonical) history.replaceState(history.state, "", url);
+            if (restore || id !== canonical) history.replaceState(history.state, "", url);
             active = canonical;
             drawer.querySelector(".catalog-close").href = listing.href;
             host.replaceChildren(drawer);
@@ -150,6 +163,7 @@ export function initializeCatalog() {
     });
 
     document.addEventListener("click", event => {
+        if (multi && multi.closest("label").contains(event.target)) return;
         if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
         if (host.contains(event.target)) {
             if (event.target.closest(".catalog-close")) {
@@ -188,6 +202,13 @@ export function initializeCatalog() {
     });
     const opened = host.querySelector("aside[data-product-id]");
     if (opened) focusOffer(opened);
+    const listing = new URL(location.href);
+    const keep = listing.searchParams.get("keep");
+    if (keep && table && !active) {
+        listing.searchParams.delete("keep");
+        history.replaceState(history.state, "", listing);
+        if (/^[0-9a-f-]{36}$/i.test(keep)) render(keep, true);
+    }
     window.addEventListener("popstate", () => {
         const id = new URL(location.href).searchParams.get("product");
         if (!id) clear();

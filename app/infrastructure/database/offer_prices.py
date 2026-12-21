@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import insert, select, text, update
 
 from app.application.vi_openapi import ADAPTER, MOSCOW
+from app.infrastructure.database.active_offers import active_offer
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.imports import (
     commercial_hash,
@@ -18,7 +19,14 @@ from app.infrastructure.database.imports import (
 )
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.product_identity import catalog_lock
-from app.infrastructure.database.schema import observations, offers, sources, versions
+from app.infrastructure.database.schema import (
+    observations,
+    offers,
+    products,
+    sources,
+    suppliers,
+    versions,
+)
 
 # Индекс последних исходных строк позволяет найти предыдущую корректную цену даже при пропуске в новом файле.
 _RECOVERY = text("""
@@ -54,12 +62,18 @@ class OfferPrices:
         return (
             offers.c.source_id == source_id,
             offers.c.id == offer_id,
-            offers.c.is_available_in_source,
+            active_offer(),
         )
 
     async def sku(self, source_id: UUID, offer_id: UUID) -> str:
         async with self.engine.connect() as conn:
-            sku = await conn.scalar(select(offers.c.sku).where(*self.target(source_id, offer_id)))
+            sku = await conn.scalar(
+                select(offers.c.sku)
+                .join(products, products.c.id == offers.c.product_id)
+                .join(sources, sources.c.id == offers.c.source_id)
+                .join(suppliers, suppliers.c.id == offers.c.supplier_id)
+                .where(*self.target(source_id, offer_id))
+            )
             if not sku:
                 raise Conflict("Действующее предложение OpenAPI не найдено")
             return sku
@@ -76,6 +90,9 @@ class OfferPrices:
                     await conn.execute(
                         select(versions)
                         .join(offers, offers.c.current_version_id == versions.c.id)
+                        .join(products, products.c.id == offers.c.product_id)
+                        .join(sources, sources.c.id == offers.c.source_id)
+                        .join(suppliers, suppliers.c.id == offers.c.supplier_id)
                         .where(*self.target(source["id"], job["offer_id"]), offers.c.sku == sku)
                         .with_for_update(of=offers)
                     )

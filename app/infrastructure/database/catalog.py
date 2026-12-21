@@ -13,6 +13,7 @@ from sqlalchemy import (
     Uuid,
     and_,
     any_,
+    bindparam,
     case,
     func,
     insert,
@@ -38,6 +39,7 @@ from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
 from app.domain.adl_offers import evaluated
 from app.domain.catalog import normalized
+from app.domain.catalog_characteristics import visible_attributes
 from app.domain.fiztech_pricing import requested as thermometer_request
 from app.domain.kpsr import KV, MATERIAL, characteristic
 from app.domain.kpsr_request import FAMILY, requested_mark
@@ -47,6 +49,7 @@ from app.domain.source_schedule import PETROVICH, next_check
 from app.domain.specification_quantities import number
 from app.domain.xlsx_profile import GRANDFAR_PROFILE, KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
 from app.infrastructure.database import adl_rates
+from app.infrastructure.database.active_offers import active_offer, has_active_offer, offer_tables
 from app.infrastructure.database.adl_registration import INN as ADL_INN
 from app.infrastructure.database.catalog_cache import CatalogCache
 from app.infrastructure.database.fiztech import named_products, thermometer_products
@@ -106,11 +109,11 @@ def ld_fitting_products(keys):
     """Использует индекс ключа источника, сохраняя исходные варианты артикула на карточке."""
     return (
         select(offers.c.source_item_key, offers.c.product_id)
-        .join(sources, sources.c.id == offers.c.source_id)
+        .select_from(offer_tables())
         .where(
             sources.c.config["parser"].astext == LD_PRIDE_PROFILE,
             offers.c.source_item_key.in_(keys),
-            offers.c.is_available_in_source,
+            active_offer(),
         )
     )
 
@@ -204,10 +207,6 @@ def price_observations(owner, at=None, *, specification=False):
     return listed, api
 
 
-def current_source():
-    return ~and_(sources.c.code == "vi-xlsx", suppliers.c.inn == INN, suppliers.c.kpp == KPP)
-
-
 class AdlPrices:
     """Единственный снимок курса на выдачу, включая открытую карточку и партии подбора."""
 
@@ -255,9 +254,8 @@ def valve_products(q):
     attrs = products.c.attributes["characteristics"]
     stmt = (
         select(offers.c.product_id)
-        .join(sources, sources.c.id == offers.c.source_id)
-        .join(products, products.c.id == offers.c.product_id)
-        .where(sources.c.config["parser"].astext == KPSR_PROFILE, offers.c.is_available_in_source)
+        .select_from(offer_tables())
+        .where(sources.c.config["parser"].astext == KPSR_PROFILE, active_offer())
     )
     if family:
         stmt = stmt.where(offers.c.original_name.ilike(like(family[1])))
@@ -464,20 +462,39 @@ class Catalog:
             ),
         )
 
-    async def offer_counts(self):
+    async def _counts(self):
         async def load():
-            async with self.engine.connect() as conn:
-                return dict(
-                    (
-                        await conn.execute(
-                            select(offers.c.supplier_id, func.count())
-                            .where(offers.c.is_available_in_source.is_(True))
-                            .group_by(offers.c.supplier_id)
-                        )
-                    ).all()
+            # Внутри UUID первое предложение отмечает карточку, смена юрлица — общего
+            # продавца. Несколько тарифов одного продавца не создают новую карточку.
+            ordered = (
+                select(
+                    offers.c.product_id,
+                    offers.c.supplier_id,
+                    func.lag(offers.c.supplier_id)
+                    .over(partition_by=offers.c.product_id, order_by=offers.c.supplier_id)
+                    .label("prev"),
                 )
+                .where(active_offer(joined=False))
+                .subquery()
+            )
+            stmt = select(
+                ordered.c.supplier_id,
+                func.count(),
+                func.count().filter(ordered.c.prev.is_(None)),
+                array_agg(ordered.c.product_id).filter(ordered.c.prev != ordered.c.supplier_id),
+            ).group_by(ordered.c.supplier_id)
+            async with self.engine.connect() as conn:
+                rows = (await conn.execute(stmt)).all()
+            counts = {seller: n for seller, n, _, _ in rows}
+            total = sum(n for _, _, n, _ in rows)
+            shared = {pid for _, _, _, ids in rows for pid in ids or []}
+            totals = dict(products=total, suppliers=len(counts), offers=sum(counts.values()))
+            return counts, totals, list(shared)
 
-        return await self.cache.get("offer_counts", self.counts_ttl, load)
+        return await self.cache.get("active_counts", self.counts_ttl, load)
+
+    async def offer_counts(self):
+        return (await self._counts())[0]
 
     async def supplier_list(self, query: str = "") -> list[dict]:
         counts = await self.offer_counts()
@@ -984,27 +1001,7 @@ class Catalog:
             return [dict(row) for row in (await conn.execute(statement)).mappings()]
 
     async def totals(self) -> dict:
-        async def load():
-            counts = await self.offer_counts()
-            async with self.engine.connect() as conn:
-                stmt = select(
-                    select(func.count())
-                    .select_from(products)
-                    .where(products.c.archived_at.is_(None))
-                    .scalar_subquery()
-                    .label("products"),
-                    select(func.count())
-                    .select_from(suppliers)
-                    .where(suppliers.c.archived_at.is_(None))
-                    .scalar_subquery()
-                    .label("suppliers"),
-                )
-                return {
-                    **(await conn.execute(stmt)).mappings().one(),
-                    "offers": sum(counts.values()),
-                }
-
-        return await self.cache.get("totals", self.counts_ttl, load)
+        return (await self._counts())[1]
 
     async def makers(self) -> list[dict]:
         return await self.cache.get(
@@ -1042,8 +1039,10 @@ class Catalog:
                 products.c.mpn.is_not(None),
                 products.c.mpn.ilike(term),
             ),
-            select(offers.c.product_id).where(
-                offers.c.is_available_in_source.is_(True),
+            select(offers.c.product_id)
+            .select_from(offer_tables())
+            .where(
+                active_offer(),
                 func.catalog_offer_text(*cols).ilike(term),
                 # Технический отпечаток позиции КПСР может содержать, например,
                 # последовательность 1F. Это не код запорности и не артикул.
@@ -1077,19 +1076,9 @@ class Catalog:
     @staticmethod
     def multi_page(filters, offset: int, size: int):
         """Считаем разные юрлица до отбора по источнику или продавцу."""
-        archived = select(suppliers.c.id).where(suppliers.c.archived_at.is_not(None))
-        shared = (
-            select(offers.c.product_id)
-            .where(offers.c.is_available_in_source.is_(True), offers.c.supplier_id.not_in(archived))
-            .group_by(offers.c.product_id)
-            .having(func.count(offers.c.supplier_id.distinct()) >= 2)
-            .scalar_subquery()
-        )
         ordered = array_agg(aggregate_order_by(products.c.id, products.c.name, products.c.id))
-        return (
-            select(func.count(), ordered[offset + 1 : offset + size])
-            # PostgreSQL выполняет группировку один раз и читает карточки по первичному ключу.
-            .where(*filters, products.c.id == any_(func.array(shared, type_=ARRAY(Uuid))))
+        return select(func.count(), ordered[offset + 1 : offset + size]).where(
+            *filters, products.c.id == any_(bindparam("shared", type_=ARRAY(Uuid)))
         )
 
     async def search(
@@ -1106,35 +1095,28 @@ class Catalog:
         unfiltered_total: int | None = None,
     ) -> dict:
         filters = [products.c.archived_at.is_(None)]
-        offer_filters = [
-            offers.c.product_id == products.c.id,
-            offers.c.is_available_in_source.is_(True),
-        ]
-        membership = list(offer_filters)
+        membership = []
         if supplier:
             membership.append(offers.c.supplier_id == supplier)
         if source:
             membership.append(offers.c.source_id == source)
         if maker:
             filters.append(products.c.manufacturer_id == maker)
-        if supplier or source:
-            participant = select(offers.c.id).where(*membership)
-            if multi_supplier:
-                participant = participant.join(
-                    suppliers, suppliers.c.id == offers.c.supplier_id
-                ).where(suppliers.c.archived_at.is_(None))
-            filters.append(participant.exists())
+        if membership or not multi_supplier:
+            filters.append(has_active_offer(products.c.id, *membership))
         if q:
             filters.append(products.c.id.in_(self.text_matches(q)))
         unfiltered = not (q or supplier or source or maker or multi_supplier)
         total = unfiltered_total if unfiltered else None
         if unfiltered and total is None:
             total = (await self.totals())["products"]
+        shared = (await self._counts())[2] if multi_supplier else []
         offset = (page - 1) * size
         async with self.reader.connect() as conn:
             if multi_supplier:
-                # Один агрегат даже для пустой страницы. В приложение попадает только срез UUID.
-                total, page_ids = (await conn.execute(self.multi_page(filters, offset, size))).one()
+                total, page_ids = (
+                    await conn.execute(self.multi_page(filters, offset, size), {"shared": shared})
+                ).one()
                 filters = [products.c.id.in_(page_ids or [])]
                 offset = 0
             ids = (
@@ -1173,10 +1155,8 @@ class Catalog:
             )
             current_offers = [
                 offers.c.product_id.in_([r["id"] for r in rows]),
-                offers.c.is_available_in_source.is_(True),
+                active_offer(),
             ]
-            if multi_supplier:
-                current_offers.append(suppliers.c.archived_at.is_(None))
             grouped = {}
             listed, api = price_observations(offers)
             matches = (
@@ -1186,7 +1166,6 @@ class Catalog:
                         offers.c.supplier_id,
                         offers.c.supplier_article,
                         suppliers.c.name.label("supplier_name"),
-                        current_source().is_(False).label("reference_only"),
                         sources.c.kind.label("source_kind"),
                         sources.c.config["region_id"].astext.label("region_id"),
                         listed.c.price_date,
@@ -1198,12 +1177,11 @@ class Catalog:
                         api.c.quote_region,
                         *(versions.c[field] for field in _QUOTE_COLUMNS),
                     )
+                    .select_from(offer_tables())
                     .join(versions, offers.c.current_version_id == versions.c.id)
-                    .join(suppliers, offers.c.supplier_id == suppliers.c.id)
-                    .join(sources, sources.c.id == offers.c.source_id)
                     .outerjoin(listed, true())
                     .outerjoin(api, true())
-                    .where(*current_offers, true() if multi_supplier else current_source())
+                    .where(*current_offers)
                     .order_by(suppliers.c.name, offers.c.id)
                 )
             ).mappings()
@@ -1229,16 +1207,7 @@ class Catalog:
     @staticmethod
     def display_price(product: dict, current: list) -> dict:
         """Сравнивает цены только на единой известной коммерческой базе."""
-        # Действие в исходной серии и пригодность тарифа для закупки — разные признаки.
-        # Прежняя серия показывается только при отсутствии текущего предложения того же продавца.
-        live = {r["supplier_id"] for r in current if not r.get("reference_only")}
-        current = [
-            r for r in current if not r.get("reference_only") or r["supplier_id"] not in live
-        ]
         quotes = [{**quote(row), "supplier_name": row["supplier_name"]} for row in current]
-        for row, price in zip(current, quotes, strict=True):
-            if row.get("reference_only"):
-                price["label"] = "Справочно · прежний XLSX"
         common = {
             (
                 r["currency"],
@@ -1272,13 +1241,7 @@ class Catalog:
             for r in current
         }
         tariffs = {q.get("field") for q in quotes} & {"wholesale_price", "retail_price"}
-        if (
-            current
-            and not any(r.get("reference_only") for r in current)
-            and len(conditions) == 1
-            and len(common) == 1
-            and all(next(iter(common)))
-        ):
+        if current and len(conditions) == 1 and len(common) == 1 and all(next(iter(common))):
             comparables = [
                 ("price_with_vat", "С НДС"),
                 ("price_without_vat", "Без НДС"),
@@ -1338,7 +1301,21 @@ class Catalog:
     async def product(self, ident: UUID) -> dict:
         """Разрешает исторический UUID и читает действующую общую карточку."""
         async with self.reader.connect() as conn:
-            return await self._product(conn, await canonical_id(conn, ident))
+            canonical = await canonical_id(conn, ident)
+            row = await self._product(conn, canonical)
+            ids = await conn.scalars(
+                select(offers.c.id)
+                .select_from(offer_tables())
+                .where(active_offer(), offers.c.product_id == canonical)
+            )
+            return self._visible(row, {str(oid) for oid in ids})
+
+    @staticmethod
+    def _visible(row: dict, ids: set[str]) -> dict:
+        if not ids:
+            raise NotFound("Нет действующих предложений товара")
+        row["attributes"] = visible_attributes(row["attributes"], ids)
+        return row
 
     async def product_offers(self, product_id: UUID) -> list[dict]:
         """Читает предложения действующей карточки в одном снимке с разрешением UUID."""
@@ -1360,13 +1337,10 @@ class Catalog:
         canonical = await canonical_id(conn, ident)
         detail = await self._product(conn, canonical)
         selected = await self._offers(conn, canonical, prices)
-        if not multi_supplier:
-            for offer in selected:
-                offer["reference_only"] = False
+        self._visible(detail, {str(offer["id"]) for offer in selected})
         current = [
             {**offer, **{key: offer["terms_" + key] for key in _QUOTE_COLUMNS}}
             for offer in selected
-            if offer["is_available_in_source"] or offer["reference_only"]
         ]
         summary = self.display_price(
             {**detail, "brand": detail["attributes"].get("brand")}, current
@@ -1465,14 +1439,6 @@ class Catalog:
                     suppliers.c.name.label("supplier_name"),
                     sources.c.name.label("source_name"),
                     sources.c.kind.label("source_kind"),
-                    and_(current_source(), suppliers.c.archived_at.is_(None)).label(
-                        "current_source"
-                    ),
-                    and_(
-                        offers.c.is_available_in_source,
-                        suppliers.c.archived_at.is_(None),
-                        current_source().is_(False),
-                    ).label("reference_only"),
                     sources.c.enabled.label("source_enabled"),
                     sources.c.config["region_id"].astext.label("region_id"),
                     last_list.c.catalog_seen,
@@ -1498,15 +1464,13 @@ class Catalog:
                     last_list.c.raw_lead_time_days,
                     *[c.label(f"terms_{c.name}") for c in terms.c],
                 )
-                .join(suppliers, offers.c.supplier_id == suppliers.c.id)
-                .join(sources, offers.c.source_id == sources.c.id)
+                .select_from(offer_tables())
                 .join(terms, offers.c.current_version_id == terms.c.id)
                 .outerjoin(last_list, true())
                 .outerjoin(api, true())
                 .outerjoin(confirmed, true())
-                .where(offers.c.product_id == ident)
+                .where(offers.c.product_id == ident, active_offer())
                 .order_by(
-                    offers.c.is_available_in_source.desc(),
                     suppliers.c.name,
                     sources.c.name,
                     offers.c.id,
@@ -1518,14 +1482,13 @@ class Catalog:
             row = await prices.current(dict(record), "terms_")
             row.update(
                 product_url=product_url(row["product_url"]),
-                is_available_in_source=bool(
-                    row["is_available_in_source"] and row["current_source"]
-                ),
                 supplier_article=row["supplier_article"] or row["quote_article"],
                 prices=price_options(row, "terms_"),
                 quote=quote(row, "terms_"),
             )
             result.append(row)
+        if not result:
+            raise NotFound("Нет действующих предложений товара")
         return result
 
     async def history(self, offer_id: UUID) -> list[dict]:

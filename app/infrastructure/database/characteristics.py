@@ -15,6 +15,8 @@ from app.domain.characteristics import NUM, dictionary
 from app.domain.terms import area_for
 from app.domain.valve_requirements import SUPPLEMENT_VERSION
 from app.domain.xlsx_profile import EQUIPMENT_PROFILES, KFLEX_PROFILE, KPSR_PROFILE
+from app.infrastructure.database.active_offers import active_offer_sql
+from app.infrastructure.database.enrichment_inputs import ACTIVE_FOR_PRODUCT, OFFER_TABLES
 from app.infrastructure.database.rashwork_offers import CATALOG
 from app.infrastructure.database.term_observations import record
 
@@ -35,7 +37,7 @@ _LOAD = """
            EXISTS (SELECT 1 FROM supplier_sources vi WHERE vi.supplier_id=o.supplier_id
                    AND vi.adapter='vi_openapi') AS reference,
            snap.origin, snap.observation_id, snap.observed_at, snap.raw, snap.supplement
-    FROM supplier_offers o JOIN suppliers s ON s.id=o.supplier_id AND s.archived_at IS NULL
+    FROM {tables} JOIN products p ON p.id=o.product_id
     CROSS JOIN LATERAL (
         SELECT DISTINCT ON (h.origin,h.raw,h.supplement) h.* FROM (
         SELECT 'file' AS origin, i.id AS observation_id, i.observed_at,
@@ -43,19 +45,20 @@ _LOAD = """
                  jsonb_build_object(src.adapter,true,'param',i.original_payload->'param','unit',i.original_payload->'unit')
                ELSE {file} END AS raw,
                (src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))) IS TRUE AS supplement
-         FROM (SELECT DISTINCT ON (l.source_id) l.* FROM price_list_items l
-            WHERE l.offer_id=o.id AND l.id>=o.identity_from_item AND l.is_primary AND l.price_list_id IS NOT NULL
-            ORDER BY l.source_id,l.id DESC) i LEFT JOIN supplier_sources src ON src.id=i.source_id
+         FROM (SELECT l.* FROM price_list_items l
+            WHERE l.offer_id=o.id AND l.source_id=o.source_id AND l.id>=o.identity_from_item
+            AND l.is_primary AND l.price_list_id IS NOT NULL ORDER BY l.id DESC LIMIT 1) i
         UNION ALL
         SELECT 'api', i.id, i.observed_at, jsonb_strip_nulls(jsonb_build_object(
             'technicalSpecifications',i.original_payload->'products'->'technicalSpecifications',
             'weightAndDimensions',i.original_payload->'products'->'weightAndDimensions',
             'unit',i.original_payload->'products'->'unit')), false
-        FROM price_list_items i WHERE i.offer_id=o.id AND i.id>=o.identity_from_item AND i.is_primary AND i.original_payload ? 'products'
+        FROM price_list_items i WHERE i.offer_id=o.id AND i.source_id=o.source_id
+            AND i.id>=o.identity_from_item AND i.is_primary AND i.original_payload ? 'products'
         ) h WHERE h.raw IS NOT NULL AND h.raw <> '{{}}'::jsonb
         ORDER BY h.origin,h.raw,h.supplement,h.observed_at DESC,h.observation_id DESC
     ) snap
-    WHERE o.product_id=ANY(CAST(:ids AS uuid[])) AND o.is_available_in_source
+    WHERE o.product_id=ANY(CAST(:ids AS uuid[])) AND {active}
 """
 _WRITE = text("""
     UPDATE products p SET attributes=p.attributes || x.patch
@@ -67,7 +70,13 @@ async def read_sources(conn, args):
     groups = defaultdict(list)
     for row in (
         await conn.execute(
-            text(_LOAD.format(file=projection("i.original_payload"))),
+            text(
+                _LOAD.format(
+                    file=projection("i.original_payload"),
+                    tables=OFFER_TABLES,
+                    active=active_offer_sql(),
+                )
+            ),
             {
                 **args,
                 "supplement_profiles": [CATALOG, KPSR_PROFILE, KFLEX_PROFILE, *EQUIPMENT_PROFILES],
@@ -88,7 +97,8 @@ async def inventory(engine, path):
             ids = (
                 await conn.scalars(
                     text(
-                        f"SELECT id FROM products WHERE archived_at IS NULL {where} ORDER BY id LIMIT 500"
+                        f"""SELECT id FROM products p WHERE p.archived_at IS NULL {where}
+                        AND EXISTS ({ACTIVE_FOR_PRODUCT}) ORDER BY id LIMIT 500"""
                     ),
                     {"after": after},
                 )
@@ -129,11 +139,11 @@ async def refresh_products(conn, ids):
         retagged = []
         events = []
         for pid, title, source in await conn.execute(
-            text("""
+            text(f"""
             SELECT o.product_id,o.original_name,o.characteristic_extraction
-            FROM supplier_offers o JOIN suppliers s ON s.id=o.supplier_id
-            WHERE o.product_id=ANY(CAST(:ids AS uuid[])) AND o.is_available_in_source
-              AND s.archived_at IS NULL AND o.characteristic_extraction IS NOT NULL
+            FROM {OFFER_TABLES} JOIN products p ON p.id=o.product_id
+            WHERE o.product_id=ANY(CAST(:ids AS uuid[])) AND {active_offer_sql()}
+              AND o.characteristic_extraction IS NOT NULL
               AND NOT (o.characteristic_extraction ? 'stale') ORDER BY o.id"""),
             args,
         ):
@@ -269,21 +279,22 @@ async def refresh_file_changes(conn, price_id, previous_id):
 
 async def refresh_missing_supplements(conn, price_id, profile=CATALOG):
     """Восстанавливает только устаревшие карточки принятого выпуска без перепубликации цен."""
-    statement = text("""
+    statement = text(f"""
         SELECT DISTINCT p.id
         FROM price_lists f
         JOIN supplier_sources src ON src.id=f.source_id
         JOIN price_list_items i ON i.price_list_id=f.id AND i.is_primary
         JOIN supplier_offers o ON o.id=i.offer_id AND o.source_id=f.source_id
-        JOIN products p ON p.id=o.product_id AND p.archived_at IS NULL
+        JOIN products p ON p.id=o.product_id
+        JOIN suppliers s ON s.id=o.supplier_id
         WHERE f.id=:price AND f.is_current AND src.config->>'parser'=:profile
-          AND o.is_available_in_source AND o.current_version_id=i.offer_version_id
+          AND {active_offer_sql()} AND o.current_version_id=i.offer_version_id
           AND (:profile <> 'kflex_xlsx' OR NOT (
                    coalesce(p.attributes->'characteristics','[]'::jsonb) @> (i.original_payload->'param')
               ))
           AND NOT EXISTS (
               SELECT 1 FROM jsonb_array_elements(
-                  p.attributes#>'{characteristic_provenance,sources}'
+                  p.attributes#>'{{characteristic_provenance,sources}}'
               ) AS source
               WHERE source->'signature'->>0=o.id::text AND source->>'supplement'=:version
           )
@@ -333,8 +344,8 @@ async def backfill(engine, directory, batch_size):
                     where = "AND id>CAST(:after AS uuid)" if state["after"] else ""
                     rows = (
                         await conn.scalars(
-                            text(f"""SELECT id FROM products WHERE archived_at IS NULL {where}
-                        ORDER BY id LIMIT :size"""),
+                            text(f"""SELECT id FROM products p WHERE p.archived_at IS NULL {where}
+                        AND EXISTS ({ACTIVE_FOR_PRODUCT}) ORDER BY id LIMIT :size"""),
                             {"after": state["after"], "size": batch_size},
                         )
                     ).all()

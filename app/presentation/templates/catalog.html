@@ -25,7 +25,7 @@
   </div>
 </form>
 <section class="panel" aria-label="Товары" data-catalog>
-  {% if multi_supplier %}<p class="filter__count">Найдено товаров с общим поставщиком — {{ data.total|number }}</p>{% endif %}
+  <p class="filter__count" role="status">Найдено товаров · {{ data.total|number }}</p>
   <table class="data-table">
     <thead><tr><th scope="col">Наименование / артикул</th><th scope="col" class="data-table__end">Цена</th></tr></thead>
     <tbody>

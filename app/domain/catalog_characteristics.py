@@ -66,6 +66,34 @@ def snapshot_values(primary, source):
     return [f for f in primary if f["name"] not in omitted] + source.get("additional", [])
 
 
+def visible_attributes(attributes: dict, offer_ids: set[str]) -> dict:
+    """Публичная проекция происхождения без изменения признаков товара и связей в БД."""
+    result = dict(attributes)
+    # Ключ исходной строки для объединения карточек может относиться к архивному прайсу.
+    result.pop("identity_anchor", None)
+    meta = attributes.get("characteristic_provenance")
+    if not meta:
+        return result
+    sources = [
+        row
+        for row in meta.get("sources", ())
+        if row.get("signature") and row["signature"][0] in offer_ids
+    ]
+    visible = dict(meta, sources=sources)
+    if "text_sources" in meta:
+        visible["text_sources"] = [
+            row for row in meta["text_sources"] if row.get("offer_id") in offer_ids
+        ]
+    group = meta.get("reference_group")
+    if group and not any(row.get("group") == group for row in sources):
+        visible.update(reference_group=None, authoritative=False)
+    if visible != meta:
+        # Индексный текст объединяет фрагменты всех источников без привязки к предложению.
+        result.pop("characteristic_text", None)
+    result["characteristic_provenance"] = visible
+    return result
+
+
 def effective_values(snapshots):
     """Для одного SKU берёт поле из новейшего наблюдения, где поставщик его указал."""
     result = {}

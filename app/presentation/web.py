@@ -281,7 +281,7 @@ async def product_drawer(
         and (
             not (supplier or source)
             or any(
-                (o["is_available_in_source"] or o["reference_only"])
+                o["is_available_in_source"]
                 and (not supplier or o["supplier_id"] == supplier)
                 and (not source or o["source_id"] == source)
                 for o in selection["selected"]

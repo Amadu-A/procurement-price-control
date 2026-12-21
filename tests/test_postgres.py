@@ -755,6 +755,7 @@ async def test_one_refresh_deferred_and_exhausted(flow, monkeypatch):
     from app.workers.imports import process
 
     client, c = flow
+    await c.terms.initialize()
     supplier, original = await create_supplier(client, "Ночные слоты")
     endpoint = "/api/v1/sources/" + original["id"]
     source = ok(
@@ -2727,10 +2728,9 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     )
     blocks = combined.xpath("//article[header/h4[text()=$supplier]]", supplier=supplier["name"])
     assert len(blocks) == 1
-    assert {s.get("data-source-name") for s in blocks[0].xpath(".//*[@data-history-offer]")} == {
-        "Прежний прайс XLSX",
-        "Каталог OpenAPI",
-    }
+    assert [s.get("data-source-name") for s in blocks[0].xpath(".//*[@data-history-offer]")] == [
+        "Каталог OpenAPI"
+    ]
     assert source_reads == [(ident, None), (ident, None)]
     drawer = (await client.get(f"/catalog/products/{linked_product}/drawer")).text
     assert (
@@ -2839,19 +2839,76 @@ async def test_vi_openapi_series_and_quoted_price_history(flow, xlsx, monkeypatc
     assert (await refresh_quote())["new_versions"] == 1
 
 
+async def unpriced_offers(conn, product_ids):
+    """Действующие позиции с ценой по запросу, без расписания и без остатков."""
+    from app.infrastructure.database.schema import suppliers
+
+    seller, source = uuid4(), uuid4()
+    await conn.execute(insert(suppliers).values(id=seller, slug=seller.hex, name="Завод"))
+    await conn.execute(
+        insert(sources).values(
+            id=source,
+            supplier_id=seller,
+            name="Каталог",
+            code="main",
+            adapter="generic",
+            kind="xlsx",
+            enabled=False,
+            full_catalog=True,
+        )
+    )
+    rows = [
+        dict(
+            id=uuid4(),
+            product_id=pid,
+            supplier_id=seller,
+            source_id=source,
+            source_item_key=pid.hex,
+            original_name=name,
+        )
+        for pid, name in await conn.execute(
+            select(products.c.id, products.c.name).where(products.c.id.in_(product_ids))
+        )
+    ]
+    await conn.execute(insert(offers), rows)
+    await conn.execute(
+        insert(versions),
+        [
+            dict(
+                id=uuid4(),
+                offer_id=r["id"],
+                available_quantity=0,
+                price_status="on_request",
+                vat_mode="unknown",
+                value_hash=r["id"].hex,
+                source_type="price_list",
+            )
+            for r in rows
+        ],
+    )
+    await conn.execute(
+        update(offers)
+        .where(offers.c.source_id == source, offers.c.id == versions.c.offer_id)
+        .values(current_version_id=versions.c.id)
+    )
+    return source
+
+
 async def test_caption_mpn_with_blank_or_unrelated_article_and_no_tariff(flow):
     """Проверяем поиск по полю MPN, когда в заголовке карточки нет обозначения."""
     client, c = flow
+    pid = uuid4()
     async with c.engine.begin() as conn:
         await conn.execute(
             insert(products).values(
-                id=uuid4(),
+                id=pid,
                 identity_key=uuid4().hex,
                 name="Вольтметр цифровой",
                 attributes={"brand": "EKF"},
                 mpn="vd–963",
             )
         )
+        await unpriced_offers(conn, [pid])
     api = "/api/v1/specification-pricing"
     source = dict(Caption="Вольтметр EKF VD-963", Quantity="1", Units="шт.")
     answer = ok(
@@ -2909,6 +2966,7 @@ async def test_specification_job_api_and_product_changes(flow):
                 mpn=code + "-нет",
             )
         )
+        await unpriced_offers(conn, [unpriced_id])
         await conn.execute(
             insert(offers).values(
                 id=offer_id,
@@ -3024,7 +3082,7 @@ async def test_specification_job_api_and_product_changes(flow):
     assert tuple(cell.value for cell in sheet["Z4:AC4"][0]) == (
         unpriced["product_name"],
         code + "-нет",
-        None,
+        "Завод",
         unpriced["product_card_url"],
     )
     assert sheet["AC4"].hyperlink.target == unpriced["product_card_url"]
@@ -3128,6 +3186,7 @@ async def test_indexed_search_finds_size_outside_initial_top_and_normalizes_vari
                 for pid, n, f in data
             ],
         )
+        await unpriced_offers(conn, [pid for pid, _, _ in data])
         found = set(await conn.scalars(strategy_query(plan)))
         assert {target, structured} <= found
 
@@ -3159,6 +3218,7 @@ async def test_postgres_word_boundaries_and_structured_ranking(flow):
                 for pid, name, facts in entries
             ],
         )
+        await unpriced_offers(conn, [pid for pid, _, _ in entries])
         found = (
             await conn.scalars(
                 candidate_query(dict(anchors=["пито"], hints=["пито"], facts=[fact]))
@@ -4084,7 +4144,7 @@ async def test_automatic_source_updates(flow, xlsx, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_shared_product_and_search(flow, xlsx, monkeypatch):
+async def test_shared_product_and_search(flow, xlsx):
     """Два источника одного продавца, три разных продавца и смена размера на общей карточке."""
     from app.infrastructure.database.schema import suppliers
 
@@ -4148,7 +4208,7 @@ async def test_shared_product_and_search(flow, xlsx, monkeypatch):
         data = ok(await client.get("/api/v1/products", params=params))
         assert data["total"] == n and len(data["items"]) == min(n, 1), data
         page = await client.get("/", params=params)
-        assert f"Найдено товаров с общим поставщиком — {n}<" in page.text
+        assert f"Найдено товаров · {n}<" in page.text
         if n > 1:
             page2 = ok(await client.get("/api/v1/products", params=dict(params, page=2)))
             assert page2["total"] == n and page2["items"][0]["id"] != data["items"][0]["id"]
@@ -4160,18 +4220,6 @@ async def test_shared_product_and_search(flow, xlsx, monkeypatch):
     assert original.product_id == other.product_id and original.id != other.id
     assert original.manufacturer_id
     await count(2, source=one["id"], supplier=a["id"], maker=original.manufacturer_id)
-    # На сайте прежняя серия не участвует в выборе минимума, но учитывается как продавец.
-    with monkeypatch.context() as patch:
-        from app.infrastructure.database import catalog
-
-        patch.setattr(catalog, "current_source", lambda: sources.c.id != UUID(two["id"]))
-        data = ok(await client.get("/api/v1/products", params={"q": tag, "multi_supplier": 1}))
-        assert all(i["supplier_count"] == 2 and i["price_from"] is None for i in data["items"])
-        view = await client.get(
-            f"/catalog/products/{original.product_id}/drawer",
-            params={"multi_supplier": 1, "source": two["id"]},
-        )
-        assert "Справочно · прежний XLSX" in view.text and "Поставщиков 2" in view.text
     changed = await send(one, title="оцинкованный", price=30)
     assert changed.product_id == original.product_id
     updated = await send(one, length=100, price=100)

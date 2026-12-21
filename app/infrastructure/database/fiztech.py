@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Select, func, insert, or_, select, update
 
 from app.domain.source_schedule import next_check
+from app.infrastructure.database.active_offers import active_offer
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.schema import (
     offers,
@@ -30,11 +31,15 @@ def named_products(text: str) -> Select | None:
     # Выполняем регулярные выражения только по трём сериям, не по всем предложениям БД.
     items = (
         select(offers.c.product_id, offers.c.original_name)
-        .select_from(offers.join(sources, sources.c.id == offers.c.source_id))
+        .select_from(
+            offers.join(sources, sources.c.id == offers.c.source_id)
+            .join(suppliers, suppliers.c.id == offers.c.supplier_id)
+            .join(products, products.c.id == offers.c.product_id)
+        )
         .where(
             sources.c.adapter == "fiztech",
             sources.c.code != "fiztech-thermometers",
-            offers.c.is_available_in_source.is_(True),
+            active_offer(),
         )
         .cte()
         .prefix_with("MATERIALIZED")
@@ -65,9 +70,7 @@ def thermometer_products(query: dict) -> Select:
         .where(
             sources.c.adapter == "fiztech",
             sources.c.code == "fiztech-thermometers",
-            offers.c.is_available_in_source.is_(True),
-            suppliers.c.archived_at.is_(None),
-            products.c.archived_at.is_(None),
+            active_offer(),
             data.contains(requested),
         )
         .correlate(None)

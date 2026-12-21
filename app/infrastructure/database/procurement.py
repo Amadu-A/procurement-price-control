@@ -13,8 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from app.application.procurement import calculate
 from app.application.vi_openapi import MOSCOW
 from app.domain.catalog import fingerprint, json_value, normalized
+from app.infrastructure.database.active_offers import active_offer
 from app.infrastructure.database.agreements import AgreementRepository
-from app.infrastructure.database.catalog import current_source, like, price_observations
+from app.infrastructure.database.catalog import like, price_observations
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.product_identity import canonical_id, catalog_lock
 from app.infrastructure.database.schema import (
@@ -255,9 +256,7 @@ class ProcurementRepository:
                     .join(sources, sources.c.id == offers.c.source_id)
                     .outerjoin(manufacturers, products.c.manufacturer_id == manufacturers.c.id)
                     .where(
-                        current_source(),
-                        offers.c.is_available_in_source.is_(True),
-                        products.c.archived_at.is_(None),
+                        active_offer(),
                         or_(mapped_filter, mpn_filter, article_filter, name_filter),
                     )
                     .order_by(
@@ -330,9 +329,15 @@ class ProcurementRepository:
                             items.c.already_ordered_quantity,
                         )
                         .join(items, items.c.id == candidates.c.item_id)
+                        .join(offers, offers.c.current_version_id == candidates.c.offer_version_id)
+                        .join(products, products.c.id == offers.c.product_id)
+                        .join(sources, sources.c.id == offers.c.source_id)
+                        .join(suppliers, suppliers.c.id == offers.c.supplier_id)
                         .where(
                             items.c.session_id == ident,
                             candidates.c.id.in_(ids),
+                            candidates.c.product_id == offers.c.product_id,
+                            active_offer(),
                         )
                     )
                 )
@@ -345,7 +350,7 @@ class ProcurementRepository:
             for choice in selections:
                 row = found.get(choice["candidate_id"])
                 if row is None:
-                    raise Conflict("Предложение не относится к этой потребности")
+                    raise Conflict("Предложение недоступно для этой потребности. Повторите подбор")
                 totals[row["item_id"]] += choice["quantity"]
                 if (
                     totals[row["item_id"]]
@@ -423,8 +428,8 @@ class ProcurementRepository:
                     .join(products, products.c.id == offers.c.product_id)
                     .where(
                         items.c.session_id == session["id"],
-                        current_source(),
-                        offers.c.is_available_in_source.is_(True),
+                        active_offer(),
+                        candidates.c.product_id == offers.c.product_id,
                         offers.c.current_version_id == versions.c.id,
                     )
                     .order_by(allocations.c.id)

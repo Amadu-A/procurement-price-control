@@ -236,11 +236,18 @@ class ProductVectors:
         actions.append({"create_alias": {"collection_name": name, "alias_name": alias}})
         await self.call("POST", "/collections/aliases", {"actions": actions})
 
-    async def search(self, name, vectors, top_k):
+    async def search(
+        self, name: str, vectors: list[list[float]], top_k: int, *, offset: int = 0
+    ) -> list[list[tuple[str, float]]]:
         data = await self.call(
             "POST",
             f"/collections/{name}/points/query/batch",
-            {"searches": [{"query": v, "limit": top_k, "with_payload": False} for v in vectors]},
+            {
+                "searches": [
+                    {"query": v, "limit": top_k, "offset": offset, "with_payload": False}
+                    for v in vectors
+                ]
+            },
         )
         if len(data) != len(vectors):
             raise SearchUnavailable("Неполная выдача Qdrant")
