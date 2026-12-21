@@ -18,7 +18,8 @@ from sqlalchemy import func, literal, select, update
 from app.application.source_ports import SourceAccessError
 from app.domain.adl_pricing import evaluate
 from app.infrastructure.database.adl_registration import register
-from app.infrastructure.database.schema import jobs, offers, sources, versions
+from app.infrastructure.database.jobs import NotFound
+from app.infrastructure.database.schema import adl_files, jobs, offers, sources, versions
 from app.infrastructure.sources.adl.publication import AdlClient, discover
 from tests.test_fiztech_postgres import db as db
 
@@ -161,6 +162,17 @@ async def test_all_originals_unchanged_and_back_to_request(db, site):
         data = (_ROOT / "adl" / item["filename"]).read_bytes()
         assert sha256(data).hexdigest() == manifest[key]["sha256"]
     source = await _initial(c, conn, site)
+    (supplier,) = await c.catalog.supplier_list("7718625072")
+    originals = supplier["files"]
+    assert len(originals) == len(manifest)
+    for entry in originals:
+        name = entry["filename"]
+        expected = manifest[site.keys[name]]
+        assert entry["price_date"] == date.fromisoformat(expected["stamp"][:10])
+        assert "path" not in entry
+        info = await c.catalog.filespec(entry["id"])
+        assert info["filename"] == name
+        assert sha256(c.storage.path(info["path"]).read_bytes()).hexdigest() == expected["sha256"]
     before = await _history(conn, source)
     pump = await _current(conn, source, _PUMP)
     assert pump.price_status == "numeric" and pump.retail_price == Decimal("5408.01")
@@ -338,6 +350,10 @@ async def test_resume_first_publication_validates_original_again(db, site, monke
             await c.import_price.execute(job, source, c.jobs.progress)
     await c.import_store.finish(job, error="Отказ перед фиксацией")
     assert await c.adl.accepted(source_id) == {}
+    staged = await conn.scalar(select(adl_files.c.id).where(adl_files.c.job_id == ident))
+    assert staged is not None
+    with pytest.raises(NotFound):
+        await c.catalog.filespec(staged)
     site.calls.clear()
     result = await _run(c, await c.adl.enqueue("resume"))
     assert site.calls == ["html"]

@@ -53,6 +53,7 @@ from app.infrastructure.database.fiztech import named_products, thermometer_prod
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.product_identity import canonical_id
 from app.infrastructure.database.schema import (
+    adl_files,
     agreements,
     jobs,
     manufacturers,
@@ -556,6 +557,29 @@ class Catalog:
             by_supplier = {}
             for row in snapshots:
                 by_supplier.setdefault(row["supplier_id"], []).append(dict(row))
+            # Общий ADL.json описывает публикацию. У каждой серии свой принятый оригинал.
+            originals = await conn.execute(
+                select(
+                    adl_files.c.id,
+                    adl_files.c.item["filename"].astext.label("filename"),
+                    adl_files.c.item["stamp"].astext.label("stamp"),
+                    adl_files.c.source_id,
+                    sources.c.supplier_id,
+                    adl_files.c.accepted_at,
+                )
+                .join(sources, sources.c.id == adl_files.c.source_id)
+                .where(
+                    sources.c.supplier_id.in_([r["id"] for r in rows]),
+                    adl_files.c.is_current,
+                    adl_files.c.accepted_at.is_not(None),
+                    adl_files.c.path.is_not(None),
+                )
+                .order_by(adl_files.c.series)
+            )
+            for original in originals.mappings():
+                file = dict(original)
+                file["price_date"] = date.fromisoformat(file.pop("stamp")[:10])
+                by_supplier.setdefault(file["supplier_id"], []).append(file)
             return [
                 {**r, "offer_count": counts.get(r["id"], 0), "files": by_supplier.get(r["id"], [])}
                 for r in rows
@@ -1629,9 +1653,16 @@ class Catalog:
 
     async def filespec(self, ident: UUID) -> dict:
         rows = await self.rows(
-            select(price_lists.c.path, price_lists.c.filename).where(
-                price_lists.c.id == ident,
-                price_lists.c.path.is_not(None),
+            union_all(
+                select(price_lists.c.path, price_lists.c.filename).where(
+                    price_lists.c.id == ident,
+                    price_lists.c.path.is_not(None),
+                ),
+                select(adl_files.c.path, adl_files.c.item["filename"].astext).where(
+                    adl_files.c.id == ident,
+                    adl_files.c.accepted_at.is_not(None),
+                    adl_files.c.path.is_not(None),
+                ),
             )
         )
         if not rows:
