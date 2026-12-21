@@ -210,6 +210,7 @@ def main() -> int:
         choices=(
             "register",
             "refresh",
+            "resume",
             "report",
             "force",
             "rollback",

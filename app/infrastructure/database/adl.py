@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import shutil
 from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -243,9 +244,9 @@ class AdlImport:
                 if action == "refresh":
                     return current
                 raise Conflict("Дождитесь завершения задания АДЛ")
-            if action not in {"refresh", "force", "rollback", "end", "bind", "unbind"}:
+            if action not in {"refresh", "resume", "force", "rollback", "end", "bind", "unbind"}:
                 raise Conflict("Неизвестная операция АДЛ")
-            if action != "refresh" and not series:
+            if action not in {"refresh", "resume"} and not series:
                 raise Conflict("Укажите ключ серии или имя файла из отчёта adl report")
             if action == "bind" and not await conn.scalar(
                 select(offers.c.id).where(
@@ -352,10 +353,51 @@ class AdlImport:
                 raise SourceFormatError("Дата загружаемой серии АДЛ не подтверждена")
         return steps
 
+    async def _resume(self, source, key, item, path):
+        """Повтор незавершённой первичной публикации из уже скачанного файла."""
+        async with self.engine.connect() as conn:
+            saved = (
+                await conn.execute(
+                    select(files.c.path, files.c.sha256)
+                    .join(jobs, jobs.c.id == files.c.job_id)
+                    .where(
+                        files.c.source_id == source["id"],
+                        files.c.series == key,
+                        files.c.path.is_not(None),
+                        files.c.accepted_at.is_(None),
+                        files.c.item["stamp"].astext == item["stamp"],
+                        files.c.item["url"].astext == item["url"],
+                        jobs.c.kind == "refresh",
+                        jobs.c.actor.in_(
+                            ("bootstrap", "adl-refresh", "adl-resume", "operator", "scheduler")
+                        ),
+                        jobs.c.status == "failed",
+                    )
+                    .order_by(files.c.created_at.desc())
+                    .limit(1)
+                )
+            ).first()
+        if not saved:
+            return None
+        original = self.storage.path(saved.path)
+        if not original.is_file():
+            return None
+        await asyncio.to_thread(shutil.copyfile, original, path)
+        if await asyncio.to_thread(digest, path) != saved.sha256:
+            raise SourceFormatError("Не совпадает SHA-256 ранее полученного оригинала АДЛ")
+        return saved.sha256
+
     async def _download(self, client, job, source, step, old, temp, report):
         key, item = step["key"], dict(step["item"])
         path = temp / ("item" + Path(item["filename"]).suffix)
-        if job.get("filename"):
+        restored = None
+        if key not in old and job["parameters"].get("action") == "resume":
+            restored = await self._resume(source, key, item, path)
+        if restored:
+            await asyncio.to_thread(client.validate, path, item)
+            sha = restored
+            report["restored"] = report.get("restored", 0) + 1
+        elif job.get("filename"):
             path = self.storage.staging(job["id"])
             await asyncio.to_thread(client.validate, path, item)
             sha = await asyncio.to_thread(digest, path)
@@ -378,6 +420,7 @@ class AdlImport:
                     item[opt] = prior["item"][opt]
             if (
                 item["stamp"] == prior["item"]["stamp"]
+                and prior["path"]
                 and self.storage.path(prior["path"]).is_file()
             ):
                 return "unchanged", None

@@ -184,6 +184,7 @@ async def test_all_originals_unchanged_and_back_to_request(db, site):
     assert result["html_requests"] == 1 and site.calls == ["html"]
     assert result["downloads"] == result["parses"] == result["new_versions"] == 0
     assert await _history(conn, source) == before
+
     assert await _current(conn, source, _PUMP) == pump
     site.calls.clear()
     # Завершение основной кампании оставляет вторую, затем действует исходное «по запросу».
@@ -318,3 +319,27 @@ async def test_manual_pdf_staging_and_identical_force(db, site):
     assert site.calls == ["html", _PDF] and report["parses"] == 0 and not report["incomplete"]
     assert report["message"] == "Серия проверена без изменений"
     assert await _history(conn, source) == before
+
+
+async def test_resume_first_publication_validates_original_again(db, site, monkeypatch):
+    c, conn = db
+    site.restrict(_BOOK, _PDF)
+    sid = await register(c.jobs, c.settings.supplier_timezone)
+    source_id = await conn.scalar(select(sources.c.id).where(sources.c.supplier_id == sid))
+    ident = await conn.scalar(select(jobs.c.id).where(jobs.c.source_id == source_id))
+    job, source = await c.jobs.claim(ident)
+
+    async def fail(*args):
+        raise RuntimeError("Отказ перед фиксацией")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(c.adl, "_publish", fail)
+        with pytest.raises(RuntimeError, match="Отказ перед фиксацией"):
+            await c.import_price.execute(job, source, c.jobs.progress)
+    await c.import_store.finish(job, error="Отказ перед фиксацией")
+    assert await c.adl.accepted(source_id) == {}
+    site.calls.clear()
+    result = await _run(c, await c.adl.enqueue("resume"))
+    assert site.calls == ["html"]
+    assert result["restored"] == result["parses"] == 2
+    assert result["downloads"] == 0 and len(await c.adl.accepted(source_id)) == 2

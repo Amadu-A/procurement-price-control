@@ -102,6 +102,20 @@ async def candidate_products(conn, source, incoming):
                 ),
             )
         )
+    if profile == "adl" and all(v.get("configuration_key") for _, v, _ in incoming):
+        # У АДЛ артикул бывает общим для нескольких исполнений. Правило Evidence
+        # исключает слияние по упоминанию такого артикула. Для сохранения UUID
+        # нужны прежние карточки тех же исполнений, включая снятые предложения.
+        return list(
+            await conn.scalars(
+                select(offers.c.product_id)
+                .where(
+                    offers.c.source_id == source["id"],
+                    offers.c.source_item_key.in_([key[1] for key, _, _ in incoming]),
+                )
+                .distinct()
+            )
+        )
     if profile == KPSR_PROFILE:
         # Шаблон без Kv не является артикулом. Подбираем все публикации семейств,
         # включая прежние редакции этого источника без артикулов.

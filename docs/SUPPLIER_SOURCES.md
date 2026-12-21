@@ -295,6 +295,8 @@ adl register
 adl report
 adl rate
 adl refresh
+# Только после сбоя первичной публикации. Сверяет ссылку, дату и SHA-256.
+adl resume
 adl force Price_ADL_Pumps.xlsx
 bash scripts/compose.sh exec -T procurement-api python -m app.cli job "$JOB_ID"
 ```
