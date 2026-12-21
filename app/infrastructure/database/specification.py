@@ -17,6 +17,7 @@ from app.domain.specification_article_codes import DASHES, article, spellings, t
 from app.domain.specification_candidates import index_spellings, token_pattern
 from app.domain.xlsx_profile import ZENON_SKU
 from app.infrastructure.database.catalog import (
+    AdlPrices,
     current_source,
     ld_fitting_products,
     like,
@@ -464,6 +465,7 @@ class SpecificationCatalog:
         async with (
             nullcontext(connection) if connection is not None else self.engine.connect()
         ) as conn:
+            prices = AdlPrices(conn)
             for offset in range(0, len(keys), 512):
                 stmt = (
                     select(
@@ -488,6 +490,7 @@ class SpecificationCatalog:
                         listed.c.catalog_seen,
                         listed.c.price_date,
                         listed.c.purchase_price_field,
+                        listed.c.adl_terms,
                         listed.c.vat_by_field,
                         listed.c.catalog_parameters,
                         listed.c.source_unit,
@@ -526,7 +529,9 @@ class SpecificationCatalog:
                     # При фиксации решения версия и доступность не меняются до конца транзакции.
                     stmt = stmt.with_for_update(of=offers, read=True)
                 for mapping in (await conn.execute(stmt)).mappings():
-                    row = dict(mapping)
+                    row = await prices.current(dict(mapping))
+                    if (row.get("source_terms") or {}).get("adl"):
+                        row["adl_day"] = prices.day
                     row["quote_currency_confirmed"] = (
                         row["quote_region"] == MOSCOW and row["currency"] == "RUB"
                     )

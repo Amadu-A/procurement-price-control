@@ -36,6 +36,7 @@ from app.application.supplier_connections import (
 from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
+from app.domain.adl_offers import evaluated
 from app.domain.catalog import normalized
 from app.domain.fiztech_pricing import requested as thermometer_request
 from app.domain.kpsr import KV, MATERIAL, characteristic
@@ -45,6 +46,8 @@ from app.domain.ld_fittings import ld_source_key
 from app.domain.source_schedule import PETROVICH, next_check
 from app.domain.specification_quantities import number
 from app.domain.xlsx_profile import KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
+from app.infrastructure.database import adl_rates
+from app.infrastructure.database.adl_registration import INN as ADL_INN
 from app.infrastructure.database.catalog_cache import CatalogCache
 from app.infrastructure.database.fiztech import named_products, thermometer_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
@@ -133,6 +136,10 @@ def price_observations(owner, at=None, *, specification=False):
                 for k in ("item_code", "available_quantity", "lead_time_days")
             ],
             raw["_pricing"]["purchase_price_field"].astext.label("purchase_price_field"),
+            # Переиздание книги без смены цены остаётся наблюдением той же версии.
+            case(
+                (raw["source_terms"]["adl"].astext == "true", raw["source_terms"]),
+            ).label("adl_terms"),
             *(
                 [
                     raw["_pricing"]["vat_by_field"].label("vat_by_field"),
@@ -190,6 +197,32 @@ def price_observations(owner, at=None, *, specification=False):
 
 def current_source():
     return ~and_(sources.c.code == "vi-xlsx", suppliers.c.inn == INN, suppliers.c.kpp == KPP)
+
+
+class AdlPrices:
+    """Единственный снимок курса на выдачу, включая открытую карточку и партии подбора."""
+
+    def __init__(self, conn: AsyncConnection) -> None:
+        self.conn = conn
+        self.day: date | None = None
+        self.rate: dict | None = None
+
+    async def current(self, row: dict, prefix: str = "") -> dict:
+        terms = row.pop("adl_terms", None) or row.get(prefix + "source_terms")
+        if not terms or not terms.get("adl"):
+            return row
+        if self.day is None:
+            self.day = adl_rates.today()
+            self.rate = await adl_rates.rate_for(self.conn, self.day)
+        terms, amount, status = evaluated(terms, self.rate, self.day)
+        row[prefix + "source_terms"] = terms
+        row[prefix + "price_status"] = status
+        row[prefix + "retail_price"] = row[prefix + "price_without_vat"] = amount
+        stamp = terms.get("price_date")
+        row["price_date"] = date.fromisoformat(stamp) if stamp else None
+        if "published_on" in row:
+            row["published_on"] = stamp
+        return row
 
 
 def valve_products(q):
@@ -553,6 +586,17 @@ class Catalog:
             row = (await conn.execute(statement.returning(suppliers))).mappings().one_or_none()
             if row is None:
                 raise NotFound("Поставщик не найден")
+            if (
+                ident is not None
+                and "inn" in values
+                and row["inn"] != ADL_INN
+                and await conn.scalar(
+                    select(sources.c.id).where(
+                        sources.c.supplier_id == ident, sources.c.adapter == "adl"
+                    )
+                )
+            ):
+                raise Conflict("У поставщика с подключёнными прайсами АДЛ нельзя изменить ИНН")
             if primary:
                 active = await self.main_source(conn, row["id"])
                 if active is not None and active["id"] != primary.source_id:
@@ -689,11 +733,16 @@ class Catalog:
             await self.check_vi_supplier(conn, supplier_id)
         previous_policy = robots_policy({})
         if change.source_id is None:
-            if await conn.scalar(
-                select(sources.c.id)
-                .where(sources.c.supplier_id == supplier_id, sources.c.adapter == "fiztech")
+            managed = await conn.scalar(
+                select(sources.c.adapter)
+                .where(
+                    sources.c.supplier_id == supplier_id, sources.c.adapter.in_(("fiztech", "adl"))
+                )
                 .limit(1)
-            ):
+            )
+            if managed == "adl":
+                raise Conflict("Все прайсы АДЛ обновляются через один существующий источник")
+            if managed == "fiztech":
                 raise Conflict("У ФИЗТЕХ выберите одну из четырёх существующих серий")
             ident = uuid4()
             if values.get("refresh_interval_hours"):
@@ -1112,6 +1161,7 @@ class Catalog:
                         listed.c.catalog_seen,
                         listed.c.price_region,
                         listed.c.purchase_price_field,
+                        listed.c.adl_terms,
                         api.c.quote_seen,
                         api.c.quote_region,
                         *(versions.c[field] for field in _QUOTE_COLUMNS),
@@ -1125,8 +1175,11 @@ class Catalog:
                     .order_by(suppliers.c.name, offers.c.id)
                 )
             ).mappings()
+            prices = AdlPrices(conn)
             for result in matches:
-                grouped.setdefault(result["product_id"], []).append(result)
+                grouped.setdefault(result["product_id"], []).append(
+                    await prices.current(dict(result))
+                )
             result = {
                 "items": [
                     self.display_price(dict(row), grouped.get(row["id"], [])) for row in rows
@@ -1136,7 +1189,9 @@ class Catalog:
                 "size": size,
             }
             if selected_product is not None:
-                result["selection"] = await self._selection(conn, selected_product, multi_supplier)
+                result["selection"] = await self._selection(
+                    conn, selected_product, multi_supplier, prices
+                )
             return result
 
     @staticmethod
@@ -1264,11 +1319,15 @@ class Catalog:
             return await self._selection(conn, ident, multi_supplier)
 
     async def _selection(
-        self, conn: AsyncConnection, ident: UUID, multi_supplier: bool = False
+        self,
+        conn: AsyncConnection,
+        ident: UUID,
+        multi_supplier: bool = False,
+        prices: AdlPrices | None = None,
     ) -> dict:
         canonical = await canonical_id(conn, ident)
         detail = await self._product(conn, canonical)
-        selected = await self._offers(conn, canonical)
+        selected = await self._offers(conn, canonical, prices)
         if not multi_supplier:
             for offer in selected:
                 offer["reference_only"] = False
@@ -1297,7 +1356,10 @@ class Catalog:
         )
 
     @staticmethod
-    async def _offers(conn: AsyncConnection, ident: UUID) -> list[dict]:
+    async def _offers(
+        conn: AsyncConnection, ident: UUID, prices: AdlPrices | None = None
+    ) -> list[dict]:
+        prices = prices or AdlPrices(conn)
         terms = versions.alias("terms")
         last_list, api = price_observations(offers)
         past = versions.alias("observed_terms")
@@ -1383,6 +1445,7 @@ class Catalog:
                     sources.c.config["region_id"].astext.label("region_id"),
                     last_list.c.catalog_seen,
                     last_list.c.purchase_price_field,
+                    last_list.c.adl_terms,
                     api.c.quote_region,
                     api.c.quote_seen,
                     api.c.delivery_dates,
@@ -1417,19 +1480,20 @@ class Catalog:
                 )
             )
         ).mappings()
-        return [
-            {
-                **row,
-                "product_url": product_url(row["product_url"]),
-                "is_available_in_source": bool(
+        result = []
+        for record in rows:
+            row = await prices.current(dict(record), "terms_")
+            row.update(
+                product_url=product_url(row["product_url"]),
+                is_available_in_source=bool(
                     row["is_available_in_source"] and row["current_source"]
                 ),
-                "supplier_article": row["supplier_article"] or row["quote_article"],
-                "prices": price_options(row, "terms_"),
-                "quote": quote(row, "terms_"),
-            }
-            for row in rows
-        ]
+                supplier_article=row["supplier_article"] or row["quote_article"],
+                prices=price_options(row, "terms_"),
+                quote=quote(row, "terms_"),
+            )
+            result.append(row)
+        return result
 
     async def history(self, offer_id: UUID) -> list[dict]:
         """Читает зарегистрированные версии и их фактическую налоговую базу."""
@@ -1459,6 +1523,9 @@ class Catalog:
         )
         result = []
         for row in rows:
+            terms = row.get("source_terms") or {}
+            if terms.get("adl") and terms.get("price_date"):
+                row["price_date"] = date.fromisoformat(terms["price_date"])
             display = row
             if (
                 row["source_kind"] == "openapi"

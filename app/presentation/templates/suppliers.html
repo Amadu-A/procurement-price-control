@@ -1,7 +1,8 @@
 <!-- app/presentation/templates/suppliers.html -->
 {% extends "base.html" %}
 {% from "listing_progress.html" import progress_rows, next_run %}
-{% from "supplier_form.html" import supplier_editor, extra_source, advanced_source, fiztech_panel with context %}
+{% from "supplier_form.html" import supplier_editor, extra_source, advanced_source, fiztech_panel, managed_supplier with context %}
+{% from "adl_series.html" import series_report %}
 {% block action %}
 {% if operator %}<button class="button button--primary" type="button" data-add-supplier>＋ Добавить</button>{% endif %}
 {% endblock %}
@@ -45,15 +46,19 @@
             {{- 'Обновление цен подключено' if row.online else 'Обновление цен не подключено' -}}
           {%- endif -%}
         </span>
+        {% if row.adl %}
+        <div class="muted">{{ row.adl.result.message }}</div>
+        {% else %}
         {% for file in row.files %}
         <div class="muted">▤ {{ file.filename }} · {{ file.price_date.strftime('%d.%m.%Y') if file.price_date else 'дата не указана' }}</div>
         {% endfor %}
+        {% endif %}
       </div>
     </summary>
     <div class="card__body">
       <div class="form__row">
         <a href="/agreements?supplier_id={{ row.id }}">Соглашения</a>
-        {% for file in row.files if operator %}
+        {% for file in row.files if operator and not row.adl %}
         <a href="/api/v1/price-lists/{{ file.id }}/file" title="Скачать сохранённый исходный файл">{{ file.filename }}</a>
         {% endfor %}
       </div>
@@ -89,8 +94,25 @@
         </section>
       {% endfor %}
       {% if row.fiztech %}{{ fiztech_panel(row, main_source) }}{% endif %}
+      {% if row.adl %}
+      {{ series_report(row.adl.result.series, operator) }}
       {% if operator %}
-      {% if not row.fiztech or main_source %}
+      {% if row.files %}
+      <details class="supplier-form__advanced">
+        <summary>Скачать исходные прайсы</summary>
+        <ul>{% for file in row.files %}
+          <li><a href="/api/v1/price-lists/{{ file.id }}/file">{{ file.filename }}</a>
+            {% if file.price_date %} · {{ file.price_date.strftime('%d.%m.%Y') }}{% endif %}
+          </li>
+        {% endfor %}</ul>
+      </details>
+      {% endif %}
+      <a href="/prices" title="Загрузить оригинал XLSX или PDF для одной серии">Загрузить отдельный прайс</a>
+      {% if not main_source %}{{ managed_supplier(row) }}{% endif %}
+      {% endif %}
+      {% endif %}
+      {% if operator %}
+      {% if (not row.fiztech and not row.adl) or main_source %}
       {% if listings and not main_source %}<details class="supplier-form__advanced"><summary>Реквизиты и отдельный прайс</summary>{% endif %}
       {{ supplier_editor(row, main_source) }}
       {% if listings and not main_source %}</details>{% endif %}
@@ -98,13 +120,13 @@
       {% for source in sources if source.code not in ('main', 'vi-xlsx') and not source.config.listing and source.adapter != 'fiztech' %}
       {{ extra_source(row, source) }}
       {% endfor %}
-      {% if not row.fiztech %}
+      {% if not row.fiztech and not row.adl %}
       <details class="supplier-form__advanced">
         <summary>Добавить источник прайса</summary>
         {{ extra_source(row) }}
       </details>
       {% endif %}
-      {% for source in sources if source.code != 'vi-xlsx' and not source.config.listing and source.adapter != 'fiztech' %}
+      {% for source in sources if source.code != 'vi-xlsx' and not source.config.listing and source.adapter not in ('fiztech', 'adl') %}
       {{ advanced_source(source) }}
       {% endfor %}
       {% else %}

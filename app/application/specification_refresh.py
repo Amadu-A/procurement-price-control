@@ -6,6 +6,8 @@ from app.domain.catalog import fingerprint
 
 def channel(offer: dict, context: dict) -> str | None:
     """Прайс общий для источника. Один ответ products относится к одному SKU в заданном регионе."""
+    if offer.get("source_adapter") == "adl":
+        return None
     if not offer.get("can_refresh") or not offer.get("source_id"):
         return None
     key = [offer["source_id"], offer.get("source_revision")]

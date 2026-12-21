@@ -32,6 +32,7 @@ from app.domain.xlsx_profile import (
     VZLET_ARMATURA_PROFILE,
     VZLET_TER_PROFILE,
 )
+from app.infrastructure.database.adl import AdlImport
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
 from app.infrastructure.database.connection import database
@@ -52,6 +53,7 @@ from app.infrastructure.kimi import KimiClient
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
 from app.infrastructure.sources import petrovich
+from app.infrastructure.sources.adl.publication import AdlClient
 from app.infrastructure.sources.browser import BrowserPublication
 from app.infrastructure.sources.coded_xlsx import LotarParser, ZenonParser
 from app.infrastructure.sources.econ import VERSION as ECON_VERSION
@@ -223,8 +225,13 @@ class Container:
             settings=settings,
         )
         self.downloader = SourceDownloader(websites, self.vi)
+        self.adl = AdlImport(self.import_store, websites, settings)
         self.connections = SupplierConnections(
-            self.catalog, self.downloader, cipher, Path(".tmp/temp/supplier-connections")
+            self.catalog,
+            self.downloader,
+            cipher,
+            Path(".tmp/temp/supplier-connections"),
+            adl_probe=lambda source: AdlClient(websites, source).probe(self.adl),
         )
 
         equipment = {
@@ -372,4 +379,5 @@ class Container:
             self.catalog.record_connection,
             settings.vi_catalog_timeout_seconds,
             self.listing_adapters,
+            adl=self.adl,
         )

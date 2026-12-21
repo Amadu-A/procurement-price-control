@@ -6,7 +6,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
+from zoneinfo import ZoneInfo
 
+from app.domain.adl_pricing import evaluate as evaluate_adl
 from app.domain.fiztech_pricing import evaluate, requested_row
 from app.domain.pricing import (
     HUNDRED,
@@ -16,7 +18,14 @@ from app.domain.pricing import (
     discount_candidates,
     needs_public_retail,
 )
-from app.domain.specification_quantities import PriceUnavailable, display, number, order_units, unit
+from app.domain.specification_quantities import (
+    OrderUnits,
+    PriceUnavailable,
+    display,
+    number,
+    order_units,
+    unit,
+)
 
 CENT = Decimal(".01")
 ZERO = Decimal(0)
@@ -330,11 +339,54 @@ def standalone_contract(row, offer, rules, context, supplier_extra, failure):
     )
 
 
+def _adl_offer(row: dict, offer: dict, day: date) -> tuple[dict, str, OrderUnits]:
+    """Цена за единицу зависит от фактической партии и действующего курса, без сетевых обращений."""
+    terms = offer["source_terms"]
+    units = order_units(row, offer)
+    verdict = evaluate_adl(terms, units.actual, day)
+    note = " ".join(filter(None, [verdict["reason"], verdict["warning"]]))
+    if not (amount := verdict["amount"]):
+        raise PriceUnavailable(note)
+    source = verdict["chosen"]
+    if unit(source.get("unit")) != unit(offer.get("price_unit")):
+        raise PriceUnavailable("Единица прайса АДЛ не соответствует единице предложения")
+    return (
+        dict(
+            offer,
+            currency="RUB",
+            retail_price=amount,
+            price_without_vat=amount,
+            price_status="numeric",
+            price_date=date.fromisoformat(verdict["stamp"][:10]),
+            product_url=source.get("url") or offer.get("product_url"),
+            purchase_price_field="retail_price",
+            vat_mode="excluded",
+            vat_rate=None,
+            vat_by_field={},
+            discount_included=False,
+            source_terms={**terms, "retail_only": True},
+        ),
+        note,
+        units,
+    )
+
+
 def price_offer(
     row: dict, offer: dict, rules: list, context: dict, supplier_extra: Decimal = ZERO
 ) -> dict:
     if offer.get("refresh_status") == "withdrawn":
         raise PriceUnavailable("Поставщик отозвал тариф. Актуальной цены нет")
+    formula = ""
+    adl_units = None
+    if (offer.get("source_terms") or {}).get("adl"):
+        day = (
+            offer.get("adl_day")
+            or context.get("date")
+            or datetime.now(ZoneInfo("Europe/Moscow")).date()
+        )
+        context = {**context, "date": day}
+        offer, formula, adl_units = _adl_offer(row, offer, day)
+        rules = []
     if not applies(offer, context, context["date"]):
         raise PriceUnavailable(
             "Предложение не действует для даты, организации, проекта или договора"
@@ -345,7 +397,6 @@ def price_offer(
         raise PriceUnavailable(
             f"Валюта {offer['currency']} отличается от валюты расчёта {context['comparison_currency']}"
         )
-    formula = ""
     check = offer.get("technical_match") or {}
     if (offer.get("source_terms") or {}).get("fiztech"):
         rules = []
@@ -393,7 +444,7 @@ def price_offer(
                 "price_quantity": None,
                 "available_quantity": None,
             }
-        units = order_units(row, terms, catalog_unit=terms is not offer)
+        units = adl_units or order_units(row, terms, catalog_unit=terms is not offer)
         discount_base_total = base.amount * units.price_factor * units.quantity
         applied = apply_agreement(base, kind, units, offer, rules, context, supplier_extra)
     base, kind, total = applied.tariff, applied.kind, applied.total

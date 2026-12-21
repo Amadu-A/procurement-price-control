@@ -10,6 +10,47 @@
   {% else %}<span class="muted">{{ item.label }}</span>{% endif %}
 {% endmacro %}
 {% macro entry(title,value) %}{% if value is defined and value is not none and value != '' %}<div><dt>{{ title }}</dt><dd>{{ value }}</dd></div>{% endif %}{% endmacro %}
+{% macro evidence_link(label, href) -%}
+  {% if href %}<a href="{{ href }}" target="_blank" rel="noopener noreferrer">{{ label }} ↗</a>{% else %}{{ label }}{% endif %}
+{%- endmacro %}
+{% macro adl_basis(terms, note) %}
+  {% set base = terms.base %}
+  {% set chosen = terms.chosen %}
+  {% set rate = terms.rate %}
+  {% if chosen and chosen.page %}
+    <div><dt>Спецпредложение</dt><dd>
+      {{ evidence_link('PDF от ' ~ (chosen.stamp|publication_stamp) ~ ' · стр. ' ~ chosen.page, chosen.url|adl_evidence) }}
+      {% if chosen.code %} · код {{ chosen.code }}{% endif %}
+    </dd></div>
+    {% if chosen.quantity %}
+      {{ entry('Лимит акции', 'До ' ~ (chosen.quantity|replace('.', ',')) ~ ' ' ~ chosen.unit ~ ' · наличие уточняйте') }}
+    {% endif %}
+  {% endif %}
+  {% if base %}
+    <div><dt>Базовый прайс</dt><dd>
+      {{ evidence_link('XLSX от ' ~ (base.stamp|publication_stamp), base.url|adl_evidence) }}
+      {% if base.sheet %} · {{ base.sheet }}{% endif %}{% if base.price_cell %} · {{ base.price_cell }}{% endif %}
+    </dd></div>
+    {% if base.net %}
+      {{ entry('Цена в оригинале', (base.net|replace('.', ',')) ~ (' у. е.' if base.currency == 'ADL_UE' else ' ₽' if base.currency == 'RUB' else ' ' ~ base.currency) ~ ' без НДС') }}
+    {% elif base.status in ('request', 'on_request') %}
+      {{ entry('Цена в оригинале', 'По запросу') }}
+    {% endif %}
+    {% if base.currency == 'ADL_UE' and base.net %}
+      {{ entry('Условная единица', base.formula or 'Формула не подтверждена') }}
+      {% if rate and rate.eur and rate.effective and rate.url %}
+        <div><dt>Курс ЦБ РФ</dt><dd>
+          {{ evidence_link((rate.eur|replace('.', ',')) ~ ' ₽/EUR от ' ~ (rate.effective|publication_stamp), rate.url|adl_evidence(rate=true)) }}
+          {% if rate.day %} · оценка на {{ rate.day|publication_stamp }}{% endif %}
+        </dd></div>
+      {% else %}
+        {{ entry('Курс ЦБ РФ', 'Нет подтверждённого курса EUR. Базовая цена в рублях не рассчитана.') }}
+      {% endif %}
+    {% endif %}
+  {% endif %}
+  {% if terms.reason and terms.reason not in (note or '') %}{{ entry('Основание цены', terms.reason) }}{% endif %}
+  {% if terms.warning and terms.warning not in (note or '') %}{{ entry('Ограничения', terms.warning) }}{% endif %}
+{% endmacro %}
 {% macro product_drawer(detail,supplier_groups,articles,close_url,operator) %}
 <aside class="panel drawer" id="offers" data-product-id="{{ detail.id }}" tabindex="-1" aria-label="Предложения товара">
   <header class="catalog-detail-header"><h2>{{ detail.name }}</h2><a class="catalog-close" href="{{ close_url }}" aria-label="Закрыть предложения" title="Закрыть и сохранить фильтры">×</a></header>
@@ -52,7 +93,9 @@
         {% if offer.source_kind == 'openapi' %}{{ entry('Регион каталога','Москва') }}
           {% if offer.quote_region and offer.quote_region != '0c5b2444-70a0-4932-980c-b4dc0d3f02b5' %}{{ entry('Регион оптовой цены',offer.quote_region) }}{% endif %}
         {% else %}{{ entry('Регион цены',offer.price_region) }}{% endif %}
+        {% if not (offer.terms_source_terms and offer.terms_source_terms.adl) %}
         {% if offer.terms_available_quantity is not none %}{{ entry('В наличии','%g'|format(offer.terms_available_quantity) ~ (' ' ~ offer.terms_price_unit if offer.terms_price_unit else '')) }}{% elif offer.raw_available_quantity %}{{ entry('В наличии',('Более ' ~ offer.raw_available_quantity[1:]|trim) if offer.raw_available_quantity.startswith('>') else offer.raw_available_quantity) }}{% endif %}
+        {% endif %}
         {% if offer.terms_lead_time_days is not none %}{{ entry('Срок поставки',offer.terms_lead_time_days|days) }}{% else %}{{ entry('Срок поставки',offer.raw_lead_time_days) }}{% endif %}
         {% if offer.delivery_dates %}{% for key,label in [('pickup','Самовывоз'),('courier','Курьерская доставка')] %}{% if offer.delivery_dates.get(key) %}{{ entry(label,offer.delivery_dates[key][:10].split('-')|reverse|join('.')) }}{% endif %}{% endfor %}{% endif %}
         {% if group.offers|length > 1 %}{{ entry('Артикул',offer.supplier_article) }}{% endif %}
@@ -64,7 +107,9 @@
         {% elif offer.terms_pack_quantity is not none %}{{ entry('Упаковка','%g'|format(offer.terms_pack_quantity)) }}
         {% elif terms.source_multiple and terms.packaging_kind == 'упак' %}{{ entry('Кратность по прайсу',terms.source_multiple|replace('.',',')) }}{% endif %}
         {{ entry('Категория',offer.source_group_path) }}{{ entry('Оплата',offer.terms_payment_terms) }}{{ entry('Доставка',offer.terms_delivery_terms) }}
-        {% if terms.fiztech and offer.document_edition %}
+        {% if terms.adl %}
+          {{ adl_basis(terms, offer.quote.note) }}
+        {% elif terms.fiztech and offer.document_edition %}
           {{ entry('Редакция прайса',offer.document_edition.split('-')|reverse|join('.')) }}
           {{ entry('Страницы PDF',offer.pdf_pages|join(', ')) }}
           {% if terms.thermo and terms.thermo.model_add_rub and terms.thermo.model_add_rub != "0" %}
@@ -80,7 +125,7 @@
         {% if operator %}<button class="button offer-refresh" type="button" data-refresh-offer="/api/v1/sources/{{ offer.source_id }}/offers/{{ offer.id }}/refresh-price" title="Получить у поставщика цены и остаток для SKU {{ offer.sku }}">Уточнить цену</button><div role="status" class="muted" data-quote-status></div>
         {% else %}<a href="/login" class="button offer-refresh" title="Войти как оператор для обновления цены">Войти для обновления цены</a>{% endif %}
       {% endif %}
-      {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>{% else %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
+      {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech or terms.adl %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>{% elif not terms.adl %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
     </section>
     {% else %}
       {% for reference in group.history if reference.reference_only %}

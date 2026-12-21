@@ -59,6 +59,7 @@ function initializeEditor(form) {
     const card = form.closest("[data-supplier-details]");
     const sourceId = section.dataset.sourceId;
     const enabled = section.dataset.sourceEnabled === "yes";
+    const adl = section.hasAttribute("data-adl");
     const initial = JSON.stringify(connectionData(form));
     const initialOrigin = origin(fields.price_url.value);
     let scheduled;
@@ -106,7 +107,7 @@ function initializeEditor(form) {
         if (!readiness()) return;
         clearTimeout(scheduled);
         const attempt = ++sequence;
-        const data = connectionData(form);
+        const data = adl ? {} : connectionData(form);
         if (sourceId) data.source_id = sourceId;
         show("loading", "Проверяем подключение…");
         try {
@@ -146,7 +147,7 @@ function initializeEditor(form) {
     indicator.addEventListener("click", check);
     eye?.addEventListener("click", () => showPassword(fields.auth_password.type === "password"));
     flag?.addEventListener("change", () => { if (!flag.checked) showPassword(false); });
-    if (card && sourceId && section.dataset.openapi !== "yes" && section.dataset.connectionState === "idle") {
+    if (card && sourceId && !adl && section.dataset.openapi !== "yes" && section.dataset.connectionState === "idle") {
         card.addEventListener("toggle", () => {
             if (card.open && section.dataset.connectionState === "idle" && readiness()) {
                 clearTimeout(scheduled);
@@ -162,6 +163,11 @@ function initializeEditor(form) {
     form.addEventListener("submit", event => {
         event.preventDefault();
         withFeedback(event.submitter, form, async () => {
+            if (adl) {
+                await api(form.dataset.supplierEndpoint, form.dataset.method, scheduleData(fields));
+                location.reload();
+                return;
+            }
             const connection = connectionData(form);
             Object.assign(connection, connection.url ? scheduleData(fields) : {refresh_interval_hours: 0});
             let data;

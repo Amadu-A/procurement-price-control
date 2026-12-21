@@ -149,6 +149,38 @@ jobs = Table(
     ),
     CheckConstraint("(kind = 'offer_quote') = (offer_id IS NOT NULL)", name="ck_job_offer"),
 )
+adl_files = Table(
+    "adl_publications",
+    metadata,
+    pk(),
+    fk("source_id", "supplier_sources"),
+    fk("job_id", "processing_jobs"),
+    Column("series", Text, nullable=False),
+    Column("item", JSONB, nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("path", Text),
+    Column("records", JSONB),
+    Column("received_at", DateTime(timezone=True), nullable=False),
+    Column("accepted_at", DateTime(timezone=True)),
+    Column("is_current", Boolean, nullable=False, server_default=text("false")),
+    created(),
+)
+Index(
+    "uq_adl_active",
+    adl_files.c.source_id,
+    adl_files.c.series,
+    unique=True,
+    postgresql_where=adl_files.c.is_current,
+)
+Index("ix_adl_by_date", adl_files.c.source_id, adl_files.c.series, adl_files.c.accepted_at)
+adl_rates = Table(
+    "adl_eur_rates",
+    metadata,
+    Column("day", Date, primary_key=True),
+    Column("rate", JSONB, nullable=False),
+    created(),
+)
+
 listing_pages = Table(
     "listing_pages",
     metadata,

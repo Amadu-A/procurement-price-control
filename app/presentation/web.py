@@ -6,7 +6,7 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -15,6 +15,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from pydantic import BeforeValidator
 
+from app.application.supplier_enrichment import supplier_url
 from app.domain.catalog import normalized
 from app.domain.characteristics import NUM, RANGE
 from app.domain.source_schedule import PETROVICH
@@ -98,7 +99,31 @@ def local_moment(value, timezone: str) -> str:
     return value.astimezone(ZoneInfo(timezone)).strftime("%d.%m.%Y %H:%M") if value else "—"
 
 
+def publication_stamp(value: str | None) -> str:
+    """Сохраняет точность даты из прайса без пересчёта часового пояса."""
+    if not value:
+        return "—"
+    value = str(value)
+    try:
+        return datetime.fromisoformat(value).strftime(
+            "%d.%m.%Y %H:%M:%S" if len(value) > 10 else "%d.%m.%Y"
+        )
+    except ValueError:
+        return value
+
+
+def adl_evidence(value: str | None, *, rate: bool = False) -> str | None:
+    """В сохранённых основаниях допускаются только ссылки на поставщика и ЦБ РФ."""
+    if not value or not supplier_url(value):
+        return None
+    address = urlsplit(value)
+    allowed = {"www.cbr.ru", "cbr.ru"} if rate else {"adl.ru", "www.adl.ru"}
+    return value if address.scheme == "https" and address.hostname in allowed else None
+
+
 templates.env.filters.update(
+    adl_evidence=adl_evidence,
+    publication_stamp=publication_stamp,
     local_moment=local_moment,
     money=money,
     number=number,
@@ -294,6 +319,12 @@ def _series_result(source: dict, job: dict | None) -> dict:
             message = "Прайс принят" + (f" · строк в прайсе · {number(count)}" if count else "")
     else:
         message = "Ожидает первого запуска"
+    if (
+        source.get("adapter") == "adl"
+        and (job or {}).get("status") == "succeeded"
+        and progress.get("message")
+    ):
+        message = progress["message"]
     return {
         "message": message,
         "status": status,
@@ -309,14 +340,19 @@ async def suppliers(request: Request, q: str = Query("", max_length=240)):
     connections = {}
     if rows:
         sources = await catalog.source_list(supplier_ids=[row["id"] for row in rows])
-        managed = [s for s in sources if s.get("adapter") == "fiztech"]
+        managed = [s for s in sources if s.get("adapter") in {"fiztech", "adl"}]
         if managed:
             latest = await catalog.latest_source_jobs([s["id"] for s in managed])
             jobs = {job["source_id"]: job for job in latest}
             for source in managed:
                 source["result"] = _series_result(source, jobs.get(source["id"]))
+                if source["adapter"] == "adl":
+                    progress = (jobs.get(source["id"]) or {}).get("progress") or {}
+                    source["result"]["series"] = progress.get("series") or []
             for row in rows:
-                series = [s for s in managed if s["supplier_id"] == row["id"]]
+                owned = [s for s in managed if s["supplier_id"] == row["id"]]
+                row["adl"] = next((s for s in owned if s["adapter"] == "adl"), None)
+                series = [s for s in owned if s["adapter"] == "fiztech"]
                 if series:
                     row["fiztech"] = {
                         "series": series,

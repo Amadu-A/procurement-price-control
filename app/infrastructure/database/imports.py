@@ -3,7 +3,7 @@
 
 from collections import Counter
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from itertools import batched
 from time import perf_counter
@@ -16,6 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.application.source_ports import SourceFormatError, SourcePriceList
 from app.application.vi_openapi import MOSCOW, quote_values
+from app.domain.adl_offers import commercial_key as adl_key
+from app.domain.adl_offers import evaluated as adl_evaluated
 from app.domain.catalog import fingerprint, normalized
 from app.domain.completeness import issues
 from app.domain.product_identity import known
@@ -146,6 +148,8 @@ def price_record(values: dict, source_type: str) -> dict:
 
 def commercial_hash(commercial: dict, extra: dict | None = None) -> str:
     """Пустые новые тарифы сохраняют прежний отпечаток обычного прайса."""
+    if (terms := commercial.get("source_terms") or {}).get("adl"):
+        return adl_key(terms)
     return fingerprint(
         {
             **{
@@ -635,6 +639,38 @@ class Publisher:
                 offer_values["last_seen_at"] = listing_time(row)
             if not old:
                 new_offers.append(offer_values)
+                # При первом приёме обе цены сохраняются в той же транзакции.
+                # Новая акция никогда не становится видимой до приёмки всей группы.
+                conditions = row["raw"].get("source_terms") or {}
+                if (
+                    conditions.get("adl")
+                    and conditions["base"]
+                    and (conditions.get("chosen") or {}).get("page")
+                ):
+                    original, amount, status = adl_evaluated(
+                        {**conditions, "promos": []},
+                        conditions.get("rate"),
+                        date.fromisoformat(row["raw"]["valuation_day"]),
+                    )
+                    prior = price_record(
+                        dict(
+                            val,
+                            retail_price=amount,
+                            price_without_vat=amount,
+                            price_flags={"retail_price": status},
+                        ),
+                        "price_list",
+                    )
+                    prior["source_terms"] = original
+                    new_versions.append(
+                        dict(
+                            id=uuid4(),
+                            offer_id=ident,
+                            value_hash=commercial_hash(prior),
+                            created_at=datetime.now(UTC) - timedelta(microseconds=1),
+                            **prior,
+                        )
+                    )
             # Опубликованный JSONL — локальный прайс. Тип web направляет утверждение
             # спецификации на повторную проверку интернет-страницы продавца.
             direct_web = source["kind"] == "web" and not listing
@@ -689,7 +725,13 @@ class Publisher:
                         "id": version_id,
                         "offer_id": ident,
                         "value_hash": signature,
-                        **({"created_at": offer_values["last_seen_at"]} if listing else {}),
+                        **(
+                            {"created_at": offer_values["last_seen_at"]}
+                            if listing
+                            else {"created_at": datetime.now(UTC)}
+                            if source.get("adapter") == "adl"
+                            else {}
+                        ),
                         **commercial,
                     }
                 )

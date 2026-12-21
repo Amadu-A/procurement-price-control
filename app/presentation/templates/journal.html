@@ -1,6 +1,7 @@
 <!-- app/presentation/templates/journal.html -->
 {% extends "base.html" %}
 {% from "listing_progress.html" import progress_rows, next_run %}
+{% from "adl_series.html" import series_report %}
 {% block content %}
 <div class="panel table-scroll">
   <table class="data-table">
@@ -37,9 +38,14 @@
               {{ next_run(row.next_refresh_at) }}
             {% endif %}
             {% if data %}
+              {% set publications = data.series if data.series is sequence and data.series|first is mapping else [] %}
+              {% if publications %}
+              <div>{{ data.message }}</div>
+              {{ series_report(publications) }}
+              {% endif %}
               <details>
                 <summary>{{ 'Подробности обхода' if crawl else data.error or 'Результаты' }}</summary>
-                <dl>{% for key,value in data.items() %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
+                <dl>{% for key,value in data.items() if not publications or key not in ('series','message') %}<dt>{{ key }}</dt><dd>{{ value }}</dd>{% endfor %}</dl>
               </details>
             {% elif not crawl %}—{% endif %}
           </td>

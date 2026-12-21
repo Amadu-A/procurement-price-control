@@ -96,8 +96,11 @@ def shortlist(extraction: dict) -> list[tuple]:
     ]
 
 
-def _tariff(offer: dict, context: dict) -> dict:
+def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
     """Показываем доступный тариф без суммы при неподтверждённом пересчёте."""
+    if (offer.get("source_terms") or {}).get("adl"):
+        # У АДЛ цена одной штуки может быть недействительна для этой партии.
+        return calculated or {}
     if (
         offer.get("refresh_status") == "withdrawn"
         or not applies(offer, context, context["date"])
@@ -219,7 +222,7 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
         value = choose_price(
             row, [offer | {"technical_match": check}], rules, context, reasons=reasons
         )
-    raw = _tariff(offer, context)
+    raw = _tariff(offer, context, value)
     tariff = value or raw
     source = {"agreement": "Соглашение", "openapi_products": "API"}.get(
         tariff.get("source_type"), "Прайс"

@@ -11,9 +11,20 @@ export function initializePrices() {
         const file = form.querySelector("[data-file]");
         const drop = form.querySelector("[data-drop]");
         const hint = form.querySelector("[data-file-date]");
+        const formats = file.accept;
+        const formatHint = drop.querySelector("[data-file-formats]");
+        const defaultHint = formatHint.textContent;
         function fileDate() {
-            hint.hidden = source.selectedOptions[0]?.dataset.parser !== "lotar_xlsx";
+            const parser = source.selectedOptions[0]?.dataset.parser;
+            const adl = parser === "adl";
+            file.accept = adl ? ".xlsx,.pdf" : formats;
+            formatHint.textContent = adl ? "XLSX или PDF" : defaultHint;
+            hint.hidden = parser !== "lotar_xlsx" && !adl;
             if (hint.hidden) return;
+            if (adl) {
+                hint.textContent = "Сохраните исходное имя файла АДЛ. Сервис сверит серию и дату публикации на сайте.";
+                return;
+            }
             const stamp = file.files[0]?.name.match(/(?:^|\D)(\d\d)(\d\d)(\d\d)\.xlsx$/i);
             hint.textContent = stamp
                 ? 'Проверьте дату прайса Лотара в имени файла — ' + stamp[1] + '.' + stamp[2] + '.20' + stamp[3]
@@ -86,7 +97,7 @@ export function initializePrices() {
                     const scanned = job.progress.processed_rows;
                     const total = job.progress.total_rows;
                     card.querySelector("[data-progress]").textContent = [
-                        job.progress.stage || "Ожидает обработки",
+                        job.progress.message || job.progress.stage || "Ожидает обработки",
                         retry ? new Date(retry).toLocaleString("ru-RU", {
                             timeZone: card.closest("[data-timezone]").dataset.timezone,
                         }) : "",

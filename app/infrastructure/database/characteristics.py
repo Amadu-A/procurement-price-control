@@ -39,8 +39,8 @@ _LOAD = """
     CROSS JOIN LATERAL (
         SELECT DISTINCT ON (h.origin,h.raw,h.supplement) h.* FROM (
         SELECT 'file' AS origin, i.id AS observation_id, i.observed_at,
-               CASE WHEN src.adapter='fiztech' THEN
-                 jsonb_build_object('fiztech',true,'param',i.original_payload->'param','unit',i.original_payload->'unit')
+               CASE WHEN src.adapter IN ('fiztech','adl') THEN
+                 jsonb_build_object(src.adapter,true,'param',i.original_payload->'param','unit',i.original_payload->'unit')
                ELSE {file} END AS raw,
                (src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))) IS TRUE AS supplement
          FROM (SELECT DISTINCT ON (l.source_id) l.* FROM price_list_items l

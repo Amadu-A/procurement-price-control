@@ -237,6 +237,8 @@ async def upload(
     try:
         sha256 = await save_upload(container, file, target)
         source = await container.catalog.get_source(source_id)
+        if source["adapter"] == "adl" and not file.filename.lower().endswith((".xlsx", ".pdf")):
+            raise HTTPException(422, "Для АДЛ выберите оригинальный прайс XLSX или PDF")
         if source["adapter"] == "fiztech":
             try:
                 code, _ = await asyncio.to_thread(identify, target, container.settings)

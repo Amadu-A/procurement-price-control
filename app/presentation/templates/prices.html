@@ -1,5 +1,6 @@
 <!-- app/presentation/templates/prices.html -->
 {% extends "base.html" %}
+{% from "adl_series.html" import series_report %}
 {% block content %}
 {% if operator %}
 <form class="panel form" data-upload>
@@ -7,7 +8,7 @@
     <label>Поставщик <select data-supplier required><option value="">Выберите поставщика</option>{% for supplier in suppliers %}<option value="{{ supplier.id }}">{{ supplier.name }}</option>{% endfor %}</select></label>
     <label>Серия прайса <select name="source_id" data-source required><option value="">Выберите источник</option>{% for source in sources %}<option value="{{ source.id }}" data-kind="{{ source.kind }}" data-parser="{{ source.parser or '' }}" data-owner="{{ source.supplier_id }}" data-online="{{ 'yes' if source.online else 'no' }}" hidden disabled>{{ source.name }}</option>{% endfor %}</select></label>
   </div>
-  <label class="drop-zone" data-drop><span class="drop-zone__icon" aria-hidden="true">⇧</span><strong>Перетащите прайс-лист сюда</strong><span class="muted">XLSX, XLSM, XLS, CSV, PDF или DOC</span><input name="file" type="file" accept=".xlsx,.xlsm,.xls,.csv,.pdf,.doc" data-file></label>
+  <label class="drop-zone" data-drop><span class="drop-zone__icon" aria-hidden="true">⇧</span><strong>Перетащите прайс-лист сюда</strong><span class="muted" data-file-formats>XLSX, XLSM, XLS, CSV, PDF или DOC</span><input name="file" type="file" accept=".xlsx,.xlsm,.xls,.csv,.pdf,.doc" data-file></label>
   <p class="muted" data-file-date hidden aria-live="polite"></p>
   <div class="form__actions">
     <button class="button button--primary" type="submit" title="Обработать прайс, добавить товары, обновить цены и сохранить предыдущую принятую версию">Загрузить прайс</button>
@@ -18,6 +19,8 @@
 {% else %}<p><a href="/login">Войдите как оператор</a>, чтобы загрузить или скачать прайс.</p>{% endif %}
 <section class="panel job-list" aria-label="Последние операции" data-timezone="{{ supplier_timezone }}">
   {% for job in jobs %}
+    {% set publications = job.progress.series if job.progress.series is sequence and job.progress.series|first is mapping else [] %}
+    {% set partial = publications and publications|selectattr('status', 'in', ('missing', 'review', 'error'))|list and job.status == 'succeeded' %}
     <article class="record" data-job="{{ job.id }}" data-status="{{ job.status }}">
       <span class="record__icon" aria-hidden="true">▤</span>
       <div>
@@ -25,24 +28,28 @@
         <div>{{ job.supplier_name }} · {{ job.source_name }}</div>
         <div class="muted">{{ job.created_at|local_moment(supplier_timezone) }} {{ supplier_timezone }} · {{ 'По расписанию' if job.actor == 'scheduler' else 'Из расчёта спецификации' if job.from_calculation else 'Вручную · оператор' if job.actor == 'operator' else job.actor }}</div>
         {% if job.kind == 'refresh' %}<div class="muted">Последняя проверка · {{ job.last_checked_at|local_moment(supplier_timezone) }}<br>
-          Дата прайса · {{ job.current_date.strftime('%d.%m.%Y') if job.current_date else '—' }}<br>
+          {% if not publications %}Дата прайса · {{ job.current_date.strftime('%d.%m.%Y') if job.current_date else '—' }}<br>{% endif %}
           По плану · {{ job.next_refresh_at|local_moment(supplier_timezone) }} {{ supplier_timezone }}</div>{% endif %}
       </div>
       <div data-progress>
-        {% if job.progress.stage %}{{ job.progress.stage }}{% if job.error %} · {% endif %}{% endif %}
+        {% if job.progress.stage and not job.progress.message %}{{ job.progress.stage }}{% if job.error %} · {% endif %}{% endif %}
         {% if job.error %}{{ job.error }}
         {% elif job.retry_at %} · {{ job.retry_at|local_moment(supplier_timezone) }} · {{ job.progress.reason }}
+        {% elif job.progress.message %}{{ job.progress.message }}
         {% elif job.progress.unchanged_file or job.progress.not_modified %}Проверено без изменений
         {% elif job.status == 'succeeded' and job.progress.published_codes is defined %}Опубликовано кодов · {{ job.progress.published_codes }}
           <div class="muted">Прочитано строк · {{ job.progress.product_rows }}</div>
         {% elif job.progress.product_rows %}Прочитано строк · {{ job.progress.product_rows }}
         {% elif job.status == 'succeeded' %}Завершено{% endif %}
       </div>
-      <span data-badge class="badge badge--{{ job.status }}">{{ 'Остановлен' if job.status == 'cancelled' else 'Неполный обход' if job.progress.incomplete and job.status == 'succeeded' else 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
+      <span data-badge class="badge badge--{{ 'failed' if partial else job.status }}">{{ 'Частично обновлено' if partial else 'Остановлен' if job.status == 'cancelled' else 'Неполный обход' if job.progress.incomplete and job.status == 'succeeded' else 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
+      {% if publications %}<div class="record__details">{{ series_report(publications, operator) }}</div>{% endif %}
       {% if job.status == 'succeeded' %}<details class="record__details"><summary title="Показать результаты принятого прайса">Сводка</summary>
         {% if job.progress.conflicts %}<p>Расхождений при приёмке · {{ job.progress.conflicts }}. Осталось применить · {{ job.pending }}</p>{% endif %}
         {% if job.progress.published_on %}<p>Дата публикации на сайте · {{ job.progress.published_on }}</p>{% endif %}
-        {% if job.progress.refreshed_characteristics %}<p>Прайс уже принят. Обновлены характеристики карточек · {{ job.progress.refreshed_characteristics }}. Цены не изменились.</p>
+        {% if publications %}
+          <p>Товарных строк · {{ job.progress.product_rows|default('—') }} · Новых товаров · {{ job.progress.new_products|default('—') }} · Изменений цен · {{ job.progress.price_changes|default(job.progress.changed_prices)|default('—') }}</p>
+        {% elif job.progress.refreshed_characteristics %}<p>Прайс уже принят. Обновлены характеристики карточек · {{ job.progress.refreshed_characteristics }}. Цены не изменились.</p>
         {% elif job.progress.unchanged_file or job.progress.not_modified %}<p>Прайс уже принят. Каталог не изменился.</p>
         {% else %}<p>Товарных строк: {{ job.progress.product_rows|default('—') }} · Создано товаров: {{ job.progress.new_products|default('—') }} · Обновлено предложений: {{ job.progress.updated_offers|default('—') }} · Изменилось цен: {{ job.progress.price_changes|default(job.progress.changed_prices)|default('—') }} · Цены без изменений: {{ (job.progress.updated_offers - job.progress.price_changes) if job.progress.price_changes is defined else job.progress.unchanged_prices|default('—') }} · Всего товаров поставщика: {{ job.progress.supplier_products|default('—') }}</p>
         {% if job.progress.categorized_rows is defined %}<p>Категорий: {{ job.progress.categories }} · Товарных строк с категорией: {{ job.progress.categorized_rows }} · Розничных цен: {{ job.progress.retail_prices }} · Оптовых цен: {{ job.progress.wholesale_prices }}</p>{% endif %}{% endif %}

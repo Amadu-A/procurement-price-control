@@ -223,12 +223,23 @@ async def run() -> None:
                         tasks.create_task(dictionary_jobs(container))
                         tasks.create_task(enrich_catalog(container))
                         tasks.create_task(public_prices(container))
+                        tasks.create_task(adl_currency(container))
                     raise ConnectionError("Канал обработчика закрылся")
             except Exception as error:
                 logger.warning("Обработчик переподключается, тип ошибки %s", type(error).__name__)
                 await asyncio.sleep(5)
     finally:
         await container.engine.dispose()
+
+
+async def adl_currency(container: Container):
+    """Отдельное обновление локального курса не задерживает очередь и расписание."""
+    while True:
+        try:
+            await container.adl.rate()
+        except Exception as exc:
+            logger.warning("Отложена проверка курса ЦБ для АДЛ (%s)", type(exc).__name__)
+        await asyncio.sleep(300)
 
 
 async def public_prices(container: Container):

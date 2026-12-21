@@ -2,6 +2,7 @@
 """Настройка источника и проверка тем же способом, которым получает прайс воркер."""
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -99,11 +100,14 @@ class SupplierConnections:
         downloader: DownloadClient,
         credentials: CredentialStore,
         directory: Path,
+        *,
+        adl_probe: Callable[[dict], Awaitable[SourceConnectionResult]] | None = None,
     ) -> None:
         self.repository = repository
         self.downloader = downloader
         self.credentials = credentials
         self.directory = directory
+        self.adl_probe = adl_probe
         self.slots = asyncio.Semaphore(3)
         self._checks: dict[str, asyncio.Task] = {}
         self._recent: dict[str, tuple[float, SourceConnectionResult]] = {}
@@ -161,6 +165,18 @@ class SupplierConnections:
         return result
 
     def settings(self, current: dict | None, changes: dict) -> dict:
+        if (
+            current
+            and current.get("adapter") == "adl"
+            and changes.keys()
+            - {
+                "enabled",
+                "refresh_interval_hours",
+                "refresh_time",
+                "refresh_weekday",
+            }
+        ):
+            raise ConnectionSettingsError("Для АДЛ доступно управление подключением и расписанием")
         if (current and current["config"].get("listing")) or (changes.get("config") or {}).get(
             "listing"
         ):
@@ -225,6 +241,9 @@ class SupplierConnections:
             if changes.get("refresh_interval_hours"):
                 raise ConnectionSettingsError("Для расписания нужен подключённый адрес прайса")
             values["refresh_interval_hours"] = 0
+        if values["adapter"] == "adl":
+            # Профиль и политика хостов задаются при регистрации источника.
+            return values
         if url:
             host = urlsplit(url).hostname
             hosts = config.get("allowed_hosts", [])
@@ -292,6 +311,11 @@ class SupplierConnections:
 
     async def probe(self, source: dict, *, reuse: bool = False) -> SourceConnectionResult:
         """Совмещает одновременные проверки большого архива одной серии OpenAPI."""
+        if source.get("adapter") == "adl":
+            if self.adl_probe is None:
+                raise ConnectionSettingsError("Проверка реестра АДЛ не настроена")
+            async with self.slots:
+                return await self.adl_probe(source)
         if source["kind"] != "openapi":
             return await self._probe(source)
         key = fingerprint([source.get("id"), source["url"], source["config"]])

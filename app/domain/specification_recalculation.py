@@ -263,7 +263,7 @@ def recalculate(
     deltas = []
     for k, (row, checked, offer) in selected.items():
         result, reason = costs[k]
-        tariff = _tariff(offer, context)
+        tariff = _tariff(offer, context, result)
         if result:
             result = dict(
                 result, raw_price=tariff.get("purchase_price"), raw_unit=tariff.get("supplier_unit")

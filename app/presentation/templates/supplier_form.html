@@ -25,12 +25,14 @@
 
 {% macro connection_fields(source, key) %}
 {% set api = source and source.kind == 'openapi' %}
+{% set adl = source and source.adapter == 'adl' %}
 {% set required = source and source.auth_required %}
 {% set saved = source and source.password_saved %}
 {% set state = 'ready' if source and source.connection_ok else 'error' if source and source.connection_ok is sameas false else 'idle' %}
 <section class="supplier-form__connection" data-connection
     data-connection-state="{{ state }}" data-source-id="{{ source.id if source else '' }}"
     data-openapi="{{ 'yes' if api else 'no' }}"
+    {% if adl %}data-adl{% endif %}
     data-password-saved="{{ 'yes' if saved else 'no' }}"
     data-source-enabled="{{ 'yes' if source and source.enabled else 'no' }}"
     data-http-status="{{ source.connection_http_status or '' if source else '' }}">
@@ -39,9 +41,9 @@
   <p><strong>Официальный API (OpenAPI)</strong></p>
   <p>Токен {{ 'настроен' if source.token_configured else 'отсутствует' }} · Регион цен: {{ 'Москва' if source.config.region_id == '0c5b2444-70a0-4932-980c-b4dc0d3f02b5' else source.config.region_id }}</p>
   {% endif %}
-  <label for="price-url-{{ key }}">{{ 'Адрес API' if api else 'Адрес прайс-листа на сайте' }}</label>
+  <label for="price-url-{{ key }}">{{ 'Адрес API' if api else 'Страница прайсов АДЛ' if adl else 'Адрес прайс-листа на сайте' }}</label>
   <div class="supplier-form__address">
-    <input id="price-url-{{ key }}" name="price_url" type="url" {% if api %}readonly{% endif %} maxlength="1500"
+    <input id="price-url-{{ key }}" name="price_url" type="url" {% if api or adl %}readonly{% endif %} maxlength="1500"
         value="{{ source.url or '' if source else '' }}" placeholder="https://supplier.ru/prices"
         aria-describedby="price-status-{{ key }}">
     <button class="supplier-form__indicator" type="button" data-check-connection
@@ -59,6 +61,8 @@
   </p>
   {% if api %}
   <p class="muted">Обновление каталога не запрашивает индивидуальные цены для всех SKU. Уточнить цену можно в карточке товара.</p>
+  {% elif adl %}
+  <p class="muted">Проверка сверяет даты без загрузки файлов. Обновление загружает только изменившиеся прайсы и спецпредложения.</p>
   {% else %}
   <label><input type="checkbox" name="auth_required" {% if required %}checked{% endif %}> Нужна авторизация</label>
   <fieldset class="supplier-form__pair supplier-form__auth" data-auth-fields {% if not required %}hidden disabled{% endif %}>
@@ -79,6 +83,17 @@
   {% endif %}
 </section>
 {{ schedule_fields(source) }}
+{% endmacro %}
+
+{% macro managed_supplier(row) %}
+<details class="supplier-form__advanced">
+  <summary>Реквизиты поставщика</summary>
+  <form class="form supplier-form" data-json="/api/v1/suppliers/{{ row.id }}" data-method="PATCH">
+    {{ supplier_fields(row, true) }}
+    <button class="button" type="submit" title="Сохранить реквизиты без изменения подключённых серий">Сохранить реквизиты</button>
+    <output data-message aria-live="polite"></output>
+  </form>
+</details>
 {% endmacro %}
 
 {% macro schedule_fields(source) %}
@@ -167,14 +182,7 @@
   {% endfor %}
 </section>
 {% if operator and not main_source %}
-<details class="supplier-form__advanced">
-  <summary>Реквизиты поставщика</summary>
-  <form class="form supplier-form" data-json="/api/v1/suppliers/{{ row.id }}" data-method="PATCH">
-    {{ supplier_fields(row, true) }}
-    <button class="button" type="submit" title="Сохранить реквизиты без изменения подключённых серий">Сохранить реквизиты</button>
-    <output data-message aria-live="polite"></output>
-  </form>
-</details>
+{{ managed_supplier(row) }}
 {% endif %}
 {% endmacro %}
 
@@ -182,7 +190,7 @@
 <form class="form supplier-form" data-supplier-editor data-supplier-endpoint="/api/v1/suppliers{% if row %}/{{ row.id }}{% endif %}"
     data-method="{{ 'PATCH' if row else 'POST' }}">
   {% if not row %}<h2>Добавление поставщика</h2>{% endif %}
-  {{ supplier_fields(row) }}
+  {{ supplier_fields(row, row and (row.adl or row.fiztech)) }}
   {{ connection_fields(source, row.id if row else 'new') }}
   <div class="form__actions supplier-form__actions">
     {% if not row %}<button class="button" type="button" data-cancel-new-supplier>Отмена</button>{% endif %}
@@ -197,9 +205,10 @@
 {% endmacro %}
 
 {% macro extra_source(supplier, source=none) %}
+{% set adl = source and source.adapter == 'adl' %}
 <form class="form supplier-form" data-source-editor
     data-method="{{ 'PATCH' if source else 'POST' }}"
-    data-supplier-endpoint="{{ '/api/v1/sources/' ~ source.id if source else '/api/v1/suppliers/' ~ supplier.id ~ '/sources' }}?verify_connection=true">
+    data-supplier-endpoint="{{ '/api/v1/sources/' ~ source.id if source else '/api/v1/suppliers/' ~ supplier.id ~ '/sources' }}{% if not adl %}?verify_connection=true{% endif %}">
   {% if source %}
   <h3>{{ source.name }}</h3>
   {% else %}
@@ -211,7 +220,7 @@
     <button class="button" type="button" data-refresh-supplier {% if not source.url %}disabled{% endif %}
         title="Проверить и обработать только этот источник без изменения расписания">{{ 'Обновить каталог' if source.kind == 'openapi' else 'Обновить прайс' }}</button>
     {% endif %}
-    <button class="button" type="submit">{{ 'Сохранить источник' if source else 'Добавить источник' }}</button>
+    <button class="button" type="submit">{{ 'Сохранить расписание' if adl else 'Сохранить источник' if source else 'Добавить источник' }}</button>
   </div>
   <output data-message aria-live="polite"></output>
 </form>

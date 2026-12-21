@@ -140,7 +140,7 @@ def compose(observations: list, previous: dict):
             n, v, u, issue = d.normalized(name, value, unit, area)
             link = d.describe(name, unit, area)
             if issue:
-                if row["raw"].get("fiztech") is True:
+                if row["raw"].get("fiztech") is True or row["raw"].get("adl") is True:
                     # Ячейка и привязка к исполнению проверены профильным парсером.
                     # Сохраняем исходную подпись, не создавая строгий алиас в словаре.
                     values.add((name, value, unit))

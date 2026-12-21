@@ -57,8 +57,10 @@ class ImportPrice:
         record_connection: Callable,
         vi_timeout: int | None = None,
         listings: dict | None = None,
+        adl=None,
     ) -> None:
         self.store = store
+        self.adl = adl
         self.listings = listings or {}
         self.downloader = downloader
         self.parse = parse
@@ -85,6 +87,9 @@ class ImportPrice:
 
     @timed
     async def execute(self, job: dict, source: dict, progress: Callable) -> None:
+        if source["adapter"] == "adl":
+            await self.adl.execute(job, source, progress)
+            return
         start = monotonic()
         path = self.staged(job["id"])
         adapter = self.listings.get(source["adapter"])
