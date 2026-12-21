@@ -22,6 +22,7 @@ from app.infrastructure.database.catalog import (
     ld_fitting_products,
     like,
     price_observations,
+    undated_price,
 )
 from app.infrastructure.database.fiztech import thermometer_products
 from app.infrastructure.database.schema import (
@@ -489,6 +490,7 @@ class SpecificationCatalog:
                         *[c for c in versions.c if c.name not in {"id", "offer_id"}],
                         listed.c.catalog_seen,
                         listed.c.price_date,
+                        undated_price(listed),
                         listed.c.purchase_price_field,
                         listed.c.adl_terms,
                         listed.c.vat_by_field,

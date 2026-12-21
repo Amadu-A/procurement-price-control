@@ -481,9 +481,11 @@ def price_offer(
     if not isinstance(seen, date):
         raise PriceUnavailable("Дата источника выбранной цены неизвестна")
     day = seen.date() if isinstance(seen, datetime) else seen
+    undated = offer.get("undated_price") and not (applied.agreement_date or from_quote)
     if err := context.get("quote_errors", {}).get(str(offer["offer_id"])):
         estimated = True
-        warnings.append(f"Обновить не удалось. Использована сохранённая цена от {day.isoformat()}.")
+        suffix = "" if undated else f" от {day.isoformat()}"
+        warnings.append(f"Обновить не удалось. Использована сохранённая цена{suffix}.")
     result = dict(
         supplier_id=str(offer["supplier_id"]),
         supplier_name=offer["supplier_name"],
@@ -495,7 +497,7 @@ def price_offer(
         purchase_price=unit_amount(total / units.quantity),
         total=str(money(total)),
         currency=offer["currency"],
-        price_date=day.isoformat(),
+        price_date=None if undated else day.isoformat(),
         last_checked_at=str(
             (offer.get("quote_seen") if from_quote else offer.get("catalog_seen")) or ""
         )

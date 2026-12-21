@@ -3,6 +3,7 @@
 
 import os
 from collections import Counter
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -13,8 +14,12 @@ from app.composition.container import Container
 from app.domain.catalog_characteristics import raw_parameters
 from app.domain.characteristics import dictionary
 from app.domain.product_identity import Evidence, group_products
+from app.domain.specification_prices import price_offer
+from app.domain.specification_quantities import PriceUnavailable
+from app.domain.specification_variants import _tariff
 from app.infrastructure.database.catalog import price_options
 from app.infrastructure.database.imports import price_record
+from app.presentation.schemas import SourceConfig
 
 PROFILE = {"parser": "grandfar_xlsx"}
 HEADERS = [
@@ -231,3 +236,136 @@ def test_grandfar_real_workbook(settings):
     assert param(PUMP[0])["Ток"] == ("3", "А")
     assert "Максимальный размер частиц" not in param("WQK100-20-11L3")
     assert param("ACS-600")["Размер направляющих муфты"] == ("2.5", "дюйм")
+
+
+def test_chi_nominal_columns_and_missing_current(settings, xlsx, tmp_path):
+    assert SourceConfig.model_validate(PROFILE).structured_only
+    path = tmp_path / "pumps.xlsx"
+    headers = [*HEADERS[:5], "Номинальная производ-ть", "Номинальный\nнапор", "Цена"]
+    units = [*UNITS[:7], "USD с НДС"]
+    pump = ["CHI9-270T", "2×2", "380В / 50Гц", 4, "-", 9, 127, 123.45]
+    path.write_bytes(xlsx([headers, units, pump]))
+    (row,) = parse(settings, path).rows
+    fields = params(row)
+    assert row["source_key"] == "CHI9-270T" and row["values"]["series"] == "CHI"
+    assert fields["Тип насоса"] == ("горизонтальный многоступенчатый центробежный", None)
+    assert fields["Номинальная производительность"] == ("9", "м³/ч")
+    assert fields["Номинальный напор"] == ("127", "м")
+    assert "Ток" not in fields and row["raw"]["columns"]["E"] == "-"
+    assert row["values"]["listed_price"] == "123.45"
+    path.write_bytes(xlsx([[*HEADERS[:7], "Цена"], units, pump]))
+    with pytest.raises(SourceFormatError, match="производительности и напора"):
+        parse(settings, path)
+
+
+def test_grandfar_usd_without_publication_date(settings, xlsx, tmp_path):
+    path = tmp_path / "pumps.xlsx"
+    path.write_bytes(xlsx([HEADERS, UNITS, PUMP]))
+    (row,) = parse(settings, path).rows
+    seen = datetime(2026, 12, 14, tzinfo=UTC)
+    offer = price_record(row["values"], "price_list")
+    offer.update(
+        source_terms=row["raw"]["source_terms"],
+        purchase_price_field=row["pricing"]["purchase_price_field"],
+        supplier_name="Пример",
+        offer_id=1,
+        supplier_id=1,
+        offer_version_id=1,
+        price_date=None,
+        catalog_seen=seen,
+        undated_price=True,
+    )
+    need = dict(row_id=1, unit="шт", quantity="2")
+    context = dict(
+        date=date(2026, 12, 21), comparison_currency="USD", tax_comparison_mode="with_vat"
+    )
+    result = price_offer(need, offer, [], context)
+    assert result["total"] == "592.00" and result["currency"] == "USD"
+    assert result["price_date"] is None and result["last_checked_at"] == str(seen)
+    assert _tariff(offer, context)["price_date"] is None
+    with pytest.raises(PriceUnavailable, match="Валюта USD"):
+        price_offer(need, offer, [], dict(context, comparison_currency="RUB"))
+
+
+def test_grandfar_2026_workbook(settings):
+    path = Path(os.environ.get("PPC_TEST_GRANDFAR_DIR", "examples")) / "price_GRANDFAR_2026.xlsx"
+    if not path.is_file():
+        pytest.skip("Необходим оригинал GRANDFAR с серией CHI")
+    doc = parse(settings, path)
+    rows = list(doc.rows)
+    by_model = {r["source_key"]: r for r in rows}
+    assert doc.price_date is None and "filename_date" not in doc.counts
+    assert (doc.counts["sheets"], doc.counts["tables"]) == (9, 10)
+    assert len(rows) == len(by_model) == 1904
+    assert all(r["primary"] for r in rows)
+    assert doc.counts["priced_rows"] == 1903 and doc.counts["invalid_prices"] == 1
+    assert Counter(r["raw"]["sheet"] for r in rows) == {
+        "GEB-GEM": 108,
+        "GS-F (NEW)": 28,
+        "UPS": 7,
+        "GTD": 113,
+        "CDL-CDLF": 790,
+        "CHT-CHI-CHL-CHJ": 256,
+        "GF-GFM": 162,
+        "GSM": 207,
+        "WQ+АТМ": 221 + 12,
+    }
+    series = Counter(r["values"]["series"] for r in rows)
+    assert (series["CHI"], series["CDL"], series["CDLF"], series["ACS"]) == (134, 395, 395, 12)
+    assert {"WQK100-20-11L3", "WQK80-40-18.5L3", "WQK80-45-22L3", "GFm32-125A*"} <= by_model.keys()
+    assert not {"UPS32-8-200F", "UPS40-12-250TF"}.intersection(by_model)
+    no_current = Counter()
+    for model, row in by_model.items():
+        values, raw = row["values"], row["raw"]
+        assert raw["model"] == raw["article"] == model
+        assert values["currency"] == "USD" and values["vat_mode"] == "included"
+        assert values["unit"] == values["price_unit"] == "шт." and values["price_quantity"] == "1"
+        assert not values.get("vat_rate")
+        assert raw["source_terms"]["single_gross_price"] is True
+        assert values.get("retail_price") is None and values.get("price_without_vat") is None
+        assert not any(dictionary().fact(**field)[1] for field in raw["param"])
+        if values["series"] in {"CDL", "CDLF"} and raw["columns"]["G"] == "-":
+            no_current[values["series"]] += 1
+            assert "Ток" not in params(row)
+        if values["series"] in {"GS", "UPS"}:
+            assert len(raw["modes"]) == 3
+        if model == "GFm40-160C":
+            assert raw["price_cell"] == "K13" and raw["source_price"] == 0
+            assert values["listed_price"] is None
+            assert row["observed_prices"]["listed_price"] == "invalid"
+        else:
+            assert Decimal(values["listed_price"]) > 0
+    assert no_current == {"CDL": 79, "CDLF": 79}
+
+    def check_price(model, cell, amount):
+        row = by_model[model]
+        assert row["raw"]["price_cell"] == cell
+        assert Decimal(row["values"]["listed_price"]) == amount
+
+    check_price("CHI1-20", "J5", 206)
+    check_price("CHI1-30", "J6", 216)
+    chi = params(by_model["CHI1-20"])
+    assert chi["Номинальная производительность"] == ("1", "м³/ч")
+    assert chi["Номинальный напор"] == ("18", "м")
+    assert chi["Мощность"] == ("0.25", "кВт")
+    assert chi["Напряжение питания"] == ("220", "В")
+    assert params(by_model["CHI1-30"])["Номинальный напор"] == ("25", "м")
+    check_price("CDL95-1-1T", "K269", 2679)
+    cdl = params(by_model["CDL95-1-1T"])
+    assert cdl["Номинальная производительность"] == ("95", "м³/ч")
+    assert cdl["Номинальный напор"] == ("16", "м")
+    assert cdl["Мощность"] == ("5.5", "кВт") and "Ток" not in cdl
+    check_price("50WQ15-15-1.5", "K6", 395)
+    check_price("ACS-65", "P6", 126)
+    assert "Мощность" not in params(by_model["ACS-65"])
+    gtd = [r for r in rows if r["raw"]["sheet"] == "GTD" and 112 <= r["row"] <= 118]
+    assert [r["raw"]["price_cell"] for r in gtd] == [f"J{i}" for i in range(112, 119)]
+    assert [Decimal(r["values"]["listed_price"]) for r in gtd] == [
+        16525,
+        18461,
+        21318,
+        28909,
+        33233,
+        37391,
+        39499,
+    ]

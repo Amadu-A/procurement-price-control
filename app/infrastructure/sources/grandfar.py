@@ -15,7 +15,7 @@ from app.infrastructure.sources.grandfar_facts import Characteristics, positive
 from app.infrastructure.sources.matrix_book import Grid, cents, finish, flat, grids
 from app.infrastructure.sources.santech.rules import dates
 
-VERSION = "grandfar-xlsx-v1"
+VERSION = "grandfar-xlsx-v2"
 BRAND = "GRANDFAR"
 MAKER = "GRANDFAR GROUP"
 # Заголовки указывают единицы в отдельной строке, кроме питания и частоты вращения.
@@ -46,12 +46,14 @@ HEADERS = {
     "размер присоединения": "DN",
     "размер направляющих": "Размер направляющих муфты",
 }
+HORIZONTAL = ("CHT", "CHI", "CHL", "CHJ")
+NOMINAL = frozenset({"GTD", "CDL", "CDLF", *HORIZONTAL})
 TYPES = {
     ("GEB", "GEM", "MEGA"): "циркуляционный интеллектуальный",
     ("GS", "UPS"): "циркуляционный трёхскоростной",
     ("GTD",): "линейный циркуляционный",
     ("CDL", "CDLF"): "вертикальный многоступенчатый центробежный",
-    ("CHT", "CHL", "CHJ"): "горизонтальный многоступенчатый центробежный",
+    HORIZONTAL: "горизонтальный многоступенчатый центробежный",
     ("GF", "GFm"): "консольно-моноблочный центробежный",
     ("GSM",): "центробежный консольного типа",
     ("WQ", "WQK"): "погружной канализационный",
@@ -129,7 +131,7 @@ def designation(model: str, block: Table) -> tuple[str, str]:
     if not block.accessory:
         hydraulic = (
             {"Номинальная производительность", "Номинальный напор"}
-            if series in {"GTD", "CDL", "CDLF", "CHT", "CHL", "CHJ"}
+            if series in NOMINAL
             else {"Максимальный расход", "Максимальный напор"}
         )
         if not hydraulic <= block.columns.keys():
@@ -157,8 +159,11 @@ def characteristics(
             facts.add("Количество скоростей", "3", "шт")
             facts.modes = [{}, {}, {}]
     for name, (col, unit) in block.columns.items():
+        value = flat(cells.get(col))
+        if name == "Ток" and value == "-":
+            continue
         try:
-            facts.read(name, flat(cells.get(col)), unit)
+            facts.read(name, value, unit)
         except ValueError as exc:
             warnings[col] = f"{name}: {exc}"
     return facts

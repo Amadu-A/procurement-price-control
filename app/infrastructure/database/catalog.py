@@ -45,7 +45,7 @@ from app.domain.kpsr_request import filters as valve_filters
 from app.domain.ld_fittings import ld_source_key
 from app.domain.source_schedule import PETROVICH, next_check
 from app.domain.specification_quantities import number
-from app.domain.xlsx_profile import KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
+from app.domain.xlsx_profile import GRANDFAR_PROFILE, KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
 from app.infrastructure.database import adl_rates
 from app.infrastructure.database.adl_registration import INN as ADL_INN
 from app.infrastructure.database.catalog_cache import CatalogCache
@@ -113,6 +113,14 @@ def ld_fitting_products(keys):
             offers.c.is_available_in_source,
         )
     )
+
+
+def undated_price(listed):
+    """Для GRANDFAR момент приёма книги не подтверждает дату публикации прайса."""
+    return and_(
+        sources.c.config["parser"].astext == GRANDFAR_PROFILE,
+        listed.c.price_date.is_(None),
+    ).label("undated_price")
 
 
 def price_observations(owner, at=None, *, specification=False):
@@ -1480,6 +1488,7 @@ class Catalog:
                         case((sources.c.connection_ok.is_(True), sources.c.connection_checked_at)),
                     ).label("last_checked_at"),
                     last_list.c.price_date,
+                    undated_price(last_list),
                     last_list.c.published_on,
                     last_list.c.document_edition,
                     last_list.c.pdf_pages,

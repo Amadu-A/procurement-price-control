@@ -972,7 +972,7 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
                 "unknown": "НДС не подтверждён",
             }
             details = [
-                f"{price['supplier_name']} · {price['price_date']}",
+                f"{price['supplier_name']} · {price.get('price_date') or 'дата прайса не указана'}",
                 "Налоговая база — " + tax_labels[price["vat_basis"]] + ".",
             ]
             if price.get("vat_rate") is not None:

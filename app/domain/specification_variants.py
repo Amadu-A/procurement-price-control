@@ -128,7 +128,9 @@ def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
         else offer.get("price_date") or offer.get("catalog_seen") or offer.get("created_at")
     )
     return dict(
-        price_date=seen.isoformat()[:10] if seen else None,
+        price_date=seen.isoformat()[:10]
+        if seen and (quote or not offer.get("undated_price"))
+        else None,
         purchase_price=unit_amount(base.amount),
         currency=offer.get("currency"),
         supplier_unit=mass_pack(offer) or label,
