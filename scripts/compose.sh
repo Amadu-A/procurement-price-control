@@ -12,4 +12,5 @@ if [[ ${1:-} == --publish ]]; then
     compose+=(-f compose.publish.yaml)
     shift
 fi
+if [[ ${1:-} == --audit ]]; then compose+=(-f compose.audit.yaml); shift; fi
 exec "${compose[@]}" "$@"
