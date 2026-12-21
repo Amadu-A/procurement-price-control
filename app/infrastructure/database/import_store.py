@@ -12,7 +12,10 @@ from sqlalchemy import delete, func, insert, select, update
 from app.application.import_price import ImportFile
 from app.application.source_ports import SourceDownload, SourceFormatError, SourcePriceList
 from app.domain.xlsx_profile import KFLEX_PROFILE
-from app.infrastructure.database.characteristics import refresh_missing_supplements
+from app.infrastructure.database.characteristics import (
+    refresh_missing_supplements,
+    refresh_products,
+)
 from app.infrastructure.database.fiztech import saved
 from app.infrastructure.database.imports import Publisher, item_key, latest, verify_snapshot
 from app.infrastructure.database.jobs import Conflict, JobRepository
@@ -22,6 +25,7 @@ from app.infrastructure.database.schema import (
     jobs,
     listing_pages,
     observations,
+    offers,
     price_lists,
     source_conflicts,
     sources,
@@ -104,6 +108,18 @@ class ImportStore:
                 )
             )
         summary = {**snapshot, reason: True}
+        if source["adapter"] == "fiztech" and job["actor"] == "fiztech-reparse":
+            # Повторный разбор того же издания может обновить представление
+            # параметров. Принятые строки, версии и связи при этом не меняются.
+            ids = await conn.scalars(
+                select(offers.c.product_id)
+                .distinct()
+                .where(
+                    offers.c.source_id == source["id"], offers.c.is_available_in_source.is_(True)
+                )
+            )
+            refreshed = await refresh_products(conn, ids.all())
+            summary["refreshed_characteristics"] = refreshed["updated"]
         if listing_counts is not None:
             # Последний пропуск мог оказаться разделом без товаров. Даже при
             # прежнем JSONL оцениваем полноту по текущему проходу.

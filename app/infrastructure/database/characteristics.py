@@ -38,7 +38,10 @@ _LOAD = """
     FROM supplier_offers o JOIN suppliers s ON s.id=o.supplier_id AND s.archived_at IS NULL
     CROSS JOIN LATERAL (
         SELECT DISTINCT ON (h.origin,h.raw,h.supplement) h.* FROM (
-        SELECT 'file' AS origin, i.id AS observation_id, i.observed_at, {file} AS raw,
+        SELECT 'file' AS origin, i.id AS observation_id, i.observed_at,
+               CASE WHEN src.adapter='fiztech' THEN
+                 jsonb_build_object('fiztech',true,'param',i.original_payload->'param','unit',i.original_payload->'unit')
+               ELSE {file} END AS raw,
                (src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))) IS TRUE AS supplement
          FROM (SELECT DISTINCT ON (l.source_id) l.* FROM price_list_items l
             WHERE l.offer_id=o.id AND l.id>=o.identity_from_item AND l.is_primary AND l.price_list_id IS NOT NULL

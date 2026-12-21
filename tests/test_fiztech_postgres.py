@@ -173,6 +173,15 @@ async def _query(conn, c, source):
         ).all()
         assert len(rows) == 1, rows[:4]
         assert tuple(rows[0])[1:] == (price, "RUB", None)
+        card = await c.catalog.product(rows[0].product_id)
+        facts = {v["name"]: v["value"] for v in card["attributes"]["characteristics"]}
+        assert (
+            facts["Расположение штока"]
+            == {"РШ": "радиальный", "ОШ": "осевой", "УШ": "универсальный"}[stem]
+        )
+        assert facts["Монтажная длина"] == "U64 мм"
+        assert facts["Стекло"] == "многослойное безопасное (SG)"
+        assert "fiztech-thermometers" not in facts.values()
         products.add(rows[0].product_id)
     assert len(products) == 3
     for text, price in (
