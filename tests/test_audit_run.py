@@ -7,11 +7,14 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import text, update
 
-from app.infrastructure.database.matching_audit.__main__ import run
+from app.infrastructure.database.connection import database
+from app.infrastructure.database.matching_audit import __main__ as program
+from app.infrastructure.database.matching_audit import data
 from app.infrastructure.database.matching_audit.data import reading, unchanged
+from app.infrastructure.database.matching_audit.verify import verify
 from app.infrastructure.database.schema import observations, products, suppliers
 from tests.test_active_catalog import _add, _offer, _series
-from tests.test_postgres import flow as flow
+from tests.test_fiztech_postgres import db as db
 
 
 def test_concurrent_publication_invalidates_audit():
@@ -20,11 +23,18 @@ def test_concurrent_publication_invalidates_audit():
 
 
 @pytest.mark.skipif(not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Выделенная БД")
-async def test_live_audit(flow, tmp_path):
-    _, c = flow
-    assert c.settings.postgres_db.startswith("procurement_quality")
-    async with reading(c.engine) as conn:
-        assert await conn.scalar(text("SHOW transaction_read_only")) == "on"
+async def test_live_audit(db, tmp_path, monkeypatch):
+    c, _ = db
+    engine = database(c.settings)
+    try:
+        async with reading(engine) as conn:
+            assert await conn.scalar(text("SHOW transaction_read_only")) == "on"
+    finally:
+        await engine.dispose()
+    # SQL чтения выполняем в той же внешней транзакции, что и синтетические записи.
+    # Новая транзакция READ ONLY не увидит их до фиксации.
+    for module in (program, data):
+        monkeypatch.setattr(module, "reading", lambda engine: engine.begin())
     await c.terms.initialize()
     tag = uuid4().hex[:8]
     async with c.engine.begin() as conn:
@@ -45,7 +55,10 @@ async def test_live_audit(flow, tmp_path):
                         }
                     )
                 )
-    stats = await run(c.engine, tmp_path, "test")
+    stats = await program.run(c.engine, tmp_path, "test")
+    checked = verify(tmp_path, "test")
+    assert checked["signals"] >= 1
+    assert verify(tmp_path, "test") == checked
     assert stats["active"]["extras"] >= 1
     assert stats["scopes"]["false_merges"]["groups"] >= 1
     assert stats["blocks"]["groups"] >= 1

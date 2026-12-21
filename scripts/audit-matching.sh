@@ -32,4 +32,5 @@ git archive --format=tar HEAD app | "${compose[@]}" run --rm --no-deps -T --pull
         tar -cf - REPORT.md summary.json same_supplier.csv false_merges.csv missed_merges.csv groups.csv controls.csv components.csv impact.csv' \
     | tar --no-same-owner -xf - -C "$dest"
 test -s "$dest/summary.json"
+python3 -B -m app.infrastructure.database.matching_audit.verify "$dest" "$(git rev-parse HEAD)"
 echo "$dest/REPORT.md"
