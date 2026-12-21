@@ -1,6 +1,7 @@
 <!-- app/presentation/templates/prices.html -->
 {% extends "base.html" %}
 {% from "adl_series.html" import series_report %}
+{% from "listing_progress.html" import retry_notice %}
 {% block content %}
 {% if operator %}
 <form class="panel form" data-upload>
@@ -32,8 +33,11 @@
           По плану · {{ job.next_refresh_at|local_moment(supplier_timezone) }} {{ supplier_timezone }}</div>{% endif %}
       </div>
       <div data-progress>
-        {% if job.progress.stage and not job.progress.message %}{{ job.progress.stage }}{% if job.error %} · {% endif %}{% endif %}
-        {% if job.error %}{{ job.error }}
+        {% if job.progress.stage and not job.progress.message %}{{ job.progress.stage }}{% if job.error and (not job.progress.blocked or operator) %} · {% endif %}{% endif %}
+        {% if job.progress.blocked %}
+          {% if operator %}<a href="/journal#listing-{{ job.id }}">Подробности обхода в журнале</a>{% endif %}
+          {{ retry_notice(job.progress) }}
+        {% elif job.error %}{{ job.error }}
         {% elif job.retry_at %} · {{ job.retry_at|local_moment(supplier_timezone) }} · {{ job.progress.reason }}
         {% elif job.progress.message %}{{ job.progress.message }}
         {% elif job.progress.unchanged_file or job.progress.not_modified %}Проверено без изменений

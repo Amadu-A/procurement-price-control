@@ -2,7 +2,7 @@
 """Серверные страницы для каталога и рабочих операций."""
 
 from base64 import b64encode
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated
@@ -90,13 +90,19 @@ def characteristic_value(fact: dict) -> str:
     )
 
 
-def local_moment(value, timezone: str) -> str:
+def local_moment(value, timezone: str, *, seconds: bool = False) -> str:
     if isinstance(value, str):
         try:
             value = datetime.fromisoformat(value)
         except ValueError:
             return "—"
-    return value.astimezone(ZoneInfo(timezone)).strftime("%d.%m.%Y %H:%M") if value else "—"
+    if not value:
+        return "—"
+    if seconds and value.microsecond:
+        # Нижняя граница ожидания не должна оказаться раньше срока из-за усечения.
+        value += timedelta(seconds=1)
+    pattern = "%d.%m.%Y %H:%M:%S" if seconds else "%d.%m.%Y %H:%M"
+    return value.astimezone(ZoneInfo(timezone)).strftime(pattern)
 
 
 def publication_stamp(value: str | None) -> str:

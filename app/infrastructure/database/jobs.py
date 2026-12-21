@@ -58,6 +58,24 @@ async def log(connection: AsyncConnection, action: str, actor: str, result: str,
     )
 
 
+async def petrovich_ready(
+    conn: AsyncConnection, source_id: UUID, *, scheduled: bool = False
+) -> bool:
+    """Под блокировкой источника исключаем гонку с выпуском и старт раньше срока сайта."""
+    key = func.hashtextextended("procurement:listing:deployment:petrovich", 0)
+    if not await conn.scalar(select(func.pg_try_advisory_xact_lock_shared(key))):
+        if scheduled:
+            return False
+        raise Conflict("Обновляется служба каталога. Дождитесь окончания развёртывания")
+    if await conn.scalar(
+        select(jobs.c.id).where(jobs.c.source_id == source_id, jobs.c.retry_at > now()).limit(1)
+    ):
+        if scheduled:
+            return False
+        raise Conflict("Срок ожидания поставщика ещё не истёк")
+    return True
+
+
 class JobRepository:
     def __init__(self, engine: AsyncEngine, timeout: int, vi_timeout: int, timezone: str) -> None:
         self.timezone = timezone
@@ -170,6 +188,8 @@ class JobRepository:
                         )
                     )
                 return active
+            if source["adapter"] == PETROVICH:
+                await petrovich_ready(conn, source_id)
             ident = job_id or uuid4()
             if (
                 source["config"].get("listing")
@@ -279,7 +299,19 @@ class JobRepository:
         await self._retry_failed_pages(conn, ident)
         delayed = last["retry_at"] and last["retry_at"] > now()
         progress = dict(last["progress"])
-        for key in ("blocked", "error", "http_status", "reason", "retry_at", "next_refresh_at"):
+        for key in (
+            "blocked",
+            "error",
+            "http_status",
+            "reason",
+            "retry_at",
+            "next_refresh_at",
+            "supplier_retry_at",
+            "access_denied",
+            "retry_after_kind",
+            "response_id",
+            "observed_at",
+        ):
             progress.pop(key, None)
         progress["stage"] = "Продолжение обхода"
         if delayed:
@@ -366,6 +398,10 @@ class JobRepository:
                     select(jobs.c.id).where(
                         jobs.c.source_id == ident, jobs.c.status.in_(("queued", "running"))
                     )
+                ):
+                    continue
+                if source["adapter"] == PETROVICH and not await petrovich_ready(
+                    conn, ident, scheduled=True
                 ):
                     continue
                 slot = moment

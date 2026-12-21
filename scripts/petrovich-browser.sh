@@ -10,6 +10,13 @@ py="$state/venv/bin/python"
 export PYTHONPYCACHEPREFIX="$PWD/.tmp/pycache" TMPDIR="$PWD/.tmp/temp" UV_CACHE_DIR="$PWD/.tmp/uv"
 export UV_PROJECT_ENVIRONMENT="$state/venv"
 umask 077
+if [[ $1 == install || $1 == remove ]]; then
+    if [[ -z ${petrovich_parent_db:-} ]]; then
+        source scripts/petrovich-deploy.sh
+        petrovich_acquire
+    fi
+    petrovich_verify
+fi
 mkdir -p "$run" "$TMPDIR" "$UV_CACHE_DIR" "$PWD/.tmp/logs"
 chmod 0711 "$run"
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
@@ -32,7 +39,7 @@ if [[ "$1" == install ]]; then
     uv sync --no-dev --locked --no-install-project --python 3.12
 fi
 # Обновляем только строку своего каталога, с проверкой исходного crontab.
-# При замене версии действующий сеанс должен быть завершён оператором заранее.
+petrovich_verify
 python3 - "$1" <<'PY'
 import os, pathlib, shlex, subprocess, sys
 root=pathlib.Path.cwd()
@@ -57,6 +64,7 @@ if new!=old:
         sys.exit("Изменился crontab, повторите после сверки")
     subprocess.run(["crontab","-"],input=new,env=env,text=True,check=True)
 PY
+petrovich_verify
 if [[ $1 == remove ]]; then
     unlink "$state/enabled" 2>/dev/null || test ! -f "$state/enabled"
     exit 0

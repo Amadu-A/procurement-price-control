@@ -422,7 +422,12 @@ async def test_full_registry_ui_worker(isolated, monkeypatch):
     await c.jobs.recover()
     assert (await c.jobs.get(ident))["status"] == "cancelled"
     assert not await c.jobs.schedule_due()
-    assert UUID(ok(await client.post(path + "/resume"), 202)["id"]) == ident
+    # При отмене до первой страницы продолжать нечего. Нужен свежий снимок.
+    assert (await client.post(path + "/resume")).status_code == 409
+    previous = ident
+    ident = UUID(ok(await client.post(f"/api/v1/sources/{sid}/refresh"), 202)["id"])
+    assert ident != previous
+    path = f"/api/v1/jobs/{ident}/listing"
     first = await deliver(c, ident)
     assert first["incomplete"] and first["failed_categories"] == 1
     assert len(cats) - 1 == first["completed"] and first["duplicates"] == 1
@@ -434,6 +439,7 @@ async def test_full_registry_ui_worker(isolated, monkeypatch):
     interrupted = False
     retry = UUID(ok(await client.post(path + "/resume"), 202)["id"])
     assert retry != ident
+    assert UUID(ok(await client.post(path + "/resume"), 202)["id"]) == retry
     final = await deliver(c, retry)
     assert final["completed"] == len(cats) and not final["incomplete"]
     assert len(visited) == len(cats) + 1 and visited[-1] == missed.external_id

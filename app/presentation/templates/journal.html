@@ -7,10 +7,13 @@
   <table class="data-table">
     <thead><tr><th>Дата</th><th>Операция</th><th>Поставщик</th><th>Источник</th><th>Результат</th><th>Время</th><th>Подробности</th></tr></thead>
     <tbody>
+      {% set linked = namespace(jobs=[]) %}
       {% for row in rows %}
         {% set data = row.details %}
         {% set crawl = row.listing and (row.active_status or row.action == 'listing_cancel' or (row.action == 'price_import' and row.result in ('succeeded', 'failed'))) %}
-        <tr>
+        {% set anchor = crawl and row.job_id and row.job_id not in linked.jobs %}
+        {% if anchor %}{% set linked.jobs = linked.jobs + [row.job_id] %}{% endif %}
+        <tr{% if anchor %} id="listing-{{ row.job_id }}"{% endif %}>
           <td>{{ row.created_at|local_moment('Europe/Moscow') ~ ' МСК' if crawl else row.created_at.strftime('%d.%m.%Y %H:%M') }}</td>
           <td>{{ 'Обход каталога' if crawl else row.action }}</td>
           <td>{{ row.supplier_name or '—' }}</td>

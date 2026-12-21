@@ -1,4 +1,10 @@
 <!-- app/presentation/templates/listing_progress.html -->
+{% macro retry_notice(data) %}
+{% if data.supplier_retry_at %}
+  <div>Повторный запрос — не раньше <time data-listing-retry datetime="{{ data.supplier_retry_at }}">{{ data.supplier_retry_at|local_moment('Europe/Moscow', seconds=true) }} МСК</time>. Доступ после этого срока не гарантирован.</div>
+{% endif %}
+{% endmacro %}
+
 {% macro progress_rows(data, job_id, started_at, updated_at) %}
 <div class="muted">Задание {{ job_id }} · {{ data.region or 'Москва' }}</div>
 <div>
@@ -29,7 +35,7 @@
   <div>Публикация · {{ 'без изменений' if data.unchanged_file else 'принята частично' if data.incomplete else 'принята' }}</div>
   <div>Индексация · передано в очередь {{ data.index_changes|default('—') }} карточек{% if data.index_pending is defined %} · в ожидании по источнику {{ data.index_pending }}{% endif %}</div>
 {% endif %}
-{% if data.retry_at %}<div>Повтор возможен после {{ data.retry_at|local_moment('Europe/Moscow') }} МСК</div>{% endif %}
+{{ retry_notice(data) }}
 {% if data.failures %}
   <details>
     <summary>Ошибки категорий</summary>

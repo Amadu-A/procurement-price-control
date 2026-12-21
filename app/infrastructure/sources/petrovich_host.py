@@ -77,13 +77,12 @@ class Watch:
         self.page = page
         self.network = network
         self.targets = {p.MOSCOW}
-        self.pending = False
-        self.initial_delay = 0
+        self.pending: p.Stop | None = None
         self.confirmed = False
 
-    def stop(self, why, code=None, delay=0):
+    def stop(self, why):
         if not self.network.stopped:
-            self.network.stopped = p.Stop(why, code, temporary=False, retry_after=delay)
+            self.network.stopped = p.Stop(why)
 
     def check(self):
         if self.network.stopped:
@@ -119,12 +118,16 @@ class Watch:
                 return
             self.network.main_status = code
             if code == 401 and not self.pending and not self.confirmed and response.url == p.MOSCOW:
-                self.pending = True
-                self.initial_delay = p.retry_delay(response.headers.get("retry-after"))
+                self.pending = p.Stop.from_response(
+                    "Петрович · HTTP 401 · главная страница", response
+                )
                 return
             if code == 200:
-                self.pending = False
-        if code not in (401, 403, 429):
+                self.pending = None
+                self.network.document = p.response_details(response)
+        if self.network.stopped or (
+            code not in (401, 403, 429) and not (code == 503 and kind == "document")
+        ):
             return
         if code == 401 and is_profile(req.url, req.method, kind):
             # Принимается только вместе с успешным документом, регионом и проверенным DOM.
@@ -132,11 +135,11 @@ class Watch:
             return
         addr = urlsplit(req.url)
         path = addr.path if kind == "document" or addr.path == "/__qrator/validate" else ""
-        self.stop(
-            f"HTTP {code} · {kind} · {req.method} {addr.hostname}{path}",
-            code,
-            p.retry_delay(response.headers.get("retry-after")),
+        refusal = p.Stop.from_response(
+            f"HTTP {code} · {kind} · {req.method} {addr.hostname}{path}", response
         )
+        if code != 503 or refusal.retry_at:
+            self.network.stopped = refusal
 
     async def home(self):
         self.page.on("response", self.response)
@@ -144,9 +147,13 @@ class Watch:
         await self.page.context.route("**/*", self.route)
         try:
             await self.page.goto(p.MOSCOW, wait_until="commit", timeout=30000)
-        except BrowserError:
+        except BrowserError as exc:
             self.check()
-            raise
+            if self.pending:
+                raise self.pending from None
+            if isinstance(exc, p.BrowserTimeout):
+                raise p.Stop("Таймаут открытия главной страницы в Chromium") from None
+            raise p.Stop("Ошибка перехода на главную страницу в Chromium") from None
         end = monotonic() + 20
         while monotonic() < end:
             self.check()
@@ -154,8 +161,11 @@ class Watch:
                 state = await self.page.evaluate(_HOME)
             except BrowserError:
                 state = None
+            self.check()
             if state and state["blocked"]:
-                raise p.Stop("Проверка или запрет на главной странице")
+                raise self.pending or self.network.page_denial(
+                    "Проверка или запрет на главной странице"
+                )
             if (
                 state
                 and state["started"]
@@ -168,10 +178,9 @@ class Watch:
                 self.network.report["moscow_ready"] = 1
                 return
             await asyncio.sleep(0.4)
+        self.check()
         if self.pending:
-            raise p.Stop(
-                "Петрович · HTTP 401 · главная страница", 401, retry_after=self.initial_delay
-            )
+            raise self.pending
         raise p.Stop("Не подтверждены Москва и анонимная сессия", self.network.main_status)
 
 
@@ -315,6 +324,7 @@ class Catalog:
             if n == 1:
                 w.targets.add(cat.url + "?p=0")
             w.network.main_status = None
+            w.network.document = {}
         await asyncio.sleep(2.1)
         w.check()
         state, following, items = await self.crawl.open(w.page, cat, n, target, set())
@@ -364,6 +374,20 @@ async def receive(reader):
         return json.loads(line)
 
 
+@asynccontextmanager
+async def session_guard(lock):
+    """Запрещает переключение установки на весь сеанс, в том числе контрольный."""
+    import fcntl
+
+    async with lock:
+        with (RUNTIME.parent / "petrovich-deploy.lock").open("a") as guard:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise p.Stop("Идёт обновление службы Петровича") from exc
+            yield
+
+
 class Service:
     """Один владелец до закрытия соединения. Новая проверка готовности не открывает браузер."""
 
@@ -402,6 +426,7 @@ class Service:
 
     async def handle(self, reader, writer):
         network = p.Network(30)
+        job = None
         self.tasks.add(asyncio.current_task())
         try:
             peer = writer.get_extra_info("socket").getsockopt(
@@ -435,7 +460,9 @@ class Service:
                 raise p.Stop("Неизвестная сессия")
             if self.lock.locked():
                 raise p.Stop("Сессия Петровича уже занята")
-            async with self.lock:
+            if not control:
+                job = first["owner"].split(":")[1]
+            async with session_guard(self.lock):
                 task = asyncio.create_task(self.run(reader, writer, control, network))
                 try:
                     while not task.done():
@@ -453,13 +480,17 @@ class Service:
         except (OSError, asyncio.IncompleteReadError):
             pass
         except Exception as exc:
-            error = exc if isinstance(exc, p.Stop) else p.Stop("Ошибка сеанса Chromium")
+            error = network.stopped or (
+                exc if isinstance(exc, p.Stop) else p.Stop("Ошибка сеанса Chromium")
+            )
+            if job:
+                # В журнал попадает только UUID задания и безопасные метаданные, без токена аренды.
+                print(json.dumps(dict(job=job, **error.details())), flush=True)
             with suppress(OSError):
                 await reply(
                     writer,
                     error=str(error),
-                    status=error.http_status,
-                    retry_after=error.retry_after,
+                    **error.details(),
                     metrics=dict(network.report),
                 )
         finally:

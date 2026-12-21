@@ -153,6 +153,9 @@ def test_operator_actions_and_progress_survive_page_reload():
     assert "26.12.2026 00:05" in running and "27.12.2026 06:05" in running
     assert "Категорий пройдено 1 из 2" in running and "Обновить каталог" not in running
     assert "Осталось примерно <span>2</span> мин" in running
+    assert "Продолжить обход" not in render(dict(last, status="cancelled"))
+    last["can_resume"] = True
+    last["progress"]["pages"] = 3
     assert "Продолжить обход" in render(dict(last, status="cancelled"))
     last["progress"].update(incomplete=True, price_list_id=str(uuid4()), index_changes=5)
     published = render(dict(last, status="succeeded"))
@@ -283,6 +286,32 @@ async def test_old_schedule_first_partial_resume_and_missed_week(flow, monkeypat
             await repo.enqueue(sid, "operator", bootstrap=True)
         with pytest.raises(queue.Conflict):
             await repo.enqueue(sid, "operator", idempotency_key="spec-1")
+        # До загрузки первого раздела не было данных для продолжения.
+        denied = await repo.enqueue(sid, "operator")
+        failed, _ = await repo.claim(denied)
+        failure = p.Stop("HTTP 403 · xhr · POST moscow.petrovich.ru/__qrator/validate", 403)
+        await store.blocked(failed, failure, {"403": 1})
+        last = await store.latest(sid)
+        assert not last["can_resume"] and last["access_denied_before_catalog"]
+        assert last["progress"]["retry_after_kind"] == "absent"
+        assert last["progress"]["retry_at"] is None
+        assert last["progress"]["supplier_retry_at"] is None
+        assert not (await state())["config"]["listing_activated"]
+        with pytest.raises(queue.Conflict, match="пригодных страниц"):
+            await store.control(denied, "operator", True)
+        await repo.recover()
+        assert (await repo.get(denied))["status"] == "failed"
+        # Историческая синтетическая секунда не является подтверждением срока от сайта.
+        legacy_progress = dict(
+            blocked=True,
+            http_status=403,
+            pages=0,
+            retry_at=(moment + timedelta(seconds=1)).isoformat(),
+        )
+        await conn.execute(update(jobs).where(jobs.c.id == denied).values(progress=legacy_progress))
+        legacy_job = await store.latest(sid)
+        assert legacy_job["access_denied_before_catalog"] and not legacy_job["can_resume"]
+        assert not legacy_job["progress"].get("supplier_retry_at")
         moment += WEEK
         assert await repo.schedule_due() == 0
         ident = await repo.enqueue(sid, "operator")
@@ -323,7 +352,14 @@ async def test_old_schedule_first_partial_resume_and_missed_week(flow, monkeypat
             and not partial["last_checked_at"]
         )
         assert partial["last_attempt_at"] and await repo.schedule_due() == 0
+        assert (await store.latest(sid))["can_resume"]
+        moment += WEEK
+        assert not (await store.latest(sid))["can_resume"]
+        with pytest.raises(queue.Conflict, match="пригодных страниц"):
+            await store.control(ident, "operator", True)
+        moment -= WEEK
         resumed = await store.control(ident, "operator", True)
+        assert await store.control(ident, "operator", True) == resumed
         assert ident != resumed
         job, _ = await repo.claim(resumed)
         assert list(await store.checkpoints(job)) == ["A"]

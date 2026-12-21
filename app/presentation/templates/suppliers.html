@@ -76,14 +76,21 @@
             {% if last.status == 'succeeded' %}
               <div>Новых предложений {{ progress.new_offers }} · С изменениями {{ progress.changed_items }} · Создано карточек {{ progress.new_products }}</div>
             {% endif %}
-            {% if not running and (progress.incomplete or last.error) %}<div class="supplier-form__error">Неполный обход · {{ last.error or (progress.stage if last.status == 'cancelled' else source.last_error) or progress.stage }}</div>{% endif %}
+            {% if not running and last.access_denied_before_catalog %}
+              <div class="supplier-form__error">Сайт ограничил доступ до загрузки каталога. Товары и цены не изменены</div>
+            {% elif not running and progress.blocked %}
+              <div class="supplier-form__error">{{ 'Сайт ограничил доступ во время обхода.' if progress.access_denied else 'Сбор каталога прерван.' }}{% if last.can_resume %} Сохранённые страницы доступны для продолжения.{% endif %}</div>
+            {% elif not running and (progress.incomplete or last.error) %}
+              <div class="supplier-form__error">Неполный обход · {{ last.error or (progress.stage if last.status == 'cancelled' else source.last_error) or progress.stage }}</div>
+            {% endif %}
+            {% if operator %}<a href="/journal#listing-{{ last.id }}">Подробности обхода в журнале</a>{% endif %}
           {% endif %}
           {% if operator %}
           <div class="form__row">
             {% if running %}
             <button type="button" class="button" data-listing-action="/jobs/{{ last.id }}/listing/cancel" title="Остановить сбор и сохранить полученные страницы">Остановить обход</button>
             {% else %}
-            {% if last and (last.status in ('cancelled','failed') or progress.incomplete) %}
+            {% if last and last.can_resume %}
             <button type="button" class="button" data-listing-action="/jobs/{{ last.id }}/listing/resume" title="Продолжить сохранённое задание с незавершённых страниц">Продолжить обход</button>
             {% endif %}
             <button type="button" class="button button--primary" data-listing-action="/sources/{{ source.id }}/refresh" title="Начать сбор всех разделов. После первой полной загрузки включится еженедельное обновление">Обновить каталог</button>

@@ -9,11 +9,13 @@ import re
 from collections import Counter
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
 
 from lxml import html
 from playwright.async_api import Error as BrowserError
@@ -21,7 +23,6 @@ from playwright.async_api import TimeoutError as BrowserTimeout
 
 from app.application.source_ports import SourceAccessError, SourceFormatError, SourcePriceList
 from app.domain.xlsx_profile import normalize_unit
-from app.infrastructure.sources.http import retry_delay
 
 logger = logging.getLogger(__name__)
 SITE = "https://petrovich.ru/"
@@ -492,8 +493,88 @@ def moscow_category(category):
     return replace(category, url=MOSCOW + base)
 
 
+def supplier_retry(value: str | None, received: datetime) -> tuple[str, datetime | None]:
+    """Срок от сайта считается один раз, в момент ответа. Задержка транспорта сюда не входит."""
+    if value is None:
+        return "absent", None
+    value = value.strip(" \t")
+    try:
+        if value.isascii() and value.isdecimal():
+            kind, until = "seconds", received + timedelta(seconds=int(value))
+        # parsedate_to_datetime допускает произвольный хвост и неявный часовой пояс.
+        # Принимаем три формы HTTP-date, в том числе устаревшие RFC 850 и asctime.
+        elif re.fullmatch(
+            r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [a-z]{3} \d{4}"
+            r"|(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day, \d{2}-[a-z]{3}-\d{2})"
+            r" \d{2}:\d{2}:\d{2} GMT"
+            r"|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) [a-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}",
+            value,
+            re.ASCII | re.IGNORECASE,
+        ):
+            kind, until = "date", parsedate_to_datetime(value).replace(tzinfo=UTC)
+        else:
+            return "invalid", None
+        # Отсекаем переполнение при отображении сохранённого срока оператору.
+        until.astimezone(ZoneInfo("Europe/Moscow"))
+        return kind, until
+    except (TypeError, ValueError, OverflowError):
+        return "invalid", None
+
+
+def response_details(response) -> dict:
+    """До проверки DOM сохраняем только безопасные признаки ответа, в том числе для HTTP 200."""
+    observed = datetime.now(UTC)
+    headers = response.headers
+    kind, until = supplier_retry(headers.get("retry-after"), observed)
+    request_id = headers.get("x-request-id") or headers.get("x-correlation-id")
+    return dict(
+        observed_at=observed,
+        retry_after_kind=kind,
+        retry_at=until,
+        response_id=hashlib.sha256(request_id.encode()).hexdigest()[:16] if request_id else None,
+    )
+
+
 class Stop(SourceAccessError):
     """Общий отказ. Остановить весь обход и сохранить последнюю контрольную точку."""
+
+    def __init__(
+        self,
+        message: str,
+        http_status: int | None = None,
+        *,
+        temporary: bool = False,
+        retry_after: float | None = None,
+        observed_at: datetime | None = None,
+        retry_after_kind: str = "absent",
+        retry_at: datetime | None = None,
+        response_id: str | None = None,
+        denied: bool = False,
+    ) -> None:
+        self.observed_at = observed_at or datetime.now(UTC)
+        if retry_after is not None:
+            retry_after_kind = "seconds"
+            retry_at = self.observed_at + timedelta(seconds=retry_after)
+        self.retry_after_kind = retry_after_kind
+        self.retry_at = retry_at
+        self.response_id = response_id
+        self.denied = denied or http_status in (401, 403, 429)
+        delay = max(0, (retry_at - self.observed_at).total_seconds()) if retry_at else 0
+        super().__init__(message, http_status, temporary=temporary, retry_after=delay)
+
+    @classmethod
+    def from_response(cls, message: str, response) -> "Stop":
+        return cls(message, response.status, **response_details(response))
+
+    def details(self) -> dict:
+        return dict(
+            status=self.http_status,
+            denied=self.denied,
+            observed_at=self.observed_at.isoformat(),
+            retry_after_kind=self.retry_after_kind,
+            retry_at=self.retry_at.isoformat() if self.retry_at else None,
+            response_id=self.response_id,
+        )
 
 
 class NavigationError(SourceFormatError):
@@ -511,6 +592,10 @@ class Network:
         self.report = Counter()
         self.owner = None
         self.main_status = None
+        self.document = {}
+
+    def page_denial(self, reason: str) -> Stop:
+        return Stop(reason, self.main_status, denied=True, **self.document)
 
 
 class BrowserChannel:
@@ -540,12 +625,21 @@ class BrowserChannel:
         if error := result.get("error"):
             if result.get("format"):
                 raise SourceFormatError(error)
-            exc = SourceAccessError if result.get("temporary") else Stop
-            raise exc(
+            if result.get("temporary"):
+                raise SourceAccessError(error, result.get("status"), temporary=True)
+            # У старой службы retry_after мог быть резервной секундой. Не переносим её.
+            raise Stop(
                 error,
                 result.get("status"),
-                temporary=exc is SourceAccessError,
-                retry_after=result.get("retry_after", 0),
+                observed_at=datetime.fromisoformat(result["observed_at"])
+                if result.get("observed_at")
+                else None,
+                retry_after_kind=result.get("retry_after_kind", "absent"),
+                retry_at=datetime.fromisoformat(result["retry_at"])
+                if result.get("retry_at")
+                else None,
+                denied=result.get("denied", False),
+                response_id=result.get("response_id"),
             )
         return result
 
@@ -632,9 +726,9 @@ async def observe(page, seconds, network):
         if network.stopped:
             raise network.stopped
         if data.get("refused"):
-            raise Stop("Петрович · страница отказа в доступе")
+            raise network.page_denial("Петрович · страница отказа в доступе")
         if data.get("captcha"):
-            raise Stop("Петрович · сайт запросил CAPTCHA")
+            raise network.page_denial("Петрович · сайт запросил CAPTCHA")
         if final:
             return data
         await asyncio.sleep(min(0.45, max(0, seconds - (monotonic() - start))))
@@ -715,15 +809,14 @@ class Crawl:
                 if target in network.failures:
                     raise network.failures.pop(target) from None
                 raise
+            if network.stopped:
+                raise network.stopped
             if not response or response.status not in (200, 401):
                 status = response.status if response else None
-                if status in (403, 429):
-                    raise Stop(
-                        f"HTTP {status}",
-                        status,
-                        temporary=False,
-                        retry_after=retry_delay(response.headers.get("retry-after")),
-                    )
+                if status in (403, 429, 503):
+                    refusal = Stop.from_response(f"HTTP {status}", response)
+                    if status != 503 or refusal.retry_at:
+                        raise refusal
                 raise SourceAccessError(f"Страница каталога · HTTP {status}", status)
         try:
             async with asyncio.timeout(network.timeout + 10):
@@ -733,13 +826,7 @@ class Crawl:
         if network.stopped:
             raise network.stopped
         if response and response.status == 401 and network.main_status != 200:
-            raise Stop(
-                "Петрович · HTTP 401 · проверка не открыла каталог",
-                401,
-                retry_after=retry_delay(response.headers.get("retry-after"))
-                if response.headers.get("retry-after")
-                else 0,
-            )
+            raise Stop.from_response("Петрович · HTTP 401 · проверка не открыла каталог", response)
         if network.main_status in (401, 403, 429):
             raise Stop(
                 f"HTTP {network.main_status} · документ", network.main_status, temporary=False

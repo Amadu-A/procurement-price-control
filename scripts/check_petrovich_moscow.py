@@ -13,12 +13,16 @@ from app.infrastructure.sources.petrovich_host import CONTROL, SOCKET
 REPORT = Path(".tmp/reports/petrovich-production")
 
 
-async def ready(path, revision):
+async def ready(path, revision, idle=False):
     reader, writer = await asyncio.open_unix_connection(path)
     try:
         result = await p.BrowserChannel(reader, writer, p.Network(5)).request(
             action="ready", version=p.VERSION
         )
+        if idle:
+            if not result.get("ready") or result.get("busy") is not False:
+                raise SystemExit("Браузер занят или не готов")
+            return
         meta, _ = p.registry()
         if not result.get("ready") or result["registry"] != meta["sha256"]:
             raise p.Stop("Ошибка готовности браузера")
@@ -87,6 +91,10 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--socket", type=Path, default=SOCKET)
     cli.add_argument("--revision")
-    cli.add_argument("--four-sections", action="store_true")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--four-sections", action="store_true")
+    mode.add_argument("--idle", action="store_true")
     args = cli.parse_args()
-    asyncio.run(sample(args.socket) if args.four_sections else ready(args.socket, args.revision))
+    asyncio.run(
+        sample(args.socket) if args.four_sections else ready(args.socket, args.revision, args.idle)
+    )

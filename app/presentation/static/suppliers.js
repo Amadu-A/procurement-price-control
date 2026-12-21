@@ -319,9 +319,26 @@ function initializeListing(section) {
     const id = section.dataset.activeJob;
     const mark = "listing-" + section.dataset.listing;
     if (location.hash === "#" + mark) card.open = true;
-    section.querySelectorAll("[data-listing-action]").forEach(button => {
+    const controls = section.querySelectorAll("[data-listing-action]");
+    const retry = section.querySelector("[data-listing-retry]");
+    if (!id && retry && controls.length) {
+        const deadline = Date.parse(retry.dateTime);
+        const checkWait = () => {
+            const remaining = deadline - Date.now();
+            controls.forEach(button => { button.disabled = remaining > 0; });
+            if (remaining > 0) setTimeout(checkWait, Math.min(remaining, 3600000));
+        };
+        checkWait();
+    }
+    controls.forEach(button => {
         button.addEventListener("click", () => withFeedback(button, section, async () => {
-            await api("/api/v1" + button.dataset.listingAction, "POST");
+            controls.forEach(other => { other.disabled = true; });
+            try {
+                await api("/api/v1" + button.dataset.listingAction, "POST");
+            } catch (error) {
+                controls.forEach(other => { other.disabled = false; });
+                throw error;
+            }
             history.replaceState(null, "", "#" + mark);
             location.reload();
         }));
@@ -351,7 +368,7 @@ function initializeListing(section) {
                     });
                 }
                 const estimate = section.querySelector("[data-listing-estimate]");
-                estimate.hidden = !p.estimated_seconds_left;
+                estimate.hidden = !p.estimated_seconds_left || Boolean(p.error || p.incomplete);
                 if (!estimate.hidden) {
                     estimate.querySelector("span").textContent = Math.ceil(p.estimated_seconds_left / 60);
                 }

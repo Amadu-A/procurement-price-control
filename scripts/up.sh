@@ -55,12 +55,30 @@ PY
     fi
 fi
 
+guard=false
+if [[ -f examples/petrovich_reestr.json || -e .runtime/enabled || -S .runtime/petrovich/browser.sock ]]; then
+    guard=true
+    source scripts/petrovich-deploy.sh
+    if [[ -n $(bash scripts/compose.sh ps -q postgres) ]]; then
+        # Не начинаем сборку при занятом импорте. На время самой сборки старт разрешён.
+        petrovich_acquire
+        petrovich_release
+    fi
+fi
 "${compose[@]}" build procurement-api
-if [[ -f examples/petrovich_reestr.json ]]; then
-    bash scripts/petrovich-browser.sh install
+if "$guard"; then
+    # Не подменяем сервер БД с сеансом защиты. Даже если во время сборки начался
+    # обход, до повторной проверки не меняем ни установку браузера, ни обработчик.
+    "${compose[@]}" up -d --wait --no-recreate postgres
+    petrovich_acquire
+    if [[ -f examples/petrovich_reestr.json ]]; then
+        (petrovich_parent_db=$PETROVICH_DB_PID; source scripts/petrovich-browser.sh install)
+    fi
+    petrovich_verify
+else
+    "${compose[@]}" up -d --wait postgres
 fi
 # Миграции выполняет штатный контейнер API перед открытием HTTP.
-"${compose[@]}" up -d --wait postgres
 "${compose[@]}" up -d procurement-qdrant
 "${compose[@]}" up -d --no-deps procurement-api
 "${compose[@]}" exec -T procurement-api python -m app.cli broker
@@ -84,7 +102,8 @@ while monotonic() < deadline:
 else:
     raise SystemExit("API не открыл HTTP после миграций")
 PY
-"${compose[@]}" up -d --wait procurement-api procurement-worker
+if "$guard"; then petrovich_verify; fi
+"${compose[@]}" up -d --no-deps --wait procurement-api procurement-worker
 if [[ -f examples/petrovich_reestr.json ]]; then
     "${compose[@]}" exec -T procurement-worker python - <<'PY'
 import asyncio
@@ -106,6 +125,7 @@ async def verify():
 asyncio.run(asyncio.wait_for(verify(), 50))
 PY
 fi
+if "$guard"; then petrovich_release; fi
 if ! "${compose[@]}" up -d --wait --wait-timeout 90 procurement-browser; then
     printf 'Chromium недоступен. Динамические публикации потребуют повторного обновления.\n' >&2
 fi

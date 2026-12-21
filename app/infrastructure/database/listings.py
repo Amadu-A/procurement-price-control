@@ -3,19 +3,26 @@
 
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from datetime import timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import delete, func, insert, or_, select, text, update
 
 from app.domain.source_schedule import PETROVICH, current_listing, expired_checkpoint, next_check
-from app.infrastructure.database.jobs import LISTING_LEASE, Conflict, NotFound, log, now
+from app.infrastructure.database.jobs import (
+    LISTING_LEASE,
+    Conflict,
+    NotFound,
+    log,
+    now,
+    petrovich_ready,
+)
 from app.infrastructure.database.schema import (
     index_changes,
     jobs,
     listing_pages,
     offers,
     outbox,
+    price_lists,
     sources,
     suppliers,
 )
@@ -299,7 +306,9 @@ class Listings:
         async with self.engine.begin() as conn:
             await self.queue.lock_source(conn, job["source_id"])
             await self.queue.lock_active(conn, job)
-            until = now() + timedelta(seconds=error.retry_after) if error.retry_after else None
+            # Stop передаёт срок самого ответа, без задержки на закрытие Chromium и IPC.
+            until = error.retry_at
+            elapsed = max(0, int((now() - job["started_at"]).total_seconds()))
             await conn.execute(
                 update(jobs)
                 .where(jobs.c.id == job["id"])
@@ -308,10 +317,16 @@ class Listings:
                     progress=jobs.c.progress.concat(
                         dict(
                             stage="Обход остановлен",
+                            elapsed_seconds=elapsed,
                             blocked=True,
                             incomplete=True,
                             network=dict(metrics),
                             http_status=error.http_status,
+                            access_denied=error.denied,
+                            observed_at=error.observed_at.isoformat(),
+                            response_id=error.response_id,
+                            retry_after_kind=error.retry_after_kind,
+                            supplier_retry_at=until.isoformat() if until else None,
                             retry_at=until.isoformat() if until else None,
                             reason=str(error),
                         )
@@ -344,6 +359,67 @@ class Listings:
                     records.append(record)
                 if records:
                     yield records
+
+    @staticmethod
+    async def _resumable(conn, last) -> list[str]:
+        """Проверяем те же сроки и непрерывность, что при восстановлении, без чтения товаров."""
+        partial = last["status"] == "succeeded" and last["progress"].get("incomplete")
+        if not partial and last["status"] not in ("failed", "cancelled"):
+            return []
+        page = listing_pages.c
+        mark = page.checkpoint
+        query = (
+            select(
+                page.category,
+                page.number,
+                mark["state"].astext,
+                mark["observed_at"].astext,
+                mark["next"].astext,
+            )
+            .where(page.job_id == last["id"])
+            .order_by(page.category, page.number)
+        )
+        moment = now()
+        counts = defaultdict(int)
+        invalid = set()
+        closed = set()
+        for key, number, state, stamp, following in await conn.execute(query):
+            if state == "error" and not partial:
+                # При возобновлении отказавшая страница удаляется, успешное начало остаётся.
+                continue
+            counts[key] += 1
+            if (
+                state not in ("products", "mixed", "children", "empty")
+                or number != counts[key]
+                or key in closed
+                or expired_checkpoint({"observed_at": stamp}, moment)
+            ):
+                invalid.add(key)
+            if not following:
+                closed.add(key)
+        return [key for key in counts if key not in invalid and (not partial or key in closed)]
+
+    @staticmethod
+    async def _early_denial(conn, last) -> bool:
+        """Распознаём также отказ старой версии, не меняя сохранённый журнал."""
+        progress = last["progress"]
+        denied = progress.get("access_denied", progress.get("http_status") in (401, 403, 429))
+        if (
+            last["status"] != "failed"
+            or not denied
+            or not progress.get("blocked")
+            or progress.get("pages")
+            or progress.get("current_category")
+            or progress.get("price_list_id")
+            or progress.get("unchanged_file")
+        ):
+            return False
+        return not await conn.scalar(
+            select(
+                select(listing_pages.c.job_id).where(listing_pages.c.job_id == last["id"]).exists()
+                | select(price_lists.c.id).where(price_lists.c.job_id == last["id"]).exists()
+            )
+        )
 
     async def latest(self, source_id):
         async with self.engine.connect() as conn:
@@ -386,23 +462,26 @@ class Listings:
                 "updated_at",
                 "finished_at",
             )
-            return {**{key: last[key] for key in visible}, "progress": progress}
+            return {
+                **{key: last[key] for key in visible},
+                "progress": progress,
+                "can_resume": bool(await self._resumable(conn, last)),
+                "access_denied_before_catalog": await self._early_denial(conn, last),
+            }
 
-    async def _continue_partial(self, conn, source, last, actor):
+    async def _continue_partial(self, conn, source, last, actor, categories):
         """У частично принятого прайса уже занят job_id. Переносим только завершённые разделы."""
         ident = uuid4()
         await self.queue.queue_job(conn, ident, source["id"], actor, source=source)
         await conn.execute(
-            text("""
-            WITH complete AS (
-                SELECT category FROM listing_pages WHERE job_id=:previous GROUP BY category
-                HAVING bool_and(checkpoint->>'state'<>'error') AND count(*)=max(number)
-                AND max(number)=max(number) FILTER (WHERE checkpoint->>'next' IS NULL)
-            )
-            UPDATE listing_pages SET job_id=:next_id
-            WHERE job_id=:previous AND category IN (SELECT category FROM complete)
-        """),
-            {"previous": last["id"], "next_id": ident},
+            update(jobs)
+            .where(jobs.c.id == ident)
+            .values(parameters=jobs.c.parameters.concat({"resumed_from": str(last["id"])}))
+        )
+        await conn.execute(
+            update(listing_pages)
+            .where(listing_pages.c.job_id == last["id"], listing_pages.c.category.in_(categories))
+            .values(job_id=ident)
         )
         await log(
             conn,
@@ -442,17 +521,27 @@ class Listings:
                 .mappings()
                 .one()
             )
+            if (
+                resume
+                and last["status"] in ("queued", "running")
+                and current_listing(source, last)
+                and (last["id"] == ident or last["parameters"].get("resumed_from") == str(ident))
+            ):
+                return last["id"]
             if last["id"] != ident or not current_listing(source, last):
                 raise Conflict("Можно управлять только последним совместимым обходом")
             if resume:
                 if not source["enabled"] or not source["url"]:
                     raise Conflict("Обновление для источника не подключено")
-                if last["retry_at"] and last["retry_at"] > now():
+                if source["adapter"] == PETROVICH:
+                    await petrovich_ready(conn, source_id)
+                elif last["retry_at"] and last["retry_at"] > now():
                     raise Conflict("Срок ожидания поставщика ещё не истёк")
-                if last["status"] == "succeeded" and last["progress"].get("incomplete"):
-                    return await self._continue_partial(conn, source, last, actor)
-                if last["status"] not in ("failed", "cancelled"):
-                    raise Conflict("Обход не остановлен")
+                categories = await self._resumable(conn, last)
+                if not categories:
+                    raise Conflict("Нет пригодных страниц для продолжения. Начните новый обход")
+                if last["status"] == "succeeded":
+                    return await self._continue_partial(conn, source, last, actor, categories)
                 await self.queue.resume_listing(conn, last, actor)
                 return ident
             if last["status"] not in ("running", "queued"):

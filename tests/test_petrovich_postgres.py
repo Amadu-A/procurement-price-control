@@ -168,6 +168,18 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     assert await c.listings.latest(sid) is None
     assert not await c.jobs.schedule_due()
     url = f"/api/v1/sources/{sid}/refresh"
+    # Развёртывание исключает ручной старт на другом соединении. При обрыве
+    # транзакции остаётся только штатная проверка источника.
+    async with c.engine.begin() as deploy:
+        await deploy.scalar(
+            select(
+                func.pg_advisory_xact_lock(
+                    func.hashtextextended("procurement:listing:deployment:petrovich", 0)
+                )
+            )
+        )
+        assert (await client.post(url)).status_code == 409
+        assert await c.listings.latest(sid) is None
     clicks = await asyncio.gather(client.post(url), client.post(url))
     ident = UUID(ok(clicks[0], 202)["id"])
     assert ident == UUID(ok(clicks[1], 202)["id"])
@@ -225,7 +237,18 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     ok(await client.post(base + "/listing/cancel"), 202)
     assert ok(await client.get(base))["status"] == "cancelled"
     assert await c.listings.orphaned(ident, job["lease_token"])
+    assert (await c.listings.latest(sid))["can_resume"]
+    async with c.engine.begin() as deploy:
+        await deploy.scalar(
+            select(
+                func.pg_advisory_xact_lock(
+                    func.hashtextextended("procurement:listing:deployment:petrovich", 0)
+                )
+            )
+        )
+        assert (await client.post(base + "/listing/resume")).status_code == 409
     ok(await client.post(base + "/listing/resume"), 202)
+    assert ok(await client.post(base + "/listing/resume"), 202)["id"] == str(ident)
     assert (await c.listings.checkpoints(job))["12106"] == [mark]
 
     cycle = 1
@@ -418,6 +441,21 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
     status = await c.jobs.get(failed_id)
     assert status["status"] == "failed" and status["progress"]["http_status"] == 429
     assert status["progress"]["next_refresh_at"]
+    assert status["progress"]["retry_after_kind"] == "seconds"
+    assert status["progress"]["retry_at"] == status["progress"]["supplier_retry_at"]
+    assert (await client.post(url)).status_code == 409
+    assert (await c.listings.latest(sid))["id"] == failed_id
+    assert (await c.listings.latest(sid))["can_resume"]
+    assert not (await c.listings.latest(sid))["access_denied_before_catalog"]
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(sources)
+            .where(sources.c.id == sid)
+            .values(next_refresh_at=datetime.now(UTC) - timedelta(minutes=2))
+        )
+    assert await c.jobs.schedule_due() == 0
+    assert (await c.listings.latest(sid))["id"] == failed_id
+    assert await state(sid) == rebound
     assert list(await c.listings.checkpoints(failed)) == ["12106"]
     assert (await c.catalog.get_source(sid))["connection_http_status"] == 429
     assert (await client.post(f"/api/v1/jobs/{failed_id}/listing/resume")).status_code == 409
