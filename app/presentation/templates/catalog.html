@@ -14,13 +14,13 @@
   <label class="sr-only" for="q">Поиск товара</label>
   <input class="filter__search" id="q" name="q" type="search" maxlength="240" value="{{ query }}" placeholder="Наименование, артикул, код 1С">
   <div class="filter__options">
-    <select name="supplier" aria-label="Поставщик"><option value="">Поставщик</option>{% for row in suppliers %}<option value="{{ row.id }}" {% if row.id == supplier %}selected{% endif %}>{{ row.name }}</option>{% endfor %}</select>
-    <select name="maker" aria-label="Производитель"><option value="">Производитель</option>{% for row in makers %}<option value="{{ row.id }}" {% if row.id == maker %}selected{% endif %}>{{ row.name }}</option>{% endfor %}</select>
-    <select name="source" aria-label="Источник"><option value="">Источник</option>{% for row in sources %}<option value="{{ row.id }}" {% if row.id == source %}selected{% endif %}>{{ row.name }}</option>{% endfor %}</select>
     <label class="filter__multi" title="Показывать товары с активными предложениями минимум двух разных поставщиков">
       <input type="checkbox" name="multi_supplier" value="1"{% if multi_supplier %} checked{% endif %}>
       Товары с общим поставщиком
     </label>
+    <select name="supplier" aria-label="Поставщик"><option value="">Поставщик</option>{% for row in suppliers %}<option value="{{ row.id }}" {% if row.id == supplier %}selected{% endif %}>{{ row.name }}</option>{% endfor %}</select>
+    <select name="maker" aria-label="Производитель"><option value="">Производитель</option>{% for row in makers %}<option value="{{ row.id }}" {% if row.id == maker %}selected{% endif %}>{{ row.name }}</option>{% endfor %}</select>
+    <select name="source" aria-label="Источник"><option value="">Источник</option>{% for row in sources %}<option value="{{ row.id }}" {% if row.id == source %}selected{% endif %}>{{ row.name }}</option>{% endfor %}</select>
     <button class="button" type="submit" title="Отобразить товары, которые соответствуют поиску и выбранным фильтрам">Найти</button>
   </div>
 </form>

@@ -154,6 +154,27 @@ async def _check_drawers(client, product, expected, link, params):
     return visible[0]
 
 
+async def test_shared_filter_precedes_selects_with_two_sellers(db, settings):
+    """Галочка слева, вне области открытой справа карточки на настольном экране."""
+    _, conn = db
+    tag = uuid4().hex
+    pid = await _add(conn, products, name="Клей " + tag, identity_key=tag, attributes={})
+    for price in (341, 367):
+        seller = await _add(conn, suppliers, name=f"Поставщик {price}", slug=uuid4().hex)
+        await _offer(conn, await _series(conn, seller), pid, price)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(create_app(settings)), base_url="http://testserver"
+    ) as client:
+        response = await client.get("/", params={"q": tag})
+    assert response.status_code == 200
+    doc = html.fromstring(response.text)
+    [row] = doc.xpath("//tr[@data-product-id=$pid]", pid=str(pid))
+    assert "Поставщиков 2" in row.text_content()
+    [options] = doc.xpath("//div[@class='filter__options']")
+    assert options[0].xpath("self::label/input[@name='multi_supplier' and not(@checked)]")
+    assert options.xpath("select/@name") == ["supplier", "maker", "source"]
+
+
 async def test_active_catalog_across_filters_and_drawers(db, settings):
     """Внешняя транзакция db откатывает в том числе тестовые ИНН/КПП ВИ."""
     _, conn = db
