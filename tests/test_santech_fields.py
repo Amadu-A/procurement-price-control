@@ -118,3 +118,46 @@ def test_local_risk_isolated_for_current_and_old_facts(title, name, value):
     prior = dict(hash="same", facts=[dict(proposal, origin="vlm")])
     fs, _ = reconcile(dict(name=title), [proposal], dict(previous=prior, hash="same"))
     assert not any(x["name"] == name and x["value"] == value for x in fs)
+
+
+@pytest.mark.parametrize(
+    ("title", "name", "value", "unit", "evidence", "keep"),
+    [
+        ("Задвижка клиновая сталь газ Ду 150 Ру25", "Материал", "сталь", None, "сталь", True),
+        ("Задвижка чугун клин сталь Ду 100 Ру16", "Материал", "сталь", None, "сталь", False),
+        ("Клапан обратный чугун шар чугун+NBR", "Материал", "чугун", None, "чугун", True),
+        ("Диск сталь+EPDM для клапана Ду 50", "Материал", "сталь", None, "сталь", False),
+        (
+            "Угольник для подключения радиатора латунь пресс Дн 16х15 L=250мм",
+            "Длина",
+            "0.25",
+            "м",
+            "L=250мм",
+            True,
+        ),
+        (
+            "Кран для манометра трехходовой Ду 15 Ру16",
+            "Номинальное давление",
+            "16",
+            None,
+            "Ру16",
+            True,
+        ),
+        (
+            "Фланец плоский сталь Ду 125 Ру16 тип 01 ряд 1",
+            "Техническое обозначение",
+            "тип 01",
+            None,
+            "тип 01",
+            True,
+        ),
+    ],
+)
+def test_product_property_does_not_describe_accessory(title, name, value, unit, evidence, keep):
+    from app.domain.santech_facts import reconcile
+
+    prior = dict(name=name, value=value, unit=unit, evidence=evidence, origin="rule")
+    fs, _ = reconcile(
+        dict(name=title), [], dict(previous=dict(hash="same", facts=[prior]), hash="same")
+    )
+    assert any(f["name"] == name and f["value"] == value for f in fs) == keep

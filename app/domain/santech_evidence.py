@@ -229,6 +229,13 @@ def incompatible(row: dict, fact: dict) -> bool:
             return True
     if n == "Размер перелива" and not re.search(r"размер перелива", title, re.I):
         return True
+    if (
+        n == "Техническое обозначение"
+        and re.match(r"фланец\b", title, re.I)
+        and re.fullmatch(r"тип\s+\d{2}", v, re.I)
+        and re.search(r"\b" + re.escape(v) + r"\b", title, re.I)
+    ):
+        return False
     if n == "Техническое обозначение" and re.match(r"(?:[Qq]\w*\s*=|SDR\s*\d|RAL\s*\d)", v, re.I):
         return True
     if n in {"Модель", "Марка", "Техническое обозначение", "Серия"}:
@@ -340,10 +347,16 @@ def incompatible(row: dict, fact: dict) -> bool:
         return True
     if n == "Материал":
         if re.search(
-            r"(?:реш[её]тк\w*|для труб|сальник\w*|(?<!-)клин\w*)\s+" + re.escape(ev), title, re.I
+            r"(?:реш[её]тк\w*|для труб|сальник\w*|(?<!-)\bклин(?:а|ом|е)?\b)\s+" + re.escape(ev),
+            title,
+            re.I,
         ):
             return True
-        if re.search(r"(?:чугун|сталь|силикон)\s*\+\s*(?:NBR|EPDM|резина)|PVC кабель", title, re.I):
+        # Составной материал шара не отменяет отдельное указание материала корпуса.
+        combination = re.search(
+            r"(?:чугун|сталь|силикон)\s*\+\s*(?:NBR|EPDM|резина)|PVC кабель", title, re.I
+        )
+        if combination and ev not in title[: combination.start()]:
             return True
     if (
         n.startswith("Резьба")
@@ -392,7 +405,14 @@ def incompatible(row: dict, fact: dict) -> bool:
             and len(re.findall(r"\b(?:Ду|DN)\s*\d+", title, re.I)) == 1
         ):
             return False
-        own = _COMPONENT.split(title, 1)[0]
+        # Назначение фитинга не переносит его собственные параметры на соседний прибор.
+        own = re.sub(
+            r"^(?:кран\s+для манометра|(?:угольник|тройник)\s+для подключения радиатора|отвод\s+(?:\(колено\)\s+)?под муфту(?=\s+(?:\d+гр\s+)?грувлок))\b",
+            lambda m: " " * len(m[0]),
+            title,
+            flags=re.I,
+        )
+        own = title[: len(_COMPONENT.split(own, 1)[0])]
         if fact["evidence"] not in own and fact["evidence"] in title[len(own) :]:
             return True
     if n in {"Частота", "Напряжение"}:

@@ -12,7 +12,7 @@ from app.domain.santech_evidence import explicit, incompatible
 from app.domain.specification_grounding import valid_shape
 from app.domain.terms import area_for
 
-SUPPLIER_VALIDATION_VERSION = 11
+SUPPLIER_VALIDATION_VERSION = 12
 SUPPLIER_PROMPT_VERSION = 2
 
 # Обособленная ревизия для адресного переразбора. Общий кеш и спецификации не меняются.
