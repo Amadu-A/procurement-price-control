@@ -28,7 +28,7 @@ from app.infrastructure.sources.adl.parser import parse
 from app.infrastructure.sources.adl.publication import AdlClient, plan
 from app.infrastructure.storage import digest
 
-VERSION = "adl-v1"
+VERSION = "adl-v2-model"
 CURRENT = "Цены актуальны. Обновлений на сайте нет"
 
 
@@ -727,12 +727,13 @@ class AdlImport:
         """Переносим неизменённые наблюдения без перепривязки и перезаписи предложений."""
         old = observations.c
         known = {
-            key: (signature, name)
-            for key, signature, name in await conn.execute(
+            key: (signature, name, model)
+            for key, signature, name, model in await conn.execute(
                 select(
                     old.source_item_key,
                     old.original_payload["signature"].astext,
                     offers.c.original_name,
+                    old.original_payload["_identity"]["model"].astext,
                 )
                 .join(offers, offers.c.id == old.offer_id)
                 .where(old.price_list_id == previous["id"], old.is_primary)
@@ -741,7 +742,8 @@ class AdlImport:
         keep = {
             r["source_key"]
             for r in parsed.rows
-            if known.get(r["source_key"]) == (r["raw"]["signature"], r["values"]["name"])
+            if known.get(r["source_key"])
+            == (r["raw"]["signature"], r["values"]["name"], r["values"].get("model"))
         }
         if keep:
             fields = [

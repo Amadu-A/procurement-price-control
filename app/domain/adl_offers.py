@@ -4,6 +4,7 @@
 from datetime import date
 from decimal import Decimal
 
+from app.domain.adl_models import product_model
 from app.domain.adl_pricing import evaluate
 from app.domain.catalog import fingerprint
 from app.domain.characteristics import dictionary
@@ -116,7 +117,7 @@ def offer(product: dict, number: int, rate: dict | None, day: date) -> dict:
         name=title,
         article=sku,
         mpn=sku,
-        model=primary["name"],
+        model=product_model(primary, product["bases"]),
         brand="АДЛ",
         configuration_key=product["key"],
         unit=unit,

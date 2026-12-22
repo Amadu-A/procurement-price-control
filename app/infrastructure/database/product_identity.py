@@ -781,6 +781,20 @@ def _adl_titles(plan, cards, raw, incoming):
             anchor = card["attributes"].get("identity_anchor")
             if anchor and anchor != owner:
                 continue
+            prior = (old.get("facts") or {}).get("model")
+            current = card["attributes"].get("model")
+            new = values.get("model")
+            # При повторной поставке меняем лишь прежнее значение этого источника.
+            # Заполненная модель другой карточки или чужого якоря неприкосновенна.
+            if current == prior and current != new:
+                dest = plan.cards.setdefault(pid, card.copy())
+                attrs = dest["attributes"].copy()
+                if attrs.get("identity_anchor", owner) == owner:
+                    if new:
+                        attrs["model"] = new
+                    else:
+                        attrs.pop("model", None)
+                    dest["attributes"] = attrs
             if card["name"] == title and pid not in plan.cards:
                 continue
             plan.cards.setdefault(pid, card.copy())

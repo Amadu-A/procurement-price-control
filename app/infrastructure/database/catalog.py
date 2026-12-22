@@ -1052,6 +1052,18 @@ class Catalog:
                 ),
             ),
         ]
+        # Модель комплекта АДЛ может включать два обозначения из разных
+        # ячеек. Получаем только карточки действующих предложений АДЛ.
+        if len(q) >= 3:
+            branches.append(
+                select(offers.c.product_id)
+                .select_from(offer_tables())
+                .where(
+                    sources.c.adapter == "adl",
+                    active_offer(),
+                    products.c.attributes["model"].astext.ilike(term),
+                )
+            )
         if query := thermometer_request(q):
             branches.append(thermometer_products(query))
         elif (named := named_products(q)) is not None:

@@ -318,6 +318,41 @@ adl unbind Price_ADL.pdf "$LINE_ID"
 adl end Price_ADL.pdf "$LINE_ID"
 ```
 
+### Модели АДЛ
+
+Поле «Модель» берётся из товарной строки до добавления заголовка блока.
+Для комплектов сохраняются оба обозначения, для насосов — индексы исполнения.
+Для деталей без обозначения поле остаётся пустым. При повторении артикула
+в нескольких основных книгах возможен единственный подтверждённый суффикс.
+Обозначения из акций не меняют идентификацию и привязку к основной книге.
+
+Для исправления ранее принятых данных без регистрации новой цены используйте
+отдельный разбор. Каждый вызов проверяет SHA-256 и заново читает все оригиналы.
+План содержит коммерческие данные. Сохраните его в закрытом каталоге,
+сверьте исходные привязки и значения перед записью.
+
+```bash
+umask 077
+mkdir -p .tmp/reports
+r=$(mktemp -d .tmp/reports/adl-models.XXXXXXXX)
+models() { bash scripts/compose.sh exec -T procurement-api python -B -m app.infrastructure.database.adl_models "$@"; }
+models preview > "$r/preview.json"
+# После проверки плана передайте его proof.
+proof=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["proof"])' < "$r/preview.json")
+models apply "$proof" > "$r/result.json"
+models preview > "$r/check.json"
+```
+
+Числа `facts_changed` и `cards_changed` в контрольном плане должны быть нулевыми.
+Дождитесь обработки очереди поискового индекса. Для адресного возврата к снимку
+передайте значение `after` из результата первой записи и исходный план.
+При изменившемся состоянии операция отклоняется.
+
+```bash
+after=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["after"])' < "$r/result.json")
+models undo "$after" < "$r/preview.json"
+```
+
 Для локальных контрольных тестов каталог `examples/ADL_Codex/` содержит
 `price_fixture.html`, `manifest.json` и папку `adl/` с оригиналами. Он исключён из Git.
 Локальный вывод JSONL доступен через `python -m app.infrastructure.sources.adl.parser examples/ADL_Codex/adl`.

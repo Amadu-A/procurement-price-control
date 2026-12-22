@@ -18,6 +18,7 @@ from sqlalchemy import func, literal, select, text, update
 from app.application.source_ports import SourceAccessError
 from app.domain.adl_pricing import evaluate
 from app.infrastructure.database.adl import source_record
+from app.infrastructure.database.adl_models import reparse
 from app.infrastructure.database.adl_names import rename
 from app.infrastructure.database.adl_registration import register
 from app.infrastructure.database.jobs import Conflict, NotFound
@@ -228,7 +229,7 @@ async def test_titles_only_reparse_undo_and_repeat(db, site):
     async def verify():
         card = (await c.spec_catalog.cards([pid]))[pid]
         assert card["name"] == full and card["names"] == [full]
-        assert card["model"] == "Шаровой кран BV17.04.065.40."
+        assert card["model"] == "BV17.04.065.40"
         data = (await c.spec_catalog.cards([pid], structured=True))[pid]
         assert data["name"] == data["offer_facts"][0]["name"] == title
         assert data["names"] == [title]
@@ -288,6 +289,62 @@ async def test_titles_only_reparse_undo_and_repeat(db, site):
     report = await _run(c, await c.adl.enqueue("refresh"))
     assert report["new_versions"] == report["new_offers"] == 0
     await verify()
+
+
+async def test_reparse_accepted_models_and_rollback(db, site, monkeypatch):
+    """Все оригиналы, включая акции, без изменения версии цены или ключа товара."""
+    c, conn = db
+    with monkeypatch.context() as legacy:
+        legacy.setattr("app.domain.adl_offers.product_model", lambda row, _: row["name"])
+        sid = await _initial(c, conn, site)
+    before = await _history(conn, sid)
+    sku = "DP02A116030"
+    original = await _current(conn, sid, sku)
+    pid = str(original.product_id)
+
+    async def model():
+        return (await c.spec_catalog.cards([pid]))[pid]["model"]
+
+    async def step(action, proof="", saved=None):
+        return await reparse(conn, c.storage, c.settings, action, proof, saved)
+
+    legacy_name = "466-01/166EС-01-0, L=160 мм"
+    assert await model() == legacy_name
+    await conn.execute(
+        text("""UPDATE products SET attributes=attributes ||
+            '{"identity_anchor":["foreign","owner"]}'::jsonb WHERE id=:pid"""),
+        dict(pid=original.product_id),
+    )
+    guarded = await step("preview")
+    selected = next(t for t in guarded["plan"]["targets"] if t["product_id"] == pid)
+    assert selected["card_after"] == legacy_name and selected["new"] != legacy_name
+    await conn.execute(
+        text("UPDATE products SET attributes=attributes - 'identity_anchor' WHERE id=:pid"),
+        dict(pid=original.product_id),
+    )
+    plan = await step("preview")
+    assert plan["facts_changed"] == plan["cards_changed"] > 0
+    assert plan["without_model"] and plan["checked"] == plan["products"]
+    with pytest.raises(Conflict, match="план"):
+        await step("apply", "устаревший")
+    result = await step("apply", plan["proof"])
+    assert await model() == "466-01/166EС-01-0"
+    assert await _current(conn, sid, sku) == original
+    current = await step("preview")
+    assert current["facts_changed"] == current["cards_changed"] == 0
+    assert (await step("apply", current["proof"]))["after"] == result["after"]
+    with pytest.raises(Conflict, match="Снимок"):
+        await step("undo", result["after"], {"targets": []})
+    saved = json.loads(json.dumps(plan["plan"]))
+    assert (await step("undo", result["after"], saved))["after"] == plan["before"]
+    assert await model() == legacy_name
+    await step("apply", plan["proof"])
+    assert await _history(conn, sid) == before
+    assert not site.calls
+    report = await _run(c, await c.adl.enqueue("refresh"))
+    assert report["downloads"] == report["parses"] == report["new_versions"] == 0
+    assert await model() == "466-01/166EС-01-0"
+    assert await _history(conn, sid) == before
 
 
 async def test_same_bytes_one_file_at_a_time_and_missing_series(db, site):
