@@ -33,21 +33,21 @@ def test_price_change_repeat_and_new_execution():
 
 def test_same_seller_different_series_do_not_trigger_same_source_guard():
     a = _row(1)
-    b = _row(2, name="Клапан Z DN25 PN16")
+    b = _row(2, name="Прямой клапан Z DN15 PN16")
     separate = replay([a, b], classify([a, b]))
     assert separate["decision"] == "source_variants"
     assert not separate["reproduced"]
-    c = _row(2, name="Клапан Z DN25 PN16", source=2)
+    c = _row(2, name="Прямой клапан Z DN15 PN16", source=2)
     verdict = classify([a, c])
-    assert verdict["verdict"] == "conflict"
     linked = replay([a, c], verdict, scenarios=True)
     assert linked["decision"] == "match" and linked["reproduced"]
     assert "серий" in linked["explanation"]
-    assert linked["witness"]["direct_codes"]["z-0020"] == "match"
-    assert linked["witness"]["conflict"] is None
-    assert "same_origin" in linked["explanation"]
-    assert linked["projection"]["after_stress_split"] == 2
-    assert not linked["projection"]["stable_on_replan"]
+    for source in (1, 2):
+        other = _row(2, name="Клапан Z DN25 PN16", source=source)
+        changed = replay([a, other], classify([a, other]), scenarios=True)
+        assert changed["decision"] == changed["witness"]["conflict"] == "dn"
+        assert not changed["reproduced"]
+        assert changed["cards"] == 2
 
 
 def test_components_include_transitive_connections_and_peers():

@@ -12,7 +12,7 @@ from itertools import combinations, product
 from app.domain.catalog import normalized
 from app.domain.ld_fittings import fitting_conflict, ld_marking, normalize_ld
 from app.domain.rosma_identity import rosma_brand, rosma_code, rosma_conflict
-from app.domain.source_conflicts import distinct_size
+from app.domain.source_conflicts import distinct_size, identity_measures, measure_conflict
 from app.domain.vzlet_ter import supplied_signature
 from app.domain.xlsx_profile import normalize_unit
 
@@ -140,6 +140,7 @@ def known(values: Mapping) -> dict[str, str]:
     ):
         if signature := supplied_signature(values["param"]):
             result["configuration_key"] = signature
+    result.update(identity_measures(values))
     if "brand" not in result:
         for section in reversed(values.get("category_path") or []):
             match = _BRAND_SECTION.fullmatch(section) if isinstance(section, str) else None
@@ -214,6 +215,8 @@ def conflict(left: Evidence, right: Evidence) -> str | None:
     """Возвращает первый известный конфликт, пропуская отсутствующие признаки."""
     if distinct_size(left.values.get("name", ""), right.values.get("name", "")):
         return "size"
+    if reason := measure_conflict(left.values, right.values):
+        return reason
     return next(
         (
             k

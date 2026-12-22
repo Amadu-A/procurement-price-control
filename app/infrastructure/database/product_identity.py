@@ -217,14 +217,32 @@ async def candidate_products(conn, source, incoming):
         async for part in stream.partitions(2048):
             found.update(pid for pid, name in part if index.mentions(normalized(name)))
         return list(found)
+    # Встречное направление. Поставщик указал артикул партнёра только в названии.
+    mentioned = set(_mentioned_codes(incoming)) - set(codes)
+    extra = set()
+    if mentioned:
+        extra.update(
+            await conn.scalars(
+                text("""
+            WITH tokens AS MATERIALIZED (SELECT DISTINCT spec_article(v) AS code
+                FROM unnest(CAST(:tokens AS text[])) v WHERE spec_article(v)<>'')
+            SELECT product_id FROM supplier_offers WHERE supplier_article IS NOT NULL
+              AND spec_article(supplier_article)=ANY(ARRAY(SELECT code FROM tokens))
+            UNION SELECT product_id FROM supplier_offers WHERE mpn_raw IS NOT NULL
+              AND spec_article(mpn_raw)=ANY(ARRAY(SELECT code FROM tokens))
+        """),
+                dict(tokens=sorted(mentioned)),
+            )
+        )
     # При исчезновении артикула всё равно нужен прежний UUID по ключу этой серии.
     if not codes:
-        return list(
+        extra.update(
             await conn.scalars(
                 select(offers.c.product_id).where(offers.c.source_id == source["id"]).distinct()
             )
         )
-    found = set()
+        return list(extra)
+    found = extra
     # Крупные регулярные выражения ограничиваем пакетами. Литеральные знаки артикула сохраняются.
     for start in range(0, len(codes), 128):
         batch = codes[start : start + 128]
@@ -255,9 +273,26 @@ async def candidate_products(conn, source, incoming):
     return list(found)
 
 
+def _mentioned_codes(incoming):
+    """Добавляет целые обозначения к индексному отбору, не меняя доказательства совпадения."""
+    for _, values, _ in incoming:
+        for token in re.findall(r"(?<!\w)[\w./-]{4,64}(?!\w)", values.get("name") or ""):
+            token = normalized(token.strip(".-/"))
+            if not any(c.isdigit() for c in token) or not any(c.isalpha() for c in token):
+                continue
+            if re.fullmatch(
+                r"(?:ip|ral|dn|pn|ду|ру|дн|гост|din|iso)\d+|\d+(?:[хx./-]\d+)*(?:мм|см|м|в|вт|квт|гц|мпа)?",
+                token,
+            ):
+                continue
+            if len(token) >= 4:
+                yield token
+
+
 async def recovery_candidates(conn, source, incoming):
     """При восстановлении включаем полные карточки прежних ключей и кандидатов по индексам кодов."""
     values = {v[k] for _, v, _ in incoming for k in ("article", "mpn", "model") if v.get(k)}
+    values.update(_mentioned_codes(incoming))
     return list(
         await conn.scalars(
             text("""
@@ -344,11 +379,16 @@ FROM supplier_offers o
 LEFT JOIN LATERAL (
     SELECT jsonb_strip_nulls(jsonb_build_object('unit',original_payload->'unit',
               'model',original_payload->'model','series',original_payload->'series',
-              'param',CASE WHEN o.original_name ILIKE '%ТЭР%' THEN original_payload->'param' END,
+              'param',CASE WHEN o.original_name ILIKE '%ТЭР%' THEN original_payload->'param'
+                  WHEN jsonb_typeof(original_payload->'param')='array'
+                  THEN jsonb_path_query_array(original_payload->'param',
+                    '$[*] ? (@.name like_regex "^(Номинальный диаметр|Номинальное давление|Условный проход|Мощность|Ширина|Глубина|Длина)( |$)" flag "i")')
+              END,
               'mark',original_payload->'mark','technical_characteristics',original_payload->'technical_characteristics',
               'category_path',CASE WHEN o.original_brand IS NULL THEN original_payload->'_groups' END))
               || coalesce(original_payload->'_identity','{}'::jsonb) AS facts
     FROM price_list_items WHERE offer_id=o.id AND source_id=o.source_id AND is_primary AND price_list_id IS NOT NULL
+      AND id>=o.identity_from_item
     ORDER BY id DESC LIMIT 1
 ) i ON true
 """

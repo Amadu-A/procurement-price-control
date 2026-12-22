@@ -149,16 +149,7 @@ async def undo_matches(conn: AsyncConnection, path: Path, *, apply: bool = False
         raise Conflict("После объединения изменились строки. Нужна адресная повторная сверка")
     if not apply:
         return dict(info, state="ready")
-    for table, (_, fields) in _FIELDS.items():
-        if before[table] == current[table]:
-            continue
-        assignments = ",".join(f"{key}=r.{key}" for key in fields.split())
-        await conn.execute(
-            text(f"""UPDATE {table} t SET {assignments}
-                FROM jsonb_populate_recordset(NULL::{table},CAST(:saved AS jsonb)) r
-                WHERE t.id=r.id AND to_jsonb(t) IS DISTINCT FROM to_jsonb(r)"""),
-            {"saved": before[table]},
-        )
+    await restore_rows(conn, before, current)
     if await _snapshot(conn, ids, True) != before:
         raise Conflict("Проверка восстановленных адресных связей не пройдена")
     await log(
@@ -170,3 +161,17 @@ async def undo_matches(conn: AsyncConnection, path: Path, *, apply: bool = False
         details=info,
     )
     return dict(info, state="restored")
+
+
+async def restore_rows(conn: AsyncConnection, before: dict, current: dict) -> None:
+    """Восстанавливает только разрешённые столбцы из уже сверенного журнала."""
+    for table, (_, fields) in _FIELDS.items():
+        if before[table] == current[table]:
+            continue
+        assignments = ",".join(f"{key}=r.{key}" for key in fields.split())
+        await conn.execute(
+            text(f"""UPDATE {table} t SET {assignments}
+                FROM jsonb_populate_recordset(NULL::{table},CAST(:saved AS jsonb)) r
+                WHERE t.id=r.id AND to_jsonb(t) IS DISTINCT FROM to_jsonb(r)"""),
+            {"saved": before[table]},
+        )
