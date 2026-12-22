@@ -119,6 +119,18 @@ def test_operator_actions_and_progress_survive_page_reload():
     assert "После первой полной загрузки — по субботам в 00:05 МСК" in waiting
     assert "Следующий запуск" not in waiting and "Продолжить обход" not in waiting
     assert "Обновить каталог" not in render(None, operator=False)
+    assert "в контрольном реестре" in waiting and "Начать сбор всех разделов" not in waiting
+    held = render(
+        dict(
+            id=uuid4(),
+            status="failed",
+            started_at=SLOT,
+            updated_at=SLOT,
+            access_denied_before_catalog=True,
+            progress=dict(http_status=403, network=dict(access_hold=1)),
+        )
+    )
+    assert "пауза после отказа HTTP 403" in held and "Повторного обращения" in held
     archived = dict(
         created_at=SLOT,
         job_id=uuid4(),

@@ -68,7 +68,8 @@
         {% set running = last and last.status in ('queued','running') %}
         <section class="form supplier-form" data-listing="{{ source.id }}" data-active-job="{{ last.id if running else '' }}">
           <h3>{{ source.name }}</h3>
-          <div>{{ source.config.price_region }} · {{ source.config.registry.categories|number }} категорий{% if source.next_refresh_at %} · по субботам в {{ source.refresh_time }} МСК{% endif %}</div>
+          <div>{{ source.config.price_region }} · {{ source.config.registry.categories|number }} категорий в контрольном реестре{% if source.next_refresh_at %} · по субботам в {{ source.refresh_time }} МСК{% endif %}</div>
+          {% if not progress.limitation %}<div>Доступна проверка контрольных карточек MCP. Полный обход разделов не подтверждён.</div>{% endif %}
           {{ next_run(source.next_refresh_at, source.refresh_time) }}
           <strong aria-live="polite" data-listing-progress>{{ progress.stage or ('Обновление по расписанию' if source.next_refresh_at else 'Ожидает первого запуска') }}</strong>
           {% if last %}
@@ -83,6 +84,9 @@
             {% elif not running and (progress.incomplete or last.error) %}
               <div class="supplier-form__error">Неполный обход · {{ last.error or (progress.stage if last.status == 'cancelled' else source.last_error) or progress.stage }}</div>
             {% endif %}
+            {% if progress.network and progress.network.access_hold %}
+              <div>Действует пауза после отказа{% if progress.http_status %} HTTP {{ progress.http_status }}{% endif %}. Повторного обращения к магазину не было.</div>
+            {% endif %}
             {% if operator %}<a href="/journal#listing-{{ last.id }}">Подробности обхода в журнале</a>{% endif %}
           {% endif %}
           {% if operator %}
@@ -93,7 +97,7 @@
             {% if last and last.can_resume %}
             <button type="button" class="button" data-listing-action="/jobs/{{ last.id }}/listing/resume" title="Продолжить сохранённое задание с незавершённых страниц">Продолжить обход</button>
             {% endif %}
-            <button type="button" class="button button--primary" data-listing-action="/sources/{{ source.id }}/refresh" title="Начать сбор всех разделов. После первой полной загрузки включится еженедельное обновление">Обновить каталог</button>
+            <button type="button" class="button button--primary" data-listing-action="/sources/{{ source.id }}/refresh" title="Проверить московскую выборку через MCP и опубликовать подтверждённые карточки. Расписание останется выключенным">Обновить каталог</button>
             {% endif %}
           </div>
           <p data-message role="status"></p>
