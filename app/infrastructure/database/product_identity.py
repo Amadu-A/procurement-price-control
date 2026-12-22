@@ -374,10 +374,11 @@ class Plan:
 _LOAD = """
 SELECT o.id, o.product_id, o.supplier_id, o.source_id, o.source_item_key,
        o.original_name, o.supplier_article, o.mpn_raw, o.original_brand, o.original_manufacturer,
-       i.facts
+       i.facts, i.adl_name
 FROM supplier_offers o
 LEFT JOIN LATERAL (
-    SELECT jsonb_strip_nulls(jsonb_build_object('unit',original_payload->'unit',
+    SELECT CASE WHEN original_payload->>'adl'='true' THEN original_payload->>'name' END AS adl_name,
+           jsonb_strip_nulls(jsonb_build_object('unit',original_payload->'unit',
               'model',original_payload->'model','series',original_payload->'series',
               'param',CASE WHEN o.original_name ILIKE '%ТЭР%' THEN original_payload->'param'
                   WHEN jsonb_typeof(original_payload->'param')='array'
@@ -765,6 +766,29 @@ def assign(
             )
 
 
+def _adl_titles(plan, cards, raw, incoming):
+    """Показываем заголовок после сопоставления, только на собственной карточке АДЛ."""
+    previous = {(r["source_id"], r["source_item_key"]): r for r in raw}
+    for key, values, context in incoming:
+        pid = plan.targets[key]
+        title = context.get("adl_display", values["name"])
+        owner = [str(key[0]), key[1]]
+        old = previous.get(key)
+        if pid in cards:
+            card = cards[pid]
+            if not old or old["product_id"] != pid or card["name"] != old["original_name"]:
+                continue
+            anchor = card["attributes"].get("identity_anchor")
+            if anchor and anchor != owner:
+                continue
+            if card["name"] == title and pid not in plan.cards:
+                continue
+            plan.cards.setdefault(pid, card.copy())
+        target = plan.cards[pid]
+        if target["attributes"].get("identity_anchor", owner) == owner:
+            target["name"] = title
+
+
 class ProductIdentityRepository:
     """Один планировщик для команды консолидации и транзакции импорта."""
 
@@ -908,7 +932,7 @@ class ProductIdentityRepository:
                     **(r["facts"] or {}),
                     **known(
                         {
-                            "name": r["original_name"],
+                            "name": r["adl_name"] or r["original_name"],
                             "article": r["supplier_article"],
                             "mpn": r["mpn_raw"],
                             "brand": r["original_brand"],
@@ -926,7 +950,7 @@ class ProductIdentityRepository:
                 entries[_ZERO, str(pid)] = Item(
                     pid, None, None, known({**cards[pid], **cards[pid]["attributes"]})
                 )
-            return make_plan(
+            plan = make_plan(
                 cards,
                 entries,
                 incoming or [],
@@ -938,6 +962,9 @@ class ProductIdentityRepository:
                 vi_order_pairs(raw, incoming or [], series),
                 frozen,
             )
+            if source and source.get("adapter") == "adl":
+                _adl_titles(plan, cards, raw, incoming or [])
+            return plan
 
         return await asyncio.to_thread(compute), cards
 

@@ -29,6 +29,7 @@ from app.infrastructure.database.fiztech import thermometer_products
 from app.infrastructure.database.schema import (
     index_changes,
     manufacturers,
+    observations,
     offers,
     products,
     sources,
@@ -193,6 +194,25 @@ def profile_query(plan, slot: int = 0):
     if 3 <= len(plan["code"]) <= 100:
         return union_all(branch([plan["code"]], 32, "code"), by_name)
     return by_name
+
+
+def _adl_item_name():
+    """В подбор передаём техническую строку АДЛ, в полнотекстовый и векторный индекс — заголовок."""
+    technical = (
+        select(observations.c.original_payload["name"].astext)
+        .where(
+            observations.c.offer_id == offers.c.id,
+            observations.c.source_id == offers.c.source_id,
+            observations.c.is_primary,
+            observations.c.price_list_id.is_not(None),
+            observations.c.id >= offers.c.identity_from_item,
+        )
+        .order_by(observations.c.id.desc())
+        .limit(1)
+        .correlate(offers)
+        .scalar_subquery()
+    )
+    return case((sources.c.adapter == "adl", technical))
 
 
 class SpecificationCatalog:
@@ -415,6 +435,7 @@ class SpecificationCatalog:
                             offers.c.mpn_raw,
                             offers.c.supplier_article,
                             offers.c.original_name,
+                            (_adl_item_name() if structured else literal(None)).label("adl_name"),
                             offers.c.sku,
                             offers.c.supplier_id,
                             offers.c.original_brand,
@@ -434,6 +455,10 @@ class SpecificationCatalog:
                     card = result.get(str(row["product_id"]))
                     if card:
                         if structured:
+                            if row["adl_name"]:
+                                if card["name"] == row["original_name"]:
+                                    card["name"] = row["adl_name"]
+                                row = dict(row, original_name=row["adl_name"])
                             card["offer_facts"].append(
                                 {
                                     "id": str(row["id"]),

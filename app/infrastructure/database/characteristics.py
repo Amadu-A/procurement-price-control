@@ -47,7 +47,8 @@ def projection(column):
 
 
 _LOAD = """
-    SELECT o.product_id, o.id AS offer_id, o.source_id, o.supplier_id, o.sku, o.original_name AS title,
+    SELECT o.product_id, o.id AS offer_id, o.source_id, o.supplier_id, o.sku,
+           coalesce(snap.adl_name, o.original_name) AS title,
            EXISTS (SELECT 1 FROM supplier_sources vi WHERE vi.supplier_id=o.supplier_id
                    AND vi.adapter='vi_openapi') AS reference,
            snap.origin, snap.observation_id, snap.observed_at, snap.raw, snap.supplement
@@ -55,6 +56,7 @@ _LOAD = """
     CROSS JOIN LATERAL (
         SELECT DISTINCT ON (h.origin,h.raw,h.supplement) h.* FROM (
         SELECT 'file' AS origin, i.id AS observation_id, i.observed_at,
+               CASE WHEN src.adapter='adl' THEN i.original_payload->>'name' END AS adl_name,
                CASE WHEN src.adapter IN ('fiztech','adl') THEN
                  jsonb_build_object(src.adapter,true,'param',i.original_payload->'param','unit',i.original_payload->'unit')
                ELSE {file} END AS raw,
@@ -63,7 +65,7 @@ _LOAD = """
             WHERE l.offer_id=o.id AND l.source_id=o.source_id AND l.id>=o.identity_from_item
             AND l.is_primary AND l.price_list_id IS NOT NULL ORDER BY l.id DESC LIMIT 1) i
         UNION ALL
-        SELECT 'api', i.id, i.observed_at, jsonb_strip_nulls(jsonb_build_object(
+        SELECT 'api', i.id, i.observed_at, NULL::text, jsonb_strip_nulls(jsonb_build_object(
             'technicalSpecifications',i.original_payload->'products'->'technicalSpecifications',
             'weightAndDimensions',i.original_payload->'products'->'weightAndDimensions',
             'unit',i.original_payload->'products'->'unit')), false

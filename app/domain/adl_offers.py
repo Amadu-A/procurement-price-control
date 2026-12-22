@@ -132,8 +132,9 @@ def offer(product: dict, number: int, rate: dict | None, day: date) -> dict:
         info_url=(terms["chosen"] or primary)["url"],
         is_available_in_source=bool(base or price is not None),
     )
+    # В наблюдении и проверке исполнения остаётся строка с уточнениями без общего заголовка.
     raw = dict(
-        name=title,
+        name=primary.get("item_display") or title,
         adl=True,
         unit=unit,
         param=_facts(attributes),

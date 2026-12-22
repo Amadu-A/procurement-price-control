@@ -13,12 +13,14 @@ from zipfile import ZipFile
 
 import pytest
 from lxml import etree
-from sqlalchemy import func, literal, select, update
+from sqlalchemy import func, literal, select, text, update
 
 from app.application.source_ports import SourceAccessError
 from app.domain.adl_pricing import evaluate
+from app.infrastructure.database.adl import source_record
+from app.infrastructure.database.adl_names import rename
 from app.infrastructure.database.adl_registration import register
-from app.infrastructure.database.jobs import NotFound
+from app.infrastructure.database.jobs import Conflict, NotFound
 from app.infrastructure.database.schema import adl_files, jobs, offers, sources, versions
 from app.infrastructure.sources.adl.publication import AdlClient, discover
 from tests.test_fiztech_postgres import db as db
@@ -207,6 +209,85 @@ async def test_all_originals_unchanged_and_back_to_request(db, site):
         assert row[:2] == pump[:2] and evaluate(row.source_terms, day=_DAY)["stamp"] == stamp
     assert row.price_status == "on_request" and row.retail_price is None
     assert not site.calls and await _history(conn, source) > before
+
+
+async def test_titles_only_reparse_undo_and_repeat(db, site):
+    """Имитируем прежнюю публикацию. Проверяем адресный перенос и последующую смену серии."""
+    c, conn = db
+    book = "Price_ADL_Equipment_for_steam.xlsx"
+    site.restrict(book)
+    sid = await _initial(c, conn, site)
+    before = await _history(conn, sid)
+    sku = "BL01B404993"
+    original = await _current(conn, sid, sku)
+    pid = str(original.product_id)
+    title = "Шаровой кран BV17.04.065.40., Нерж. сталь"
+    heading = "Шаровой кран полнопроходной BV17 (р/р) или BV17 (с/c), DN 8-100"
+    full = heading + " " + title
+
+    async def verify():
+        card = (await c.spec_catalog.cards([pid]))[pid]
+        assert card["name"] == full and card["names"] == [full]
+        assert card["model"] == "Шаровой кран BV17.04.065.40."
+        data = (await c.spec_catalog.cards([pid], structured=True))[pid]
+        assert data["name"] == data["offer_facts"][0]["name"] == title
+        assert data["names"] == [title]
+        assert "8-100" not in str(data["common"])
+        assert await _current(conn, sid, sku) == original
+        assert await _history(conn, sid) == before
+
+    await verify()
+    files = adl_files.c
+    cached = await conn.scalar(select(files.records).where(files.source_id == sid))
+    await conn.execute(
+        update(adl_files)
+        .where(files.source_id == sid)
+        .values(records=[source_record(row) for row in cached])
+    )
+    await conn.execute(
+        text("""UPDATE supplier_offers o SET original_name=i.original_payload->>'name'
+                FROM price_list_items i WHERE i.offer_id=o.id AND o.source_id=:sid"""),
+        dict(sid=sid),
+    )
+    await conn.execute(
+        text("""UPDATE products p SET name=o.original_name
+                FROM supplier_offers o WHERE o.product_id=p.id AND o.source_id=:sid"""),
+        dict(sid=sid),
+    )
+
+    async def step(action, proof=""):
+        return await rename(conn, c.storage, c.settings, action, proof)
+
+    # При чужом якоре даже одинаковое старое имя общей карточки остаётся прежним.
+    async def anchor(value):
+        await conn.execute(
+            text("""UPDATE products SET attributes=(attributes - 'identity_anchor') ||
+                    CAST(:attributes AS jsonb) WHERE id=:pid"""),
+            dict(pid=original.product_id, attributes=json.dumps(value)),
+        )
+
+    await anchor({"identity_anchor": [str(sid), "other"]})
+    foreign = await step("preview")
+    controlled = next(x for x in foreign["offers"] if x["sku"] == sku)
+    assert controlled["target"] == full and controlled["target_card"] == title
+    await anchor({})
+    plan = await step("preview")
+    assert plan["offers_changed"] == plan["cards_changed"] > 0
+    with pytest.raises(Conflict, match="план"):
+        await step("apply", "устаревший план")
+    result = await step("apply", plan["proof"])
+    await verify()
+    assert (await step("preview"))["offers_changed"] == 0
+    with pytest.raises(Conflict, match="Снимок"):
+        await step("undo", "чужой снимок")
+    assert (await step("undo", result["after"]))["after"] == plan["before"]
+    await step("apply", plan["proof"])
+    await verify()
+    assert not site.calls
+    site.shift(book, seconds=1)
+    report = await _run(c, await c.adl.enqueue("refresh"))
+    assert report["new_versions"] == report["new_offers"] == 0
+    await verify()
 
 
 async def test_same_bytes_one_file_at_a_time_and_missing_series(db, site):

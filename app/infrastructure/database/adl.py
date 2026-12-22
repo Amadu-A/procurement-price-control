@@ -60,6 +60,15 @@ def _records(path: Path, item: dict, settings) -> list:
     return json.loads(json.dumps(records, ensure_ascii=False, default=str))
 
 
+def source_record(row: dict) -> dict:
+    """Исходные поля без оформления заголовка. Отпечаток наблюдения остаётся прежним."""
+    if "item_display" not in row:
+        return row
+    raw = row.copy()
+    raw["display"] = raw.pop("item_display")
+    return raw
+
+
 def _collect(documents: dict, rate: dict | None, day):
     bases, promos, removed = [], [], []
     for key, doc in documents.items():
@@ -92,7 +101,9 @@ def _collect(documents: dict, rate: dict | None, day):
     for i, product in enumerate(products, 1):
         r = offer(product, i, rate, day)
         r["raw"]["valuation_day"] = day.isoformat()
-        r["raw"]["signature"] = fingerprint([product["bases"], product["promos"]])
+        r["raw"]["signature"] = fingerprint(
+            [[source_record(b) for b in product["bases"]], product["promos"]]
+        )
         data.append(r)
         terms = r["raw"]["source_terms"]
         if "конфликт" in terms["warning"].lower() or "ниже акционной" in terms["warning"]:
@@ -440,8 +451,11 @@ class AdlImport:
         previous = old.get(key)
         if action == "rollback":
             prior, path = await self._restore(source, key, previous)
+            records = prior["records"]
+            if key.startswith("xlsx/") and "item_display" not in records[0]:
+                records = await asyncio.to_thread(_records, path, prior["item"], self.settings)
             return action, await self.stage(
-                job, source, key, prior["item"], path, prior["sha256"], prior["records"]
+                job, source, key, prior["item"], path, prior["sha256"], records
             )
         if action in {"bind", "end", "unbind"}:
             async with self.engine.connect() as conn:
@@ -712,21 +726,22 @@ class AdlImport:
     async def _carry_forward(conn, previous, price_id, parsed):
         """Переносим неизменённые наблюдения без перепривязки и перезаписи предложений."""
         old = observations.c
-        known = dict(
-            (
-                await conn.execute(
-                    select(old.source_item_key, old.original_payload["signature"].astext).where(
-                        old.price_list_id == previous["id"], old.is_primary
-                    )
+        known = {
+            key: (signature, name)
+            for key, signature, name in await conn.execute(
+                select(
+                    old.source_item_key,
+                    old.original_payload["signature"].astext,
+                    offers.c.original_name,
                 )
+                .join(offers, offers.c.id == old.offer_id)
+                .where(old.price_list_id == previous["id"], old.is_primary)
             )
-            .tuples()
-            .all()
-        )
+        }
         keep = {
             r["source_key"]
             for r in parsed.rows
-            if known.get(r["source_key"]) == r["raw"]["signature"]
+            if known.get(r["source_key"]) == (r["raw"]["signature"], r["values"]["name"])
         }
         if keep:
             fields = [

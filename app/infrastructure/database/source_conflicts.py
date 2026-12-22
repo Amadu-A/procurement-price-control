@@ -67,10 +67,15 @@ def choose_rows(rows: Iterable[dict], check: set[str]) -> dict[str, int]:
 
 def incoming_row(source, key, row):
     values = row["values"]
+    if source.get("adapter") == "adl" and row["raw"].get("adl"):
+        # Полное название предназначено для выдачи, диапазон блока не описывает исполнение.
+        values = dict(values, name=row["raw"]["name"])
     facts = known(
         dict(values, param=row["raw"].get("param")) if "ТЭР" in values["name"].upper() else values
     )
     context = {} if values.get("brand") else {"missing_order_brand": True}
+    if values["name"] != row["values"]["name"]:
+        context["adl_display"] = row["values"]["name"]
     return ((source["id"], key), facts, context)
 
 

@@ -48,6 +48,69 @@ def test_visible_columns_nested_titles_and_currency(tmp_path, settings):
     assert third["currency"] == "RUB" and "DN50" in third["display"]
 
 
+def test_block_title_preserves_words_and_stops_at_table_boundaries(tmp_path, settings):
+    path = tmp_path / "blocks.xlsx"
+    book = Workbook()
+    sheet = book.active
+    columns = ["Артикул", "Тип", "Материал", "руб. без НДС"]
+    sheet.append(columns)
+    sheet.append(["  Шаровой кран   BV17 (р/р) или BV17 (с/c),\nDN 8-100  "])
+    sheet.merge_cells("A2:D2")
+    sheet.append(["AA01A0123", "Шаровой кран BV17.04.", "Нерж. сталь", 125])
+    sheet.append(["Примечание. Цены указаны без НДС"])
+    sheet.append(["AA01A0124", "Кран BV17", "Латунь", "по запросу"])
+    sheet.append(["Указатель уровня"])
+    sheet.append(["AA01A0125", "666-01", "Сталь", 145])
+    sheet.append(columns)
+    sheet.append(["AA01A0126", "Клапан", "Сталь", 155])
+    sheet = book.create_sheet()
+    sheet.append(columns)
+    sheet.append(["AA01A0127", "Фильтр", "Сталь", 165])
+    book.save(path)
+    book.close()
+    records = list(parse(path, settings))
+    assert records == list(parse(path, settings))
+    title = "Шаровой кран BV17 (р/р) или BV17 (с/c), DN 8-100"
+    assert [r["display"] for r in records] == [
+        title + " Шаровой кран BV17.04., Нерж. сталь",
+        title + " Кран BV17, Латунь",
+        "Указатель уровня 666-01, Сталь",
+        "Клапан, Сталь",
+        "Фильтр, Сталь",
+    ]
+    assert records[0]["name"] == "Шаровой кран BV17.04."
+    assert records[0]["attributes"] == {"Материал": "Нерж. сталь"}
+    assert records[1]["status"] == "request"
+
+
+def test_title_before_columns_continuation_and_price_note(tmp_path, settings, xlsx):
+    path = tmp_path / "title.xlsx"
+    path.write_bytes(
+        xlsx(
+            [
+                ["Раздел каталога"],
+                ["Затворы DN 20–100"],
+                ["мм, корпус — чугун"],
+                ["GG-25, диск — сталь"],
+                ["Артикул", "Модель", "руб. без НДС"],
+                ["AA01A001", "КВ1", 10],
+                ["Артикул", "Модель", "у.е. без НДС"],
+                ["AA01A002", "КВ2", 1],
+                ["Цены на затворы указаны без комплектующих"],
+                ["Артикул", "Наименование товара", "руб. без НДС"],
+                ["AA01A003", "Опция", 1],
+                ["1 у.е. = курс Евро ЦБ + 5%"],
+            ]
+        )
+    )
+    title = "Затворы DN 20–100 мм, корпус — чугун GG-25, диск — сталь"
+    assert [r["display"] for r in parse(path, settings)] == [
+        title + " КВ1",
+        title + " КВ2",
+        "Опция",
+    ]
+
+
 def test_wrong_or_missing_conversion_rule(tmp_path, settings, xlsx):
     path = tmp_path / "test.xlsx"
     path.write_bytes(
@@ -151,7 +214,19 @@ def test_local_manifest_and_source_cells(settings):
     assert all("КПП 095" in x["name"] for x in excel if x["sku"] == "GS02A462766")
     assert {x["attributes"]["DN"] for x in excel if x["sku"] == "BL09A661565"} == {"10", "15"}
     assert {x["attributes"]["PN"] for x in excel if x["sku"] == "BN01A79351"} == {"16", "25"}
-    assert {x["display"]: x["net"] for x in excel if x["name"] == "MHC 100-80-160"} == {
+    bv = products["BL01B404993"]
+    assert bv["display"] == (
+        "Шаровой кран полнопроходной BV17 (р/р) или BV17 (с/c), DN 8-100 "
+        "Шаровой кран BV17.04.065.40., Нерж. сталь"
+    )
+    assert bv["attributes"]["DN"] == "65 р/р"
+    assert products["DP02C111602"]["display"].startswith("Указатель уровня 666/166 ER, DN 20 ")
+    assert all(
+        x["display"].startswith("Горизонтальные насосы ГРАНПАМП ")
+        for x in excel
+        if x["name"] == "MHC 100-80-160"
+    )
+    assert {x["item_display"]: x["net"] for x in excel if x["name"] == "MHC 100-80-160"} == {
         "MHC 100-80-160, 11 кВт": Decimal("1211.46"),
         "MHC 100-80-160, 15 кВт": Decimal("1370.57"),
         "MHC 100-80-160, 18.5 кВт": Decimal("1863.38"),

@@ -217,7 +217,12 @@ def _display(name: str, attributes: dict[str, str]) -> str:
 
 
 def _product(
-    header: Header, n: int, raw: dict[int, str], active: dict[int, tuple[int, str, int]], group: str
+    header: Header,
+    n: int,
+    raw: dict[int, str],
+    active: dict[int, tuple[int, str, int]],
+    group: str,
+    heading: str,
 ) -> dict:
     price = header.price
     end = header.ends[price]
@@ -248,6 +253,7 @@ def _product(
         get_column_letter(i): [header.label(i), t] for i, t in sorted(cells.items()) if i != col
     }
     attributes = _attributes(fields, header, group)
+    item_display = _display(name, attributes)
     delivery = next((v for k, v in fields.values() if k.lower() in DELIVERY), "")
     skip = ""
     if not sku and re.search(r"см\..*аксессуар", delivery, re.I):
@@ -266,7 +272,8 @@ def _product(
         status=status,
         fields=fields,
         inherited={get_column_letter(i): v[2] for i, v in inherited.items()},
-        display=_display(name, attributes),
+        item_display=item_display,
+        display=f"{heading} {item_display}" if heading else item_display,
         attributes=attributes,
         unit="шт",
         delivery=delivery,
@@ -280,8 +287,38 @@ def _rate(values: list[str]) -> str:
     return next(iter(rules)) if len(rules) == 1 and RATE.fullmatch(next(iter(rules))) else ""
 
 
+_SERVICE = re.compile(
+    r"^(?:[*№]|примечани\w*\b|информаци\w*\b|внимание\b|цены\b|"
+    r"цена\b|прайс[- ]лист\b|содержание\b|итого\b|срок поставки\b|"
+    r"таблица подбора\b|https?://|при необходимости\b|в маркировке\b)",
+    re.I,
+)
+
+
+def _continues(previous: str, value: str) -> bool:
+    """Разрыв одного заголовка между объединёнными строками, без родительского раздела."""
+    return (
+        previous.endswith((",", "–", "—"))
+        or bool(re.search(r"\d$", previous) and re.match(r"мм\b", value, re.I))
+        or bool(re.search(r"чугун$", previous, re.I) and re.match(r"GG[G]?[- ]?\d", value, re.I))
+    )
+
+
+def _currency_switch(old: Header, new: Header) -> bool:
+    """Внутри одного блока АДЛ повторяет ту же шапку с другой валютой."""
+    return (
+        old.currency != new.currency
+        and old.ends == new.ends
+        and old.price == new.price
+        and all(new.labels.get(k) == v for k, v in old.labels.items() if k != old.price)
+    )
+
+
 def _sheet(sheet: ReadOnlyWorksheet, grid: Layout, book_formula: str) -> Iterator[dict]:
-    group = ""
+    # group остаётся исходной категорией для атрибутов и ключей прежних публикаций.
+    group = heading = ""
+    heading_row = 0
+    pending = False
     active = {}
     header = None
     items = []
@@ -296,13 +333,23 @@ def _sheet(sheet: ReadOnlyWorksheet, grid: Layout, book_formula: str) -> Iterato
                 SKU.fullmatch(v) or re.fullmatch(r"\d{2,3}\s?\d{3}", v)
             ):
                 coded[n] = v
-        if any("без ндс" in v.lower() for v in raw.values()):
+        note = len(raw) == 1 and _SERVICE.search(next(iter(raw.values())))
+        if not note and any("без ндс" in v.lower() for v in raw.values()):
             try:
-                header = Header.read(raw, merges)
+                new_header = Header.read(raw, merges)
             except ValueError as exc:
                 raise SourceFormatError(
                     f"Неизвестная шапка АДЛ — {sheet.title}, строка {n}"
                 ) from exc
+            if not pending and not (
+                header
+                and items
+                and items[-1]["row"] == n - 1
+                and _currency_switch(header, new_header)
+            ):
+                heading = ""
+            pending = False
+            header = new_header
             active = {}
             continue
         if any(v.lower() == "артикул" for v in raw.values()):
@@ -320,6 +367,11 @@ def _sheet(sheet: ReadOnlyWorksheet, grid: Layout, book_formula: str) -> Iterato
                 raise SourceFormatError(f"Цена без товара — {sheet.title}, строка {n}")
             elif i == 1:
                 group = v
+                if not note and v.casefold() not in NAMES | DELIVERY:
+                    join = heading_row == n - 1 and heading and _continues(heading, v)
+                    heading = f"{heading} {v}" if join else v
+                    heading_row = n
+                    pending = True
             continue
         if header is None:
             raise SourceFormatError(f"Данные до заголовка АДЛ — {sheet.title}, строка {n}")
@@ -336,7 +388,8 @@ def _sheet(sheet: ReadOnlyWorksheet, grid: Layout, book_formula: str) -> Iterato
         for i, (_, end) in merges.items():
             if i in raw and end > n:
                 active[i] = (end, raw[i], n)
-        items.append(_product(header, n, raw, active, group))
+        items.append(_product(header, n, raw, active, group, heading))
+        pending = False
     if (
         not items
         or coded.items() - {(x["row"], x["sku"]) for x in items}
