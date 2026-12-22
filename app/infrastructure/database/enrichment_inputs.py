@@ -51,7 +51,8 @@ async def next_products(conn, after, size, supplier, sample=False):
 
 # Приоритет у новых сведений из конкретного предложения. Наличие эталона
 # на карточке не означает, что он исчерпывает техническое описание.
-PENDING = """(obs.requested AND (o.characteristic_extraction IS NULL
+SANTECH = "((src.adapter='santech' AND s.slug='santech') IS TRUE)"
+PENDING = f"""((obs.requested OR {SANTECH}) AND (o.characteristic_extraction IS NULL
              OR o.characteristic_extraction ? 'stale'))"""
 
 
@@ -59,20 +60,22 @@ async def inputs(conn, ids, supplier=None, *, offer_ids=None, selective_only=Fal
     if not ids:
         return {}
     # В ответ не попадает original_payload целиком. Варианты разных SKU читаются раздельно.
-    stmt = text(f"""SELECT DISTINCT ON (o.product_id,o_key) p.id product_id,p.name catalog_name,
+    stmt = text(f"""SELECT DISTINCT ON (o.product_id,o_key) p.id product_id,CASE WHEN {SANTECH} THEN o.original_name ELSE p.name END catalog_name,
+        {SANTECH} AS santech, o.current_version_id AS version_id,obs.observation_id,
         o.id offer_id,o.source_id,o.supplier_id,o.original_name name,o.supplier_article article,
         o.mpn_raw mpn,o.original_brand brand,o.original_manufacturer manufacturer,o.source_group_path category,
         obs.description,obs.params,o.characteristic_extraction previous,
         CASE WHEN CAST(:offer_ids AS uuid[]) IS NOT NULL THEN o.id END o_key
         FROM {OFFER_TABLES} JOIN products p ON o.product_id=p.id
-        LEFT JOIN LATERAL (SELECT coalesce(i.original_payload->'_identity'->>'technical_characteristics',
+        LEFT JOIN LATERAL (SELECT i.id observation_id,coalesce(i.original_payload->'_identity'->>'technical_characteristics',
             i.original_payload->>'technical_characteristics',i.original_payload->>'description') description,
             i.original_payload->'param' params, (i.original_payload->>'needs_enrichment'='true') IS TRUE requested
             FROM price_list_items i WHERE i.offer_id=o.id AND i.source_id=o.source_id
+            AND (NOT {SANTECH} OR i.id>=o.identity_from_item)
             AND i.is_primary AND i.price_list_id IS NOT NULL
             ORDER BY i.id DESC LIMIT 1) obs ON true
         WHERE p.id=ANY(CAST(:ids AS uuid[])) AND {active_offer_sql()}
-        AND ({PENDING} OR (obs.requested AND CAST(:offer_ids AS uuid[]) IS NOT NULL)
+        AND ({PENDING} OR ((obs.requested OR {SANTECH}) AND CAST(:offer_ids AS uuid[]) IS NOT NULL)
              OR (NOT :selective_only AND {ELIGIBLE}))
         AND {OTHER}
         AND (CAST(:offer_ids AS uuid[]) IS NULL OR o.id=ANY(CAST(:offer_ids AS uuid[])))
@@ -110,6 +113,9 @@ async def inputs(conn, ids, supplier=None, *, offer_ids=None, selective_only=Fal
         }
         result[row["offer_id"] if offer_ids is not None else row["product_id"]] = {
             **entry,
+            "santech": row["santech"],
+            "version_id": row["version_id"],
+            "observation_id": row["observation_id"],
             "fields": fields,
             "hash": signature,
         }

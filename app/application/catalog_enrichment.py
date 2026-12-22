@@ -7,6 +7,9 @@ from time import monotonic
 
 from app.application.specification_name_matching import SearchUnavailable
 from app.domain.catalog_enrichment import model_row, read_answer, validate_catalog_row
+from app.domain.santech_facts import reconcile
+from app.domain.santech_response import supplier_row
+from app.domain.specification_grounding import valid_shape
 
 
 class CatalogEnrichment:
@@ -29,7 +32,8 @@ class CatalogEnrichment:
                 ready[pid] = ("skipped", None)
                 continue
             idx = len(rows)
-            rows.append(model_row(idx, item["fields"]))
+            build = supplier_row if item.get("santech") else model_row
+            rows.append(build(idx, item["fields"]))
             pending[idx] = pid
         metrics = {
             "sent": len(rows),
@@ -77,7 +81,16 @@ class CatalogEnrichment:
                     ready[pending[idx]] = ("retry", "Отсутствует полная уникальная позиция ответа")
                     metrics["incomplete"] += 1
                     continue
-                facts, issues = validate_catalog_row(row, proposals)
+                if row.get("santech"):
+                    if reply["finish"] not in ("length", "stop") or (
+                        proposals and not any(valid_shape(v) for v in proposals)
+                    ):
+                        ready[pending[idx]] = ("retry", "Повреждён ответ по предложению")
+                        metrics["incomplete"] += 1
+                        continue
+                    facts, issues = reconcile(row, proposals, items[pending[idx]])
+                else:
+                    facts, issues = validate_catalog_row(row, proposals)
                 # Сохраняем подтверждённые поля при частичной ошибке, повтор только при повреждении структуры.
                 broken = any(
                     e.get("category") == "structure" for e in issues if isinstance(e, dict)

@@ -528,7 +528,7 @@ class Publisher:
             )
         ):
             await invalidate_changed(conn, source["id"])
-            if selective:
+            if selective or source.get("adapter") == "santech":
                 await enqueue_selective(conn, price_id)
             for batch in batched(new_cards, 500):
                 await enqueue_cards(conn, batch)

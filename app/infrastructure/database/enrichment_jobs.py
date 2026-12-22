@@ -10,11 +10,13 @@ from sqlalchemy import text
 from app.domain.catalog_characteristics import triplet
 from app.domain.catalog_enrichment import PROMPT_VERSION, VALIDATION_VERSION
 from app.domain.characteristics import dictionary
+from app.domain.santech_facts import SUPPLIER_PROMPT_VERSION, SUPPLIER_VALIDATION_VERSION
 from app.infrastructure.database.active_offers import active_offer_sql
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.enrichment_inputs import (
     ELIGIBLE,
     OFFER_TABLES,
+    SANTECH,
     inputs,
     next_products,
 )
@@ -78,7 +80,7 @@ async def enqueue_selective(conn, price_id):
         JOIN products p ON p.id=o.product_id
         JOIN price_list_items i ON i.offer_id=o.id AND i.source_id=o.source_id
         WHERE i.price_list_id=:price AND i.is_primary AND {active_offer_sql()}
-          AND i.original_payload->>'needs_enrichment'='true'
+          AND (i.original_payload->>'needs_enrichment'='true' OR {SANTECH})
           AND (o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale')
     """),
         dict(price=price_id),
@@ -151,7 +153,10 @@ async def invalidate_changed(conn, source_id):
             )
             ids = {r["product_id"] for r in stale}
             await refresh_products(conn, ids)
-            await enqueue_cards(conn, ids, technical_change=True)
+            if all(x["santech"] for x in stale):
+                await schedule(conn, list(ids), True)
+            else:
+                await enqueue_cards(conn, ids, technical_change=True)
 
 
 class EnrichmentJobs:
@@ -332,7 +337,11 @@ class EnrichmentJobs:
             )
             data = await inputs(conn, ids, params.get("supplier"))
             job["retry"] = bool(batch[0].attempts)
-            return job, {i: data.get(i) for i in ids}
+            # У профилей разные схемы JSON. Оставшаяся часть ещё не взята в обработку.
+            profile = bool((data.get(ids[0]) or {}).get("santech"))
+            return job, {
+                i: data.get(i) for i in ids if bool((data.get(i) or {}).get("santech")) == profile
+            }
 
     async def _release(self, conn, jid, progress, status, error=None):
         await conn.execute(
@@ -389,13 +398,24 @@ class EnrichmentJobs:
         async with self.engine.begin() as conn:
             await catalog_lock(conn)
             p = await self.locked(conn, job)
-            current = await inputs(conn, list(items), job["parameters"].get("supplier"))
+            expected = [i["offer_id"] for i in items.values() if i and i.get("santech")]
+            if expected:
+                by_offer = await inputs(
+                    conn, list(items), job["parameters"].get("supplier"), offer_ids=expected
+                )
+                current = {pid: by_offer.get(i["offer_id"]) for pid, i in items.items() if i}
+            else:
+                current = await inputs(conn, list(items), job["parameters"].get("supplier"))
             updated = []
             for pid, (state, payload) in ready.items():
                 src = items[pid]
                 actual = current.get(pid)
                 if not actual:
                     state, payload = "skipped", None
+                elif expected and any(
+                    src[k] != actual[k] for k in ("previous", "version_id", "observation_id")
+                ):
+                    state, payload = "retry", "Изменилась редакция предложения"
                 elif not src or (src["hash"], src["offer_id"]) != (
                     actual["hash"],
                     actual["offer_id"],
@@ -412,7 +432,7 @@ class EnrichmentJobs:
                     .mappings()
                     .one()
                 )
-                partial = item["partial"] or {}
+                partial = {} if expected else item["partial"] or {}
                 facts = {
                     (triplet(f), f.get("original_name"), f.get("role")): f
                     for f in partial.get("facts", [])
@@ -447,8 +467,10 @@ class EnrichmentJobs:
                         supplier_id=str(src["supplier_id"]),
                         dictionary_version=dictionary().version,
                         dictionary_revision=dictionary().revision,
-                        prompt_version=PROMPT_VERSION,
-                        validation_version=VALIDATION_VERSION,
+                        prompt_version=SUPPLIER_PROMPT_VERSION if expected else PROMPT_VERSION,
+                        validation_version=SUPPLIER_VALIDATION_VERSION
+                        if expected
+                        else VALIDATION_VERSION,
                         model=self.s.spec_vlm_model,
                         extracted_at=datetime.now(UTC).isoformat(),
                         facts=list(facts.values()),

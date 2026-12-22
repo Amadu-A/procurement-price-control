@@ -8,6 +8,7 @@ import httpx
 
 from app.application.specification_name_matching import SearchUnavailable
 from app.application.specification_prompts import SCHEMA, inputs, prompt
+from app.domain import santech_response
 
 
 async def request(method, url, *, payload=None, timeout=90, limit=32_000_000):
@@ -81,6 +82,16 @@ class SharedModels:
         )
 
     async def extract_catalog(self, rows):
+        if rows and all(row.get("santech") for row in rows):
+            reply = await self._chat(
+                [santech_response.context(row) for row in rows],
+                santech_response.PROMPT,
+                min(self.s.catalog_vlm_max_tokens, 256 + 50 * len(rows)),
+                self.s.catalog_vlm_timeout,
+                santech_response.schema(rows),
+            )
+            entries = santech_response.decode(reply["content"])
+            return dict(reply, content=json.dumps({"items": entries}, ensure_ascii=False))
         system = prompt(rows) + (
             "\nТип фланца|literal|\nРяд фланца|literal|\nИсполнение уплотнительной поверхности|literal|"
             "\nИзвлеки свойства каждого конкретного предложения. Категория и имя общей карточки дают контекст. "
