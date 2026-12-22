@@ -125,6 +125,9 @@ def search_plans(row: dict, feature: dict) -> dict:
         plans = {"": plan(row, feature["profile"]), ":words": words}
     if kind := feature["family"]:
         plans[":technical"] = technical_plan(row, kind, feature["requirements"])
+    if row.get("explicit_article"):
+        # Модель из C — текстовая опора, не ещё один запрос к индексу артикулов.
+        return {key: ([], params) for key, (_, params) in plans.items()}
     return plans
 
 
@@ -293,13 +296,22 @@ class SpecificationNames:
                 except (SearchUnavailable, TimeoutError):
                     for row in selected:
                         features[str(row["row_id"])]["vector_error"] = True
-            found = await self.catalog.additional_candidates(plans)
+            try:
+                found = await self.catalog.additional_candidates(plans)
+            except (SearchUnavailable, TimeoutError):
+                if not any(ranked):
+                    raise
+                found = {}
+                for row in selected:
+                    features[str(row["row_id"])]["catalog_error"] = True
             additional = {}
             for row, vec in zip(selected, ranked, strict=True):
                 k = str(row["row_id"])
                 channels = {
                     suffix: found.get(k + suffix, []) for suffix in ("", ":words", ":technical")
                 }
+                if hints := features[k].get("hint_products"):
+                    channels[":punctuation"] = hints
                 additional[k] = list(dict.fromkeys(pid for ids in channels.values() for pid in ids))
                 features[k]["channels"] = {
                     "vector": len(vec),
@@ -346,7 +358,12 @@ class SpecificationNames:
                         retry[k] = ([], strategy)
                         features[k]["query"]["branches"]["expanded"] = strategy
                         features[k]["expanded_groups"] = strategy["groups"]
-                additional = await self.catalog.additional_candidates(retry) if retry else {}
+                try:
+                    additional = await self.catalog.additional_candidates(retry) if retry else {}
+                except (SearchUnavailable, TimeoutError):
+                    for k in retry:
+                        features[k]["catalog_error"] = True
+                    break
         return results
 
 
@@ -364,4 +381,6 @@ def model_row(row):
 
 def search_key(row):
     # Даже различие знака или исходной цитаты существенно. Количество на извлечение не влияет.
-    return tuple(row.get(k) or "" for k in ("name", "unit", "brand", "article", "note"))
+    return tuple(
+        row.get(k) or "" for k in ("name", "unit", "brand", "article", "note", "article_warning")
+    )

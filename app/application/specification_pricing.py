@@ -18,7 +18,7 @@ from app.domain.catalog import fingerprint
 from app.domain.characteristics import dictionary
 from app.domain.fiztech_pricing import requested_row, selection
 from app.domain.kpsr_request import requested_mark
-from app.domain.specification_article_codes import requested_codes
+from app.domain.specification_article_codes import article, punctuation_hint, requested_codes
 from app.domain.specification_article_matching import decide
 from app.domain.specification_facts import FACTS_VERSION
 from app.domain.specification_inputs import prepare
@@ -26,6 +26,7 @@ from app.domain.specification_prices import specification_costs
 from app.domain.specification_profiles import clean_row
 from app.domain.specification_requirements import source_requirements
 from app.domain.specification_review import EMPTY
+from app.domain.specification_selection import combine, name_input
 from app.domain.specification_variants import compare, shortlist
 
 
@@ -41,7 +42,7 @@ def offers_for_rows(matched, offers, assessments=None):
     assessments = dict(assessments or {})
     for k, match in matched.items():
         if len(match) > 5 and match[1] in {"article", "article_in_name"}:
-            assessments[k] = match[5]
+            assessments[k] = {**match[5], **assessments.get(k, {})}
     return {
         k: [
             (offer | {"technical_match": assessments[k][str(offer["offer_id"])]})
@@ -107,9 +108,26 @@ class SpecificationPricing:
 
     @timed
     async def exact(self, rows, features=None):
-        queries = {search_key(r): requested_codes(r) for r in rows}
+        queries = {}
+        for row in rows:
+            key = search_key(row)
+            if key not in queries:
+                queries[key] = requested_codes(row)
         codes = {key for query in queries.values() for keys in query.values() for key in keys}
         hits = await self.catalog.articles(codes)
+        corrections = {
+            code: hint
+            for q in queries.values()
+            for code in q["Article"]
+            if not hits.get(code) and (hint := punctuation_hint(code))
+        }
+        hints = {k: hits[k] for k in corrections.values() if hits.get(k)}
+        if pending := set(corrections.values()) - codes:
+            try:
+                hints.update(await self.catalog.articles(pending))
+            except (SearchUnavailable, TimeoutError):
+                # Сбой необязательной подсказки не отменяет подтверждённые коды пакета.
+                pass
         ids = {pid for group in hits.values() for pid in group}
         cards = await self.catalog.cards(ids, structured=True) if ids else {}
         unique = {}
@@ -120,11 +138,54 @@ class SpecificationPricing:
             if key not in unique:
                 props = features[k] if features else prepare(row, [])
                 q = queries[key]
-                props["query"] = {"articles": sorted(q["Article"] | q["Caption"])}
+                props.setdefault("query", {})["articles"] = sorted(q["Article"] | q["Caption"])
+                if "thermo" in props["query"]:
+                    # Коммерческий допуск определяет матрица. Фиксируем, подтверждает ли
+                    # артикул выбранную строку, не перенося цену соседней конфигурации.
+                    requested = q["Article"]
+                    candidates = {pid for code in requested for pid in hits.get(code, ())}
+                    props["article_decision"]["matrix_products"] = sorted(candidates)
+                    if row.get("article"):
+                        self._check_matrix_code(row, props, candidates)
+                    unique[key] = None
+                    continue
                 unique[key] = decide(row, hits, cards, props, q)
+                decision = props["article_decision"]
+                if hint := corrections.get(next(iter(q["Article"]), "")):
+                    props["hint_products"] = sorted(hints.get(hint, ()))
+                    props["query"]["punctuation_hint"] = hint
+                    decision["summary"] += (
+                        f" · Без внешней пунктуации — {hint}, только для проверки"
+                    )
+                if warning := row.get("article_warning"):
+                    decision["summary"] = " · ".join(
+                        filter(None, (decision.get("summary"), warning))
+                    )
+                props["article_candidates"] = props.pop("candidates", [])
             if unique[key]:
                 result[k] = unique[key]
         return result
+
+    @staticmethod
+    def _check_matrix_code(row, props, candidates):
+        model = props["query"]["thermo"].get("model")
+        selected = props["configuration"]
+        decision = props["article_decision"]
+        if article(row["article"]) == article(model) or (selected and selected[0] in candidates):
+            return
+        reason = "Матрица не подтверждает артикул " + row["article"]
+        decision.update(kind="insufficient", summary=reason)
+        props["configuration"] = None
+        for group in props["article_candidates"]:
+            for check in group["offers"]:
+                check.update(
+                    accepted=False,
+                    order_allowed=False,
+                    requires_confirmation=True,
+                    pricing_eligibility="excluded",
+                    match_status="insufficient",
+                )
+                check["reasons"].append(reason)
 
     async def reuse_captions(self, rows, signature, cache):
         # Идентичность входа VLM общая для Excel и Mapper. Цены, договоры и выбор всегда новые.
@@ -170,6 +231,7 @@ class SpecificationPricing:
                 "semantic",
                 "collection",
                 "exact",
+                "article_error",
                 "caption_cache",
                 "caption_calls",
             ):
@@ -204,13 +266,20 @@ class SpecificationPricing:
             for r in representatives
             if (options["names"] or options["articles"]) and (q := requested_row(r))
         }
-        configured = {}
         if thermometer_queries:
-            found = await self.catalog.thermometers(thermometer_queries)
+            missing = {
+                rep: q
+                for rep, q in thermometer_queries.items()
+                if "article_candidates" not in cache.get(rep, {})
+            }
+            found = await self.catalog.thermometers(missing) if missing else {}
             for r in representatives:
                 rep = str(r["row_id"])
                 if q := thermometer_queries.get(rep):
-                    cache[rep], configured[rep] = selection(r, q, found.get(rep, []))
+                    if rep not in cache or "article_candidates" not in cache[rep]:
+                        data, selected = selection(r, q, found.get(rep, []))
+                        data["article_candidates"] = data.pop("candidates")
+                        cache[rep] = dict(data, configuration=selected)
             representatives = [
                 r for r in representatives if str(r["row_id"]) not in thermometer_queries
             ]
@@ -242,24 +311,33 @@ class SpecificationPricing:
             await self.resolver.document(job, features)
         await stage("Поиск по артикулам")
         if "exact" not in state:
-            ordinary = [r for r in rows if features_by_row[str(r["row_id"])] not in configured]
-            state["exact"] = (
-                await self.exact(ordinary, features) if options["articles"] and ordinary else {}
-            )
+            try:
+                state["exact"] = await self.exact(rows, features) if options["articles"] else {}
+            except (SearchUnavailable, TimeoutError):
+                if not options["names"]:
+                    raise
+                state.update(exact={}, article_error="Поиск по артикулам временно недоступен")
+                for rep in thermometer_queries:
+                    props = cache[rep]
+                    row = next(r for r in rows if str(r["row_id"]) == rep)
+                    if row.get("article"):
+                        self._check_matrix_code(row, props, set())
+                for row in representatives:
+                    props = features[str(row["row_id"])]
+                    props["article_decision"] = {
+                        "kind": "unavailable",
+                        "summary": state["article_error"],
+                    }
             await persist()
         matched = dict(state["exact"])
         reasons = {}
         by_query = defaultdict(list)
         for r in rows:
             k = str(r["row_id"])
-            if features_by_row[k] in configured:
+            if features_by_row[k] in thermometer_queries:
                 matched.pop(k, None)
-                if match := configured[features_by_row[k]]:
+                if match := features[k]["configuration"]:
                     matched[k] = match
-                continue
-            decision = features[k].get("article_decision", {})
-            if k in matched or decision.get("kind") in {"conflict", "ambiguous", "insufficient"}:
-                continue
             if (
                 options["articles"]
                 and r["article"]
@@ -267,9 +345,11 @@ class SpecificationPricing:
                 and not requested_mark(r["article"])
             ):
                 reasons[r["row_id"]] = "Явный артикул не подтверждён"
-            if options["names"]:
+            if options["names"] and r.get("name"):
                 by_query[search_key(r)].append(r)
-        warning = None
+            else:
+                combine(r, features[k], matched.get(k), [], None)
+        warning = state.get("article_error")
         targets = [groups[key][0] for key in by_query]
         if targets and options["names"]:
             try:
@@ -305,9 +385,39 @@ class SpecificationPricing:
                 ]
                 if not part:
                     continue
-                choices = await self.names.match(part, cache, collection)
+                searches, inputs = [], {}
+                for r in part:
+                    k = str(r["row_id"])
+                    search, inputs[k] = name_input(r, cache[k])
+                    searches.append(search)
+                try:
+                    choices = await self.names.match(searches, inputs, collection)
+                except (SearchUnavailable, TimeoutError):
+                    warning = "Поиск по наименованию недоступен. Сохранены результаты по артикулу"
+                    choices = {}
+                for r in part:
+                    k = str(r["row_id"])
+                    props, found = cache[k], inputs[k]
+                    for field in (
+                        "channels",
+                        "expanded_groups",
+                        "searched",
+                        "vector_error",
+                        "catalog_error",
+                    ):
+                        props.pop(field, None)
+                        if field in found:
+                            props[field] = found[field]
+                    props.setdefault("query", {}).update(found.get("query", {}))
+                    choices[k] = combine(
+                        r, props, matched.get(k), found.get("candidates", []), choices.get(k)
+                    )
                 if any(cache.get(str(r["row_id"]), {}).get("vector_error") for r in part):
                     warning = "Векторный поиск недоступен. Использован локальный каталог"
+                if any(inputs[str(r["row_id"])].get("catalog_error") for r in part):
+                    warning = (
+                        "Расширение поиска в каталоге недоступно. Сохранены проверенные варианты"
+                    )
                 state["semantic"].update(
                     {str(r["row_id"]): choices.get(str(r["row_id"])) for r in part}
                 )
@@ -316,11 +426,15 @@ class SpecificationPricing:
             for key, group in by_query.items():
                 k = str(groups[key][0]["row_id"])
                 for r in group:
+                    rk = str(r["row_id"])
                     if selected := state["semantic"].get(k):
-                        rk = str(r["row_id"])
                         matched[rk] = selected
-                    elif k not in cache:
+                    else:
+                        matched.pop(rk, None)
+                    if k not in cache:
                         reasons[r["row_id"]] = "Извлечение обязательных признаков не подтверждено"
+        if state.get("article_error") and warning != state["article_error"]:
+            warning = " · ".join(filter(None, (state["article_error"], warning)))
         ids = {pid for choice in matched.values() for pid, _, _ in matched_products(choice)}
         variants = {key: shortlist(v) for key, v in state.get("features", {}).items()}
         ids.update(pid for pairs in variants.values() for pid, _ in pairs)
@@ -531,6 +645,7 @@ class SpecificationPricing:
                 "channels": extraction.get("channels", {}),
                 "requirements": extraction.get("requirements", []),
                 "vector_error": extraction.get("vector_error", False),
+                "catalog_error": extraction.get("catalog_error", False),
                 "country_hint": r.get("country_hint"),
                 "profile": extraction.get("profile", {}),
                 "dictionary_version": signature[2],
@@ -565,6 +680,22 @@ class SpecificationPricing:
                     price["reason"] = "В исходной строке нет подтверждённых характеристик"
                 elif extraction.get("candidates") is not None:
                     price["match_status"], price["reason"] = unmatched_reason(r, extraction)
+            if price["status"] == "no_price" and price["match_method"] in {
+                "article",
+                "article_in_name",
+            }:
+                price["unpriced_match"] = {
+                    "product_id": price["product_id"],
+                    "reason": price["reason"],
+                }
+                decision = item["characteristic_extraction"].get("article_decision")
+                if decision and price["reason"]:
+                    item["characteristic_extraction"]["article_decision"] = {
+                        **decision,
+                        "summary": " · ".join(
+                            filter(None, (decision.get("summary"), price["reason"]))
+                        ),
+                    }
             main_total += Decimal(price["total"] or 0)
             reference = compare(
                 r,
@@ -588,7 +719,12 @@ class SpecificationPricing:
                         close["reasons"][:3]
                     )
             decision = extraction.get("article_decision") or {}
-            if decision.get("kind") in {"conflict", "ambiguous", "insufficient"}:
+            if price["status"] == "not_found" and decision.get("kind") in {
+                "conflict",
+                "ambiguous",
+                "insufficient",
+                "invalid",
+            }:
                 price.update(
                     reason=decision["summary"],
                     match_status="conflict" if decision["kind"] == "conflict" else "insufficient",

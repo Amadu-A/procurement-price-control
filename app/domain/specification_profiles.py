@@ -276,7 +276,8 @@ def extract(text, values=()):
         take("voltage", r"(?<![\d.])(\d+(?:[-/]\s*\d+)?[вv])\b")
         take("current", r"(?<![\d.])(\d+(?:\.\d+)?[аa])\b")
         take("frequency", r"\b(\d+гц)\b")
-        take("base", r"\b[еe](\d{2})\b")
+        if kind != "преобразователь":
+            take("base", r"\b[еe](\d{2})\b")
         take("poles", r"\b(\d)\s*[pр]\b")
         take("temperature", r"\b(\d{4})[kк]\b")
         take("type", r"(кулачков|одноклавиш|schuko|ручной|аварийн|пылевлагозащищ|местного освещ)")
@@ -328,6 +329,8 @@ def extract(text, values=()):
         p["type"] = "защитные"
     if kind == "преобразователь":
         take("model", r"(?:\b)([a-zа-я]{2,6}\s*\d\.\d\s*\w+\s*\d+-\d+-\w+)")
+        if "model" not in p:
+            take("model", r"(?<![\w-])([а-яa-z]{2,}[\d]*-\w*\d\w*(?:-\w+){2,})(?![\w-])")
     elif kind == "бирка":
         take("model", r"\bу[- ]?(\d{2,4})\b")
     elif kind == "трансформатор":

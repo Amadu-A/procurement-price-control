@@ -2929,13 +2929,16 @@ async def test_caption_mpn_with_blank_or_unrelated_article_and_no_tariff(flow):
     await c.spec_pricing.execute(job)
     uri = f"{api}/{answer['job_id']}"
     data = ok(await client.get(uri + "/result.json"))["items"]
-    for row in data[:2]:
-        price = row["pricing"]
-        assert price["match_status"] == "exact" and price["match_method"] == "article_in_name"
-        assert price["product_mpn"] == "vd–963" and price["status"] == "no_price"
-        assert not price["order_allowed"]
-    assert data[2]["pricing"]["match_status"] == "conflict"
-    assert not data[2]["pricing"]["product_id"]
+    price = data[0]["pricing"]
+    assert price["match_status"] == "exact" and price["match_method"] == "article_in_name"
+    assert price["product_mpn"] == "vd–963" and price["status"] == "no_price"
+    assert not price["order_allowed"]
+    for row in data[1:]:
+        assert not row["pricing"]["product_id"] and not row["pricing"]["total"]
+        extraction = row["characteristic_extraction"]
+        assert extraction["article_decision"]["kind"] == "miss"
+        assert extraction["query"]["articles"] == [row["source"]["Article"].lower()]
+    assert all(r["characteristic_extraction"]["name_search"] for r in data)
 
 
 async def test_specification_job_api_and_product_changes(flow):

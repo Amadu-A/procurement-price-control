@@ -14,6 +14,7 @@ from app.domain.specification_article_codes import (
     mentions,
     other_execution,
     requested_codes,
+    source_article,
     whole,
 )
 from app.domain.specification_article_codes import possible_codes as possible_codes
@@ -124,6 +125,13 @@ def _compare(row, features, card, offer, common, own, shared, disputed, code):
             roles.add("type")
         elif "type" not in roles:
             conflicts.append(f"Тип в C — {request}, в каталоге — {actual}")
+    if row.get("article") and (extra := extended_code(code, row["name"])):
+        conflicts.append(
+            f"Другое исполнение. Наименование (C) — {caption_code(row['name'], extra)}"
+        )
+    if row.get("article") and (catalog_mpn := article(card.get("mpn"))):
+        if catalog_mpn != code and whole(catalog_mpn, row["name"]):
+            conflicts.append(f"Наименование (C) — {card['mpn']}, запрошен {row['article']}")
     if extra := extended_code(code, title):
         conflicts.append(f"В запросе {code}, в названии поставщика — {extra}")
     elif title != card["name"] and (extra := extended_code(code, card["name"])):
@@ -159,6 +167,7 @@ def _assess_card(row, features, card, code, brands):
         check["article_evidence"] = (
             "field" if article(offer.get("mpn") or card.get("mpn")) == code else "title"
         )
+        check["found_article"] = offer.get("mpn") or offer.get("article") or card.get("mpn") or code
         owner = {
             field: offer.get(field) or card.get(field)
             for field in ("brand", "manufacturer", "name")
@@ -368,7 +377,9 @@ def decide(
     keys = keys or requested_codes(row)
     found = {
         "Article": keys["Article"] & hits.keys(),
-        "Caption": _caption_hits(row, keys["Caption"] & hits.keys(), hits, cards),
+        "Caption": _caption_hits(row, keys["Caption"] & hits.keys(), hits, cards)
+        if keys["Caption"]
+        else set(),
     }
     records = []
     for field, codes in found.items():
@@ -377,6 +388,15 @@ def decide(
                 if pid in cards:
                     records.append(dict(evidence(code, cards[pid]), product_id=pid, source=field))
     decision = features["article_decision"] = dict(matches=records)
+    if not records and source_article(row.get("article")) and not keys["Article"]:
+        _explain(
+            decision,
+            row,
+            {"Article": {article(row["article"])}},
+            "invalid",
+            "Значение похоже на размер, стандарт или некорректный артикул",
+        )
+        return None
     if not records:
         # В диагностике пропуска показываем обозначения, а не все поисковые комбинации слов.
         compact = {
@@ -434,8 +454,7 @@ def decide(
         raw = caption_code(row["name"], code)
         merge(facts, characteristic("Артикул", raw, raw, origin="rule", compare=True))
     codes = {field: values & by_code.keys() for field, values in found.items()}
-    # Проверяем и отсутствующее в каталоге исполнение. Отдельный неизвестный
-    # номер продавца в N не препятствует поиску полного обозначения в C.
+    # При пустой N проверяем и отсутствующее в каталоге исполнение из C.
     mismatch = False
     if len(by_code) == 1:
         code = next(iter(by_code))

@@ -20,6 +20,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.exceptions import InvalidFileException
 
 from app.application.supplier_enrichment import product_url
+from app.domain.specification_article_codes import source_article
 from app.domain.specification_facts import FACTS_VERSION, caption_facts
 from app.domain.specification_onec import compact, enrich
 from app.domain.specification_online import WEB_OFFERS_LIMIT, schedule
@@ -172,7 +173,14 @@ def rows(document: dict, maximum: int) -> list[dict]:
                 unit=text(src.get("Units")).strip(),
                 quantity=text(src.get("Quantity")),
                 brand=text(src.get("Brand")).strip(),
-                article=text(src.get("Article")).strip(),
+                article=source_article(src.get("Article")),
+                **(
+                    {"article_warning": "Приоритет source.Article, внешний Article отличается"}
+                    if src is not item
+                    and source_article(item.get("Article"))
+                    and source_article(item["Article"]) != source_article(src.get("Article"))
+                    else {}
+                ),
                 note=text(src.get("Note")).strip(),
             )
         )
@@ -275,11 +283,12 @@ def inspect_file(
             }
             code = sheet.cell(index, 14)
             if (
-                isinstance(code.value, int)
+                type(code.value) in (int, float)
+                and int(code.value) == code.value
                 and code.number_format
-                and set(code.number_format) == {"0"}
+                and set(code.number_format.split(";")[0]) == {"0"}
             ):
-                item["Article"] = str(code.value).zfill(len(code.number_format))
+                item["Article"] = str(int(code.value)).zfill(len(code.number_format.split(";")[0]))
             if sheet["T1"].value == MAPPING[0]:
                 values = [sheet.cell(index, c).value for c in range(20, 26)]
                 item.update(
@@ -907,6 +916,25 @@ def export(path: Path, doc: dict, indexes: list[int], target: Path) -> None:
             codes = (price.get("product_article"), price.get("product_mpn"))
             literal(identifiers, " / ".join(code for code in codes if code) or None)
             identifiers.number_format = "@"
+            if local := [v for v in price.get("offers", []) if v.get("search_note")]:
+                lines = []
+                for v in local:
+                    status = (
+                        "Только для бюджета"
+                        if v.get("manual_only") or v.get("pricing_eligibility") == "reference_only"
+                        else "Можно принять"
+                        if v.get("order_allowed")
+                        else "Требуется проверка"
+                    )
+                    lines.append(
+                        " · ".join(
+                            filter(
+                                None,
+                                (v.get("supplier_name"), v["search_note"], status, v.get("reason")),
+                            )
+                        )
+                    )
+                annotate(identifiers, "\n".join(lines))
             card_url = product_url(price.get("product_card_url"))
             literal(card, card_url)
             if card_url:

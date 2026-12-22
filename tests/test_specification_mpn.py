@@ -112,12 +112,11 @@ def test_two_sources_and_one_product_with_several_sellers():
     products = {"a": a, "b": card("CD-021")}
     r = query("Кран Acme AB-0007 Ду15", "CD-021")
     result, decision = match(r, products)
-    assert not result and decision["kind"] == "conflict"
-    assert {(c["source"], c["code"]) for c in decision["codes"]} == {
-        ("Article", "cd-021"),
-        ("Caption", "ab-0007"),
-    }
+    assert result == "b" and decision["kind"] == "brand_mpn"
+    assert [(c["source"], c["code"]) for c in decision["codes"]] == [("Article", "cd-021")]
     r["article"] = "UNLISTED"
+    assert not decide(r, {"ab-0007": ["a"]}, products, prepare(r, []))
+    r["article"] = ""
     f = prepare(r, [])
     picked = decide(r, {"ab-0007": ["a"]}, products, f)
     assert picked[:2] == ["a", "article_in_name"] and picked[3] == ["1", "2"]
@@ -135,13 +134,13 @@ def test_several_sellers_must_not_hide_different_versions():
 
 
 @pytest.mark.asyncio
-async def test_mapper_keeps_match_without_tariff_and_prohibits_fallback_for_conflict():
+async def test_mapper_keeps_match_without_tariff_and_searches_names_even_on_conflict():
     doc = {
         "items": [
             {
                 "source": dict(
                     Caption="Кран ACME AB-0007 Ду" + dn,
-                    Article="no-match",
+                    Article="AB-0007",
                     Quantity="1",
                     Units="шт",
                 )
@@ -166,21 +165,25 @@ async def test_mapper_keeps_match_without_tariff_and_prohibits_fallback_for_conf
             cache[str(r["row_id"])] = dict(**prepare(r, []), attempts=[], status="extracted")
 
     names.extract.side_effect = extract
+    vectors = AsyncMock()
+    vectors.current.return_value = (None, False)
+    names.match.return_value = {}
     service = SpecificationPricing(
         documents,
         catalog,
         names,
-        None,
+        vectors,
         AsyncMock(),
-        SimpleNamespace(catalog_origin="https://example.org"),
+        SimpleNamespace(spec_embedding_batch=10, catalog_origin="https://example.org"),
     )
     options = dict(articles=True, names=True, budget=True, refresh=False, comparison_currency="RUB")
     await service.execute(dict(parameters=options, lease_token="unit-test"))
-    names.match.assert_not_awaited()
-    assert {"ab-0007", "no-match"} <= catalog.articles.await_args.args[0]
+    names.match.assert_awaited_once()
+    assert len(names.match.await_args.args[0]) == 2
+    assert catalog.articles.await_args.args[0] == {"ab-0007"}
     first, second = make_registry(doc, [2, 3])
     p = first["automatic"]
-    assert p["product_id"] == "p" and p["match_method"] == "article_in_name"
+    assert p["product_id"] == "p" and p["match_method"] == "article"
     assert p["match_status"] == "exact" and p["status"] == "no_price"
     assert not p["order_allowed"] and p["product_mpn"] == "AB-0007"
     assert not second["automatic"]["total"] and second["automatic"]["match_status"] == "conflict"
@@ -246,10 +249,13 @@ def test_missing_extension_in_either_column_never_becomes_exact(suffix):
     full = "AB-0007" + suffix
     for direct, caption in (("AB-0007", full), (full, "AB-0007")):
         pid, d = match(query("Кран Acme " + caption, direct), {"p": card()})
-        assert not pid and d["kind"] == "conflict"
+        assert not pid and d["kind"] == ("miss" if direct == full else "conflict")
         assert f"Артикул (N) — {direct}" in d["summary"]
-        assert f"Наименование (C) — {caption}" in d["summary"]
-    assert match(query("Кран Acme " + full, "неизвестный"), {"p": card(full)})[0] == "p"
+        assert all(c["source"] == "Article" for c in d["codes"])
+        if direct != full:
+            assert f"Наименование (C) — {caption}" in d["summary"]
+    assert match(query("Кран Acme " + full, "неизвестный"), {"p": card(full)})[0] is None
+    assert match(query("Кран Acme " + full), {"p": card(full)})[0] == "p"
 
 
 def test_offer_execution_is_checked_even_inside_one_card():
@@ -386,4 +392,4 @@ def test_zeros_mixed_dashes_and_other_unlisted_execution():
         ("AB-0007-X", "AB-0007-Y", "AB-0007-X"),
     ):
         result, decision = match(query("Кран Acme " + caption, direct), {"p": card(code)})
-        assert not result and decision["kind"] == "conflict"
+        assert not result and decision["kind"] == ("conflict" if direct == code else "miss")

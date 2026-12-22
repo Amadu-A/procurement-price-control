@@ -8,6 +8,7 @@ from app.domain.specification_prices import unit_amount
 from app.domain.specification_quantities import number
 
 OFFER_FIELDS = (
+    "found_by requested_article found_article search_note "
     "product_id product_name product_article product_model product_mpn supplier_id supplier_name supplier_sku offer_id "
     "offer_version_id product_card_url source_url purchase_price supplier_unit supplier_quantity "
     "total currency price_date match_status pricing_eligibility requires_confirmation manual_only "

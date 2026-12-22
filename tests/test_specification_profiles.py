@@ -112,9 +112,9 @@ async def test_missed_article(articles, names):
     assert names_service.match.await_count == int(names)
     assert names_service.extract.await_count == int(names)
     if names:
-        assert names_service.match.await_args.args[0][0]["article"] == (
-            "unlisted" if articles else ""
-        )
+        name_row = names_service.match.await_args.args[0][0]
+        assert name_row["article"] == ""
+        assert name_row["explicit_article"] is articles
 
 
 def test_branch_connection_and_body_are_distinct():

@@ -5,10 +5,14 @@ import re
 from collections import defaultdict
 from contextlib import nullcontext
 from datetime import datetime
+from functools import wraps
 from uuid import UUID
 
 from sqlalchemy import case, delete, func, literal, or_, select, text, true, tuple_, union_all
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 
+from app.application.specification_name_matching import SearchUnavailable
 from app.application.supplier_enrichment import product_url
 from app.application.vi_openapi import MOSCOW
 from app.domain.catalog import fingerprint
@@ -38,6 +42,23 @@ from app.infrastructure.database.schema import (
 )
 
 BATCH_QUERIES = 12
+
+
+def _search_operation(fn):
+    """Таймаут независимого чтения не должен отменять уже полученную выдачу."""
+
+    @wraps(fn)
+    async def lookup(*args, **kwargs):
+        try:
+            return await fn(*args, **kwargs)
+        except PoolTimeout as error:
+            raise SearchUnavailable("Пул подключений каталога занят") from error
+        except DBAPIError as error:
+            if not error.connection_invalidated and getattr(error.orig, "sqlstate", "") != "57014":
+                raise
+            raise SearchUnavailable("Запрос поиска прерван") from error
+
+    return lookup
 
 
 def candidate_query(plan, slot: int = 0):
@@ -249,6 +270,7 @@ class SpecificationCatalog:
                         result[row["group_id"]].append(dict(row))
         return {key: result[i] for i, ids in enumerate(groups.values()) for key in ids}
 
+    @_search_operation
     async def articles(self, codes: set[str]) -> dict:
         found = await self._article_fields(codes)
         # Код заказа сравниваем целиком по индексу серии, вне индекса MPN.
@@ -333,6 +355,7 @@ class SpecificationCatalog:
         # Усечённая выдача не может доказывать уникальность.
         return {key: ids for key, ids in found.items() if len(ids) <= 50}
 
+    @_search_operation
     async def additional_candidates(self, plans):
         """Дополняет векторную выдачу адресными запросами к GIN имени и индексам артикулов."""
         exact = await self._article_fields(
@@ -367,6 +390,7 @@ class SpecificationCatalog:
                     output[key].add(str(pid))
         return {k: sorted(v) for k, v in output.items()}
 
+    @_search_operation
     async def cards(self, ids, *, structured=False) -> dict:
         result = {}
         keys = [UUID(str(i)) for i in set(ids)]

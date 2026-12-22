@@ -53,6 +53,8 @@ def shortlist(extraction: dict) -> list[tuple]:
     selected = []
     for c in extraction.get("candidates", ()):
         for check in c["offers"]:
+            if check.get("replacement_blocked"):
+                continue
             roles = set(check.get("confirmed_roles", ()))
             if not check["accepted"] and check.get("pricing_eligibility") != "reference_only":
                 if any(
@@ -231,8 +233,24 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
     )
     if tariff.get("discount_rule_ids") and source != "Соглашение":
         source += " и соглашение"
+    origins = check.get("found_by", [])
+    labels = {
+        "Article": "артикулу",
+        "Caption": "коду в названии",
+        "configuration": "исполнению",
+        "name": "наименованию",
+    }
+    search_note = "Найдено по " + " и ".join(labels[k] for k in origins) if origins else ""
+    actual = check.get("found_article") or offer.get("mpn_raw") or offer.get("supplier_article")
+    if requested := check.get("requested_article"):
+        field = "Запрошено" if row.get("article") else "Подсказка из названия"
+        search_note += f" · {field} {requested} · В предложении {actual or 'код не указан'}"
     data = dict(
         product_id=pid,
+        found_by=check.get("found_by", []),
+        requested_article=check.get("requested_article"),
+        found_article=actual,
+        search_note=search_note or None,
         source_id=str(offer.get("source_id") or ""),
         source_kind=offer.get("source_kind"),
         source_revision=offer.get("source_revision"),

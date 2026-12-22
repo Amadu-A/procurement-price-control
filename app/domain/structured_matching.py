@@ -277,6 +277,13 @@ def assess(
                 if title[n]
                 else None
             )
+        if role == "type" and named is True and local is False:
+            # «Биметаллический термометр» уточняет подтверждённый заголовком тип.
+            if all(
+                v == comparable(f)[0] or v.endswith(" " + comparable(f)[0])
+                for v, _ in properties[n]
+            ):
+                local = True
         if role == "type" and kind == "устройство отборное" and "пито" in key(row["name"]):
             named = any(v == "трубка пито" for v, _ in title[n]) if title[n] else None
         if False in (local, named):
@@ -556,7 +563,14 @@ def evaluate(row, features, ranked, cards):
             )
             if not custom:
                 apply_requested_code(row, offer, assessment)
-            report["offers"].append({"id": offer["id"], **assessment})
+            report["offers"].append(
+                {
+                    "id": offer["id"],
+                    "found_article": offer.get("mpn") or offer.get("article") or card.get("mpn"),
+                    "supplier_title": offer.get("name"),
+                    **assessment,
+                }
+            )
             if assessment["accepted"]:
                 matches.append(offer["id"])
         if matches:

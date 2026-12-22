@@ -46,7 +46,7 @@ def normalized(value: str) -> str:
     )
 
 
-def literal_facts(name: str) -> list[dict]:
+def literal_facts(name: str, *, allow_article: bool = True) -> list[dict]:
     """Текстовые признаки, дополняющие технические грамматики."""
     facts = {}
 
@@ -90,6 +90,8 @@ def literal_facts(name: str) -> list[dict]:
     for m in re.finditer(r"\bв соответствии со схемой\b", name, re.I):
         add("Требование", m[0][:1].upper() + m[0][1:], None, m[0])
     for m in _EXPLICIT.finditer(name):
+        if not allow_article and m[1].casefold() == "артикул":
+            continue
         add(m[1].capitalize(), m[2].strip(), None, m[0])
     for m in re.finditer(r"(?<![\w.,])(\d+(?:[.,]\d+)?)\s*(кВт|Вт|Гц|А|В)\b", name, re.I):
         # Строчную «в» или «а» после пробела можно спутать с предлогом или союзом.

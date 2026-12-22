@@ -79,6 +79,16 @@ def grounded(row: dict, proposals: list) -> tuple[list, list]:
         value, unit, quote = item["value"].strip(), (item["unit"] or "").strip(), item["evidence"]
         resolved = dictionary().describe(label, unit, area_for(row["name"]))
         name = resolved["name"]
+        if row.get("article") and (
+            name == "Артикул"
+            or re.search(
+                r"\b(?:артикул\w*|mpn|код (?:товара|производителя|изделия))\b", label, re.I
+            )
+        ):
+            errors.append(
+                dict(proposal=item, reason="Артикул задан в исходном поле", category="source")
+            )
+            continue
         field = source_field(row, quote, name)
         if unit and value.endswith(unit) and value[: -len(unit)].strip():
             value = value[: -len(unit)].strip()

@@ -11,6 +11,7 @@ import pytest
 from openpyxl import load_workbook
 from sqlalchemy.dialects import postgresql
 
+from app.application.specification_name_matching import SpecificationNames
 from app.application.specification_pricing import SpecificationPricing
 from app.domain.fiztech_pricing import evaluate, requested
 from app.domain.specification_onec import compact
@@ -200,7 +201,12 @@ async def check_pipeline(tmp_path, settings, offers):
         (s, s): dict(product_name=group[0]["original_name"]) for s, group in offers.items()
     }
     jobs = AsyncMock()
-    service = SpecificationPricing(docs, catalog, None, None, jobs, settings)
+    catalog.additional_candidates.return_value = {}
+    catalog.articles.return_value = {}
+    vectors = AsyncMock()
+    vectors.current.return_value = (None, False)
+    names = SpecificationNames(None, vectors, catalog, settings)
+    service = SpecificationPricing(docs, catalog, names, vectors, jobs, settings)
     job = dict(
         id=ident,
         filename="test.json",
@@ -215,7 +221,8 @@ async def check_pipeline(tmp_path, settings, offers):
         ),
     )
     await service.execute(job)
-    catalog.articles.assert_not_called()
+    catalog.additional_candidates.assert_awaited()
+    assert "тбф-220" in catalog.articles.await_args.args[0]
     assert jobs.finish.await_args.args[1]["caption_calls"] == 0
     target = docs.folder(ident) / str(job["lease_token"])
     result = read_json(target / "result.json")

@@ -206,6 +206,9 @@ export function reviewRow(row, navigate, open, controls) {
         }
         product.append(wrapper);
         if (!web && row.article_note) product.append(element("small", row.article_note));
+        if (!web && v?.search_note && (!row.article_note || v.found_by?.includes("name"))) {
+            product.append(element("small",v.search_note));
+        }
         if (web && v) {
             product.append(element("small",freshness(v)));
             if (v.reason && v.reason!==v.calculation_error) product.append(element("small",v.reason));
@@ -292,7 +295,7 @@ export function offerMenu(box, commit) {
             const prefix = !pick.disabled && !selected && v.total!=null && flag(v)==="reference" ? "В бюджет +" : "";
             const cost = element("strong",prefix + money(v.total,v.currency));
             const title = element("strong",(selected ? "✓ " : "") + v.product_name);
-            const context = element("small",[v.supplier_name,v.product_article && "Арт. "+v.product_article,v.supplier_sku && "SKU "+v.supplier_sku].filter(Boolean).join(" · "));
+            const context = element("small",[v.supplier_name,v.search_note || (v.product_article && "Арт. "+v.product_article),v.supplier_sku && "SKU "+v.supplier_sku].filter(Boolean).join(" · "));
             const issue = v.calculation_error || v.conflicts?.[0] || v.missing_details?.[0];
             const status = element("small",v.verified===false ?
                 ["Цена не подтверждена",issue || hint(v)].filter(Boolean).join(" · ") : issue || label(v));

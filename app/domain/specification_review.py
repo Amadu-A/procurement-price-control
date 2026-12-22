@@ -139,10 +139,22 @@ def local_menu(variants: list[dict], selected: str | None) -> list[dict]:
         v
         for v in variants
         if v.get("refresh_status") != "withdrawn"
+        and not v.get("replacement_blocked")
         and v.get("offer_id")
         and v.get("offer_version_id")
     ]
     ranked = menu_order(variants, selected)
+    # Не скрываем точное изделие без применимого тарифа за тремя ориентирами.
+    unpriced = [
+        v
+        for v in variants
+        if not v.get("selectable")
+        and v.get("match_status") == "exact"
+        and v.get("pricing_eligibility") == "automatic"
+        and set(v.get("found_by") or ()) & {"Article", "Caption"}
+    ]
+    if unpriced and not any(v.get("pricing_eligibility") == "automatic" for v in ranked):
+        ranked.insert(1 if selected else 0, unpriced[0])
     result = []
     seen = set()
     for candidate in [*ranked, *variants]:
@@ -278,7 +290,7 @@ def make_registry(doc: dict, indices: list[int]) -> list[dict]:
                 facts=item.get("characteristic_extraction", {}).get("evidence", []),
                 note=str(src.get("Note") or ""),
                 brand=str(src.get("Brand") or ""),
-                article=str(src.get("Article") or ""),
+                article=str(src["Article"]) if src.get("Article") is not None else "",
                 nearest=hint(near, menu),
                 local_error=item.get("characteristic_extraction", {}).get("status") == "error",
                 article_note=(

@@ -405,12 +405,12 @@ def _prepare(row, proposals, names):
                 prop = technical_fact(measure)
                 prop.update(usage=["search"], limitation=prop["limitation"] or TEXT_ONLY)
                 merge(facts, prop)
-    literals = literal_facts(row["name"]) if names else []
+    literals = literal_facts(row["name"], allow_article=not row.get("article")) if names else []
     for prop in profile_facts(row, custom, bool(family), literals):
         merge(facts, prop)
     for prop in field_facts(row, names):
         merge(facts, prop)
-    parsed = parsed_fields(row)
+    parsed = [(f, q) for f, q in parsed_fields(row) if f["name"] != "Артикул"]
     explicit = valve_request(row) or energy_request(row)
     verified = explicit[1] if explicit else parsed_constraints(row, family, parsed)
     ordinary = not (custom or family)

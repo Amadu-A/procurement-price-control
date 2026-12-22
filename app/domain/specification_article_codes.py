@@ -113,11 +113,41 @@ def possible_codes(name: str) -> set[str]:
     return result
 
 
+def source_article(value: object) -> str:
+    """Исходник остаётся в документе. Ноль, в том числе числовой, значим."""
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    text = str(value).strip()
+    if article(text) in {
+        "-",
+        "--",
+        "---",
+        "н/д",
+        "нет артикула",
+        "без артикула",
+        "не указан",
+        "n/a",
+    }:
+        return ""
+    return text
+
+
+def punctuation_hint(code: str) -> str | None:
+    """Только после промаха целого обозначения. Такой результат требует проверки."""
+    pairs = {"«": "»", '"': '"', "'": "'", "(": ")", "[": "]", "“": "”", "„": "“"}
+    trimmed = code.removesuffix(",").removesuffix(".").strip()
+    if len(trimmed) > 2 and pairs.get(trimmed[0]) == trimmed[-1]:
+        trimmed = trimmed[1:-1].strip()
+    return trimmed if trimmed != code and valid_code(trimmed) else None
+
+
 def requested_codes(row: dict) -> dict[str, set[str]]:
-    direct = article(row.get("article"))
+    direct = article(source_article(row.get("article")))
     return {
         "Article": {direct} if valid_code(direct) else set(),
-        "Caption": possible_codes(row["name"]),
+        "Caption": set() if direct else possible_codes(row["name"]),
     }
 
 
