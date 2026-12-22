@@ -31,6 +31,7 @@ from app.infrastructure.database.enrichment_jobs import (
 from app.infrastructure.database.jobs import log
 from app.infrastructure.database.product_identity import Plan, ProductIdentityRepository
 from app.infrastructure.database.rashwork_offers import reconcile
+from app.infrastructure.database.rosma_matching import resolve_santech_articles
 from app.infrastructure.database.schema import (
     observations,
     offers,
@@ -381,6 +382,8 @@ class Publisher:
         if not recovery and source["config"].get("parser") in RASHWORK_PROFILES:
             historical, promoted = await reconcile(conn, source, parsed.rows)
             totals["matched_series_offers"] = promoted + len(historical)
+        if source.get("adapter") == "santech":
+            await resolve_santech_articles(conn, parsed.rows)
         incoming, rows = await prepare(conn, source, parsed.rows, historical, price_id)
         identity_start = perf_counter()
         if listing:

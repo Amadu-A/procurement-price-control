@@ -589,6 +589,21 @@ def make_plan(
         )
     if changed:
         rebuild_changed(plan, entries, catalog, replacements)
+    if profile == "rosma_xls":
+        # Если первым был дистрибьютор, сохраняем его UUID, но показываем полное
+        # название изготовителя. Существующие разногласия не исправляем вслепую.
+        for key in incoming_keys:
+            target = plan.targets[key]
+            row = entries[key]
+            if row.product is not None or target not in catalog:
+                continue
+            previous = catalog[target]
+            if row.values["name"] != previous["name"]:
+                card = plan.cards.setdefault(
+                    target,
+                    {k: previous[k] for k in ("name", "mpn", "unit", "manufacturer", "attributes")},
+                )
+                card["name"] = row.values["name"]
     return plan
 
 
@@ -725,10 +740,13 @@ class ProductIdentityRepository:
         source: dict | None = None,
         *,
         product_ids: set[UUID] | None = None,
+        preview_identity: dict[UUID, dict] | None = None,
     ) -> tuple[Plan, dict]:
         """Планирует импорт либо сверку карточек со всеми их исходными предложениями."""
         if product_ids is not None and (incoming is not None or source is not None):
             raise ValueError("Нельзя ограничить набор кандидатов во время импорта")
+        if preview_identity is not None and product_ids is None:
+            raise ValueError("Предварительный расчёт требует явного перечня карточек")
         scope = list(product_ids) if product_ids is not None else None
         if source and source.get("recovery"):
             scope = await recovery_candidates(conn, source, incoming)
@@ -858,6 +876,9 @@ class ProductIdentityRepository:
                         }
                     ),
                 }
+                # Для адресной сверки проецируем свою исходную строку без сводных полей карточки.
+                if preview_identity is not None and r["id"] in preview_identity:
+                    vals = preview_identity[r["id"]]
                 entries[(r["source_id"], r["source_item_key"])] = Item(
                     pid, r["id"], r["supplier_id"], known(vals)
                 )

@@ -5,6 +5,7 @@ import re
 from decimal import Decimal
 
 from app.domain.characteristics import decimal_text
+from app.domain.rosma_identity import body_diameter
 
 ITEM = "Тип изделия"
 MODEL = "Модель"
@@ -18,10 +19,10 @@ IP = "Степень защиты"
 SIGNAL = "Выходной сигнал"
 NUM = r"[+-]?\d+(?:[.,]\d+)?"
 SCALE = re.compile(
-    rf"({NUM})\s*[-–…]\s*({NUM})\s*(кгс/см[²2]|[МMкk]?[PП][аa]|°?[СC]|м\.в\.с)", re.I
+    rf"({NUM})\s*(?:[-–…]|(?=\+))\s*({NUM})\s*(кгс/см[²2]|[МMкk]?[PП][аa]|°?\s*[СC]|м\.в\.с)", re.I
 )
 FITTING = re.compile(
-    r"(?:([2-9])\s*[xх×]\s*)?([МM]\s*\d+\s*[xх×*]\s*\d+(?:,\d+)?|[GR]\s*\d+(?:/\d+)?)", re.I
+    r"(?:([2-9])\s*[xх×]\s*)?([МM]\s*\d+\s*[xх×*]\s*\d+(?:,\d+)?|(?:NPT|[GR])\s*\d+(?:/\d+)?)", re.I
 )
 SENSORS = {
     "ТМ": "Манометр",
@@ -52,6 +53,7 @@ def thread(m):
 
 
 def scales(text, facts):
+    """Разделяет и слитные пределы со знаком +, сохраняя исходные единицы шкалы."""
     for m in SCALE.finditer(text.replace("−", "-")):
         lo, hi = (Decimal(v.replace(",", ".")) for v in m.group(1, 2))
         if hi <= lo:
@@ -79,7 +81,7 @@ def scales(text, facts):
 
 def pressure(facts, model, code):
     if m := re.fullmatch(r"Т(?:МВ?|В)-(\d)(10|11|20|21)([РТ])([А-Я]*)", model):
-        size, series, location, suffix = m.groups()
+        _, series, location, suffix = m.groups()
         facts[SERIES] = series
         facts[LOCATION] = "радиальное" if location == "Р" else "осевое"
         if suffix:
@@ -87,11 +89,8 @@ def pressure(facts, model, code):
                 suffix, suffix
             )
         if series == "10":
-            if size in "12356":
-                facts[DIAMETER] = (
-                    {"1": "40", "2": "50", "3": "63", "5": "100", "6": "150"}[size],
-                    "мм",
-                )
+            if diameter := body_diameter(model):
+                facts[DIAMETER] = (diameter, "мм")
             facts[METAL] = "Силумин" if ".МТИ." in facts["Исходная маркировка"] else "Сталь"
             facts["Материал штуцера"] = facts["Материал чувствительного элемента"] = "Медный сплав"
         if code.startswith("0"):
@@ -103,17 +102,18 @@ def pressure(facts, model, code):
 
 
 def thermometer(facts, model, tail, group):
+    """Расшифровывает серию и длину в маркировке, не распространяя материалы на другие серии."""
     m = re.fullmatch(r"БТ-(\d)(\d)\.(211|220)", model)
     if m:
-        size, mount, series = m.groups()
+        _, mount, series = m.groups()
         facts[SERIES] = series
         facts["Тип присоединения"] = {
             "1": "осевое",
             "2": "радиальное",
             "4": "поворотный механизм",
         }.get(mount)
-        if size in "345":
-            facts[DIAMETER] = ({"3": "63", "4": "80", "5": "100"}[size], "мм")
+        if diameter := body_diameter(model):
+            facts[DIAMETER] = (diameter, "мм")
         if series == "211":
             facts["Материал штока"] = "Нержавеющая сталь"
             facts[METAL] = "Коррозионностойкая сталь"
@@ -124,6 +124,11 @@ def thermometer(facts, model, tail, group):
             )
         if "ЭКП" in group:
             facts["Электроконтактная приставка"] = "да"
+    elif re.fullmatch(r"БТ-\d{2}\.(212|222)", model):
+        if "Осевое присоединение" in group:
+            facts["Тип присоединения"] = "осевое"
+        elif "Радиальное присоединение" in group:
+            facts["Тип присоединения"] = "радиальное"
     if m := re.match(r"\.?(\d{2,3})\.(\d,\d+)", tail):
         facts["Длина погружной части"] = (m[1], "мм")
         facts[ACCURACY] = m[2]
@@ -174,6 +179,7 @@ def options(text, group, facts):
 
 
 def device(text, path):
+    """Извлекает параметры собственного обозначения прибора, отдельно от кода заказа."""
     prefix = text.partition("-")[0]
     group = " ".join(path[1:])
     if prefix not in SENSORS:
@@ -193,7 +199,7 @@ def device(text, path):
         if prefix == "БТ":
             facts[SERIES] = (
                 model.partition("-")[2].split(".", 1)[-1]
-                if model.endswith(("211", "220")) and not model.endswith("23.220")
+                if model.endswith(("211", "212", "220", "222")) and not model.endswith("23.220")
                 else model[3:]
             )
     elif prefix == "ТТ":
@@ -209,7 +215,7 @@ def device(text, path):
     if m := FITTING.search(text):
         t = thread(m)
         facts[THREAD] = t
-        facts["Тип резьбы"] = t[0]
+        facts["Тип резьбы"] = "NPT" if t.startswith("NPT") else t[0]
         if "×" in t:
             facts["Шаг резьбы"] = (t.split("×")[1], "мм")
         if m[1]:

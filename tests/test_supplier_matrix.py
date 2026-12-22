@@ -192,7 +192,12 @@ def test_rosma_original(settings):
     by = {r["values"]["sku"]: r for r in doc.rows}
     assert len(by) == len({r["values"]["name"] for r in doc.rows}) == 6187
     a = by["00000000520"]
-    assert len(a["values"]["category_path"]) == 4 and a["row"] == 10
+    assert len(a["raw"]["source_group_path"]) == 4 and a["row"] == 10
+    assert a["values"]["category_path"] == a["raw"]["source_group_path"][1:]
+    assert (
+        a["values"]["name"]
+        == "Манометры ТМ серии 10 · ТМ-110Р.00(0-0,1MPa)G1/8.2,5 · РОСМА 00000000520"
+    )
     assert a["values"]["retail_price"] == "405.00" and a["raw"]["discounted_gross"] == "284.00"
     assert by["УТ-00059280"]["raw"]["source_discount"] is None
     assert param(by["УТ-00059280"])["Диаметр корпуса"] == "160"
@@ -205,7 +210,13 @@ def test_rosma_original(settings):
     assert param(by["УТ-00050262"])["Выходной сигнал"] == "4-20 мА"
     assert param(by["00000002403"])["Длина погружной части"] == "0.046"
     assert "фланец" in param(by["00000035014"])["Тип изделия"]
-    assert by["00000035014"]["values"]["mpn"] is None
+    assert all(r["values"]["mpn"] == r["values"]["article"] == code for code, r in by.items())
+    assert all(r["raw"]["marking"] in r["values"]["name"] for r in by.values())
+    assert all(
+        "СТАНДАРТ (для прайс листа)" not in r["values"]["category_path"] for r in by.values()
+    )
+    assert "Длина погружной части 64 мм" in by["00000002404"]["values"]["name"]
+    assert "ТМ-510Т" not in by["УТ-00044372"]["values"]["name"]
 
 
 def test_temper_original(settings):

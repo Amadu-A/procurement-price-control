@@ -11,6 +11,7 @@ from itertools import combinations, product
 
 from app.domain.catalog import normalized
 from app.domain.ld_fittings import fitting_conflict, ld_marking, normalize_ld
+from app.domain.rosma_identity import rosma_brand, rosma_code, rosma_conflict
 from app.domain.source_conflicts import distinct_size
 from app.domain.vzlet_ter import supplied_signature
 from app.domain.xlsx_profile import normalize_unit
@@ -167,6 +168,11 @@ class Evidence:
         """Нормализует фактические признаки одного предложения, сохраняя границы полей."""
         facts = {k: normalized(v) for k, v in known(values).items()}
         normalize_ld(facts)
+        if facts.get("brand") and rosma_brand(facts["brand"]):
+            facts["brand"] = "росма"
+            for key in ("article", "mpn"):
+                if article := rosma_code(facts.get(key)):
+                    facts[key] = article.casefold()
         if vector_boiler(facts):
             facts["manufacturer"] = "ооо «вектор»"
             facts["model"] = facts["model"].replace(",", ".")
@@ -399,6 +405,8 @@ def decision(a: Evidence, b: Evidence, code: str, strong: bool) -> str:
     if reason := conflict(a, b):
         return reason
     left, right = a.values, b.values
+    if reason := rosma_conflict(left, right, code):
+        return reason
     if left.get("configuration_key") or right.get("configuration_key"):
         full = complete_configuration(left)
         if not full or full != complete_configuration(right) or a.source == b.source:

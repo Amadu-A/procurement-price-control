@@ -3,6 +3,8 @@
 
 import json
 from collections import Counter, defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from itertools import batched
 from time import monotonic
@@ -19,6 +21,18 @@ from app.infrastructure.database.active_offers import active_offer_sql
 from app.infrastructure.database.enrichment_inputs import ACTIVE_FOR_PRODUCT, OFFER_TABLES
 from app.infrastructure.database.rashwork_offers import CATALOG
 from app.infrastructure.database.term_observations import record
+
+_skip_retag = ContextVar("skip_retag", default=False)
+
+
+@contextmanager
+def skip_retag():
+    """Адресная правка сводных полей не меняет извлечение других продавцов на общей карточке."""
+    token = _skip_retag.set(True)
+    try:
+        yield
+    finally:
+        _skip_retag.reset(token)
 
 
 def file_fields():
@@ -149,7 +163,7 @@ async def refresh_products(conn, ids):
         ):
             raw = source.pop("input", {}) or {}
             issues = source.pop("issues", []) or []
-            if source.get("dictionary_revision") != dictionary().revision:
+            if not _skip_retag.get() and source.get("dictionary_revision") != dictionary().revision:
                 area = area_for(raw.get("name") or title)
                 existing = source["facts"]
                 if not source.get("dictionary_revision") and issues and raw.get("name"):

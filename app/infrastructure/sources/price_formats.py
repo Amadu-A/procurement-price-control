@@ -160,7 +160,8 @@ class RowWriter:
         for row in rows:
             self.append(sheet, [self.cell(sheet, value) for value in row])
 
-    def xls(self, path: Path) -> None:
+    def xls(self, path: Path, *, preserve_hidden: bool = False) -> None:
+        """Переносит структуру XLS, включая видимость строк для профилей с аудитом дерева."""
         book = xlrd.open_workbook(
             str(path), formatting_info=True, on_demand=True, logfile=StringIO()
         )
@@ -178,6 +179,8 @@ class RowWriter:
                 for number, info in old.rowinfo_map.items():
                     if info.outline_level and number < old.nrows:
                         sheet.row_dimensions[number + 1].outlineLevel = info.outline_level
+                    if preserve_hidden and info.hidden and number < old.nrows:
+                        sheet.row_dimensions[number + 1].hidden = True
                 for row in old.get_rows():
                     cells = []
                     for item in row:
@@ -222,7 +225,7 @@ def tabular_price(path: Path, settings, config: dict, checkpoint: Callable):
         writer = RowWriter(book, settings, checkpoint)
         try:
             if extension == "xls":
-                writer.xls(path)
+                writer.xls(path, preserve_hidden=config.get("parser") == "rosma_xls")
             elif extension == "csv":
                 with path.open("rb") as stream:
                     encoding, sep = csv_layout(stream.read(65536))
