@@ -1,5 +1,5 @@
 # app/infrastructure/sources/petrovich_host.py
-"""Выделенный браузер списков. Только локальный сокет, без произвольных URL и JS от worker."""
+"""Выделенный Chrome for Testing для MCP. Только локальный сокет, без произвольных URL и JS от worker."""
 
 import asyncio
 import json
@@ -11,16 +11,20 @@ import socket
 import struct
 import tempfile
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
 
 from playwright.async_api import Error as BrowserError
+from playwright.async_api import TimeoutError as BrowserTimeout
 from playwright.async_api import async_playwright
 
 from app.infrastructure.sources import petrovich as p
+from app.infrastructure.sources import petrovich_mcp as mcp
 from app.infrastructure.sources.petrovich_egress import allowed_host, tunnel
 
+CHROME_VERSION = "159.0.8154.112"
 RUNTIME = Path(".runtime/petrovich")
 SOCKET = RUNTIME / "browser.sock"
 GENERATION = RUNTIME.parent / "enabled"
@@ -92,6 +96,14 @@ class Watch:
         req = route.request
         try:
             top = req.resource_type == "document" and req.frame == self.page.main_frame
+            target = urlsplit(req.url)
+            if (
+                target.hostname == "api.petrovich.ru"
+                and target.path.startswith("/catalog/")
+                and req.method not in {"GET", "OPTIONS"}
+            ):
+                await route.abort()
+                return
             if top and req.url not in self.targets:
                 self.stop("Переход за пределы московского раздела")
             if (
@@ -112,6 +124,14 @@ class Watch:
         code = response.status
         kind = req.resource_type
         self.network.report[str(code)] += 1
+        dest = urlsplit(req.url)
+        if (
+            dest.hostname == "api.petrovich.ru"
+            and dest.path.startswith("/catalog/")
+            and 300 <= code < 400
+        ):
+            self.stop("Перенаправление API каталога")
+            return
         if kind == "document":
             if response.url not in self.targets:
                 self.stop("Сменился адрес документа каталога")
@@ -130,7 +150,7 @@ class Watch:
         ):
             return
         if code == 401 and is_profile(req.url, req.method, kind):
-            # Принимается только вместе с успешным документом, регионом и проверенным DOM.
+            # Принимается только вместе с успешным документом, регионом и подтверждённым JSON.
             self.network.report["profile_401"] += 1
             return
         addr = urlsplit(req.url)
@@ -151,9 +171,9 @@ class Watch:
             self.check()
             if self.pending:
                 raise self.pending from None
-            if isinstance(exc, p.BrowserTimeout):
-                raise p.Stop("Таймаут открытия главной страницы в Chromium") from None
-            raise p.Stop("Ошибка перехода на главную страницу в Chromium") from None
+            if isinstance(exc, BrowserTimeout):
+                raise p.Stop("Таймаут открытия главной страницы в Chrome for Testing") from None
+            raise p.Stop("Ошибка перехода на главную страницу в Chrome for Testing") from None
         end = monotonic() + 20
         while monotonic() < end:
             self.check()
@@ -181,14 +201,38 @@ class Watch:
         self.check()
         if self.pending:
             raise self.pending
-        raise p.Stop("Не подтверждены Москва и анонимная сессия", self.network.main_status)
+        raise self.network.page_denial("Не подтверждены Москва и анонимная сессия")
+
+    async def ready(self):
+        self.check()
+        state = await self.page.evaluate(_HOME)
+        self.check()
+        if (
+            not self.confirmed
+            or self.page.url != p.MOSCOW
+            or not state["city"]
+            or not state["started"]
+            or state["blocked"]
+        ):
+            raise self.network.page_denial("Не подтверждена активная сессия Москвы")
 
 
 def profiles():
-    # Snap допускает профиль в SNAP_USER_COMMON. У обычного Chromium — каталог проекта.
-    path = Path.home() / "snap/chromium/common"
-    base = path if str(shutil.which("chromium")).startswith("/snap/") else RUNTIME.resolve()
-    return base / "procurement-price-control"
+    return Path(".tmp/browser").resolve() / "petrovich"
+
+
+def executable():
+    path = Path.home() / "chrome-for-testing/chrome-linux64/chrome"
+    if (
+        path.stat().st_uid != os.getuid()
+        or path.stat().st_mode & 0o022
+        or not os.access(path, os.X_OK)
+    ):
+        raise p.Stop("Не подтверждён владелец Chrome for Testing")
+    sandbox = Path("/opt/google/chrome/chrome-sandbox")
+    if sandbox.stat().st_uid != 0 or sandbox.stat().st_mode & 0o7777 != 0o4755:
+        raise p.Stop("Не подтверждены права системной песочницы")
+    return str(path), dict(os.environ, CHROME_DEVEL_SANDBOX=str(sandbox))
 
 
 def owned_processes(directory):
@@ -198,11 +242,7 @@ def owned_processes(directory):
             if cmd.stat().st_uid != os.getuid():
                 continue
             args = cmd.read_bytes().replace(b"\0", b" ").decode(errors="replace").split()
-            if (
-                match in args
-                and args
-                and Path(args[0]).name in {"chrome", "chromium", "chromium-browser"}
-            ):
+            if match in args and args and Path(args[0]).name == "chrome":
                 yield int(cmd.parent.name)
         except OSError:
             continue
@@ -233,14 +273,15 @@ async def discard(path):
 async def browser(network):
     base = profiles()
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if base.is_symlink() or os.getuid() == 0:
-        raise p.Stop("Недопустимое окружение Chromium")
+    if base.is_symlink() or base.stat().st_uid != os.getuid() or os.getuid() == 0:
+        raise p.Stop("Недопустимое окружение Chrome for Testing")
     profile = Path(tempfile.mkdtemp(prefix="run-", dir=base))
     proc = None
     try:
+        binary, env = executable()
         async with tunnel() as gateway, async_playwright() as playwright:
             proc = await asyncio.create_subprocess_exec(
-                "chromium",
+                binary,
                 "--remote-debugging-address=127.0.0.1",
                 "--remote-debugging-port=0",
                 "--user-data-dir=" + str(profile),
@@ -254,6 +295,7 @@ async def browser(network):
                 "--no-first-run",
                 "--no-default-browser-check",
                 "about:blank",
+                env=env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -263,18 +305,18 @@ async def browser(network):
             async with asyncio.timeout(25):
                 while not active.is_file() or len(active.read_text().splitlines()) < 2:
                     if proc.returncode is not None:
-                        raise p.Stop("Chromium завершился до проверки готовности")
+                        raise p.Stop("Chrome for Testing завершился до проверки готовности")
                     await asyncio.sleep(0.2)
                 port, path = active.read_text().splitlines()[:2]
                 if not port.isdigit() or not re.fullmatch(r"/devtools/browser/[a-f0-9-]+", path):
-                    raise p.Stop("Некорректный локальный адрес Chromium")
+                    raise p.Stop("Некорректный локальный адрес Chrome for Testing")
                 if proc.pid not in set(owned_processes(profile)):
                     raise p.Stop("Не подтверждён владелец профиля")
                 client = await playwright.chromium.connect_over_cdp("ws://127.0.0.1:" + port + path)
             try:
                 (context,) = client.contexts
                 (page,) = context.pages
-                if page.url != "about:blank":
+                if page.url != "about:blank" or client.version != CHROME_VERSION:
                     raise p.Stop("Не получена изолированная вкладка")
                 yield Watch(page, network)
             finally:
@@ -295,69 +337,37 @@ async def browser(network):
         await discard(profile)
 
 
-class Catalog:
-    def __init__(self, watch, categories, control=False):
-        self.watch = watch
-        self.cats = categories
-        self.control = control
-        self.previous = None
-        self.crawl = p.Crawl(watch.network, "Москва", None)
-
-    async def page(self, request):
-        cat = self.cats[request["category"]]
-        n = request["number"]
-        target = request["target"]
-        if not isinstance(n, int) or not 1 <= n <= 100000:
-            raise p.Stop("Некорректный номер страницы")
-        w = self.watch
-        w.check()
-        if not w.confirmed:
-            raise p.Stop("Не подтверждена Москва")
-        if target == "button":
-            if self.previous != (cat.external_id, n - 1, "button"):
-                raise p.Stop("Нельзя нажать кнопку без подтверждённой страницы")
-            w.targets = {w.page.url, cat.url + f"?p={n - 1}"}
-        else:
-            if p.page_number(cat, target) != n:
-                raise p.Stop("Не подтверждён адрес страницы")
-            w.targets = {target}
-            if n == 1:
-                w.targets.add(cat.url + "?p=0")
-            w.network.main_status = None
-            w.network.document = {}
-        await asyncio.sleep(2.1)
-        w.check()
-        state, following, items = await self.crawl.open(w.page, cat, n, target, set())
-        w.check()
-        if w.pending or w.network.main_status != 200 or w.page.url not in w.targets:
-            raise p.Stop("Не подтверждён документ раздела", w.network.main_status)
-        self.previous = (cat.external_id, n, following)
-        result = dict(
-            url=w.page.url, total=self.crawl.page_total, state=state, next=following, items=items
-        )
-        if self.control:
-            result["evidence"] = await price_evidence(w.page)
-        return result
+# Отказ разделяют контрольная проверка, задания и последующие перезапуски.
+HOLD = RUNTIME.parent / "petrovich-access.json"
 
 
-async def price_evidence(page):
-    """Только контрольный замер. Текст видимых цен и их оформления, без исходного HTML."""
-    return await page.evaluate(r"""() => [...document.querySelectorAll(
-      '#product-list-content [data-test="catalog-listing-item"][data-item-code]'
-    )].slice(0,300).map(c=>({
-      code:c.dataset.itemCode,
-      prices:[...c.querySelectorAll('.price-r__text')].filter(s=>s.getClientRects().length)
-        .slice(0,8).map(s=>{
-          let crossed=false, node=s;
-          while(node && node!==c){
-            if(getComputedStyle(node).textDecorationLine.includes('line-through'))crossed=true;
-            node=node.parentElement;
-          }
-          return {amount:s.innerText.trim().slice(0,30),size:getComputedStyle(s).fontSize,
-            crossed,block:s.closest('[data-test*="price"]')?.getAttribute('data-test')};
-        }),
-      text:[...c.querySelectorAll('[class*="part_priceBlock"]')].map(b=>b.innerText.trim()).join(' ').slice(0,220)
-    }))""")
+def access_check(network):
+    if not HOLD.exists():
+        return
+    record = json.loads(HOLD.read_text())
+    until = datetime.fromisoformat(record["retry_at"]) if record.get("retry_at") else None
+    status = record.get("status")
+    if status == 429 and until and until <= datetime.now(UTC):
+        HOLD.unlink(missing_ok=True)
+        return
+    network.report["access_hold"] += 1
+    raise p.Stop(
+        "Обращений к сайту нет. Сохранён отказ · " + record["reason"],
+        status,
+        observed_at=datetime.fromisoformat(record["observed_at"]),
+        retry_after_kind=record.get("retry_after_kind", "absent"),
+        retry_at=until,
+        denied=True,
+    )
+
+
+def remember(error):
+    if not error.denied:
+        return
+    record = dict(error.details(), reason=str(error))
+    staging = HOLD.with_suffix(".new")
+    staging.write_text(json.dumps(record, ensure_ascii=False))
+    staging.replace(HOLD)
 
 
 async def reply(writer, **data):
@@ -393,36 +403,35 @@ class Service:
 
     def __init__(self):
         self.revision = GENERATION.read_text().strip() if GENERATION.is_file() else "test"
-        meta, categories = p.registry()
+        meta, _ = p.registry()
         self.digest = meta["sha256"]
-        self.categories = {c.external_id: p.moscow_category(c) for c in categories}
         self.lock = asyncio.Lock()
         self.tasks = set()
 
     async def run(self, reader, writer, control, network=None):
         network = network or p.Network(30)
+        access_check(network)
         async with browser(network) as watch:
             await watch.home()
-            await reply(writer, metrics=dict(network.report))
-            network.report.clear()
-            cats = {key: self.categories[key] for key in CONTROL} if control else self.categories
-            catalog = Catalog(watch, cats, control)
-            while request := await receive(reader):
-                if request.get("action") != "page" or request.get("category") not in cats:
-                    raise p.Stop("Запрос вне реестра")
-                try:
-                    result = await catalog.page(request)
-                except p.SourceFormatError as e:
-                    result = {"error": str(e), "format": True}
-                except p.Stop:
-                    raise
-                except (BrowserError, p.SourceAccessError, TimeoutError) as e:
-                    watch.check()
-                    if watch.page.is_closed() or network.main_status in (401, 403, 429):
-                        raise p.Stop("Прерван доступ к документу", network.main_status) from e
-                    result = {"error": "Сбой перехода Chromium", "temporary": True}
-                await reply(writer, metrics=dict(network.report), **result)
+            async with mcp.catalog(watch) as catalog:
+                await reply(writer, metrics=dict(network.report), coverage=p.mcp.SCOPE)
                 network.report.clear()
+                while request := await receive(reader):
+                    try:
+                        result = await catalog.request(request)
+                    except p.SourceFormatError as exc:
+                        result = {"error": str(exc), "format": True}
+                    except p.Stop:
+                        raise
+                    except p.SourceAccessError as exc:
+                        watch.check()
+                        result = {
+                            "error": str(exc),
+                            "temporary": exc.temporary,
+                            "status": exc.http_status,
+                        }
+                    await reply(writer, metrics=dict(network.report), **result)
+                    network.report.clear()
 
     async def handle(self, reader, writer):
         network = p.Network(30)
@@ -450,6 +459,10 @@ class Service:
                     registry=self.digest,
                     busy=self.lock.locked(),
                     revision=self.revision,
+                    connector=mcp.VERSION,
+                    chrome=CHROME_VERSION,
+                    transport=p.VERSION,
+                    access_hold=HOLD.exists(),
                 )
                 return
             control = uid == os.getuid() and first.get("owner") == "control"
@@ -472,7 +485,13 @@ class Service:
                             if not task.done():
                                 return
                         await asyncio.wait({task}, timeout=0.25)
-                    task.result()
+                    try:
+                        task.result()
+                    except Exception as exc:
+                        stop = network.stopped or exc
+                        if isinstance(stop, p.Stop) and not network.report["access_hold"]:
+                            remember(stop)
+                        raise
                 finally:
                     if not task.done():
                         task.cancel()
@@ -481,7 +500,7 @@ class Service:
             pass
         except Exception as exc:
             error = network.stopped or (
-                exc if isinstance(exc, p.Stop) else p.Stop("Ошибка сеанса Chromium")
+                exc if isinstance(exc, p.Stop) else p.Stop("Ошибка сеанса Chrome for Testing")
             )
             if job:
                 # В журнал попадает только UUID задания и безопасные метаданные, без токена аренды.
@@ -499,9 +518,10 @@ class Service:
 
 
 async def check_blank():
+    await mcp.check_tools()
     async with browser(p.Network(30)) as watch:
         if not await watch.page.evaluate("location.href==='about:blank' && !!document.body"):
-            raise p.Stop("Недоступен DOM Chromium")
+            raise p.Stop("Недоступен DOM Chrome for Testing")
 
 
 async def serve():

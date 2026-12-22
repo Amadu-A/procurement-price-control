@@ -44,6 +44,7 @@ def activates_weekly(source, job, report) -> bool:
     return bool(
         job["actor"] == "operator"
         and current_listing(source, job)
+        and report.get("coverage", "registry") == "registry"
         and report.get("incomplete") is False
         and report.get("failed_categories") == 0
         and report.get("categories") == report.get("completed") == registry["categories"]

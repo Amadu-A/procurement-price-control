@@ -6,9 +6,11 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export PATH="$HOME/.local/bin:/snap/bin:/usr/local/bin:/usr/bin:/bin"
 state="$PWD/.runtime"
 run="$state/petrovich"
-py="$state/venv/bin/python"
+py=$(bash scripts/petrovich-mcp.sh python)
 export PYTHONPYCACHEPREFIX="$PWD/.tmp/pycache" TMPDIR="$PWD/.tmp/temp" UV_CACHE_DIR="$PWD/.tmp/uv"
-export UV_PROJECT_ENVIRONMENT="$state/venv"
+export PETROVICH_CACHE_TTL=0 PETROVICH_CITY_CODE=msk PETROVICH_MIN_GAP=2 PETROVICH_SESSION_WAIT_S=25
+export PETROVICH_MAX_BODY_BYTES=4000000 PETROVICH_TIMEOUT=35
+ulimit -c 0
 umask 077
 if [[ $1 == install || $1 == remove ]]; then
     if [[ -z ${petrovich_parent_db:-} ]]; then
@@ -32,11 +34,11 @@ fi
 [[ "$1" == install || "$1" == remove ]] || exit 2
 if [[ "$1" == install ]]; then
     test -s examples/petrovich_reestr.json
-    for cmd in uv crontab flock chromium xvfb-run xauth; do
+    for cmd in uv crontab flock git sha256sum xvfb-run xauth; do
         command -v "$cmd" >/dev/null || { echo "Для Петровича требуется $cmd"; exit 1; }
     done
     systemctl is-active --quiet cron
-    uv sync --no-dev --locked --no-install-project --python 3.12
+    bash scripts/petrovich-mcp.sh install
 fi
 # Обновляем только строку своего каталога, с проверкой исходного crontab.
 petrovich_verify

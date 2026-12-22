@@ -27,6 +27,7 @@ from app.infrastructure.database.schema import jobs, offers, sources, versions
 from app.infrastructure.sources import petrovich as p
 from app.infrastructure.sources.browser import BrowserPublication
 from app.workers.imports import process
+from scripts import petrovich_archive
 from tests.test_petrovich_postgres import Embedding
 from tests.test_postgres import flow, ok  # noqa: F401
 
@@ -415,6 +416,7 @@ async def test_full_registry_ui_worker(isolated, monkeypatch):
         return ("children" if category.parent else "empty"), None, []
 
     monkeypatch.setattr(p, "datetime", Clock)
+    monkeypatch.setattr(p, "Crawl", petrovich_archive.Crawl)
     monkeypatch.setattr(p.Crawl, "open", open_page)
     ident = await operator_click(client, sid)
     path = f"/api/v1/jobs/{ident}/listing"
@@ -531,6 +533,7 @@ async def test_observed_sample(isolated, monkeypatch):
             checkpoints[cat.external_id] = []
             await self.save(cat.external_id, mark, records)
 
+    monkeypatch.setattr(p, "Crawl", petrovich_archive.Crawl)
     monkeypatch.setattr(p.Crawl, "run", replay)
     ident = await c.jobs.enqueue(sid, "operator")
     result = await deliver(c, ident)

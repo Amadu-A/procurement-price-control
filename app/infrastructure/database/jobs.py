@@ -722,9 +722,9 @@ class JobRepository:
         if listing:
             partial = bool(summary and summary.get("incomplete"))
             if partial and not error:
-                changes["last_error"] = "Неполный обход. Не обработано категорий: " + str(
-                    summary["failed_categories"]
-                )
+                changes["last_error"] = summary.get(
+                    "limitation"
+                ) or "Неполный обход. Не обработано категорий: " + str(summary["failed_categories"])
             changes.update(
                 connection_ok=not error and not partial,
                 connection_checked_at=func.clock_timestamp(),

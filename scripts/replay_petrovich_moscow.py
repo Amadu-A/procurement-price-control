@@ -11,8 +11,8 @@ from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from app.infrastructure.sources import petrovich as p
 from app.infrastructure.sources.petrovich_host import CONTROL
+from scripts import petrovich_archive as p
 
 
 def _require(condition, reason):
@@ -57,11 +57,11 @@ def _records(section, page):
     return records
 
 
-class Journal(p.BrowserChannel):
+class Journal(p.JournalReader):
     """Вместо IPC читаем один сохранённый результат страницы, без генерации HTML."""
 
     def __init__(self, sections, network):
-        super().__init__(None, None, network)
+        self.network = network
         self.pages = [(section, page) for section in sections for page in section["pages"]]
         self.position = 0
 

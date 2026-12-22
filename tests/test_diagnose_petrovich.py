@@ -1,384 +1,457 @@
 # tests/test_diagnose_petrovich.py
-"""Офлайн-проверка диагностики без подключения к магазину и Grid."""
+"""Публичные JSON коннектора, остановка при отказе и продолжение из очереди без сети."""
 
 import json
-import sys
-from contextlib import contextmanager
+import os
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
 
-from scripts import diagnose_petrovich as d
+from app.infrastructure.database.schema import offers, versions
+from app.infrastructure.sources import petrovich as p
+from app.infrastructure.sources import petrovich_host as host
+from app.infrastructure.sources import petrovich_json as data
+from app.infrastructure.sources import petrovich_mcp as mcp
+from scripts import check_petrovich_moscow as diag
+from tests.test_postgres import consume, flow  # noqa: F401
 
 
-def test_playwright_privacy():
-    events = d.Events()
-    req = SimpleNamespace(resource_type="document", method="GET", url=d.TARGET)
-    r = SimpleNamespace(
-        request=req,
-        url=d.TARGET + "?token=do-not-log",
-        status=401,
-        headers={
-            "Authorization": "do-not-log",
-            "Set-Cookie": "id=do-not-log",
-            "Content-Type": "text/html; charset=UTF-8",
-            "WWW-Authenticate": "do-not-log",
-            "X-Request-Id": "ab12cd34",
-            "Retry-After": "60",
-        },
+def sample(ident="603758"):
+    product = dict(
+        code=int(ident),
+        title="Тестовая труба " + ident,
+        unit_title="шт",
+        city_code="msk",
+        price={"retail": 502, "gold": 400, "previous_price_retail": 604},
+        price_alt={"retail": 32},
+        is_can_buy=True,
+        properties=[
+            dict(title="Материал", value=[{"title": "Сталь"}]),
+            dict(title="Длина", value=["5", "5"], unit="м"),
+            dict(title="Длина", value="3", unit="м"),
+            dict(title="Бренд", value="Насос"),
+            dict(title="Модель", value="М10"),
+        ],
+        breadcrumbs=[dict(code=12106, title="Трубы", product_qty=0), dict(code=0, title="Профиль")],
     )
-    events.response(r)
-    events.console("error", "Failed to load do-not-log", "https://cdn.p-static.ru/auth/do-not-log")
-    doc, console = events.items
-    assert doc["status"] == 401 and doc["main"] and doc["www_authenticate"]
-    assert doc["x-request-id"] == "ab12cd34" and doc["content_type"] == "text/html"
-    assert doc["retry_after"] == "60" and doc["path"] == "/catalog/12106/"
-    assert console["scope"] == "site_static"
-    assert "do-not-log" not in json.dumps(events.items)
-    assert d.address("https://petrovich.ru.example.org/")["scope"] == "third_party"
-
-
-def test_finished_xhr():
-    class Req:
-        resource_type = "xhr"
-        method = "GET"
-
-    events = d.Events()
-    req = Req()
-    r = SimpleNamespace(
-        request=req,
-        url=d.TARGET,
-        status=403,
-        headers={"content-length": "23"},
-        body=lambda: b"forbidden do-not-log",
+    result = dict(
+        meta=dict(source="petrovich_card", cached=False),
+        product_id=ident,
+        brand="Насос",
+        mpn="М10",
+        title=product["title"],
+        unit="шт",
+        url=p.MOSCOW + f"product/{ident}/",
+        price_rub=502,
+        card_price_rub=400,
+        alt_unit_price_rub=32,
+        old_price_rub=604,
+        in_stock=True,
+        supply_days=2,
+        supply_on_order=False,
+        category_path=["Трубы", "Профиль"],
+        specs=[
+            dict(label=k, value=v)
+            for k, v in [
+                ("Материал", "Сталь"),
+                ("Длина", "5, 5 м"),
+                ("Длина", "3 м"),
+                ("Бренд", "Насос"),
+                ("Модель", "М10"),
+            ]
+        ],
     )
-    events.response(r)
-    events.finished(req)
-    assert events.items[0]["indicators"] == ["forbidden"]
-    assert "do-not-log" not in json.dumps(events.items)
+    return dict(state={"code": 20001}, data={"product": product}), result
 
 
-def entry(method, request_id="1", **kw):
-    message = dict(method="Network." + method, params=dict(requestId=request_id, **kw))
-    return {"message": json.dumps({"message": message})}
+def parse(body, result, ident="603758"):
+    return p.verified(data.card(body, result, ident, lambda t: str(t or "")), ident, "Москва")
 
 
-def test_driver_redirects_and_failures():
-    events = d.Events()
-    d.Performance(events).consume(
-        [
-            entry(
-                "requestWillBeSent",
-                request=dict(url=d.TARGET, method="GET"),
-                timestamp=1,
-                wallTime=events.wall + 1,
-                type="Document",
-                frameId="A",
-            ),
-            {"message": "invalid"},
-            entry(
-                "requestWillBeSent",
-                request=dict(url=d.TARGET + "?q=a", method="GET"),
-                redirectResponse=dict(status=302, url=d.TARGET),
-                type="Document",
-                frameId="A",
-                timestamp=2,
-            ),
-            entry(
-                "responseReceived",
-                response=dict(url=d.TARGET, status=401),
-                timestamp=3,
-                type="Document",
-            ),
-            entry("requestWillBeSent", request=dict(url=d.TARGET + "xhr"), type="XHR", timestamp=4),
-            entry(
-                "responseReceived",
-                response=dict(url=d.TARGET + "xhr", status=403),
-                timestamp=5,
-                type="XHR",
-            ),
-            entry(
-                "requestWillBeSent",
-                request=dict(url=d.TARGET + "site.js"),
-                type="Script",
-                timestamp=6,
-            ),
-            entry("loadingFailed", timestamp=7, errorText="net::ERR_NAME_NOT_RESOLVED"),
-        ]
+def test_confirmed_price_and_all_specs():
+    body, result = sample()
+    item = parse(body, result)
+    assert item["retail"] == "502.00" and item["unit"] == "шт."
+    assert item["category"] == "12106" and item["category_path"][-1] == "Профиль"
+    assert item["specs"] == result["specs"]
+    assert [(x["value"], x["unit"]) for x in item["param"] if x["name"] == "Длина"] == [
+        ("5", "м"),
+        ("5", "м"),
+        ("3", "м"),
+    ]
+    row = p.row(item, 1, dict(price_region="Москва"))
+    assert not any(
+        key in json.dumps(row) for key in ("gold", "card_price", "price_alt", "old_price")
     )
-    assert [r["status"] for r in events.items] == [None, 302, 401, 403, None]
-    assert events.items[2]["main"] and events.items[3]["t"] == 5
-    assert not events.items[1]["automatic"] and events.items[2]["automatic"]
-    assert events.items[-1]["error"] == "net::ERR_NAME_NOT_RESOLVED"
+    v = row["values"]
+    assert (
+        v["mpn"] is None and v["article"] is None and v["model"] == "М10" and v["sku"] == "603758"
+    )
+    assert v["retail_price"] == v["listed_price"] == "502.00"
+    assert v["currency"] == "RUB" and v["vat_mode"] == "unknown"
+    assert v["unit"] == v["price_unit"] == "шт."
 
 
-def snapshot(cards=None):
-    return dict(
-        cards=cards or [],
-        cities=["Псков"],
-        title="Каталог",
-        url=d.TARGET,
-        text="Доступ запрещён",
-        notice="Доступ запрещён",
-        busy=False,
-        captcha=False,
-        pagination="",
-        visible_codes=["603758"] if cards else [],
-        codes=["603758"] if cards else [],
+@pytest.mark.parametrize("price", [None, 0, "0.00", ""])
+def test_missing_retail_preserves_identity(price):
+    body, result = sample()
+    body["data"]["product"]["price"]["retail"] = price
+    result.update(price_rub=None)
+    item = parse(body, result)
+    assert item["retail"] is None and item["code"] == result["product_id"] and item["param"]
+
+
+def test_unavailable_never_substitutes_another_price():
+    body, result = sample()
+    raw = body["data"]["product"]
+    raw.update(is_can_buy=False, properties=[])
+    result.update(in_stock=False, price_rub=None, specs=[], brand="", mpn="")
+    item = parse(body, result)
+    assert item["retail"] is None and item["param"] == [] and item["availability"] is False
+
+
+@pytest.mark.parametrize(
+    "area,key,bad",
+    [
+        ("product", "price", {"retail": "?"}),
+        ("product", "price", {"retail": -20}),
+        ("product", "unit_title", "м"),
+        ("product", "code", 603759),
+        ("product", "city_code", "spb"),
+        ("product", "currency", "USD"),
+        ("product", "properties", None),
+        ("product", "properties", [{"title": "Ширина", "value": [{}]}]),
+        ("result", "specs", []),
+        ("result", "price_rub", 400),
+        ("result", "product_id", "4"),
+        ("result", "url", "https://petrovich.ru/product/603758/"),
+        ("state", "code", 40101),
+        ("meta", "cached", True),
+        ("meta", "source", "petrovich_search"),
+    ],
+)
+def test_corrupt_rows_are_isolated(area, key, bad):
+    body, result = sample()
+    part = dict(
+        product=body["data"]["product"], result=result, state=body["state"], meta=result["meta"]
+    )
+    part[area][key] = bad
+    with pytest.raises(p.SourceFormatError):
+        parse(body, result)
+
+
+def test_overflow_and_confirmed_mpn():
+    body, result = sample()
+    raw = body["data"]["product"]
+    raw["properties"].append(dict(title="Артикул", slug="artikul", value="P-52"))
+    result.update(mpn="P-52")
+    result["specs"].append(dict(label="Артикул", value="P-52"))
+    for number in range(80):
+        raw["properties"].append(dict(title="Метка", value=str(number)))
+        if len(result["specs"]) < 80:
+            result["specs"].append(dict(label="Метка", value=str(number)))
+    item = parse(body, result)
+    assert item["mpn"] == item["article"] == "P-52" and item["extra_specs"] == 6
+    assert len(item["param"]) == 87 and item["param"][-1]["value"] == "79"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://api.petrovich.ru/catalog/v5/products/603758?client_id=pet_site&city_code=spb",
+        "https://api.petrovich.ru/catalog/v5/products/1?client_id=pet_site&city_code=msk",
+        "https://127.0.0.1/catalog/v5/products/603758?client_id=pet_site&city_code=msk",
+        "https://api.petrovich.ru/catalog/v5/products/603758?client_id=pet_site&city_code=msk&city_code=spb",
+    ],
+)
+def test_reject_foreign_transport(url):
+    with pytest.raises(p.Stop):
+        mcp.validate_url(url, "603758")
+
+
+@pytest.mark.parametrize("status", [401, 403, 406, 429])
+async def test_refusal_prevents_retry_and_fallback(status, monkeypatch):
+    async def reject(**params):
+        raise p.Stop("Остановлено", status, temporary=True)
+
+    page = SimpleNamespace(request=AsyncMock(side_effect=reject))
+    with pytest.raises(p.Stop):
+        await p.Crawl(p.Network(30), "Москва", AsyncMock(), before=AsyncMock()).run([page], [], {})
+    page.request.assert_awaited_once_with(action="search")
+
+
+async def test_denial_persists_across_processes_before_new_browser(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "HOLD", tmp_path / "denied.json")
+    browser = Mock(side_effect=AssertionError("Второй браузер запрещён"))
+    monkeypatch.setattr(host, "browser", browser)
+    monkeypatch.setattr(p, "registry", lambda: ({"sha256": "test"}, []))
+    host.remember(p.Stop("HTTP 403 · POST moscow.petrovich.ru/__qrator/validate", 403))
+    for control in (False, True):
+        network = p.Network(10)
+        with pytest.raises(p.Stop, match="Обращений к сайту нет") as exc:
+            await host.Service().run(None, None, control, network)
+        assert exc.value.http_status == 403 and network.report["access_hold"] == 1
+    browser.assert_not_called()
+    host.remember(p.Stop("Лимит", 429, retry_after=180))
+    with pytest.raises(p.Stop) as exc:
+        host.access_check(network)
+    assert exc.value.retry_at > datetime.now(UTC) + timedelta(seconds=150)
+
+
+async def test_legacy_or_duplicate_rejected():
+    client = Mock(call_tool=AsyncMock())
+    sdk = mcp.Catalog(client, None)
+    sdk.found = ["603759"]
+    sdk.completed.add("603758")
+    for args in (
+        {"action": "page"},
+        {"action": "card", "code": "603758", "found": sdk.found},
+        {"action": "card", "code": "999", "found": sdk.found},
+    ):
+        with pytest.raises(p.Stop):
+            await sdk.request(args)
+    client.call_tool.assert_not_awaited()
+
+
+def test_operator_cannot_shorten_retry_after(tmp_path, monkeypatch):
+    path = tmp_path / "petrovich-access.json"
+    monkeypatch.setattr(diag, "SOCKET", tmp_path / "run" / "browser.sock")
+    monkeypatch.setattr(host, "HOLD", path)
+    pytest.importorskip("fcntl")
+    host.remember(p.Stop("Лимит", 429, retry_after=60))
+    with pytest.raises(SystemExit, match="Retry-After"):
+        diag.confirm_access()
+    assert path.is_file()
+    host.remember(p.Stop("Запрет", 403))
+    diag.confirm_access()
+    assert not path.exists()
+
+
+async def test_bound_mcp_transport_fresh(monkeypatch):
+    import asyncio
+
+    body, result = sample()
+    sdk = SimpleNamespace(
+        _INPAGE_FETCH_JS="script",
+        _settings=SimpleNamespace(min_gap=2),
+        parser=SimpleNamespace(
+            looks_like_challenge=lambda _: False, _clean_text=lambda v: str(v or "")
+        ),
     )
 
+    async def evaluate(script, args):
+        return json.dumps(dict(status=200, body=json.dumps(body)))
 
-def test_offline_prices_and_region():
-    card = (Path(__file__).parent / "fixtures" / "petrovich" / "603758.html").read_text(
-        encoding="utf-8"
+    page = Mock(evaluate=AsyncMock(side_effect=evaluate))
+    watch = Mock(network=p.Network(10), ready=AsyncMock(), page=page)
+    binding = mcp.Binding(watch, sdk)
+    delay = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", delay)
+
+    async def call(tool, args):
+        assert tool == "petrovich_card" and args == {"product_id_or_url": "603758"}
+        url = "https://api.petrovich.ru/catalog/v5/products/603758?city_code=msk&client_id=pet_site"
+        await binding.evaluate("script", [url, 4000000, 25000])
+        return SimpleNamespace(structured_content=result)
+
+    request = dict(action="card", code="603758", found=["603758"])
+    catalog = mcp.Catalog(SimpleNamespace(call_tool=call), binding)
+    item = (await catalog.request(request))["item"]
+    assert item["retail"] == "502.00" and watch.ready.await_count == 2
+    assert delay.await_args.args[0] > 1.5
+    with pytest.raises(p.Stop):
+        await catalog.request(request)
+    page.evaluate.assert_awaited_once()
+
+
+@pytest.mark.parametrize("response", [401, 403, 429])
+async def test_binding_refusal_no_tool_retry(response):
+    sdk = SimpleNamespace(_INPAGE_FETCH_JS="script", _settings=SimpleNamespace(min_gap=2))
+    page = Mock(
+        evaluate=AsyncMock(return_value=json.dumps(dict(status=response, body="", retryAfter="62")))
     )
-    summary = d.summarize(snapshot([card]))
-    assert summary["loaded"] and "cards" not in summary
-    info = summary["analysis"]
-    assert info["parsed"] == 1 and info["moscow"]["status"] == "rejected"
-    item = info["examples"][0]
-    assert item["code"] == "603758" and item["retail"] == "502.00" and "gold" not in item
-    assert len(item["param"]) == 7 and not item["missing"]
+    watch = Mock(network=p.Network(10), ready=AsyncMock(), page=page)
+    binding = mcp.Binding(watch, sdk)
+    binding.last = 0
+
+    async def call(*args):
+        url = "https://api.petrovich.ru/catalog/v5/products/603758?city_code=msk&client_id=pet_site"
+        await binding.evaluate("script", [url, 4000000, 25000])
+        raise RuntimeError("приватная ошибка")
+
+    catalog = mcp.Catalog(SimpleNamespace(call_tool=call), binding)
+    with pytest.raises(p.Stop) as exc:
+        await catalog.request(dict(action="card", code="603758", found=["603758"]))
+    assert exc.value.http_status == response and exc.value.denied and exc.value.retry_after == 62
+    assert "приватная" not in str(exc.value)
+    page.evaluate.assert_awaited_once()
 
 
-@pytest.fixture
-def clock(monkeypatch):
-    now = 100.0
-
-    def advance(seconds):
-        nonlocal now
-        assert seconds >= 0
-        now += seconds
-
-    timer = SimpleNamespace(monotonic=lambda: now, time=d.time.time, sleep=advance)
-    monkeypatch.setattr(d, "time", timer)
-    return timer
-
-
-@pytest.mark.parametrize("timeout", [False, True])
-def test_one_navigation_even_on_denial(timeout, clock):
-    seen = []
-    events = d.Events()
-    result = {}
-
-    def navigate():
-        seen.append("goto")
-        events.add("document", d.TARGET, status=401)
-        if timeout:
-            raise TimeoutError
-
-    def wait(seconds):
-        seen.append(seconds)
-        clock.sleep(seconds)
-
-    d.observe(result, events, navigate, snapshot, wait, lambda: seen.append("screen"), lambda: None)
-    assert seen == ["goto", 10, "screen"] and result["navigation_count"] == 1
-    assert result["wait_s"] == result["wait_seconds"] == 10
-    assert ("navigation_error" in result) == timeout
-    assert not result["after"]["loaded"] and result["dom"]["access_denied"]
+def test_no_live_legacy_path():
+    for path in (
+        p.__file__,
+        host.__file__,
+        mcp.__file__,
+        diag.__file__,
+        "scripts/diagnose_petrovich.py",
+        "scripts/petrovich-browser.sh",
+    ):
+        text = Path(path).read_text(encoding="utf-8")
+        for legacy in (
+            "selenium",
+            "headless",
+            "chromedriver",
+            "petrovich_archive",
+            "getComputedStyle",
+            "lxml",
+            "httpx",
+            "requests.get",
+            "--no-sandbox",
+            "chromium.launch",
+            "--disable-setuid",
+        ):
+            assert legacy.lower() not in text.lower()
 
 
-def local_args():
-    return SimpleNamespace(
-        wait_seconds=15, grid=False, headless=False, binary="demo", chromedriver="demo"
+class Tools:
+    def __init__(self):
+        self.calls = []
+        self.refusal = True
+        self.invalid = False
+
+    async def request(self, action, **kw):
+        ident = kw.get("code")
+        self.calls.append(ident or action)
+        if action == "search":
+            return {"found": ["603759", "603758", "603759"], "total": 18}
+        assert action == "card"
+        if ident == "603759" and self.refusal:
+            raise p.Stop("Остановка HTTP 403", 403)
+        if self.invalid and ident == "603759":
+            raise p.SourceFormatError("Несовпадение единицы")
+        body, result = sample(ident)
+        if ident == "603759":
+            result["price_rub"] = None
+            body["data"]["product"]["price"].pop("retail")
+        return {"item": parse(body, result, ident)}
+
+
+async def test_persistent_mcp_queue_and_diagnostic(tmp_path, monkeypatch):
+    page = Tools()
+
+    async def save(key, entry, items):
+        assert len(items) <= 1
+
+    saved = {}
+
+    def new():
+        return p.Crawl(p.Network(30), "Москва", save, before=AsyncMock())
+
+    with pytest.raises(p.Stop):
+        await new().run([page], [], saved)
+    assert saved[p.PLAN][0]["queue"] == ["603758", "603759"]
+    assert set(saved) == {p.PLAN, "card-603758"}
+    page.refusal = False
+    await new().run([page], [], saved)
+    assert page.calls == ["search", "603758", "603759", "603759"]
+    with pytest.raises(p.SourceFormatError):
+        await new().run([page], [], {"12106": [{"number": 1, "state": "products"}]})
+
+    @asynccontextmanager
+    async def session(path, network):
+        assert network.owner == "control"
+        yield [page]
+
+    monkeypatch.setattr(p, "tabs", session)
+    monkeypatch.setattr(diag, "REPORT", tmp_path)
+    await diag.sample("local")
+    result = json.loads((tmp_path / "mcp.json").read_text(encoding="utf8"))
+    assert result["status"] == "control_only" and len(result["items"]) == 2
+
+
+@pytest.mark.skipif(
+    not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Нужен изолированный PostgreSQL"
+)
+async def test_mcp_partial_real_publication(flow, monkeypatch):  # noqa: F811
+    client, c = flow
+    meta = dict(sha256="control", categories=2775, complete=False)
+    monkeypatch.setattr(p, "registry", lambda: (meta, []))
+    key = "mcp" + uuid4().hex[:12]
+    monkeypatch.setitem(c.import_price.listings, key, c.import_price.listings[p.KEY])
+    sid = await c.listings.register(
+        key,
+        "Контроль " + key,
+        f"https://{key}.example/",
+        dict(p.profile(meta), adapter=key, code=key),
     )
+    page = Tools()
 
+    @asynccontextmanager
+    async def session(path, network):
+        yield [page]
 
-def network_log(resource, url, status, method="GET"):
-    request = entry(
-        "requestWillBeSent", url, request=dict(url=url, method=method), type=resource, frameId="A"
-    )
-    response = (
-        entry("loadingFailed", url, errorText="net::ERR_NAME_NOT_RESOLVED")
-        if status is None
-        else entry("responseReceived", url, type=resource, response=dict(url=url, status=status))
-    )
-    return [request, response]
+    monkeypatch.setattr(p, "tabs", session)
 
+    async def run():
+        ident = await c.jobs.enqueue(sid, "operator")
+        return ident, await consume(c, str(ident))
 
-@pytest.mark.parametrize("case", ["denied", "dns", "empty", "products"])
-def test_local_selenium_observation(tmp_path, monkeypatch, clock, case):
-    driver = MagicMock(window_handles=["tab"], capabilities={})
-    driver.get_screenshot_as_png.return_value = b"screen"
-    status = {"denied": 401, "dns": None}.get(case, 200)
-    logs, reads = [], []
-
-    @contextmanager
-    def session(args):
-        assert not args.grid and not args.headless
-        try:
-            yield driver
-        finally:
-            driver.quit()
-
-    def navigate(url):
-        driver.get_log.assert_any_call("performance")
-        clock.sleep(2)
-        logs.extend(network_log("Document", url, status))
-        if case == "dns":
-            raise RuntimeError("net::ERR_NAME_NOT_RESOLVED")
-        if case == "denied":
-            base = "https://petrovich.ru/__qrator/"
-            logs.extend(network_log("Script", base + "qauth.js", 200))
-            logs.extend(network_log("XHR", base + "validate?token=do-not-log", 403, "POST"))
-
-    def get_log(kind):
-        if kind != "performance":
-            return []
-        batch = logs.copy()
-        logs.clear()
-        return batch
-
-    def read(_):
-        reads.append(clock.monotonic())
-        # Чтение и разбор входят в интервал наблюдения, а не сдвигают следующий замер.
-        clock.sleep(0.25)
-        if case == "products" and len(reads) == 3:
-            fixture = Path(__file__).parent / "fixtures" / "petrovich" / "603758.html"
-            data = snapshot([fixture.read_text(encoding="utf-8")])
-            return dict(
-                data, roots=1, count=1, visible=1, cities=["Санкт-Петербург"], text="", notice=""
-            )
-        return dict(snapshot(), roots=0, count=0, visible=0)
-
-    monkeypatch.setattr(d, "chrome", session)
-    driver.get.side_effect = navigate
-    driver.get_log.side_effect = get_log
-    driver.execute_script.side_effect = read
-    result, events = {}, d.Events()
-    path = tmp_path / "screen.png"
-    d.selenium_case(local_args(), result, events, path)
-
-    driver.set_page_load_timeout.assert_called_once_with(30)
-    driver.get.assert_called_once_with(d.TARGET)
-    driver.quit.assert_called_once()
-    assert path.read_bytes() == b"screen" and result["navigation_count"] == 1
-    assert result["navigation_s"] == 2 and result["wait_s"] == result["wait_seconds"] == 15
-    assert reads == [102, 112, 117]
-    assert [result[k]["since_navigation_s"] for k in ("dom", "at_10s", "after")] == [0, 10, 15]
-    assert not result["at_10s"]["loaded"]
-    after = result["after"]
-    assert after["loaded"] == (case == "products")
-    assert events.items[0]["main"] and events.items[0]["status"] == status
-    assert "do-not-log" not in json.dumps([events.items, result])
-    if case == "denied":
-        assert [(e["type"], e["status"]) for e in events.items] == [
-            ("document", 401),
-            ("script", 200),
-            ("xhr", 403),
-        ]
-        assert events.items[-1]["path"] == "/__qrator/validate"
-    elif case == "dns":
-        assert (
-            result["navigation_error"] == events.items[0]["error"] == "net::ERR_NAME_NOT_RESOLVED"
-        )
-    elif case == "empty":
-        assert after["access_denied"] and after["unique_codes"] == 0
-    else:
-        assert after["unique_codes"] == after["analysis"]["parsed"] == 1
-        assert after["analysis"]["moscow"]["status"] == "rejected"
-        assert after["analysis"]["examples"][0]["code"] == "603758"
-
-
-def test_local_chrome_quits_on_error(monkeypatch):
-    # Проверяем настоящий finally менеджера chrome без зависимости от установки Selenium.
-    webdriver = MagicMock()
-    driver = webdriver.Chrome.return_value
-    monkeypatch.setitem(sys.modules, "selenium", SimpleNamespace(webdriver=webdriver))
-    monkeypatch.setitem(sys.modules, "selenium.webdriver.chrome.service", MagicMock())
-    with pytest.raises(RuntimeError, match="Сбой"):
-        with d.chrome(local_args()) as session:
-            assert session is driver
-            raise RuntimeError("Сбой")
-    driver.quit.assert_called_once()
-    webdriver.Remote.assert_not_called()
-
-
-def test_temporary_denial():
-    assert d.access_denied("Доступ временно\nограничен")
-    assert d.access_denied("Доступ к сайту временно ограничен")
-    assert not d.access_denied("Доступ открыт")
-
-
-def test_unanswered_requests():
-    class Req:
-        resource_type = "fetch"
-        url = d.TARGET + "?s=test-secret"
-        method = "POST"
-
-    events = d.Events()
-    events.requested(Req())
-    events.close_pending()
-    tracker = d.Performance(events)
-    tracker.consume(
-        [
-            {
-                "message": json.dumps(
-                    {
-                        "message": {
-                            "method": "Network.requestWillBeSent",
-                            "params": dict(
-                                requestId="x", request=dict(url=Req.url, method="POST"), type="XHR"
-                            ),
-                        }
-                    }
+    async def state():
+        async with c.engine.connect() as db:
+            rows = (
+                await db.execute(
+                    select(
+                        offers.c.source_item_key,
+                        offers.c.id,
+                        offers.c.product_id,
+                        offers.c.current_version_id,
+                        versions.c.retail_price,
+                    )
+                    .join(versions, versions.c.id == offers.c.current_version_id)
+                    .where(offers.c.source_id == sid)
                 )
-            }
-        ]
+            ).all()
+            return {r.source_item_key: r for r in rows}
+
+    ident = await c.jobs.enqueue(sid, "operator")
+    with pytest.raises(p.Stop, match="403"):
+        await consume(c, str(ident))
+    failed = await c.jobs.get(ident)
+    assert failed["status"] == "failed" and not await state()
+    assert failed["progress"]["cards_saved"] == 1
+    assert (await c.listings.latest(sid))["can_resume"]
+    page.refusal = False
+    assert await c.listings.control(ident, "operator", True) == ident
+    accepted = await consume(c, str(ident))
+    assert accepted["status"] == "succeeded", accepted
+    assert page.calls == ["search", "603758", "603759", "603759"]
+    progress = accepted["progress"]
+    assert progress["incomplete"] and progress["completed"] == 0 and progress["cards_saved"] == 2
+    assert (
+        progress["retail_prices"] == 1
+        and progress["missing_prices"] == 1
+        and progress["pairs"] == 12
     )
-    tracker.close_pending()
-    assert [x["type"] for x in events.items] == ["fetch", "xhr"]
-    assert all(x["status"] is None and x["pending"] for x in events.items)
-    assert "test-secret" not in json.dumps(events.items)
-
-
-def test_minimal_fragment():
-    markup = """<div data-item-code="1" onclick="do-not-log">
-        <a data-test="product-link" href="/product/1/?token=do-not-log">Кран</a>
-        <script>do-not-log</script><img src="do-not-log">
-        <input value="do-not-log"><!--do-not-log--></div>"""
-    excerpt = d.excerpt(snapshot([markup]))
-    assert 'href="/product/1/"' in excerpt and 'data-item-code="1"' in excerpt
-    assert "Кран" in excerpt and "do-not-log" not in excerpt
-    error = dict(snapshot(), text="Доступ запрещён <term> 192.0.2.1 token=do-not-log")
-    excerpt = d.excerpt(error)
-    assert "Доступ запрещён &lt;term&gt;" in excerpt and "do-not-log" not in excerpt
-    assert "192.0.2.1" not in excerpt
-
-
-@pytest.mark.parametrize("wait", [None, 15])
-def test_cli_measurements(tmp_path, monkeypatch, clock, wait):
-    args = ["diagnose", "--driver", "selenium", "--binary", "demo", "--chromedriver", "demo"]
-    if wait:
-        args.extend(["--wait-seconds", str(wait)])
-    monkeypatch.setattr(sys, "argv", args)
-    monkeypatch.setattr(d, "OUTPUT", tmp_path)
-
-    def scenario(args, result, events, path):
-        def navigate():
-            events.add("document", d.TARGET, status=401, main=True)
-            events.add("xhr", "https://petrovich.ru/__qrator/validate?token=do-not-log", status=403)
-
-        d.observe(
-            result,
-            events,
-            navigate,
-            snapshot,
-            clock.sleep,
-            lambda: None,
-            lambda: None,
-            args.wait_seconds,
-            path.with_name("fragment.html"),
-        )
-
-    monkeypatch.setattr(d, "selenium_case", scenario)
-    assert d.main() == 0
-    report = next(tmp_path.glob("*/result.json"))
-    result = json.loads(report.read_bytes())
-    assert result["wait_s"] == (wait or 10)
-    assert ("at_10s" in result) == bool(wait)
-    assert result["qrator"]["observed"] and result["qrator"]["statuses"] == [403]
-    assert report.with_name("fragment.html").is_file()
-    assert "do-not-log" not in report.with_name("events.json").read_text(encoding="utf-8")
+    first = await state()
+    assert len(first) == 2 and first["603758"].retail_price == 502
+    assert first["603759"].retail_price is None
+    assert not (await c.listings.latest(sid))["can_resume"]
+    assert (await c.catalog.get_source(sid))["next_refresh_at"] is None
+    assert (await run())[1]["status"] == "succeeded"
+    assert await state() == first
+    page.invalid = True
+    partial_id, partial = await run()
+    assert partial["progress"]["cards_failed"] == 1 and partial["progress"]["pending_cards"] == 1
+    assert await state() == first
+    assert (await c.listings.latest(sid))["can_resume"]
+    page.invalid = False
+    resumed = await c.listings.control(partial_id, "operator", True)
+    result = await consume(c, str(resumed))
+    assert result["status"] == "succeeded" and await state() == first
+    assert (await c.catalog.get_source(sid))["refresh_interval_hours"] == 0

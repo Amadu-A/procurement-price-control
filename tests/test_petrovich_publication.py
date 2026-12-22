@@ -25,6 +25,7 @@ from app.infrastructure.database.schema import (
     versions,
 )
 from app.infrastructure.sources import petrovich as p
+from scripts import petrovich_archive
 from tests.test_petrovich import CARD, CAT, parsed
 from tests.test_petrovich_postgres import index, reconcile
 from tests.test_postgres import consume, flow  # noqa: F401
@@ -154,6 +155,7 @@ async def test_partial_category_and_single_price_history(flow, monkeypatch):  # 
         return "products", None, [pipe]
 
     monkeypatch.setattr(p, "tabs", tabs)
+    monkeypatch.setattr(p, "Crawl", petrovich_archive.Crawl)
     monkeypatch.setattr(p.Crawl, "open", open_page)
 
     async def run():

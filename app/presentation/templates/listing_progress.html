@@ -24,6 +24,18 @@
   Уникальных кодов · <span data-listing-metric="unique_codes">{{ data.unique_codes|default(0) }}</span> ·
   Дублей · <span data-listing-metric="duplicates">{{ data.duplicates|default(0) }}</span>
 </div>
+{% if data.limitation %}<div>{{ data.limitation }}</div>{% endif %}
+<div>
+  Карточек запрошено · <span data-listing-metric="cards_requested">{{ data.cards_requested|default(0) }}</span> ·
+  Сохранено до публикации · <span data-listing-metric="cards_saved">{{ data.cards_saved|default(0) }}</span> ·
+  Ошибок · <span data-listing-metric="cards_failed">{{ data.cards_failed|default(0) }}</span> ·
+  Осталось · <span data-listing-metric="pending_cards">{{ data.pending_cards|default(0) }}</span>
+</div>
+<div>
+  Характеристик MCP · <span data-listing-metric="specs">{{ data.specs|default(0) }}</span> ·
+  Значений · <span data-listing-metric="pairs">{{ data.pairs|default(0) }}</span> ·
+  Без характеристик · <span data-listing-metric="no_specs">{{ data.no_specs|default(0) }}</span>
+</div>
 <div>
   С розничной ценой · <span data-listing-metric="retail_prices">{{ data.retail_prices|default('—') }}</span> ·
   Без цены · <span data-listing-metric="missing_prices">{{ data.missing_prices|default('—') }}</span>
@@ -38,7 +50,7 @@
 {{ retry_notice(data) }}
 {% if data.failures %}
   <details>
-    <summary>Ошибки категорий</summary>
+    <summary>Ошибки категорий и карточек</summary>
     {% for failure in data.failures %}<p>{{ failure.category or failure.url }} · стр. {{ failure.page }} · {{ failure.error }}</p>{% endfor %}
   </details>
 {% endif %}

@@ -96,7 +96,12 @@ class Listings:
             )
             if profile["adapter"] == PETROVICH:
                 # Маркер принадлежит этой серии. Шаблон и прежний срок не активируют план.
-                activated = bool(old and old["config"].get("listing_activated") is True)
+                activated = bool(
+                    old
+                    and old["config"].get("listing_activated") is True
+                    and old["config"].get("parser_version")
+                    == profile["config"].get("parser_version")
+                )
                 profile = {
                     **profile,
                     "refresh_interval_hours": 168 if activated else 0,
@@ -364,6 +369,12 @@ class Listings:
     async def _resumable(conn, last) -> list[str]:
         """Проверяем те же сроки и непрерывность, что при восстановлении, без чтения товаров."""
         partial = last["status"] == "succeeded" and last["progress"].get("incomplete")
+        if (
+            partial
+            and last["progress"].get("coverage") == "control"
+            and not last["progress"].get("pending_cards")
+        ):
+            return []
         if not partial and last["status"] not in ("failed", "cancelled"):
             return []
         page = listing_pages.c
@@ -397,6 +408,10 @@ class Listings:
                 invalid.add(key)
             if not following:
                 closed.add(key)
+        if last["progress"].get("coverage") == "control" and (
+            "control-plan" not in closed or "control-plan" in invalid
+        ):
+            return []
         return [key for key in counts if key not in invalid and (not partial or key in closed)]
 
     @staticmethod

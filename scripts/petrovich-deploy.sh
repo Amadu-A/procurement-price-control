@@ -10,7 +10,7 @@ petrovich_idle() {
     # Старый обработчик ещё не участвует в файловой блокировке. Смотрим только ready,
     # без открытия вкладки, без чтения магазина и без требования уже новой ревизии.
     if ! flock -n .runtime/browser.lock true; then
-        timeout 10 .runtime/venv/bin/python -m scripts.check_petrovich_moscow --idle >/dev/null ||
+        timeout 10 python3 -B -m scripts.check_petrovich_moscow --idle >/dev/null ||
             petrovich_defer "браузер занят или не подтвердил готовность"
     fi
 }

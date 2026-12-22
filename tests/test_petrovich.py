@@ -14,7 +14,7 @@ from app.application.source_ports import SourceFormatError
 from app.domain.source_schedule import next_check
 from app.domain.specification_prices import PriceUnavailable, source_tariffs
 from app.domain.specification_quantities import order_units
-from app.infrastructure.sources import petrovich as p
+from scripts import petrovich_archive as p
 
 FIXTURES = Path(__file__).parent / "fixtures" / "petrovich"
 CARD = (FIXTURES / "603758.html").read_text(encoding="utf-8")

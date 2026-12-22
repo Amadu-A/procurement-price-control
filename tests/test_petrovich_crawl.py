@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.infrastructure.sources import petrovich as p
+from tests import petrovich_simulation as p
 from tests.test_petrovich import CAT, Page, screen
 
 

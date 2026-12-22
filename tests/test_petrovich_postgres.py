@@ -26,6 +26,7 @@ from app.infrastructure.database.schema import (
 )
 from app.infrastructure.sources import petrovich as p
 from app.workers.imports import cleanup_listings, run_listing
+from scripts import petrovich_archive
 from tests.test_petrovich import CAT, parsed
 from tests.test_postgres import consume, create_supplier, flow, ok, upload  # noqa: F401
 
@@ -292,6 +293,7 @@ async def test_import_restart_schedule(flow, xlsx, monkeypatch):  # noqa: F811
         return "products", None, batch
 
     monkeypatch.setattr(p, "tabs", tabs)
+    monkeypatch.setattr(p, "Crawl", petrovich_archive.Crawl)
     monkeypatch.setattr(p.Crawl, "open", open_page)
 
     async def run(ident):

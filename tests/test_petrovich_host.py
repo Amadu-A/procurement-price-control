@@ -12,6 +12,7 @@ import pytest
 from app.infrastructure.sources import petrovich as p
 from app.infrastructure.sources import petrovich_host as host
 from app.infrastructure.sources.http import retry_delay
+from tests import petrovich_simulation as simulation
 from tests.test_petrovich import CAT, Page, screen
 
 PROFILE = "https://api.petrovich.ru/user/v1.0/profile"
@@ -82,7 +83,9 @@ async def test_first_denial_stops_next_navigation(watch, status, url, method):
     watch.response(response(status, url + "?redact_me", "xhr", method))
     watch.response(response(403))
     with pytest.raises(p.Stop) as exc:
-        await p.Crawl(watch.network, "Москва", None).fetch(watch.page, CAT, 1, CAT.url, set())
+        await simulation.Crawl(watch.network, "Москва", None).fetch(
+            watch.page, CAT, 1, CAT.url, set()
+        )
     assert exc.value.http_status == status and exc.value.retry_after == 120
     assert not exc.value.temporary and "redact_me" not in str(exc.value)
     assert not watch.network.report["profile_401"]
@@ -186,7 +189,7 @@ async def test_failure_during_home_dom_check_wins_over_stale_success(watch):
 
 
 async def test_navigation_timeout_is_not_reported_as_a_denial(watch):
-    watch.page.goto.side_effect = p.BrowserTimeout("private")
+    watch.page.goto.side_effect = host.BrowserTimeout("private")
     with pytest.raises(p.Stop, match="Таймаут") as error:
         await watch.home()
     assert not error.value.denied and error.value.http_status is None
@@ -205,16 +208,18 @@ async def test_denial_after_two_pages_keeps_checkpoints_without_retries(monkeypa
         return document
 
     async def observe(page, *_):
-        number = p.page_number(CAT, page.url)
+        number = simulation.page_number(CAT, page.url)
         card = screen()["cards"][0].replace('page="0"', f'page="{number - 1}"')
         next_page = f'<div><a data-test="products-next-button" href="?p={number}"></a></div>'
         return screen(cards=[card.replace("603758", str(number))], pagination=next_page)
 
-    monkeypatch.setattr(p, "observe", observe)
+    monkeypatch.setattr(simulation, "observe", observe)
     watch.page.goto.side_effect = navigate
     stored = {}
     with pytest.raises(p.Stop, match="HTTP 403"):
-        await p.Crawl(watch.network, "Москва", AsyncMock()).run([watch.page], [CAT], stored)
+        await simulation.Crawl(watch.network, "Москва", AsyncMock()).run(
+            [watch.page], [CAT], stored
+        )
     assert watch.page.goto.await_count == 3
     assert [entry["number"] for entry in stored[CAT.external_id]] == [1, 2]
     assert stored[CAT.external_id][-1]["next"] == CAT.url + "?p=2"
@@ -229,7 +234,7 @@ async def test_interstitial_with_http_200_is_not_empty(watch, reason):
     document.headers["x-correlation-id"] = "private-trace"
     watch.response(document)
     with pytest.raises(p.Stop) as error:
-        await p.Crawl(watch.network, "Москва", None).fetch(page, CAT, 1, CAT.url, set())
+        await simulation.Crawl(watch.network, "Москва", None).fetch(page, CAT, 1, CAT.url, set())
     assert error.value.denied and error.value.http_status == 200
     assert error.value.retry_after == 120 and error.value.response_id
     assert "private-trace" not in repr(watch.network.document)
@@ -241,9 +246,11 @@ async def test_final_document_401_even_with_old_cards(watch, monkeypatch):
     denied = response(401, CAT.url)
     watch.response(denied)
     watch.page.goto.return_value = denied
-    monkeypatch.setattr(p, "observe", AsyncMock(return_value=screen()))
+    monkeypatch.setattr(simulation, "observe", AsyncMock(return_value=screen()))
     with pytest.raises(p.Stop) as exc:
-        await p.Crawl(watch.network, "Москва", None).fetch(watch.page, CAT, 1, CAT.url, set())
+        await simulation.Crawl(watch.network, "Москва", None).fetch(
+            watch.page, CAT, 1, CAT.url, set()
+        )
     assert exc.value.http_status == 401 and exc.value.retry_after == 120
     watch.page.goto.assert_not_awaited()
 
@@ -268,6 +275,12 @@ async def test_control_session_stays_in_four_categories(monkeypatch, watch):
     cats = [p.Category(i, i, p.SITE + f"catalog/{i}/", (i,)) for i in ids]
     monkeypatch.setattr(p, "registry", lambda: ({"sha256": "test"}, cats))
     monkeypatch.setattr(host, "browser", session)
+
+    @asynccontextmanager
+    async def tools(page):
+        yield host.mcp.Catalog(None, None)
+
+    monkeypatch.setattr(host.mcp, "catalog", tools)
     watch.home = AsyncMock()
     reader = asyncio.StreamReader()
     reader.feed_data(b'{"action":"page","category":"999"}\n')
