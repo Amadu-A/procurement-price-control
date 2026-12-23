@@ -50,6 +50,8 @@ from app.infrastructure.database.specification import SpecificationCatalog
 from app.infrastructure.database.specification_jobs import SpecificationJobs
 from app.infrastructure.database.term_observations import Observations
 from app.infrastructure.database.term_registry import Registry
+from app.infrastructure.database.vi_rate import RequestWindow
+from app.infrastructure.database.vi_sync import ProductSync
 from app.infrastructure.kimi import KimiClient
 from app.infrastructure.mapper import Mapper
 from app.infrastructure.source_credentials import CredentialsCipher
@@ -172,7 +174,11 @@ class Container:
         santech = SantechParser(settings)
         generic = GenericParser(settings)
         cipher = CredentialsCipher(settings.supplier_credentials_key.get_secret_value())
-        self.vi = OpenAPI(settings.vi_openapi_token, settings.http_timeout_seconds)
+        self.vi = OpenAPI(
+            settings.vi_openapi_token, settings.http_timeout_seconds, window=RequestWindow(settings)
+        )
+        self.import_store.vi_sync_enabled = settings.vi_products_sync_enabled
+        self.vi_sync = ProductSync(self.import_store, self.vi, settings)
         self.offer_prices = OfferPrices(self.import_store)
         self.refresh_offer_quote = RefreshOfferQuote(self.offer_prices, self.vi.quote)
         self.spec_jobs = SpecificationJobs(self.jobs)

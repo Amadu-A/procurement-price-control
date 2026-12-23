@@ -1725,6 +1725,12 @@ class Catalog:
             .where(jobs.c.status.in_(("running", "queued")), listing)
             .cte()
         )
+        products_log = (
+            select(operations.c.id)
+            .where(operations.c.action == "vi_products")
+            .order_by(operations.c.id.desc())
+            .limit(1)
+        )
         recent = select(operations.c.id).order_by(operations.c.id.desc()).limit(200)
         rows = await self.rows(
             select(
@@ -1748,8 +1754,12 @@ class Catalog:
             )
             .outerjoin(jobs, jobs.c.id == operations.c.job_id)
             .outerjoin(active, active.c.id == operations.c.id)
-            .where(operations.c.id.in_(union_all(recent, select(active.c.id))))
-            .order_by(active.c.id.is_not(None).desc(), operations.c.id.desc())
+            .where(operations.c.id.in_(union_all(recent, select(active.c.id), products_log)))
+            .order_by(
+                active.c.id.is_not(None).desc(),
+                operations.c.id.in_(products_log).desc(),
+                operations.c.id.desc(),
+            )
             .limit(200)
         )
         for row in rows:

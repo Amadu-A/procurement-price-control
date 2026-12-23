@@ -171,7 +171,12 @@ def estimate(
         or unit.casefold() != offer["product_unit"].casefold()
     ):
         missing.append("Единицы товара и потребности не подтверждены")
-    if offer.get("available_quantity") is not None and purchase > offer["available_quantity"]:
+    terms = offer.get("source_terms") or {}
+    if (
+        offer.get("available_quantity") is not None
+        and purchase > offer["available_quantity"]
+        and not (terms.get("vi_products") and terms.get("order"))
+    ):
         missing.append("Недостаточно доступного количества")
     if offer.get("required_delivery_date"):
         lead = offer.get("lead_time_days")

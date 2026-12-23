@@ -223,6 +223,7 @@ async def run() -> None:
                         tasks.create_task(dictionary_jobs(container))
                         tasks.create_task(enrich_catalog(container))
                         tasks.create_task(public_prices(container))
+                        tasks.create_task(supplement_vi(container))
                         tasks.create_task(adl_currency(container))
                     raise ConnectionError("Канал обработчика закрылся")
             except Exception as error:
@@ -230,6 +231,23 @@ async def run() -> None:
                 await asyncio.sleep(5)
     finally:
         await container.engine.dispose()
+
+
+async def supplement_vi(container: Container):
+    """Отдельный цикл не занимает потребителя импорта, аренда фиксируется на одну страницу."""
+    expire_at = 0
+    while True:
+        try:
+            now = asyncio.get_running_loop().time()
+            if now >= expire_at:
+                await container.vi_sync.expire()
+                expire_at = now + 60
+            await container.terms.pin()
+            worked = await container.vi_sync.step()
+        except Exception as exc:
+            logger.error("Дополнение ВИ приостановлено (%s)", type(exc).__name__)
+            worked = False
+        await asyncio.sleep(0.05 if worked else 3)
 
 
 async def adl_currency(container: Container):

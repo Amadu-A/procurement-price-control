@@ -91,13 +91,20 @@
           {% if offer.terms_source_terms.rub_per_cny %}{{ entry('Курс прайса',offer.terms_source_terms.rub_per_cny ~ ' ₽/CNY') }}{% endif %}
         {% endif %}
         {% if offer.source_kind == 'openapi' %}{{ entry('Регион каталога','Москва') }}
+          {% if offer.vi_state %}
+            {{ entry('Источник','Дополнение ВИ · products') }}
+            {% if offer.vi_state.status == 'order' %}{{ entry('Поставка','Под заказ · ' ~ offer.vi_state.delivery.split('-')|reverse|join('.')) }}{% endif %}
+            {% if offer.vi_state.warehouse is none %}{{ entry('Остаток на складе','Не указан') }}{% endif %}
+            {% if offer.quote_seen %}{{ entry('Проверено',offer.quote_seen|local_moment('Europe/Moscow') ~ ' МСК') }}{% endif %}
+            {% if offer.vi_until %}{{ entry('Подтверждение до',offer.vi_until|local_moment('Europe/Moscow') ~ ' МСК') }}{% endif %}
+          {% endif %}
           {% if offer.quote_region and offer.quote_region != '0c5b2444-70a0-4932-980c-b4dc0d3f02b5' %}{{ entry('Регион оптовой цены',offer.quote_region) }}{% endif %}
         {% else %}{{ entry('Регион цены',offer.price_region) }}{% endif %}
         {% if not (offer.terms_source_terms and offer.terms_source_terms.adl) %}
-        {% if offer.terms_available_quantity is not none %}{{ entry('В наличии','%g'|format(offer.terms_available_quantity) ~ (' ' ~ offer.terms_price_unit if offer.terms_price_unit else '')) }}{% elif offer.raw_available_quantity %}{{ entry('В наличии',('Более ' ~ offer.raw_available_quantity[1:]|trim) if offer.raw_available_quantity.startswith('>') else offer.raw_available_quantity) }}{% endif %}
+        {% if offer.terms_available_quantity is not none %}{{ entry('В наличии','%g'|format(offer.terms_available_quantity) ~ (' ' ~ offer.terms_price_unit if offer.terms_price_unit else '')) }}{% elif offer.raw_available_quantity and not offer.vi_state %}{{ entry('В наличии',('Более ' ~ offer.raw_available_quantity[1:]|trim) if offer.raw_available_quantity.startswith('>') else offer.raw_available_quantity) }}{% endif %}
         {% endif %}
         {% if offer.terms_lead_time_days is not none %}{{ entry('Срок поставки',offer.terms_lead_time_days|days) }}{% else %}{{ entry('Срок поставки',offer.raw_lead_time_days) }}{% endif %}
-        {% if offer.delivery_dates %}{% for key,label in [('pickup','Самовывоз'),('courier','Курьерская доставка')] %}{% if offer.delivery_dates.get(key) %}{{ entry(label,offer.delivery_dates[key][:10].split('-')|reverse|join('.')) }}{% endif %}{% endfor %}{% endif %}
+        {% if offer.delivery_dates %}{% for key,label in [('pickup','Самовывоз'),('courier','Курьерская доставка')] %}{% if offer.delivery_dates.get(key) and not offer.delivery_dates[key].startswith('0001-') %}{{ entry(label,offer.delivery_dates[key][:10].split('-')|reverse|join('.')) }}{% endif %}{% endfor %}{% endif %}
         {% if group.offers|length > 1 %}{{ entry('Артикул',offer.supplier_article) }}{% endif %}
         {{ entry('ЕНС',offer.ens_number) }}{{ entry('JDE',offer.jde_number) }}
         {% set terms = offer.terms_source_terms or {} %}

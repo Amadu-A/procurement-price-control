@@ -102,6 +102,11 @@ class Settings(BaseSettings):
     supplier_credentials_key: SecretStr = SecretStr("")
     vi_openapi_token: SecretStr = SecretStr("")
     vi_catalog_timeout_seconds: int = Field(default=7200, ge=900, le=21600)
+    vi_openapi_rpm: int = Field(default=90, ge=1, le=100)
+    vi_openapi_max_inflight: int = Field(default=1, ge=1, le=1)
+    vi_openapi_interval_seconds: float = Field(default=2.05, ge=0.67, le=60)
+    vi_products_page_size: int = Field(default=40, ge=1, le=40)
+    vi_products_sync_enabled: bool = False
     session_https_only: bool
     app_public_origin: str
     onec_mapper_origin: str
@@ -189,6 +194,8 @@ class Settings(BaseSettings):
         for name in ("spec_extracting_key", "spec_mapper_key"):
             if getattr(self, name).get_secret_value():
                 self.check_secret(name)
+        if self.vi_products_sync_enabled:
+            self.check_secret("vi_openapi_token")
         if self.onec_api_key.get_secret_value():
             self.check_secret("onec_api_key")
         if self.rabbitmq_vhost == "/" or self.rabbitmq_user.lower() in {

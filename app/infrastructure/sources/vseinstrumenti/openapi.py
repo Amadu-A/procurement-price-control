@@ -3,7 +3,7 @@
 
 import json
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from time import monotonic, sleep
@@ -18,16 +18,19 @@ from app.infrastructure.sources.vseinstrumenti.catalog_parser import MAX_ZIP, in
 
 
 class OpenAPI:
-    def __init__(self, token: SecretStr, timeout: int, transport=PinnedTransport) -> None:
+    def __init__(
+        self, token: SecretStr, timeout: int, transport=PinnedTransport, *, window=None
+    ) -> None:
         self.token = token
         self.timeout = timeout
         self.transport = transport
         self.lock = Lock()
-        self.slots = BoundedSemaphore(2)
+        self.window = window
+        self.slots = BoundedSemaphore(1)
         self.next_request = 0.0
 
     def throttle(self) -> None:
-        # В API и воркере по одному клиенту, каждый делает до 30 запросов в минуту.
+        # Только автономные тестовые клиенты. Рабочий клиент использует окно БД.
         with self.lock:
             wait = self.next_request - monotonic()
             if wait > 0:
@@ -62,10 +65,37 @@ class OpenAPI:
                     timeout=self.timeout,
                 ) as client,
             ):
+                cycle = source.get("_vi_cycle")
                 for attempt in range(2):
-                    self.throttle()
-                    with client.stream("GET", url, params=params, headers=headers) as result:
+                    if not self.window:
+                        self.throttle()
+                    with ExitStack() as stack:
+                        note = stack.enter_context(
+                            self.window.slot(method, cycle) if self.window else nullcontext()
+                        )
+                        try:
+                            result = stack.enter_context(
+                                client.stream("GET", url, params=params, headers=headers)
+                            )
+                        except (httpx.TimeoutException, httpx.NetworkError):
+                            if method == "products" and not cycle and not attempt:
+                                if note:
+                                    note(None, 2)
+                                else:
+                                    sleep(2)
+                                continue
+                            raise
                         status = result.status_code
+                        if note:
+                            cooldown = (
+                                max(
+                                    60 if status == 429 else 2,
+                                    retry_delay(result.headers.get("Retry-After")),
+                                )
+                                if status == 429 or status >= 500
+                                else 0
+                            )
+                            note(status, cooldown)
                         if status == 200 or (
                             status == 304 and any(k.startswith("If-") for k in headers)
                         ):
@@ -98,10 +128,16 @@ class OpenAPI:
                                 status,
                                 temporary=False,
                             )
-                        if method != "catalog" and attempt == 0 and status in (429, 502, 503, 504):
+                        if (
+                            not cycle
+                            and method != "catalog"
+                            and attempt == 0
+                            and status in (429, 500, 502, 503, 504)
+                        ):
                             delay = retry_delay(result.headers.get("Retry-After"))
-                            if delay <= 30:
-                                sleep(delay)
+                            if delay <= 30 and (not note or status != 429):
+                                if not note:
+                                    sleep(delay)
                                 continue
                         raise SourceAccessError(
                             f"OpenAPI /v1/{method} вернул HTTP {status}",

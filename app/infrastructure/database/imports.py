@@ -213,6 +213,7 @@ def observed_quotes(source_id, keys=None):
         .where(
             observations.c.id >= offers.c.identity_from_item,
             observations.c.source_id == source_id,
+            offers.c.vi_state.is_(None) | (offers.c.vi_until > func.now()),
             observations.c.is_primary,
             raw.has_key("products"),
         )
@@ -510,7 +511,9 @@ class Publisher:
             )
         if not recovery and not listing:
             if source["full_catalog"] or source["kind"] == "openapi":
-                totals["disabled_items"] = await self.disable_missing(conn, source["id"], links)
+                totals["disabled_items"] = await self.disable_missing(
+                    conn, source["id"], links, vi=source["kind"] == "openapi"
+                )
             await supersede(conn, source, links)
             await refresh_file_changes(conn, price_id, previous_id)
         if affected:
@@ -548,11 +551,16 @@ class Publisher:
         )
         return {**parsed.counts, **totals}
 
-    async def disable_missing(self, conn: AsyncConnection, source_id: UUID, links: dict) -> int:
+    async def disable_missing(
+        self, conn: AsyncConnection, source_id: UUID, links: dict, *, vi=False
+    ) -> int:
         """Новая версия ещё не видна статистике PostgreSQL. Сверяем уже построенный набор ключей."""
         active = select(offers.c.id, offers.c.source_item_key).where(
             offers.c.source_id == source_id, offers.c.is_available_in_source.is_(True)
         )
+        if vi:
+            # Подтверждённое дополнение не принадлежало предыдущему XML.
+            active = active.where(offers.c.vi_state.is_(None))
         missing = []
         async with conn.stream(active.execution_options(yield_per=8192)) as stream:
             async for ident, key in stream:
@@ -567,7 +575,22 @@ class Publisher:
                     offers.c.id.in_(batch),
                     offers.c.is_available_in_source.is_(True),
                 )
-                .values(is_available_in_source=False, updated_at=func.now())
+                .values(
+                    is_available_in_source=False,
+                    updated_at=func.now(),
+                    **(
+                        {
+                            "vi_state": {
+                                "status": "pending",
+                                "effective_quantity": "0",
+                                "source": "xml",
+                            },
+                            "vi_until": None,
+                        }
+                        if vi
+                        else {}
+                    ),
+                )
             )
             count += result.rowcount
         return count
@@ -638,6 +661,9 @@ class Publisher:
                 "source_group_path": " / ".join(val.get("category_path", [])) or None,
                 "product_url": val.get("info_url"),
             }
+            supplement = row.get("vi_state")
+            if source["kind"] == "openapi":
+                offer_values.update(vi_state=supplement, vi_until=row.get("vi_until"))
             if listing:
                 offer_values["last_seen_at"] = listing_time(row)
             if not old:
@@ -677,7 +703,15 @@ class Publisher:
             # Опубликованный JSONL — локальный прайс. Тип web направляет утверждение
             # спецификации на повторную проверку интернет-страницы продавца.
             direct_web = source["kind"] == "web" and not listing
-            commercial = price_record(val, "web" if direct_web else "price_list")
+            commercial = price_record(
+                val, "openapi_products" if supplement else "web" if direct_web else "price_list"
+            )
+            if supplement:
+                commercial["source_terms"] = {
+                    "vi_products": True,
+                    "region": supplement["region"],
+                    "order": supplement["status"] == "order",
+                }
             if row["raw"].get("source_terms"):
                 commercial["source_terms"] = row["raw"]["source_terms"]
             descriptive = {
@@ -687,7 +721,7 @@ class Publisher:
             }
             observed = quotes.get(ident)
             if observed and (
-                observed.params != row["raw"].get("param")
+                (observed.params is not None and observed.params != row["raw"].get("param"))
                 or any(
                     # Единица только из /products сама по себе не меняет упаковку XML.
                     getattr(observed, field) != commercial[field]
@@ -702,7 +736,12 @@ class Publisher:
                 and key not in reset
                 and observed.region == source["config"].get("region_id", MOSCOW)
             ):
-                descriptive.update(quote_terms(commercial, observed.product, key, observed.region))
+                if any(
+                    (observed.product.get("prices") or {}).get(k) for k in ("price", "basePrice")
+                ):
+                    descriptive.update(
+                        quote_terms(commercial, observed.product, key, observed.region)
+                    )
             signature = commercial_hash(commercial, descriptive)
             if old:
                 description = hash(

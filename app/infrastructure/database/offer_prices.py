@@ -27,6 +27,7 @@ from app.infrastructure.database.schema import (
     suppliers,
     versions,
 )
+from app.infrastructure.database.vi_publish import publish_page
 
 # Индекс последних исходных строк позволяет найти предыдущую корректную цену даже при пропуске в новом файле.
 _RECOVERY = text("""
@@ -42,7 +43,7 @@ _RECOVERY = text("""
           AND CASE WHEN p.value ~ '^[+]?[0-9]{1,16}([.][0-9]{1,8})?$' THEN p.value::numeric > 0 ELSE false END
         ORDER BY i.id DESC LIMIT 1
     ) original ON true
-    WHERE o.source_id = :source_id
+    WHERE o.source_id = :source_id AND o.vi_state IS NULL
 """)
 _SWITCH = text("""
     UPDATE supplier_offers o SET current_version_id = p.version_id
@@ -88,7 +89,9 @@ class OfferPrices:
             current = (
                 (
                     await conn.execute(
-                        select(versions)
+                        select(
+                            versions, offers.c.vi_state, offers.c.updated_at.label("offer_updated")
+                        )
                         .join(offers, offers.c.current_version_id == versions.c.id)
                         .join(products, products.c.id == offers.c.product_id)
                         .join(sources, sources.c.id == offers.c.source_id)
@@ -102,10 +105,32 @@ class OfferPrices:
             )
             if current is None or source["adapter"] != ADAPTER:
                 raise Conflict("Предложение или настройки OpenAPI изменились")
+            if current["offer_updated"] > observed_at:
+                raise Conflict("Уже получены более свежие данные ВИ")
+            if current["vi_state"] is not None:
+                summary = await publish_page(
+                    conn,
+                    self.imports.publisher,
+                    source,
+                    job["id"],
+                    sku,
+                    {sku: product},
+                    observed_at,
+                    manual=True,
+                )
+                await self.jobs.finish(
+                    conn,
+                    job,
+                    summary=dict(
+                        summary, sku=sku, region_id=region, observed_at=observed_at.isoformat()
+                    ),
+                )
+                return
             commercial = {
                 k: v
                 for k, v in current.items()
-                if k not in {"id", "offer_id", "value_hash", "created_at"}
+                if k
+                not in {"id", "offer_id", "value_hash", "created_at", "vi_state", "offer_updated"}
             }
             extra = quote_terms(commercial, product, sku, region)
             signature = commercial_hash(commercial, extra)
@@ -125,7 +150,7 @@ class OfferPrices:
                 await conn.execute(
                     update(offers)
                     .where(offers.c.id == job["offer_id"])
-                    .values(current_version_id=version_id)
+                    .values(current_version_id=version_id, updated_at=observed_at)
                 )
             await conn.execute(
                 insert(observations).values(
@@ -238,6 +263,7 @@ class OfferPrices:
                     .where(
                         offers.c.source_id == source_id,
                         offers.c.is_available_in_source != available,
+                        offers.c.vi_state.is_(None),
                         condition,
                     )
                     .values(is_available_in_source=available)

@@ -72,6 +72,18 @@ async def execute(args) -> int:
             output(await term_cli.execute(container, args))
             return 0
         await container.terms.pin()
+        if args.command == "vi-products":
+            output(
+                await container.vi_sync.command(
+                    args.source_id,
+                    args.action,
+                    skus=args.sku,
+                    searches=args.search,
+                    boundary=args.stop_after,
+                    cycle_id=args.cycle,
+                )
+            )
+            return 0
         if args.command == "adl":
             if args.action == "register":
                 output(
@@ -204,6 +216,17 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="command", required=True)
     term_cli.configure(modes)
+    products = modes.add_parser("vi-products", help="Дополнение принятого XML без скачивания файла")
+    products.add_argument(
+        "action", choices=("start", "status", "pause", "resume", "cancel", "rollback")
+    )
+    products.add_argument("source_id", type=UUID)
+    products.add_argument("--cycle", type=UUID, help="UUID цикла для адресного отката")
+    products.add_argument("--sku", action="append", default=[])
+    products.add_argument("--search", action="append", default=[])
+    products.add_argument(
+        "--stop-after", type=int, help="Пауза после указанного числа страниц цикла"
+    )
     adl = modes.add_parser("adl")
     adl.add_argument(
         "action",

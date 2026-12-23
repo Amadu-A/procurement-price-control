@@ -38,6 +38,7 @@ class ImportStore:
         self.jobs = jobs
         self.publisher = publisher
         self.storage = storage
+        self.vi_sync_enabled = False
 
     async def previous(self, source_id):
         async with self.jobs.engine.connect() as conn:
@@ -140,6 +141,21 @@ class ImportStore:
             disabled_items=0,
             merged_products=0,
         )
+        await self.finish_xml(conn, job, source, summary)
+
+    async def finish_xml(self, conn, job, source, summary):
+        if self.vi_sync_enabled and source["adapter"] == "vi_openapi" and job["kind"] == "refresh":
+            from app.infrastructure.database.vi_queue import register
+
+            try:
+                async with conn.begin_nested():
+                    cycle = await register(conn, source, job["id"])
+                summary = dict(summary, products_cycle=str(cycle))
+            except Exception as exc:
+                summary = dict(
+                    summary,
+                    products_error="XML обновлён, дополнение не завершено · " + type(exc).__name__,
+                )
         await self.jobs.finish(conn, job, summary=summary)
 
     @staticmethod
@@ -375,7 +391,7 @@ class ImportStore:
             )
             if listing:
                 await self.clear_listings(conn, job, summary)
-            await self.jobs.finish(conn, job, summary=summary)
+            await self.finish_xml(conn, job, source, summary)
 
     async def rotate(self, source_id) -> None:
         async with self.jobs.engine.begin() as conn:

@@ -59,8 +59,8 @@ def quote_values(product: dict, sku: str) -> dict:
         or not isinstance(stock, dict)
     ):
         raise SourceFormatError("Ответ products не подтверждает SKU или коммерческие данные", 200)
-    wholesale = amount(prices.get("price"), positive=True)
-    retail = amount(prices.get("basePrice"), positive=True)
+    wholesale = amount(prices.get("price")) or None
+    retail = amount(prices.get("basePrice")) or None
     if wholesale is None and retail is None:
         raise SourceFormatError("В ответе products отсутствуют цены", 200)
     unit = product.get("unit") or None

@@ -465,7 +465,12 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
 
 
 def check_stock(offer: dict, count: Decimal) -> None:
-    if offer.get("available_quantity") is not None and count > offer["available_quantity"]:
+    terms = offer.get("source_terms") or {}
+    if (
+        offer.get("available_quantity") is not None
+        and count > offer["available_quantity"]
+        and not (terms.get("vi_products") and terms.get("order"))
+    ):
         raise PriceUnavailable("Остатка поставщика недостаточно для необходимой партии")
 
 
