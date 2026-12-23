@@ -2,24 +2,20 @@
 """Публичные JSON коннектора, остановка при отказе и продолжение из очереди без сети."""
 
 import json
-import os
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
 
-from app.infrastructure.database.schema import offers, versions
 from app.infrastructure.sources import petrovich as p
 from app.infrastructure.sources import petrovich_host as host
 from app.infrastructure.sources import petrovich_json as data
 from app.infrastructure.sources import petrovich_mcp as mcp
 from scripts import check_petrovich_moscow as diag
-from tests.test_postgres import consume, flow  # noqa: F401
+from scripts import petrovich_comparison as compare
 
 
 def sample(ident="603758"):
@@ -226,11 +222,14 @@ def test_operator_cannot_shorten_retry_after(tmp_path, monkeypatch):
     pytest.importorskip("fcntl")
     host.remember(p.Stop("Лимит", 429, retry_after=60))
     with pytest.raises(SystemExit, match="Retry-After"):
-        diag.confirm_access()
+        diag.confirm_access("Согласование теста")
     assert path.is_file()
     host.remember(p.Stop("Запрет", 403))
-    diag.confirm_access()
+    diag.confirm_access("Согласование теста")
     assert not path.exists()
+    entry = json.loads((tmp_path / "petrovich-access-log.jsonl").read_text())
+    assert entry["operator"] and entry["previous_http"] == 403
+    assert entry["reason"] == "Согласование теста"
 
 
 async def test_bound_mcp_transport_fresh(monkeypatch):
@@ -293,12 +292,67 @@ async def test_binding_refusal_no_tool_retry(response):
     page.evaluate.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    ("step", "delay"), [("first", 15000), ("session", 15000), ("search", 10000)]
+)
+def test_owner_protocol_waits_before_page_read(step, delay):
+    from urllib.parse import parse_qs, urlsplit
+
+    query = parse_qs(urlsplit(compare.SEARCH).query)
+    assert query == {
+        "q": ["труба профильная 40х20х2"],
+        "city_code": ["msk"],
+        "limit": ["3"],
+        "sort": ["relevance"],
+    }
+    page = Mock(url=p.MOSCOW)
+    page.title.return_value = "В Москве"
+    watch = host.Watch(page, p.Network(30))
+
+    def respond(url):
+        req = SimpleNamespace(
+            url=url, resource_type="document" if url == p.MOSCOW else "fetch", method="GET"
+        )
+        page.on.call_args.args[1](SimpleNamespace(status=200, url=url, request=req, headers={}))
+
+    def evaluate(js, *args):
+        page.wait_for_timeout.assert_called_once_with(delay)
+        if js == host._HOME:
+            return dict(city=True, started=True, blocked=False)
+        assert step == "search" and args == (compare.SEARCH,)
+        respond(compare.SEARCH)
+        return dict(
+            status=200,
+            body=json.dumps(dict(state=dict(code=20001), data=dict(products=[dict(code=603759)]))),
+        )
+
+    page.goto.side_effect = lambda *a, **kw: respond(p.MOSCOW)
+    page.evaluate.side_effect = evaluate
+    record = {}
+    compare.manual(page, watch, step, record)
+    assert page.evaluate.call_count == (2 if step == "search" else 1)
+    if step == "search":
+        assert record["codes"] == ["603759"] and record["status"] == 200
+
+
+async def test_compare_respects_active_hold(tmp_path, monkeypatch):
+    monkeypatch.setattr(host, "HOLD", tmp_path / "pause.json")
+    monkeypatch.setattr(host, "GENERATION", tmp_path / "enabled")
+    pytest.importorskip("fcntl")
+    host.remember(p.Stop("Запрет", 403))
+    monkeypatch.setattr(host, "chrome_process", Mock(side_effect=AssertionError))
+    with pytest.raises(p.Stop, match="Обращений к сайту нет"):
+        await compare.compare({})
+    host.chrome_process.assert_not_called()
+
+
 def test_no_live_legacy_path():
     for path in (
         p.__file__,
         host.__file__,
         mcp.__file__,
         diag.__file__,
+        compare.__file__,
         "scripts/diagnose_petrovich.py",
         "scripts/petrovich-browser.sh",
     ):
@@ -375,83 +429,7 @@ async def test_persistent_mcp_queue_and_diagnostic(tmp_path, monkeypatch):
     assert result["status"] == "control_only" and len(result["items"]) == 2
 
 
-@pytest.mark.skipif(
-    not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Нужен изолированный PostgreSQL"
-)
-async def test_mcp_partial_real_publication(flow, monkeypatch):  # noqa: F811
-    client, c = flow
-    meta = dict(sha256="control", categories=2775, complete=False)
-    monkeypatch.setattr(p, "registry", lambda: (meta, []))
-    key = "mcp" + uuid4().hex[:12]
-    monkeypatch.setitem(c.import_price.listings, key, c.import_price.listings[p.KEY])
-    sid = await c.listings.register(
-        key,
-        "Контроль " + key,
-        f"https://{key}.example/",
-        dict(p.profile(meta), adapter=key, code=key),
-    )
-    page = Tools()
-
-    @asynccontextmanager
-    async def session(path, network):
-        yield [page]
-
-    monkeypatch.setattr(p, "tabs", session)
-
-    async def run():
-        ident = await c.jobs.enqueue(sid, "operator")
-        return ident, await consume(c, str(ident))
-
-    async def state():
-        async with c.engine.connect() as db:
-            rows = (
-                await db.execute(
-                    select(
-                        offers.c.source_item_key,
-                        offers.c.id,
-                        offers.c.product_id,
-                        offers.c.current_version_id,
-                        versions.c.retail_price,
-                    )
-                    .join(versions, versions.c.id == offers.c.current_version_id)
-                    .where(offers.c.source_id == sid)
-                )
-            ).all()
-            return {r.source_item_key: r for r in rows}
-
-    ident = await c.jobs.enqueue(sid, "operator")
-    with pytest.raises(p.Stop, match="403"):
-        await consume(c, str(ident))
-    failed = await c.jobs.get(ident)
-    assert failed["status"] == "failed" and not await state()
-    assert failed["progress"]["cards_saved"] == 1
-    assert (await c.listings.latest(sid))["can_resume"]
-    page.refusal = False
-    assert await c.listings.control(ident, "operator", True) == ident
-    accepted = await consume(c, str(ident))
-    assert accepted["status"] == "succeeded", accepted
-    assert page.calls == ["search", "603758", "603759", "603759"]
-    progress = accepted["progress"]
-    assert progress["incomplete"] and progress["completed"] == 0 and progress["cards_saved"] == 2
-    assert (
-        progress["retail_prices"] == 1
-        and progress["missing_prices"] == 1
-        and progress["pairs"] == 12
-    )
-    first = await state()
-    assert len(first) == 2 and first["603758"].retail_price == 502
-    assert first["603759"].retail_price is None
-    assert not (await c.listings.latest(sid))["can_resume"]
-    assert (await c.catalog.get_source(sid))["next_refresh_at"] is None
-    assert (await run())[1]["status"] == "succeeded"
-    assert await state() == first
-    page.invalid = True
-    partial_id, partial = await run()
-    assert partial["progress"]["cards_failed"] == 1 and partial["progress"]["pending_cards"] == 1
-    assert await state() == first
-    assert (await c.listings.latest(sid))["can_resume"]
-    page.invalid = False
-    resumed = await c.listings.control(partial_id, "operator", True)
-    result = await consume(c, str(resumed))
-    assert result["status"] == "succeeded" and await state() == first
-    assert (await c.catalog.get_source(sid))["refresh_interval_hours"] == 0
+async def test_control_search_cannot_publish(tmp_path):
+    with pytest.raises(p.SourceFormatError, match="Контрольный поиск"):
+        await p.Petrovich(None, None, 30, "Москва").snapshot({}, {}, tmp_path / "x", None)
+    assert not (tmp_path / "x").exists()

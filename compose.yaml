@@ -109,6 +109,7 @@ x-runtime: &runtime
     STAGING_RETENTION_HOURS: ${STAGING_RETENTION_HOURS}
   volumes:
     - catalog_files:${DATA_DIR}
+    - ./.runtime/petrovich-state:/run/ppc-petrovich-state:ro
   networks: [private, ai-shared]
 
 services:
@@ -184,6 +185,7 @@ services:
     volumes:
       - catalog_files:${DATA_DIR}
       - ./.runtime/petrovich:/run/ppc-petrovich:ro
+      - ./.runtime/petrovich-state:/run/ppc-petrovich-state:ro
     restart: unless-stopped
     command: ["python", "-m", "app.workers.imports"]
     depends_on:

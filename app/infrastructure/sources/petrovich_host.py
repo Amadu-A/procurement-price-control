@@ -2,6 +2,7 @@
 """Выделенный Chrome for Testing для MCP. Только локальный сокет, без произвольных URL и JS от worker."""
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -22,6 +23,7 @@ from playwright.async_api import async_playwright
 
 from app.infrastructure.sources import petrovich as p
 from app.infrastructure.sources import petrovich_mcp as mcp
+from app.infrastructure.sources.petrovich_access import project
 from app.infrastructure.sources.petrovich_egress import allowed_host, tunnel
 
 CHROME_VERSION = "159.0.8154.112"
@@ -166,7 +168,11 @@ class Watch:
         self.page.context.on("page", lambda _: self.stop("Открыта посторонняя вкладка"))
         await self.page.context.route("**/*", self.route)
         try:
-            await self.page.goto(p.MOSCOW, wait_until="commit", timeout=30000)
+            await self.page.goto(p.MOSCOW, wait_until="load", timeout=30000)
+            self.check()
+            # Дать странице завершить её собственный запуск до первого чтения DOM.
+            await self.page.wait_for_timeout(15_000)
+            self.check()
         except BrowserError as exc:
             self.check()
             if self.pending:
@@ -174,7 +180,7 @@ class Watch:
             if isinstance(exc, BrowserTimeout):
                 raise p.Stop("Таймаут открытия главной страницы в Chrome for Testing") from None
             raise p.Stop("Ошибка перехода на главную страницу в Chrome for Testing") from None
-        end = monotonic() + 20
+        end = monotonic() + 5
         while monotonic() < end:
             self.check()
             try:
@@ -263,14 +269,23 @@ async def discard(path):
                 os.kill(pid, sig)
         for _ in range(25):
             if not list(owned_processes(path)):
-                await asyncio.to_thread(shutil.rmtree, path)
-                return
+                try:
+                    await asyncio.to_thread(shutil.rmtree, path)
+                    return
+                except FileNotFoundError:
+                    if not path.exists():
+                        return
+                except OSError as exc:
+                    # После выхода главного процесса дочерние службы дописывают профиль.
+                    if exc.errno != errno.ENOTEMPTY:
+                        raise
             await asyncio.sleep(0.1)
     raise p.Stop("Не освобождён профиль предыдущего задания")
 
 
 @asynccontextmanager
-async def browser(network):
+async def chrome_process():
+    """Запускаем отдельный оконный процесс до старта драйвера Playwright."""
     base = profiles()
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     if base.is_symlink() or base.stat().st_uid != os.getuid() or os.getuid() == 0:
@@ -279,7 +294,7 @@ async def browser(network):
     proc = None
     try:
         binary, env = executable()
-        async with tunnel() as gateway, async_playwright() as playwright:
+        async with tunnel() as gateway:
             proc = await asyncio.create_subprocess_exec(
                 binary,
                 "--remote-debugging-address=127.0.0.1",
@@ -312,19 +327,7 @@ async def browser(network):
                     raise p.Stop("Некорректный локальный адрес Chrome for Testing")
                 if proc.pid not in set(owned_processes(profile)):
                     raise p.Stop("Не подтверждён владелец профиля")
-                client = await playwright.chromium.connect_over_cdp("ws://127.0.0.1:" + port + path)
-            try:
-                (context,) = client.contexts
-                (page,) = context.pages
-                if page.url != "about:blank" or client.version != CHROME_VERSION:
-                    raise p.Stop("Не получена изолированная вкладка")
-                yield Watch(page, network)
-            finally:
-                with suppress(BrowserError, TimeoutError):
-                    async with asyncio.timeout(5):
-                        session = await client.new_browser_cdp_session()
-                        await session.send("Browser.close")
-                        await proc.wait()
+            yield port, path, proc
     finally:
         if proc and proc.returncode is None:
             with suppress(ProcessLookupError):
@@ -335,6 +338,26 @@ async def browser(network):
                 proc.kill()
                 await proc.wait()
         await discard(profile)
+
+
+@asynccontextmanager
+async def browser(network):
+    async with chrome_process() as (port, path, proc), async_playwright() as playwright:
+        client = await playwright.chromium.connect_over_cdp(
+            "ws://127.0.0.1:" + port + path, timeout=15000
+        )
+        try:
+            (context,) = client.contexts
+            (page,) = context.pages
+            if page.url != "about:blank" or client.version != CHROME_VERSION:
+                raise p.Stop("Не получена изолированная вкладка")
+            yield Watch(page, network)
+        finally:
+            with suppress(BrowserError, TimeoutError):
+                async with asyncio.timeout(5):
+                    session = await client.new_browser_cdp_session()
+                    await session.send("Browser.close")
+                    await proc.wait()
 
 
 # Отказ разделяют контрольная проверка, задания и последующие перезапуски.
@@ -349,6 +372,7 @@ def access_check(network):
     status = record.get("status")
     if status == 429 and until and until <= datetime.now(UTC):
         HOLD.unlink(missing_ok=True)
+        project(HOLD)
         return
     network.report["access_hold"] += 1
     raise p.Stop(
@@ -368,6 +392,7 @@ def remember(error):
     staging = HOLD.with_suffix(".new")
     staging.write_text(json.dumps(record, ensure_ascii=False))
     staging.replace(HOLD)
+    project(HOLD)
 
 
 async def reply(writer, **data):
@@ -411,6 +436,9 @@ class Service:
     async def run(self, reader, writer, control, network=None):
         network = network or p.Network(30)
         access_check(network)
+        if not control:
+            # До появления адаптера списка не открываем даже главную из рабочего задания.
+            raise p.Stop(p.MISSING_LIST)
         async with browser(network) as watch:
             await watch.home()
             async with mcp.catalog(watch) as catalog:
@@ -463,6 +491,8 @@ class Service:
                     chrome=CHROME_VERSION,
                     transport=p.VERSION,
                     access_hold=HOLD.exists(),
+                    registry_version=p.REGISTRY_VERSION,
+                    section_list=False,
                 )
                 return
             control = uid == os.getuid() and first.get("owner") == "control"
@@ -526,6 +556,7 @@ async def check_blank():
 
 async def serve():
     os.umask(0o077)
+    project(HOLD)
     service = Service()
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):

@@ -37,6 +37,7 @@
           {%- elif listings -%}
             {%- set managed = listings[0] -%}
             {%- if managed.latest_job and managed.latest_job.status in ('queued','running') -%}Обновление каталога
+            {%- elif managed.listing_restriction -%}Загрузка приостановлена
             {%- elif not managed.latest_job and not managed.next_refresh_at -%}Ожидает первого запуска
             {%- elif managed.latest_job and managed.latest_job.status == 'cancelled' -%}Обход остановлен
             {%- elif managed.last_error -%}Проверьте результат обхода
@@ -69,9 +70,13 @@
         <section class="form supplier-form" data-listing="{{ source.id }}" data-active-job="{{ last.id if running else '' }}">
           <h3>{{ source.name }}</h3>
           <div>{{ source.config.price_region }} · {{ source.config.registry.categories|number }} категорий в контрольном реестре{% if source.next_refresh_at %} · по субботам в {{ source.refresh_time }} МСК{% endif %}</div>
-          {% if not progress.limitation %}<div>Доступна проверка контрольных карточек MCP. Полный обход разделов не подтверждён.</div>{% endif %}
-          {{ next_run(source.next_refresh_at, source.refresh_time) }}
-          <strong aria-live="polite" data-listing-progress>{{ progress.stage or ('Обновление по расписанию' if source.next_refresh_at else 'Ожидает первого запуска') }}</strong>
+          {% if source.listing_restriction %}
+            <div class="supplier-form__error" role="status">{{ source.listing_restriction }}</div>
+            {% if operator and not last %}<a href="/journal">Журнал предыдущих попыток</a>{% endif %}
+          {% else %}
+            {{ next_run(source.next_refresh_at, source.refresh_time) }}
+          {% endif %}
+          <strong aria-live="polite" data-listing-progress>{{ progress.stage or ('Загрузка приостановлена' if source.listing_restriction else 'Обновление по расписанию' if source.next_refresh_at else 'Ожидает первого запуска') }}</strong>
           {% if last %}
             {{ progress_rows(progress, last.id, last.started_at, last.updated_at) }}
             {% if last.status == 'succeeded' %}
@@ -93,11 +98,13 @@
           <div class="form__row">
             {% if running %}
             <button type="button" class="button" data-listing-action="/jobs/{{ last.id }}/listing/cancel" title="Остановить сбор и сохранить полученные страницы">Остановить обход</button>
+            {% elif source.listing_restriction %}
+            <button type="button" class="button button--primary" disabled title="{{ source.listing_restriction }}">Обновить каталог</button>
             {% else %}
             {% if last and last.can_resume %}
             <button type="button" class="button" data-listing-action="/jobs/{{ last.id }}/listing/resume" title="Продолжить сохранённое задание с незавершённых страниц">Продолжить обход</button>
             {% endif %}
-            <button type="button" class="button button--primary" data-listing-action="/sources/{{ source.id }}/refresh" title="Проверить московскую выборку через MCP и опубликовать подтверждённые карточки. Расписание останется выключенным">Обновить каталог</button>
+            <button type="button" class="button button--primary" data-listing-action="/sources/{{ source.id }}/refresh" title="Проверить все разделы московского реестра и публиковать подтверждённые карточки партиями">Обновить каталог</button>
             {% endif %}
           </div>
           <p data-message role="status"></p>

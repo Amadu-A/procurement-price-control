@@ -23,6 +23,11 @@ SITE = "https://petrovich.ru/"
 KEY = "petrovich"
 REGISTRY = Path("examples/petrovich_reestr.json")
 VERSION = mcp.CONTRACT
+REGISTRY_VERSION = "petrovich-registry-msk-1"
+REGISTRY_SHA = "0d00832ab127bcfe5a56be8a55a000f05fbc451f976b0acbd9af6f94c8787803"
+MISSING_LIST = (
+    "Нет подтверждённого JSON списка товаров по ID раздела. Загрузка и расписание отключены."
+)
 MOSCOW = mcp.MOSCOW
 
 
@@ -42,6 +47,7 @@ def registry(path: Path = REGISTRY) -> tuple[dict, list[Category]]:
         raise SourceFormatError("Неверный реестр Петровича")
     seen = set()
     categories = []
+    duplicates = []
 
     def visit(nodes, parents):
         for node in nodes:
@@ -53,7 +59,9 @@ def registry(path: Path = REGISTRY) -> tuple[dict, list[Category]]:
             ):
                 raise SourceFormatError("Неверная категория Петровича")
             branch = (*parents, name)
-            if ident not in seen:
+            if ident in seen:
+                duplicates.append(ident)
+            else:
                 seen.add(ident)
                 categories.append(Category(ident, name, url, branch, bool(node["children"])))
             visit(node["children"], branch)
@@ -66,7 +74,20 @@ def registry(path: Path = REGISTRY) -> tuple[dict, list[Category]]:
         sha256=hashlib.sha256(data).hexdigest(),
         categories=len(seen),
         parents=sum(c.parent for c in categories),
+        **({"duplicates": duplicates} if duplicates else {}),
     ), categories
+
+
+def checked_registry():
+    meta, categories = registry()
+    if meta.get("duplicates"):
+        raise SourceFormatError(f"Повторные разделы реестра · {meta['duplicates'][:10]}")
+    if (meta["sha256"], len(categories), meta["parents"]) != (REGISTRY_SHA, 2775, 462):
+        raise SourceFormatError(
+            f"Изменён реестр Петровича · SHA-256 {meta['sha256']} · "
+            f"{len(categories)} разделов · {meta['parents']} родителей"
+        )
+    return meta, categories
 
 
 def profile(meta, region="Москва"):
@@ -366,7 +387,7 @@ def verified(item, ident, region):
 
 
 class Crawl:
-    """Частичная публикация. Пока нет подтверждённого перечисления по ID, считаем только контроль."""
+    """Изолированная диагностическая выборка. Не является источником обновления."""
 
     coverage = mcp.SCOPE
 
@@ -522,7 +543,9 @@ def consolidate(records):
 
 
 class Petrovich:
-    def __init__(self, store, browser, timeout, region):
+    def __init__(self, store, browser, timeout, region, *, publication=None, provider=None):
+        self.publication = publication
+        self.provider = provider
         self.region = region
         self.store, self.browser, self.timeout = store, browser, timeout
 
@@ -535,11 +558,44 @@ class Petrovich:
             if await self.store.configured(KEY):
                 raise SourceFormatError("В образе нет реестра подключённого каталога Петровича")
             return None
-        meta, _ = registry()
+        meta, _ = checked_registry()
         settings = profile(meta, self.region)
+        settings["config"].update(parser_version=REGISTRY_VERSION, listing_mode="registry")
         return await self.store.register(KEY, "СТД «Петрович»", SITE, settings)
 
+    def plan(self, source):
+        """Снимок точного порядка ещё в транзакции постановки задания."""
+        config = source["config"]
+        meta, categories = checked_registry()
+        if (
+            config.get("parser_version") != REGISTRY_VERSION
+            or config.get("registry") != meta
+            or config.get("price_region") != "Москва"
+            or source["full_catalog"]
+        ):
+            raise SourceFormatError("Изменились версия, регион или реестр Петровича")
+        return [c.external_id for c in categories]
+
+    def restriction(self):
+        from app.infrastructure.sources.petrovich_access import notice
+
+        if self.provider is None:
+            return " ".join(filter(None, (notice(), MISSING_LIST)))
+        return self.provider.restriction()
+
+    async def import_registry(self, job, source):
+        from app.infrastructure.sources.petrovich_registry import Registry
+
+        if reason := self.restriction():
+            raise SourceAccessError(reason)
+        await Registry(self.store, self.publication(), self.provider, job, source).run(
+            self.plan(source)
+        )
+
     async def snapshot(self, job, source, path, progress):
+        """Поддержка воспроизведения архивных снимков только с отдельно внедрённым обработчиком."""
+        if Crawl.coverage == mcp.SCOPE:
+            raise SourceFormatError("Контрольный поиск MCP нельзя публиковать как каталог")
         meta, categories = registry()
         config = source["config"]
         region = config.get("price_region") or "Москва"
@@ -554,9 +610,6 @@ class Petrovich:
         network = Network(self.timeout)
         network.owner = f"petrovich:{job['id'].hex}:{job['lease_token'].hex}"
         seen = set()
-        control = Crawl.coverage == mcp.SCOPE
-        if control:
-            Crawl.validate(checkpoints)
         counts = Counter(
             cards_requested=0,
             cards_saved=0,
@@ -581,38 +634,6 @@ class Petrovich:
         priced = set()
 
         def record(entry, earlier):
-            if control:
-                if entry.get("transport") != VERSION or entry.get("city_code") != "msk":
-                    raise SourceFormatError("Чужая контрольная точка")
-                if entry["category"] == PLAN:
-                    counts["pages"] += 1
-                    counts["planned_cards"] = len(entry["queue"])
-                    counts["duplicates"] = (
-                        len(mcp.CONTROL_CODES) + len(entry["found"]) - len(entry["queue"])
-                    )
-                    return
-                counts["cards_requested"] += 1
-                if entry["state"] == "error":
-                    counts["cards_failed"] += 1
-                    failures.append(
-                        dict(
-                            category=entry["category"],
-                            url=entry["url"],
-                            page=1,
-                            error=entry["error"],
-                        )
-                    )
-                    return
-                counts["cards_saved"] += 1
-                counts["no_specs"] += int(not entry["specs"])
-                for key in ("specs", "pairs", "extra_specs", "empty_values"):
-                    counts[key] += entry[key]
-                seen.update(entry["codes"])
-                priced.update(entry["priced"])
-                counts["unique_codes"] = len(seen)
-                counts["retail_prices"] = len(priced)
-                counts["missing_prices"] = len(seen) - len(priced)
-                return
             if entry["state"] == "error":
                 counts["failed_categories"] += 1
                 if len(failures) < len(categories):
@@ -654,15 +675,6 @@ class Petrovich:
 
         def status(stage):
             advanced = counts["completed"] - already
-            if control:
-                counts["pending_cards"] = counts["planned_cards"] - counts["cards_saved"]
-                current.update(coverage=mcp.SCOPE, limitation=mcp.PARTIAL, transport=VERSION)
-                if counts["cards_requested"] and counts["pending_cards"] and not failures:
-                    current["eta_cards_seconds"] = int(
-                        (monotonic() - start) * counts["pending_cards"] / counts["cards_requested"]
-                    )
-                else:
-                    current.pop("eta_cards_seconds", None)
             return dict(
                 counts,
                 **current,
@@ -675,25 +687,13 @@ class Petrovich:
                 )
                 if advanced
                 else None,
-                incomplete=control or bool(failures),
+                incomplete=bool(failures),
                 failures=failures,
                 network=dict(network.report),
                 elapsed_seconds=int((datetime.now(UTC) - job["started_at"]).total_seconds()),
             )
 
         async def before(category, number, target=None):
-            if control:
-                await self.store.heartbeat(job)
-                current.update(current_code=number, current_page=1)
-                await progress(
-                    job,
-                    **status(
-                        "Контрольный поиск MCP"
-                        if category == "search"
-                        else f"Карточка MCP · {number}"
-                    ),
-                )
-                return
             await self.store.heartbeat(job)
             current.update(
                 current_category=category.external_id,
@@ -710,13 +710,11 @@ class Petrovich:
                 key,
                 entry,
                 items,
-                status("Контрольная выборка MCP" if control else "Сбор страниц каталога"),
+                status("Сбор страниц каталога"),
             )
 
         await progress(job, **status("Открытие каталога"))
         pending = counts["completed"] + counts["failed_categories"] < len(categories)
-        if control:
-            pending = not checkpoints.get(PLAN) or counts["cards_saved"] != counts["planned_cards"]
         if pending:
             try:
                 async with tabs(self.browser, network) as pages:
@@ -733,8 +731,7 @@ class Petrovich:
                 if failures
                 else "Нет подтверждённых товаров. Предыдущий каталог сохранён"
             )
-        if not control:
-            seen.clear()
+        seen.clear()
         priced.clear()
         checkpoints.clear()
         await progress(job, **status("Формирование снимка"))
@@ -745,17 +742,7 @@ class Petrovich:
                 + "\n"
             )
             async for group in self.store.grouped(job["id"]):
-                if control:
-                    if len(group) != 1 or group[0]["code"] not in seen:
-                        raise SourceFormatError("Дубль или посторонняя карточка в снимке MCP")
-                    seen.remove(group[0]["code"])
-                    data = verified(group[0], group[0]["code"], region)
-                    data.update(
-                        categories=[data["category"]] if data["category"] else [],
-                        locations=[{k: data[k] for k in ("category_url", "page", "observed_at")}],
-                    )
-                else:
-                    data = consolidate(group)
+                data = consolidate(group)
                 counts["price_discrepancies"] += int("price_conflicts" in data)
                 counts["retail_prices"] += int(bool(data["retail"]))
                 counts["missing_prices"] += int(not data["retail"])
@@ -763,9 +750,7 @@ class Petrovich:
                 out.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
         if counts["product_rows"] != counts["unique_codes"]:
             raise SourceFormatError("Не совпало число кодов в снимке и на страницах")
-        report = status(
-            mcp.PARTIAL if control else "Неполный обход" if failures else "Обход завершён"
-        )
+        report = status("Неполный обход" if failures else "Обход завершён")
         report["categories_without_counter"] = without_counter
         return SourcePriceList(
             None,

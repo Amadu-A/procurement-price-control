@@ -1,14 +1,16 @@
 # scripts/check_petrovich_moscow.py
-"""Состояние локальной службы. Только явный --sample читает контрольные карточки MCP."""
+"""Состояние локальной службы. Отдельные пробы --compare и --sample без публикации."""
 
 import argparse
 import asyncio
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 
 from app.infrastructure.sources import petrovich as p
+from app.infrastructure.sources.petrovich_access import project
 
 REPORT = Path(".tmp/reports/petrovich-production")
 SOCKET = Path(".runtime/petrovich/browser.sock")
@@ -83,9 +85,13 @@ async def sample(path):
         print(trace["status"], len(trace["items"]), REPORT / "mcp.json")
 
 
-def confirm_access():
+def confirm_access(reason: str):
     """Оператор подтвердил разрешение поставщика. Сам по себе флаг ничего не запускает."""
     import fcntl
+    import pwd
+
+    if not reason.strip() or len(reason) > 250 or not reason.isprintable():
+        raise SystemExit("Укажите основание поставщика без секретов, до 250 знаков")
 
     marker = SOCKET.parent.parent / "petrovich-access.json"
     with (marker.parent / "petrovich-deploy.lock").open("a") as guard:
@@ -100,7 +106,21 @@ def confirm_access():
             UTC
         ):
             raise SystemExit("Не истёк Retry-After поставщика")
+        entry = {
+            "time": datetime.now(UTC).isoformat(),
+            "operator": pwd.getpwuid(os.getuid()).pw_name,
+            "reason": reason.strip(),
+            "action": "confirm_access",
+            "previous_http": record.get("status"),
+            "observed_at": record.get("observed_at"),
+        }
+        journal = marker.with_name("petrovich-access-log.jsonl")
+        with os.fdopen(os.open(journal, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600), "a") as out:
+            out.write(json.dumps(entry) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
         marker.unlink()
+        project(marker)
         print("Разрешение подтверждено оператором. Обновление не запускалось.")
 
 
@@ -111,13 +131,25 @@ def main():
     mode.add_argument("--sample", action="store_true")
     mode.add_argument("--idle", action="store_true")
     mode.add_argument(
+        "--compare",
+        action="store_true",
+        help="В выделенном Chrome сравнить ручной поиск и оригинальные инструменты MCP",
+    )
+    mode.add_argument(
         "--confirm-access",
         action="store_true",
         help="Только после разрешения поставщика снять локальную паузу без сетевых обращений",
     )
+    cli.add_argument("--reason", help="Основание подтверждения доступа, без секретов")
     args = cli.parse_args()
+    if args.confirm_access != bool(args.reason):
+        cli.error("--confirm-access и --reason используются вместе")
     if args.confirm_access:
-        return confirm_access()
+        return confirm_access(args.reason)
+    if args.compare:
+        from scripts.petrovich_comparison import run
+
+        return asyncio.run(run(REPORT))
     try:
         asyncio.run(sample(SOCKET) if args.sample else ready(SOCKET, args.revision, args.idle))
     except (p.SourceAccessError, p.SourceFormatError) as exc:

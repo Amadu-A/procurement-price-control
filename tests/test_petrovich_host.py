@@ -27,6 +27,7 @@ def response(status, url=p.MOSCOW, kind="document", method="GET"):
 def watch():
     page = Mock(url=p.MOSCOW, goto=AsyncMock(), evaluate=AsyncMock())
     page.context.route = AsyncMock()
+    page.wait_for_timeout = AsyncMock()
     return host.Watch(page, p.Network(30))
 
 
@@ -43,7 +44,21 @@ async def test_public_session_after_transient_check(watch):
     await watch.home()
     assert watch.confirmed and not watch.pending
     assert watch.network.report == {"401": 2, "200": 1, "profile_401": 1, "moscow_ready": 1}
-    watch.page.goto.assert_awaited_once()
+    watch.page.goto.assert_awaited_once_with(p.MOSCOW, wait_until="load", timeout=30000)
+    watch.page.wait_for_timeout.assert_awaited_once_with(15000)
+
+
+async def test_no_dom_checks_before_settling(watch):
+    watch.response(response(200))
+
+    def stop_during_load(_ms):
+        watch.page.evaluate.assert_not_awaited()
+        watch.response(response(403, p.MOSCOW + "__qrator/validate", "xhr", "POST"))
+
+    watch.page.wait_for_timeout.side_effect = stop_during_load
+    with pytest.raises(p.Stop, match="403"):
+        await watch.home()
+    watch.page.evaluate.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

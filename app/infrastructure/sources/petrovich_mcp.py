@@ -110,6 +110,16 @@ class Binding:
                 )
             elif status == 200:
                 self.body = json.loads(body)
+            elif envelope.get("retryAfter"):
+                received = datetime.now(UTC)
+                kind, until = p.supplier_retry(envelope["retryAfter"], received)
+                self.failure = p.Stop(
+                    f"Временная остановка MCP · HTTP {status}",
+                    status,
+                    observed_at=received,
+                    retry_after_kind=kind,
+                    retry_at=until,
+                )
             return raw
         except p.Stop as exc:
             self.failure = exc

@@ -43,6 +43,11 @@
 <div data-listing-estimate {% if not data.estimated_seconds_left or data.error or data.incomplete %}hidden{% endif %}>
   Осталось примерно <span>{{ ((data.estimated_seconds_left or 0) / 60)|round(0, 'ceil')|int }}</span> мин
 </div>
+{% if data.coverage == 'registry' %}
+  <div>Разделов навигации · <span data-listing-metric="navigation">{{ data.navigation|default(0) }}</span> · Пустых · <span data-listing-metric="empty">{{ data.empty|default(0) }}</span></div>
+  <div>Опубликовано карточек · <span data-listing-metric="cards_published">{{ data.cards_published|default(0) }}</span> · Партий · <span data-listing-metric="batches">{{ data.batches|default(0) }}</span> · Значений · <span data-listing-metric="saved_pairs">{{ data.saved_pairs|default(0) }}</span></div>
+  <div>Последняя запись · <span data-listing-metric="last_write_msk">{{ data.last_write_msk|default('—') }}</span> МСК · Ошибок · <span data-listing-metric="errors">{{ data.errors|default(0) }}</span></div>
+{% endif %}
 {% if data.price_list_id %}
   <div>Публикация · {{ 'без изменений' if data.unchanged_file else 'принята частично' if data.incomplete else 'принята' }}</div>
   <div>Индексация · передано в очередь {{ data.index_changes|default('—') }} карточек{% if data.index_pending is defined %} · в ожидании по источнику {{ data.index_pending }}{% endif %}</div>

@@ -20,7 +20,31 @@ bash scripts/compose.sh ps
 следующей командой. Она не читает сайт и не запускает задание. Действующий Retry-After сохраняет силу.
 
 ```bash
-python3 -B -m scripts.check_petrovich_moscow --confirm-access
+python3 -B -m scripts.check_petrovich_moscow --confirm-access --reason "Номер и дата разрешения поставщика"
+```
+
+Замените текст основания реальным номером обращения без паролей и токенов. Команда
+под блокировкой развёртывания записывает системного оператора, UTC, основание,
+прежний HTTP и время отказа в `.runtime/petrovich-access-log.jsonl`, синхронизирует
+журнал с диском и только затем снимает паузу. При новом отказе повторять команду
+на основании прежнего разрешения нельзя. Для рабочего обхода дополнительно нужен
+[контракт раздела](PETROVICH.md).
+
+Для отдельного сравнения A/B в окружении владельца после подтверждения доступа
+используйте команду из корня проекта. Она сначала запускает новый выделенный Chrome
+под Xvfb с системной песочницей. Драйверы переподключаются к одному процессу и вкладке
+по локальному CDP. Проверяются заголовок, сессия и регион после пауз 15, 15 и 10 секунд.
+Ручной поиск выполняется с sort=relevance без page, offset и client_id.
+Далее вызываются оригинальные инструменты с page=1 и обе карточки. При новом отказе
+следующие этапы отменяются, пауза сохраняется. Протокол без заголовков и тела ответа
+записывается в `.tmp/reports/petrovich-production/ab-*.json`.
+
+```bash
+mkdir -p .tmp/{temp,browser,pycache}
+export TMPDIR="$PWD/.tmp/temp" PYTHONPYCACHEPREFIX="$PWD/.tmp/pycache"
+export PETROVICH_CACHE_TTL=0 PETROVICH_CITY_CODE=msk PETROVICH_MIN_GAP=2
+export PETROVICH_MAX_BODY_BYTES=4000000 PETROVICH_SESSION_WAIT_S=25 PETROVICH_TIMEOUT=35
+xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' ~/petrovich-mcp-test/ru-marketplace-mcp/.venv/bin/python -B -m scripts.check_petrovich_moscow --compare
 ```
 
 Для отдельной согласованной проверки без импорта доступен режим выборки. Он обращается
@@ -31,6 +55,9 @@ python3 -B -m scripts.check_petrovich_moscow --confirm-access
 python3 -B -m scripts.check_petrovich_moscow --sample
 ```
 
+В этом режиме выполняются `petrovich_search` с запросом «труба профильная 40х20х2»,
+страницей 1, лимитом 3 и сортировкой relevance, затем `petrovich_card` для 603758,
+603759 и остальных уникальных кодов выдачи. Прайс и задание не создаются.
 Результат записывается в `.tmp/reports/petrovich-production/mcp.json`.
 В контрольной выдаче нужно проверить started, Москву, коды инструментов, HTTP 200 и
 state.code 20001, отсутствие попаданий в кэш, соответствие исходного товара подготовленной записи.

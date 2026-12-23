@@ -372,6 +372,7 @@ async def suppliers(request: Request, q: str = Query("", max_length=240)):
         for source in sources:
             if source["config"].get("listing"):
                 source["latest_job"] = await c(request).listings.latest(source["id"])
+                source["listing_restriction"] = c(request).jobs.registry_restriction(source)
             elif not request.session.get("operator"):
                 continue
             if source["kind"] == "openapi":

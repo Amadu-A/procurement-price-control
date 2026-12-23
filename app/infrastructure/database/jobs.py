@@ -78,6 +78,7 @@ async def petrovich_ready(
 
 class JobRepository:
     def __init__(self, engine: AsyncEngine, timeout: int, vi_timeout: int, timezone: str) -> None:
+        self.registry = None
         self.timezone = timezone
         self.engine = engine
         self.timeout = timeout
@@ -223,8 +224,15 @@ class JobRepository:
                 )
             return ident
 
-    @staticmethod
+    def registry_restriction(self, source) -> str:
+        if source["config"].get("listing_mode") != "registry":
+            return ""
+        if self.registry is None:
+            return "Обработчик реестра не подключён"
+        return self.registry.restriction()
+
     async def queue_job(
+        self,
         conn,
         ident,
         source_id,
@@ -254,6 +262,8 @@ class JobRepository:
             else {"stage": "Ожидает обработки"}
         )
         if source and source["adapter"] == PETROVICH:
+            if params.get("coverage") == "registry":
+                progress.update(coverage="registry", city_code="msk", completed=0, pages=0)
             progress.update(
                 region=source["config"]["price_region"],
                 categories=source["config"]["registry"]["categories"],
@@ -274,6 +284,19 @@ class JobRepository:
                 progress=progress,
             )
         )
+        if params.get("coverage") == "registry":
+            if reason := self.registry_restriction(source):
+                raise Conflict(reason)
+            ids = self.registry.plan(source)
+            await conn.execute(
+                insert(listing_pages).values(
+                    job_id=ident,
+                    category="@plan",
+                    number=1,
+                    records=ids,
+                    checkpoint={**params, "state": "plan", "observed_at": now().isoformat()},
+                )
+            )
         await conn.execute(insert(outbox).values(job_id=ident))
         await log(
             conn,
@@ -399,6 +422,8 @@ class JobRepository:
                         jobs.c.source_id == ident, jobs.c.status.in_(("queued", "running"))
                     )
                 ):
+                    continue
+                if self.registry_restriction(source):
                     continue
                 if source["adapter"] == PETROVICH and not await petrovich_ready(
                     conn, ident, scheduled=True

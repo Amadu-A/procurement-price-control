@@ -378,6 +378,15 @@ class Listings:
         if not partial and last["status"] not in ("failed", "cancelled"):
             return []
         page = listing_pages.c
+        if last["parameters"].get("coverage") == "registry":
+            if last["status"] == "succeeded":
+                return []
+            plan = await conn.scalar(
+                select(page.checkpoint).where(
+                    page.job_id == last["id"], page.category == "@plan", page.number == 1
+                )
+            )
+            return ["@plan"] if plan and plan.get("state") == "plan" else []
         mark = page.checkpoint
         query = (
             select(
@@ -548,6 +557,8 @@ class Listings:
             if resume:
                 if not source["enabled"] or not source["url"]:
                     raise Conflict("Обновление для источника не подключено")
+                if reason := self.queue.registry_restriction(source):
+                    raise Conflict(reason)
                 if source["adapter"] == PETROVICH:
                     await petrovich_ready(conn, source_id)
                 elif last["retry_at"] and last["retry_at"] > now():

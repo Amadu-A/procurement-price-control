@@ -13,6 +13,9 @@ def listing_parameters(source) -> dict:
     params = {"listing": True, "retry_revision": source["revision"]}
     if source["adapter"] == PETROVICH:
         config = source["config"]
+        if config.get("listing_mode") == "registry":
+            params["coverage"] = "registry"
+            params["city_code"] = "msk"
         params.update(
             parser_version=config.get("parser_version"),
             registry_sha256=config["registry"]["sha256"],
@@ -44,6 +47,14 @@ def activates_weekly(source, job, report) -> bool:
     return bool(
         job["actor"] == "operator"
         and current_listing(source, job)
+        and (
+            config.get("listing_mode") != "registry"
+            or (
+                report.get("reconciled") is True
+                and report.get("elapsed_seconds", 604800) < 604800
+                and report.get("cards_published") == report.get("unique_codes")
+            )
+        )
         and report.get("coverage", "registry") == "registry"
         and report.get("incomplete") is False
         and report.get("failed_categories") == 0

@@ -96,6 +96,9 @@ class ImportPrice:
         if adapter:
             if job["kind"] != "refresh" or not job["parameters"].get("listing"):
                 raise SourceFormatError("Ожидалось задание обхода каталога")
+            if source["config"].get("listing_mode") == "registry":
+                await adapter.import_registry(job, source)
+                return
             # Длительность получения каталога ограничена временем на каждую страницу.
             # Файл публикации отделён от очистки старых загруженных вручную книг.
             path = path.with_suffix(f".{job['lease_token']}.jsonl")

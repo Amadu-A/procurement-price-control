@@ -43,6 +43,7 @@ from app.infrastructure.database.jobs import JobRepository
 from app.infrastructure.database.listings import Listings
 from app.infrastructure.database.offer_prices import OfferPrices
 from app.infrastructure.database.onec import OneCRepository
+from app.infrastructure.database.petrovich_registry import RegistryPublication
 from app.infrastructure.database.procurement import ProcurementRepository
 from app.infrastructure.database.product_identity import ProductIdentityRepository
 from app.infrastructure.database.specification import SpecificationCatalog
@@ -365,8 +366,10 @@ class Container:
                 settings.petrovich_socket,
                 settings.http_timeout_seconds,
                 settings.petrovich_price_region,
+                publication=lambda: RegistryPublication(self.import_store),
             )
         }
+        self.jobs.registry = self.listing_adapters[petrovich.KEY]
         self.import_price = ImportPrice(
             self.import_store,
             self.downloader,
