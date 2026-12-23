@@ -37,7 +37,7 @@ async def register(conn, source, parent=None, *, boundary=None):
     active = (
         (
             await conn.execute(
-                text(f"""SELECT id,snapshot,parent,status FROM vi_cycles
+                text(f"""SELECT id,source_id,snapshot,parent,status,stats FROM vi_cycles
         WHERE source_id=:sid AND status IN {OPEN} FOR UPDATE"""),
                 dict(sid=sid),
             )
@@ -46,10 +46,9 @@ async def register(conn, source, parent=None, *, boundary=None):
         .first()
     )
     if active:
-        if active["snapshot"] == snapshot and (
-            not parent or active["parent"] == parent or active["status"] in ("queued", "running")
-        ):
+        if active["snapshot"] == snapshot and (not parent or active["parent"] == parent):
             return active["id"]
+        await announce(conn, active, "superseded", active["stats"])
         await conn.execute(
             text("""UPDATE vi_cycles SET status='superseded',finished_at=clock_timestamp(),token=NULL
              WHERE id=:id"""),
@@ -132,7 +131,7 @@ async def seed(conn, cycle):
         JOIN suppliers s ON s.id=o.supplier_id JOIN products p ON p.id=o.product_id
         CROSS JOIN LATERAL (VALUES(o.mpn_raw),(o.supplier_article)) a(code)
         WHERE s.archived_at IS NULL AND p.archived_at IS NULL AND o.supplier_id<>:seller
-        AND o.current_version_id IS NOT NULL AND o.is_available_in_source AND src.enabled
+        AND o.current_version_id IS NOT NULL AND o.is_available_in_source
         AND a.code IS DISTINCT FROM o.ens_number AND a.code IS DISTINCT FROM o.jde_number
         AND a.code IS NOT NULL AND length(a.code) BETWEEN 4 AND 90
         AND (o.original_brand IS NOT NULL OR o.original_manufacturer IS NOT NULL)
@@ -201,6 +200,7 @@ async def announce(conn, cycle, status, stats, error=None):
         "queued": "XML принят, дополнение в очереди",
         "succeeded": "Дополнение ВИ завершено",
         "cancelled": "Дополнение ВИ остановлено",
+        "superseded": "Очередь передана следующему циклу ВИ",
     }.get(status, STAGE)
     info = dict(
         cycle=str(cycle["id"]),

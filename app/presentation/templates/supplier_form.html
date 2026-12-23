@@ -38,7 +38,7 @@
     data-http-status="{{ source.connection_http_status or '' if source else '' }}">
   <h3>Подключение обновления цен</h3>
   {% if api %}
-  <p><strong>Официальный API (OpenAPI)</strong></p>
+  <p><strong>Официальный API (OpenAPI)</strong> · <a href="/journal">Журнал XML и дополнения ВИ</a></p>
   <p>Токен {{ 'настроен' if source.token_configured else 'отсутствует' }} · Регион цен: {{ 'Москва' if source.config.region_id == '0c5b2444-70a0-4932-980c-b4dc0d3f02b5' else source.config.region_id }}</p>
   {% endif %}
   <label for="price-url-{{ key }}">{{ 'Адрес API' if api else 'Страница прайсов АДЛ' if adl else 'Адрес прайс-листа на сайте' }}</label>

@@ -61,12 +61,12 @@ class ProductSync:
             )
             if not row:
                 raise Conflict("Нет незаконченного дополнения")
+            if action == "resume" and row["status"] not in ("failed", "paused"):
+                return dict(cycle=row["id"], status=row["status"])
             if action == "resume" and self.settings.vi_products_sync_enabled:
                 await conn.execute(
                     text("UPDATE vi_cycles SET manual=false WHERE id=:id"), dict(id=row["id"])
                 )
-            if action == "resume" and row["status"] not in ("failed", "paused"):
-                return dict(cycle=row["id"], status=row["status"])
             await conn.execute(
                 text("""UPDATE vi_cycles SET status=:status,token=NULL,lease_until=NULL,
                 error=NULL,next_try=clock_timestamp(),boundary=:boundary,
@@ -121,7 +121,9 @@ class ProductSync:
         )
         elapsed = ((row["finished_at"] or datetime.now(UTC)) - row["created_at"]).total_seconds()
         result["elapsed_seconds"] = round(elapsed)
-        rate = max(self.settings.vi_openapi_interval_seconds, elapsed / max(1, result["requests"]))
+        rate = max(
+            self.settings.vi_openapi_interval_seconds, row["stats"].get("seconds_per_page", 0)
+        )
         for group in result["groups"]:
             group["estimate_hours"] = round(group["pending"] * rate / 3600, 2)
         return result
@@ -191,7 +193,19 @@ class ProductSync:
                 )
                 return None
             if "planned" not in stats:
-                stats.update(planned=await seed(conn, cycle), done={}, pages=0)
+                try:
+                    async with conn.begin_nested():
+                        planned = await seed(conn, cycle)
+                except Exception as exc:
+                    await self.release(
+                        conn,
+                        cycle,
+                        "failed",
+                        stats,
+                        "Подготовка очереди ВИ · " + type(exc).__name__,
+                    )
+                    return None
+                stats.update(planned=planned, done={}, pages=0)
                 await self.release(conn, cycle, "running", stats)
                 return None
             task = (
@@ -207,7 +221,25 @@ class ProductSync:
                 .first()
             )
             if not task:
+                stats.update(remaining=0, eta_hours=0)
                 await self.release(conn, cycle, "succeeded", stats)
+                return None
+            if task["origin"] in ("history", "lost", "extra", "control") and await conn.scalar(
+                text("SELECT true FROM vi_results WHERE cycle_id=:cid AND sku=:sku"),
+                dict(cid=cycle["id"], sku=task["term"]),
+            ):
+                # Этот же SKU мог встретиться в более ранней выдаче по бренду или артикулу.
+                await conn.execute(
+                    text("""UPDATE vi_queries SET cycle_id=:id,outcome='already_checked',
+                    due=now()+interval '28 days',attempts=0,position=0,pages='{}',checked_at=clock_timestamp()
+                    WHERE source_id=:sid AND key=:key"""),
+                    dict(id=cycle["id"], sid=source["id"], key=task["key"]),
+                )
+                group = task["origin"]
+                stats["done"][group] = stats["done"].get(group, 0) + 1
+                stats["remaining"] = max(0, stats.get("remaining", 1) - 1)
+                stats["saved_requests"] = stats.get("saved_requests", 0) + 1
+                await self.release(conn, cycle, "running", stats)
                 return None
             return dict(cycle), dict(source, _vi_cycle=cycle["id"]), dict(task)
 
@@ -328,16 +360,37 @@ class ProductSync:
                 "result": outcome,
                 "count": len(page),
             }
+            # Уточнение плана при добавлении сигналов к уже запущенному циклу.
+            # Считаем хвост по запросам без повторного обхода базы товаров.
+            if (
+                stats["pages"] % 250 == 0
+                or "seconds_per_page" not in stats
+                or stats["done"].get(task["origin"], 0) > stats["planned"].get(task["origin"], 0)
+            ):
+                remaining = await conn.execute(
+                    text("""SELECT origin,count(*) FROM vi_queries
+                    WHERE source_id=:sid AND due<=now() AND cycle_id IS DISTINCT FROM :id
+                    AND key<>:key GROUP BY origin"""),
+                    dict(id=cycle["id"], sid=sid, key=task["key"]),
+                )
+                planned = stats["done"].copy()
+                for name, count in remaining:
+                    planned[name] = planned.get(name, 0) + count
+                if not complete:
+                    planned[task["origin"]] = planned.get(task["origin"], 0) + 1
+                stats["planned"] = planned
+            floor = self.settings.vi_openapi_interval_seconds
+            rate = stats.get("seconds_per_page", floor)
+            # Не экстраполируем на весь каталог остановку оператора или ожидание XML.
+            delta = observed.timestamp() - stats.get("last_started", observed.timestamp())
+            if 0 < delta <= 60:
+                rate = rate * 0.98 + delta * 0.02
+            stats.update(seconds_per_page=round(rate, 4), last_started=observed.timestamp())
             stats["remaining"] = max(
                 0, sum(stats["planned"].values()) - sum(stats["done"].values())
             )
             stats["eta_hours"] = round(
-                stats["remaining"]
-                * max(
-                    self.settings.vi_openapi_interval_seconds,
-                    (observed - cycle["created_at"]).total_seconds() / stats["pages"],
-                )
-                / 3600,
+                stats["remaining"] * max(floor, rate) / 3600,
                 1,
             )
             await conn.execute(

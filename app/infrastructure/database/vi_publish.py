@@ -40,7 +40,8 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
     seen = set(
         await conn.scalars(
             text(
-                "SELECT sku FROM vi_results WHERE cycle_id=:cycle AND sku=ANY(CAST(:keys AS text[]))"
+                "SELECT sku FROM vi_results WHERE cycle_id=:cycle AND sku=ANY(CAST(:keys AS text[])) "
+                "AND outcome NOT IN ('no_exact','truncated','repeated')"
             ),
             dict(cycle=cycle, keys=list(found)),
         )
@@ -181,7 +182,11 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
     elif records:
         await conn.execute(
             text("""INSERT INTO vi_results(cycle_id,sku,term,outcome,supply,offer_id,product_id,observed_at,previous)
-            VALUES(:cycle,:sku,:term,:outcome,:supply,:offer,:product,:observed,CAST(:previous AS jsonb))"""),
+            VALUES(:cycle,:sku,:term,:outcome,:supply,:offer,:product,:observed,CAST(:previous AS jsonb))
+            ON CONFLICT(cycle_id,sku) DO UPDATE SET term=excluded.term,observed_at=excluded.observed_at,
+            outcome=excluded.outcome,supply=excluded.supply,offer_id=excluded.offer_id,
+            product_id=excluded.product_id,previous=excluded.previous
+            WHERE vi_results.outcome IN ('no_exact','truncated','repeated')"""),
             list(records.values()),
         )
         for r in records.values():

@@ -33,6 +33,9 @@
               <div>Страниц · {{ data.pages|default(0) }} · Осталось запросов без пагинации · {{ data.remaining|default('—') }}</div>
               <div>Новых карточек · {{ data.created|default(0) }} · На прежних карточках · {{ data.attached|default(0) }} · Восстановлено · {{ data.reactivated|default(0) }}</div>
               <div>Под заказ · {{ data.order|default(0) }} · Без подтверждения · {{ data.unconfirmed|default(0) }} · Ошибок · {{ data.errors|default(0) }}</div>
+              {% if data.get('planned', {}).get('lost') %}
+                <div>Ожидает проверки ВИ · {{ [data.planned.lost - data.done.get('lost',0),0]|max }}</div>
+              {% endif %}
               {% if data.eta_hours %}<div>Оценка остатка · {{ data.eta_hours }} ч</div>{% endif %}
               {% for group, total in data.get('planned', {}).items() %}
                 <div>{{ {'control':'Контроль','extra':'Дополнительные','lost':'Исчезли из XML','article':'Артикулы','discovery':'Рубрики и бренды','history':'Прежние'}.get(group,group) }} · {{ data.done.get(group,0) }} из {{ total }}</div>

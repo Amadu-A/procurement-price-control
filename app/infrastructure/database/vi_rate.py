@@ -44,7 +44,7 @@ class RequestWindow:
                         conn.fetchval(
                             """
                     WITH recent AS (SELECT started FROM vi_requests
-                        WHERE started > clock_timestamp()-interval '60 seconds'
+                        WHERE started > statement_timestamp()-interval '60 seconds'
                         ORDER BY started DESC LIMIT $1)
                     SELECT extract(epoch FROM greatest(
                         (SELECT max(started) FROM recent)+$2::float*interval '1 second',

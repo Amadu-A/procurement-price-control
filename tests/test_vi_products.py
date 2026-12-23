@@ -22,7 +22,7 @@ from app.application.vi_openapi import BASE, MOSCOW
 from app.application.vi_products import distinct, read_product
 from app.domain.specification_prices import source_tariffs
 from app.infrastructure.database.jobs import Conflict
-from app.infrastructure.database.schema import offers, sources, versions
+from app.infrastructure.database.schema import jobs, offers, sources, versions
 from app.infrastructure.database.vi_rate import RequestWindow
 
 postgres = pytest.mark.skipif(
@@ -40,6 +40,13 @@ def test_availability_and_deduplication():
     item.update(deliveryDates={"courier": (now + timedelta(days=3)).isoformat()})
     assert read_product(item, MOSCOW, now)[1]["status"] == "order"
     assert read_product(item, MOSCOW, now)[0]["available_quantity"] is None
+    item.update(stock={"atWarehouse": 0})
+    zero, state = read_product(item, MOSCOW, now)
+    assert (
+        state["status"] == "order"
+        and zero["available_quantity"] == 0
+        and state["effective_quantity"] is None
+    )
     assert distinct([item, item]) == {"0002": item}
     assert distinct([item, item | dict(unit="пара")]) == {"0002": None}
     with pytest.raises(ValueError):
@@ -87,7 +94,7 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
     c.vi.transport = lambda: httpx.MockTransport(serve)
     stock = 5
 
-    def search(source, term, limit, offset):
+    def search(source, term, limit, offset=0):
         if not term.isdigit():
             return {"products": []}
         return {
@@ -147,6 +154,11 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
     assert (await run())["stats"]["created"] == 1
     before = await check(extra)
     assert before["wholesale_price"] == 77 and before["listed_price"] is None
+    # Уточнение по кнопке использует тот же канал, не превращает дополнение в XML.
+    quote_url = f"/api/v1/sources/{sid}/offers/{before['id']}/refresh-price"
+    first_quote = await consume(c, ok(await client.post(quote_url), 202)["id"])
+    assert first_quote["status"] == "succeeded" and first_quote["progress"]["new_versions"] == 0
+    assert (await check(extra))["vi_state"]["status"] == "stock"
     old = await check("0002")
     body = xml.replace(
         b'<offer id="222"><sku>0002</sku><name>Second</name><price>12</price></offer>', b""
@@ -165,8 +177,32 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
         and old["product_id"] == after["product_id"]
     )
     assert before["current_version_id"] == (await check(extra))["current_version_id"]
+    # На срок плановой проверки 304 всё равно ставит новый цикл. Не потерять хвост.
     body = None
-    await refresh()
+    prior = await sync.command(sid, "start", skus=[extra])
+    await sync.step()
+    stale, stale_source, stale_task = await sync.claim()
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(sources)
+            .where(sources.c.id == sid)
+            .values(
+                refresh_interval_hours=168, next_refresh_at=datetime.now(UTC) - timedelta(seconds=5)
+            )
+        )
+    assert await c.jobs.schedule_due() >= 1
+    async with c.engine.connect() as conn:
+        job = await conn.scalar(
+            select(jobs.c.id).where(jobs.c.actor == "scheduler", jobs.c.source_id == sid)
+        )
+    queued = await consume(c, str(job))
+    assert queued["status"] == "succeeded" and queued["progress"]["products_cycle"] != str(
+        prior["cycle"]
+    )
+    await sync.finish_page(
+        stale, stale_source, stale_task, [quoted(1, 0) | dict(sku=extra)], 40, datetime.now(UTC)
+    )
+    assert (await check(extra))["is_available_in_source"]
     stock = 0
     await run()
     assert not (await check(extra))["is_available_in_source"]
@@ -239,9 +275,12 @@ async def test_real_responses_offline(flow, monkeypatch):  # noqa: F811
     try:
         for i in range(2):
             await c.vi_sync.command(sid, "start", skus=data)
-            for _ in range(len(data) + 6):
+            for _ in range(len(data) + 20):
                 await c.vi_sync.step()
+                if (await c.vi_sync.command(sid, "status"))["status"] == "succeeded":
+                    break
             report = await c.vi_sync.command(sid, "status")
+            assert report["status"] == "succeeded"
             assert report["stats"].get("new_versions") == (0 if i else len(data)), report
             async with c.engine.connect() as conn:
                 rows = (
