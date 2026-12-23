@@ -4,6 +4,7 @@
 import asyncio
 import json
 import os
+import socket
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,10 +25,20 @@ from app.domain.specification_prices import source_tariffs
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.schema import jobs, offers, sources, versions
 from app.infrastructure.database.vi_rate import RequestWindow
+from app.infrastructure.database.vi_sync import retry_delay
 
 postgres = pytest.mark.skipif(
     not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Отдельная PostgreSQL"
 )
+
+
+def test_fixed_vi_host_dns_retry_does_not_retry_access_denials():
+    exc = SourceAccessError("Не удалось разрешить имя поставщика")
+    exc.__cause__ = socket.gaierror(socket.EAI_NONAME, "DNS")
+    assert [retry_delay(exc, n) for n in range(6)] == [5, 30, 120, 600, 1800, None]
+    assert retry_delay(SourceAccessError("Непубличный адрес"), 0) is None
+    assert retry_delay(SourceAccessError("Нет доступа", 403), 0) is None
+    assert retry_delay(SourceAccessError("Ограничение", 429, retry_after=80), 1) == 80
 
 
 def test_availability_and_deduplication():
@@ -217,7 +228,22 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
     await sync.command(sid, "start", skus=[extra])
     await sync.step()
     cycle, source, task = await sync.claim()
-    await sync.fail(cycle, task, SourceAccessError("Отказ", 403))
+    dns = SourceAccessError("Не удалось разрешить имя поставщика")
+    dns.__cause__ = socket.gaierror(socket.EAI_NONAME, "DNS")
+    await sync.fail(cycle, task, dns)
+    assert (await sync.command(sid, "status"))["status"] == "running"
+    assert not await sync.claim()
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE vi_cycles SET next_try=now() WHERE id=:id"), dict(id=cycle["id"])
+        )
+    cycle, _, same = await sync.claim()
+    assert (
+        same["key"] == task["key"]
+        and same["position"] == task["position"]
+        and same["attempts"] == 1
+    )
+    await sync.fail(cycle, same, SourceAccessError("Отказ", 403))
     assert (await sync.command(sid, "status"))["status"] == "failed"
     async with c.engine.begin() as conn:
         await conn.execute(

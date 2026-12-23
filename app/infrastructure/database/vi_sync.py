@@ -4,6 +4,7 @@
 import asyncio
 import hashlib
 import json
+import socket
 from datetime import UTC, datetime
 from uuid import uuid4
 
@@ -24,6 +25,19 @@ from app.infrastructure.database.vi_queue import (
     signal,
     source_for,
 )
+
+# Рабочий домен ВИ фиксирован. Краткая потеря DNS на хосте возможна даже
+# с EAI_NONAME. При каждом повторе заново применяются проверка адреса и TLS.
+_BACKOFF = (5, 30, 120, 600, 1800)
+
+
+def retry_delay(exc, attempts: int) -> float | None:
+    if not isinstance(exc, SourceAccessError) or attempts >= len(_BACKOFF):
+        return None
+    dns = exc.http_status is None and isinstance(exc.__cause__, socket.gaierror)
+    if not (exc.temporary or dns):
+        return None
+    return max(_BACKOFF[attempts], exc.retry_after)
 
 
 class ProductSync:
@@ -287,9 +301,8 @@ class ProductSync:
         async with self.engine.begin() as conn:
             if not await self.owns(conn, cycle):
                 return
-            retry = isinstance(exc, SourceAccessError) and exc.temporary
+            delay = retry_delay(exc, task["attempts"])
             n = task["attempts"] + 1
-            delay = max(2 ** min(n, 8), getattr(exc, "retry_after", 0))
             stats = cycle["stats"].copy()
             stats["errors"] = stats.get("errors", 0) + 1
             await conn.execute(
@@ -298,7 +311,12 @@ class ProductSync:
                 dict(n=n, sid=cycle["source_id"], key=task["key"]),
             )
             await self.release(
-                conn, cycle, "running" if retry and n < 3 else "failed", stats, str(exc), delay
+                conn,
+                cycle,
+                "running" if delay is not None else "failed",
+                stats,
+                str(exc),
+                delay or 0,
             )
 
     @staticmethod
