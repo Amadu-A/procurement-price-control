@@ -3,7 +3,7 @@
 
 import asyncio
 from contextlib import contextmanager
-from time import sleep
+from time import monotonic, sleep
 
 import asyncpg
 
@@ -33,7 +33,10 @@ class RequestWindow:
         )
 
     @contextmanager
-    def slot(self, method, cycle):
+    def slot(self, method, cycle, trace=None):
+        entered = monotonic()
+        if trace is None:
+            trace = {}
         with asyncio.Runner() as loop:
             conn = loop.run(self.connect())
             try:
@@ -62,11 +65,18 @@ class RequestWindow:
                     sleep(delay)
                 ident = loop.run(
                     conn.fetchval(
-                        "INSERT INTO vi_requests(method,cycle_id) VALUES($1,$2) RETURNING id",
+                        """INSERT INTO vi_requests(method,cycle_id,term,position,wait_ms)
+                        VALUES($1,$2,$3,$4,$5) RETURNING id""",
                         method,
                         cycle,
+                        trace.get("term"),
+                        trace.get("position"),
+                        round((monotonic() - entered) * 1000),
                     )
                 )
+
+                started = monotonic()
+                trace["wait_ms"] = round((started - entered) * 1000)
 
                 def note(status, seconds):
                     loop.run(
@@ -80,7 +90,17 @@ class RequestWindow:
                         )
                     )
 
-                yield note
+                try:
+                    yield note
+                finally:
+                    trace["network_ms"] = round((monotonic() - started) * 1000)
+                    loop.run(
+                        conn.execute(
+                            "UPDATE vi_requests SET network_ms=$2 WHERE id=$1",
+                            ident,
+                            trace["network_ms"],
+                        )
+                    )
             finally:
                 # Закрытие выделенного соединения освобождает lock и при отмене.
                 loop.run(conn.close(timeout=3))

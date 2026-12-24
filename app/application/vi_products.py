@@ -9,8 +9,6 @@ from zoneinfo import ZoneInfo
 from app.application.source_ports import SourceAccessError, SourceFormatError
 from app.application.vi_openapi import MOSCOW, amount
 
-MAX_OFFSET = 10000
-
 
 class RejectedSearch(SourceAccessError):
     """Поставщик отклонил параметры конкретной страницы без отказа в авторизации."""

@@ -14,7 +14,7 @@ def section_rows(nodes):
         seen = set()
         current = key
         while current:
-            if current in seen or current not in nodes or len(seen) >= 100:
+            if current in seen or current not in nodes:
                 raise SourceFormatError("Цикл или отсутствующий родитель рубрики ВИ")
             seen.add(current)
             parent, name = nodes[current]
@@ -38,4 +38,16 @@ def read_sections(path: Path) -> list[dict]:
                     raise SourceFormatError("Неуникальный ID рубрики ВИ")
                 nodes[key] = (elem.get("parentId") or None, (elem.text or "").strip())
                 clear_element(elem)
+    if not nodes:
+        raise SourceFormatError("В архиве отсутствует дерево категорий ВИ")
     return section_rows(nodes)
+
+
+def leaves(rows, counts):
+    """Факт прямых продаж в XML не определяет, есть ли дети у узла."""
+    parents = {row["parent"] for row in rows if row["parent"]}
+    return [
+        dict(row, term=row["path"][-1], direct_skus=counts.get(row["node"], 0))
+        for row in rows
+        if row["node"] not in parents
+    ]

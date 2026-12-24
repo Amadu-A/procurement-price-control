@@ -242,7 +242,8 @@ async def supplement_vi(container: Container):
         except Exception as exc:
             logger.error("Дополнение ВИ приостановлено (%s)", type(exc).__name__)
             worked = False
-        await asyncio.sleep(0.05 if worked else 3)
+        if not worked:
+            await asyncio.sleep(3)
 
 
 async def adl_currency(container: Container):

@@ -10,12 +10,11 @@ from test_postgres import flow as flow
 from test_vi_openapi import XML, archive, quoted
 from test_vi_products import drain_test_index, postgres
 
-from app.application.source_ports import SourceAccessError, SourceFormatError
+from app.application.source_ports import SourceFormatError
 from app.application.vi_openapi import BASE, MOSCOW
 from app.domain.specification_prices import PriceUnavailable, price_offer
 from app.infrastructure.database.schema import offers, sources
-from app.infrastructure.database.vi_plan import GROUP_EQUIVALENT, covered
-from app.infrastructure.sources.vseinstrumenti.sections import section_rows
+from app.infrastructure.sources.vseinstrumenti.sections import leaves, section_rows
 
 
 def test_empty_nodes_twins_and_loop():
@@ -31,7 +30,7 @@ def test_stale_offer_is_not_an_automatic_estimate():
         price_offer({}, {"vi_unconfirmed": True}, [], {})
 
 
-async def prepare(client, c):
+async def prepare(client, c, xml=XML):
     _, saved = await create_supplier(client, "ВИ " + uuid4().hex)
     sid = UUID(saved["id"])
     async with c.engine.begin() as conn:
@@ -50,7 +49,7 @@ async def prepare(client, c):
     c.vi.window = None
     c.vi.throttle = lambda: None
     c.vi.transport = lambda: httpx.MockTransport(
-        lambda r: httpx.Response(200, content=archive(XML))
+        lambda r: httpx.Response(200, content=archive(xml))
     )
     reply = ok(await client.post(f"/api/v1/sources/{sid}/refresh"), 202)
     assert (await consume(c, reply["id"]))["status"] == "succeeded"
@@ -69,7 +68,7 @@ async def run(c, sid):
 
 
 @postgres
-async def test_categories_before_codes_repeat_and_stale(flow, monkeypatch):  # noqa: F811
+async def test_leaf_repeat_and_stale(flow, monkeypatch):  # noqa: F811
     client, c = flow
     sid = await prepare(client, c)
     sku = "000216003"
@@ -85,37 +84,19 @@ async def test_categories_before_codes_repeat_and_stale(flow, monkeypatch):  # n
     monkeypatch.setattr(c.vi, "search", search)
     c.settings.vi_products_page_size = 2
     sync = c.vi_sync
-    await sync.command(sid, "start", skus=[sku])
+    await sync.command(sid, "start")
     await sync.step()
     await sync.step()
     interim = await sync.command(sid, "status")
-    assert interim["stats"]["done"]["control"] == 1
-    assert interim["stats"]["saved_requests"] == 1
-    sections = next(g for g in interim["groups"] if g["origin"] == "category")
-    assert sections["estimate_range_hours"][0] <= sections["estimate_range_hours"][1]
+    assert interim["stats"]["planned"] == {"category": 1}
+    assert interim["stats"].get("eta_hours") is None
     await sync.command(sid, "pause")
     assert not await sync.step()
     await sync.command(sid, "resume")
     report = await run(c, sid)
-    async with c.engine.begin() as conn:
-        # Проверяем доступность адресного плана при пустой статистике plan_id.
-        await conn.execute(text("SET LOCAL enable_seqscan=off"))
-        explain = await conn.scalars(
-            text("EXPLAIN " + GROUP_EQUIVALENT), dict(sid=sid, cid=report["id"])
-        )
-        plan = list(explain)
-        assert any(
-            "Index Cond" in line and "source_id" in line and "key =" in line for line in plan
-        ), plan
-    assert calls[:2] == [("Parts", 0), ("Parts", 2)]
-    assert not any(t == sku for t, _ in calls)
+    assert calls == [("Parts", 0), ("Parts", 2)]
     assert report["status"] == "partial"
-    assert (
-        report["stats"]["xml"]
-        == report["stats"]["repeated"]
-        == report["stats"]["saved_requests"]
-        == 1
-    )
+    assert report["stats"]["xml"] == report["stats"]["repeated"] == 1
 
     async def current():
         async with c.engine.connect() as conn:
@@ -134,7 +115,7 @@ async def test_categories_before_codes_repeat_and_stale(flow, monkeypatch):  # n
     monkeypatch.setattr(c.vi, "search", lambda s, t, n, p: calls.append((t, p)) or {"products": []})
     await sync.command(sid, "start")
     await run(c, sid)
-    assert calls.count((sku, 0)) == 1
+    assert calls == [("Parts", 0)]
     stale = await current()
     assert (
         stale["vi_state"]["unconfirmed"]
@@ -146,12 +127,108 @@ async def test_categories_before_codes_repeat_and_stale(flow, monkeypatch):  # n
         "vi_unconfirmed"
     ]
     monkeypatch.setattr(c.vi, "search", search)
-    monkeypatch.setattr("app.infrastructure.database.vi_sync.MAX_OFFSET", 2)
     await sync.command(sid, "start")
     again = await run(c, sid)
-    assert again["stats"]["truncated"] == 1
+    assert again["stats"]["repeated"] == 1
     assert not (await current())["vi_state"].get("unconfirmed")
     assert (await current())["id"] == before["id"]
+
+
+def test_all_depths_and_siblings():
+    tree = {
+        "r": (None, "Корень"),
+        "01": ("r", "Моторы"),
+        "02": ("r", "Насосы"),
+        "03": ("01", "Насосы"),
+        "04": ("01", "Моторы"),
+        "05": ("r", "насосы"),
+    }
+    result = leaves(section_rows(tree), {"01": 4, "02": 2})
+    assert [(n["term"], n["direct_skus"]) for n in result] == [
+        ("Насосы", 2),
+        ("Насосы", 0),
+        ("Моторы", 0),
+        ("насосы", 0),
+    ]
+    with pytest.raises(SourceFormatError):
+        section_rows({"a": ("missing", "Узел")})
+    deep = {str(i): (str(i - 1) if i else None, str(i)) for i in range(150)}
+    assert len(leaves(section_rows(deep), {})[0]["path"]) == 150
+
+
+@postgres
+@pytest.mark.parametrize("size", [0, 39, 40, 41, 80, 636])
+async def test_pages_by_raw_count(flow, monkeypatch, size):  # noqa: F811
+    client, c = flow
+    sid = await prepare(client, c)
+    calls = []
+
+    def search(s, term, limit, pos):
+        calls.append((term, limit, pos))
+        # Частичное пересечение, одинаковые цены и дубли внутри страницы.
+        return {
+            "products": [
+                quoted(100, 0) | dict(sku=str((i // 2) + 10000), deliveryDates={})
+                for i in range(pos, min(pos + limit, size))
+            ]
+        }
+
+    monkeypatch.setattr(c.vi, "search", search)
+    await c.vi_sync.command(sid, "start")
+    report = await run(c, sid)
+    assert calls == [("Parts", 40, pos) for pos in range(0, size + 1, 40)]
+    assert report["stats"]["rows"] == size
+    assert report["status"] == "succeeded"
+    if size == 636:
+        assert report["stats"]["last"]["position"] == 600 and report["stats"]["last"]["count"] == 36
+
+
+@postgres
+async def test_bad_offset_keeps_pages_and_continues(flow, monkeypatch):  # noqa: F811
+    client, c = flow
+    xml = XML.replace(b"</categories>", b'<category id="3">zz</category></categories>')
+    sid = await prepare(client, c, xml)
+    sync = c.vi_sync
+    await sync.command(sid, "start")
+    calls = []
+
+    def serve(request):
+        q = request.url.params
+        key = q["search"], int(q["offset"])
+        assert q["sort"] == "asc" and q["orderBy"] == "price" and q["limit"] == "40"
+        calls.append(key)
+        if key == ("Parts", 600):
+            return httpx.Response(400, json={"detail": "offset"})
+        items = (
+            [
+                quoted(45, 0) | dict(sku=str(3000 + i), deliveryDates={})
+                for i in range(key[1], key[1] + 40)
+            ]
+            if key[0] == "Parts"
+            else []
+        )
+        return httpx.Response(200, json={"regionId": MOSCOW, "products": items})
+
+    monkeypatch.setattr(c.vi, "transport", lambda: httpx.MockTransport(serve))
+    result = await run(c, sid)
+    assert result["status"] == "partial"
+    assert result["stats"]["rejected"] == 1
+    assert result["stats"]["last_rejected"] == dict(term="Parts", position=600, http=400)
+    assert calls.count(("Parts", 600)) == 1 and ("zz", 0) in calls
+    # Одинаковый HTTP при отказе в авторизации останавливает цикл.
+    await sync.command(sid, "start")
+    monkeypatch.setattr(
+        c.vi,
+        "transport",
+        lambda: httpx.MockTransport(
+            lambda req: httpx.Response(400, json={"detail": "authorization"})
+        ),
+    )
+    await sync.step()
+    await sync.step()
+    stopped = await sync.command(sid, "status")
+    assert stopped["status"] == "failed" and "авторизац" in stopped["error"]
+    await sync.command(sid, "cancel")
 
 
 @postgres
@@ -190,7 +267,7 @@ async def test_numeric_mpn_is_not_a_seller_sku(flow, monkeypatch):  # noqa: F811
 
     def search(s, t, n, p):
         calls.append(t)
-        if t == code:
+        if t == "Parts":
             return {
                 "products": [
                     quoted()
@@ -204,16 +281,13 @@ async def test_numeric_mpn_is_not_a_seller_sku(flow, monkeypatch):  # noqa: F811
     monkeypatch.setattr(c.vi, "search", search)
     await c.vi_sync.command(sid, "start")
     report = await run(c, sid)
-    assert code in calls and "2323232" not in calls
-    assert report["stats"]["numeric_done"] >= 1
+    assert calls == ["Parts"]
+    assert report["stats"]["planned"] == {"category": 1}
     async with c.engine.connect() as conn:
         bearing = await conn.scalar(
             select(offers.c.product_id).where(offers.c.source_id == sid, offers.c.sku == code)
         )
         assert bearing and bearing != therm
-        task = dict(origin="article", targets=[bearing, therm], position=0, term=code)
-        assert not await covered(conn, report, task)
-        assert await covered(conn, report, dict(task, targets=[bearing]))
     async with c.engine.begin() as conn:
         await conn.execute(
             update(offers).where(offers.c.source_id == other).values(is_available_in_source=False)
@@ -221,51 +295,82 @@ async def test_numeric_mpn_is_not_a_seller_sku(flow, monkeypatch):  # noqa: F811
 
 
 @postgres
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_bad_offset_keeps_pages_and_continues(flow, monkeypatch, legacy):  # noqa: F811
+@pytest.mark.parametrize("restore", [True, False])
+async def test_cutover_and_old_limit(flow, monkeypatch, restore):  # noqa: F811
+    client, c = flow
+    xml = XML.replace(
+        b"</categories>",
+        b'<category id="3">Parts</category><category id="4">Empty</category></categories>',
+    )
+    sid = await prepare(client, c, xml)
+    sync = c.vi_sync
+    cid = (await sync.command(sid, "start"))["cycle"]
+    async with c.engine.begin() as conn:
+        ctx = dict(cid=cid, sid=sid)
+        await conn.execute(
+            text("""UPDATE vi_cycles SET status='paused',
+           stats=jsonb_build_object('weekly',true,'page_size',40,'pages',302) WHERE id=:cid"""),
+            ctx,
+        )
+        await conn.execute(
+            text("""INSERT INTO vi_queries(source_id,key,term,origin,priority,plan_id,cycle_id,requests,outcome,checked_at)
+           VALUES (:sid,'section:tools','Tools','category',1,:cid,:cid,50,'checked',clock_timestamp()),
+           (:sid,'section:parts','Parts','category',1,:cid,:cid,250,'truncated',clock_timestamp()),
+           (:sid,'section:empty','Empty','category',1,:cid,:cid,1,'empty',clock_timestamp()),
+           (:sid,'991','991','lost',2,:cid,NULL,0,NULL,NULL)"""),
+            ctx,
+        )
+    for _ in range(2):
+        await sync.command(sid, "replan", cycle_id=cid)
+    report = await sync.command(sid, "status")
+    assert report["stats"]["carried_pages"] == 251
+    assert report["stats"]["leaves"] == 3 and report["stats"]["empty_leaves"] == 2
+    if restore:
+        await sync.command(sid, "restore-plan", cycle_id=cid)
+        assert (await sync.command(sid, "status"))["stats"]["pages"] == 302
+        await sync.command(sid, "cancel")
+        return
+    calls = []
+    monkeypatch.setattr(c.vi, "search", lambda s, t, n, p: calls.append((t, p)) or {"products": []})
+    await sync.command(sid, "resume")
+    assert (await run(c, sid))["status"] == "succeeded"
+    assert calls == [("Parts", 10000)]
+
+
+@postgres
+async def test_crash_before_commit_and_reparent(flow, monkeypatch):  # noqa: F811
     client, c = flow
     sid = await prepare(client, c)
-    sync = c.vi_sync
-    c.settings.vi_products_page_size = 1
-    await sync.command(sid, "start", searches=["zz"])
     calls = []
+    sync = c.vi_sync
 
-    def serve(request):
-        q = request.url.params
-        key = q["search"], int(q["offset"])
-        calls.append(key)
-        if key == ("Parts", 1):
-            if legacy:
-                raise SourceAccessError("OpenAPI /v1/products вернул HTTP 400", 400)
-            return httpx.Response(400, json={"detail": "offset"})
-        return httpx.Response(
-            200, json={"regionId": MOSCOW, "products": [quoted()] if key == ("Parts", 0) else []}
-        )
+    def search(s, t, n, p):
+        calls.append((t, p))
+        return {"products": [quoted()] * 40 if p == 0 else []}
 
-    monkeypatch.setattr(c.vi, "transport", lambda: httpx.MockTransport(serve))
-    await sync.step()
-    await sync.step()
-    await sync.step()
-    if legacy:
-        assert (await sync.command(sid, "status"))["status"] == "failed"
-        await sync.command(sid, "resume")
-    result = await run(c, sid)
-    assert result["status"] == "partial"
-    assert result["stats"]["xml"] == result["stats"]["rejected"] == 1
-    assert result["stats"]["last_rejected"] == dict(term="Parts", position=1, http=400)
-    assert calls.count(("Parts", 1)) == 1 and ("zz", 0) in calls
-
-    # Одинаковый HTTP при отказе в авторизации останавливает цикл.
+    monkeypatch.setattr(c.vi, "search", search)
     await sync.command(sid, "start")
-    monkeypatch.setattr(
-        c.vi,
-        "transport",
-        lambda: httpx.MockTransport(
-            lambda req: httpx.Response(400, json={"detail": "authorization"})
-        ),
+    await sync.step()
+
+    async def crash(*args):
+        raise RuntimeError("Обрыв до фиксации позиции")
+
+    with monkeypatch.context() as m:
+        m.setattr(sync, "finish_page", crash)
+        with pytest.raises(RuntimeError):
+            await sync.step()
+    await sync.command(sid, "resume")
+    result = await run(c, sid)
+    assert result["stats"]["cached_pages"] == 1 and result["stats"]["xml"] == 1
+    assert calls == [("Parts", 0), ("Parts", 40)]
+    xml = XML.replace(
+        b'<category id="1">Tools</category>', b'<category id="5">New</category>'
+    ).replace(b'parentId="1">Parts', b'parentId="5">Equipment')
+    c.vi.transport = lambda: httpx.MockTransport(
+        lambda r: httpx.Response(200, content=archive(xml))
     )
-    await sync.step()
-    await sync.step()
-    stopped = await sync.command(sid, "status")
-    assert stopped["status"] == "failed" and "авторизац" in stopped["error"]
-    await sync.command(sid, "cancel")
+    reply = ok(await client.post(f"/api/v1/sources/{sid}/refresh"), 202)
+    assert (await consume(c, reply["id"]))["status"] == "succeeded"
+    await sync.command(sid, "start")
+    await run(c, sid)
+    assert calls[2:] == [("Equipment", 0), ("Equipment", 40)]

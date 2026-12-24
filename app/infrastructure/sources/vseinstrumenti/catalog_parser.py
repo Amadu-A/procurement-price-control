@@ -135,7 +135,7 @@ def category_path(key: str, categories: dict, cache: dict) -> list[str]:
         path, visited = [], set()
         current = key
         while current in categories:
-            if current in visited or len(visited) >= 64:
+            if current in visited:
                 raise SourceFormatError("Некорректная иерархия рубрик OpenAPI", 200)
             visited.add(current)
             name, current = categories[current]

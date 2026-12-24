@@ -189,18 +189,6 @@ class JobRepository:
                         )
                     )
                 return active
-            if source["adapter"] == "vi_openapi" and offer_id is None:
-                cycle = (
-                    await conn.execute(
-                        text("""SELECT parent,status FROM vi_cycles
-                  WHERE source_id=:sid AND status IN ('queued','running')"""),
-                        dict(sid=source_id),
-                    )
-                ).first()
-                if cycle:
-                    if cycle.parent:
-                        return cycle.parent
-                    raise Conflict("Уже выполняется обновление каталога ВИ. Ход работы в журнале")
             if source["adapter"] == PETROVICH:
                 await petrovich_ready(conn, source_id)
             ident = job_id or uuid4()
@@ -437,13 +425,6 @@ class JobRepository:
                     continue
                 if self.registry_restriction(source):
                     continue
-                if source["adapter"] == "vi_openapi" and await conn.scalar(
-                    text(
-                        "SELECT true FROM vi_cycles WHERE source_id=:sid AND status IN ('queued','running')"
-                    ),
-                    dict(sid=ident),
-                ):
-                    continue
                 if source["adapter"] == PETROVICH and not await petrovich_ready(
                     conn, ident, scheduled=True
                 ):
@@ -510,6 +491,22 @@ class JobRepository:
                     .one()
                 )
             kind = source["kind"] if source else None
+            if kind == "openapi" and await conn.scalar(
+                text("""SELECT true FROM vi_cycles WHERE source_id=:sid
+                     AND status='running' AND token IS NOT NULL AND lease_until>now()"""),
+                dict(sid=source_id),
+            ):
+                # Выданная страница завершается с тем же XML. Новую аренду
+                # блокирует поставленное в очередь обновление.
+                await conn.execute(
+                    update(jobs)
+                    .where(jobs.c.id == job_id, jobs.c.status == "queued")
+                    .values(retry_at=func.now() + text("interval '2 seconds'"))
+                )
+                await conn.execute(
+                    update(outbox).where(outbox.c.job_id == job_id).values(sent_at=None)
+                )
+                return None
             listing = False
             if kind == "web":
                 pending = (

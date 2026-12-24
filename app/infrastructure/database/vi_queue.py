@@ -80,32 +80,6 @@ async def register(conn, source, parent=None, *, boundary=None):
     return cid
 
 
-async def signal(conn, sid, cycle, terms, origin):
-    import re
-
-    for term in dict.fromkeys(terms):
-        if (
-            not term.strip()
-            or len(term) > 120
-            or (origin == "control" and not re.fullmatch("[0-9]{1,18}", term))
-        ):
-            raise Conflict("Недопустимый поисковый запрос ВИ")
-        await conn.execute(
-            text("""INSERT INTO vi_queries AS q(source_id,key,term,origin,priority,plan_id)
-            VALUES(:sid,lower(:term),:term,:origin,:priority,:cid)
-            ON CONFLICT(source_id,key) DO UPDATE SET plan_id=:cid,
-            priority=excluded.priority,origin=excluded.origin,requests=0
-            WHERE q.plan_id IS DISTINCT FROM :cid"""),
-            dict(
-                sid=sid,
-                cid=cycle,
-                term=term.strip(),
-                origin=origin,
-                priority=2 if origin == "control" else 1,
-            ),
-        )
-
-
 async def source_for(conn, sid):
     source = (
         (await conn.execute(select(sources).where(sources.c.id == sid).with_for_update()))

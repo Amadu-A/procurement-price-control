@@ -1,287 +1,200 @@
 # app/infrastructure/database/vi_plan.py
-"""План одного снимка ВИ. Текст рубрики общий для всех её одноимённых ветвей."""
+"""Атомарный план по шапке одного принятого архива ВИ."""
 
 import asyncio
 import json
-from itertools import batched
+from collections import Counter
 
 from sqlalchemy import text
 
-from app.infrastructure.sources.vseinstrumenti.sections import read_sections
+from app.application.vi_openapi import MOSCOW
+from app.infrastructure.database.jobs import Conflict
+from app.infrastructure.sources.vseinstrumenti.sections import leaves, read_sections
 
-# Отдельные ключи запроса для SKU и MPN. Цифры не определяют роль поля.
-ARTICLES = """
-WITH candidates AS (
- SELECT o.product_id, btrim(a.code) code,CASE
- WHEN src.adapter='santech' AND lower(o.original_brand) IN ('era','эра') THEN 4
- WHEN src.adapter='santech' THEN 5 ELSE 6 END AS priority
- FROM supplier_offers o JOIN supplier_sources src ON src.id=o.source_id
- JOIN suppliers s ON s.id=o.supplier_id JOIN products p ON p.id=o.product_id
- CROSS JOIN LATERAL (VALUES(o.mpn_raw,true),(o.supplier_article,false)) a(code,mpn)
- WHERE s.archived_at IS NULL AND p.archived_at IS NULL AND o.supplier_id<>:seller
- AND o.current_version_id IS NOT NULL AND o.is_available_in_source
- AND a.code IS NOT NULL AND length(btrim(a.code)) BETWEEN 1 AND 90
- AND btrim(a.code) IS DISTINCT FROM btrim(o.ens_number)
- AND btrim(a.code) IS DISTINCT FROM btrim(o.jde_number)
- AND (nullif(btrim(o.original_brand),'') IS NOT NULL OR nullif(btrim(o.original_manufacturer),'') IS NOT NULL)
- AND a.code !~ '[[:cntrl:]]|://|@'
- AND (a.mpn OR btrim(a.code) IS DISTINCT FROM btrim(o.sku))
- AND ((btrim(a.code) ~ '^[0-9]+$' AND
-  (a.mpn OR src.adapter='santech' OR src.config->>'parser'='imp_pumps'))
-  OR (length(btrim(a.code))>=4 AND a.code ~ '[0-9]' AND a.code ~ '[a-zA-Zа-яА-Я]'))
- AND NOT EXISTS (SELECT FROM supplier_offers v WHERE v.source_id=:sid
-     AND v.product_id=o.product_id AND v.is_available_in_source AND v.vi_state IS NULL)
-), grouped AS (
- SELECT lower(code) codekey,min(code) term,min(priority) pr,array_agg(DISTINCT product_id) targets
- FROM candidates GROUP BY lower(code))
-INSERT INTO vi_queries AS q(source_id,key,term,origin,priority,targets,plan_id)
-SELECT :sid,'mpn:'||codekey,term,'article',pr,targets,:cid FROM grouped
-ON CONFLICT(source_id,key) DO UPDATE SET plan_id=:cid,targets=excluded.targets,priority=excluded.priority,
-    requests=0,attempts=0
-WHERE q.plan_id IS DISTINCT FROM :cid
-"""
-
-# Обе части составного ключа обязательны. До первого ANALYZE нового
-# plan_id PostgreSQL может сканировать всю очередь для каждого артикула.
-GROUP_EQUIVALENT = """
-UPDATE vi_queries a SET plan_id=NULL
-WHERE a.plan_id=:cid AND a.source_id=:sid AND a.origin IN ('article','discovery')
-  AND a.plan_id=(SELECT s.plan_id FROM vi_queries s
-      WHERE s.source_id=a.source_id AND s.key='section:'||lower(a.term) AND s.origin='category')
-"""
-
-EXACT = """
-INSERT INTO vi_queries AS q(source_id,key,term,origin,priority,plan_id)
-SELECT :sid,o.source_item_key,o.source_item_key,
- CASE WHEN o.is_available_in_source THEN 'extra' ELSE 'lost' END,
- CASE WHEN o.is_available_in_source THEN 2 ELSE 3 END,:cid
-FROM supplier_offers o LEFT JOIN vi_queries prev ON prev.source_id=o.source_id AND prev.key=o.source_item_key
-WHERE o.source_id=:sid AND o.vi_state IS NOT NULL AND o.source_item_key ~ '^[0-9]{1,18}$'
- AND (o.is_available_in_source OR prev.carry OR o.vi_state->>'check_required'='true'
-      OR o.vi_state->>'status'='expired')
-ON CONFLICT(source_id,key) DO UPDATE SET plan_id=:cid,
- origin=CASE WHEN q.origin='control' THEN q.origin ELSE excluded.origin END,
- priority=excluded.priority,requests=0,attempts=0
-WHERE q.plan_id IS DISTINCT FROM :cid
-"""
-
-# Результат HTTP не используется как признак идентичности. Охват артикула
-# доказан, только если все исходные карточки уже имеют предложение ВИ.
-_COVERED = """NOT EXISTS(
- SELECT FROM unnest({targets}) p(id)
- WHERE NOT EXISTS(
- SELECT FROM supplier_offers o WHERE o.product_id=p.id AND o.source_id=:sid
- AND o.is_available_in_source AND (o.vi_state IS NULL OR
- (o.vi_state->>'unconfirmed' IS DISTINCT FROM 'true' AND EXISTS(
- SELECT FROM vi_results r WHERE r.cycle_id=:cid AND r.sku=o.source_item_key
- AND r.outcome IN ('created','attached','rechecked','reactivated','xml'))))))"""
-COVERED = "SELECT " + _COVERED.format(targets="CAST(:targets AS uuid[])")
-_SETTLE = """
-UPDATE vi_queries q SET cycle_id=:cid,outcome='already_checked',
- attempts=0,checked_at=clock_timestamp(),carry=false
-WHERE q.source_id=:sid AND q.plan_id=:cid AND q.cycle_id IS DISTINCT FROM q.plan_id
- AND q.position=0 AND (
-  (q.origin IN ('lost','extra','control') AND EXISTS (
-    SELECT FROM vi_results r WHERE r.cycle_id=:cid AND r.sku=q.term
-    AND r.outcome IN ('xml','attached','reactivated','created','rechecked','unavailable')))
-  OR (q.origin='article' AND cardinality(q.targets)>0 AND {covered}))
-""".format(covered=_COVERED.format(targets="q.targets"))
+VERSION = "leaves/1"
 
 
-async def settle(conn, cycle, stats, page=None):
-    """Снимаем подтверждённые цели без HTTP. Ключ лишь сужает набор проверяемых карточек."""
-    ctx = dict(sid=cycle["source_id"], cid=cycle["id"])
-    query = _SETTLE
-    if page is not None:
-        if not page:
-            return
-        keys = set(page)
-        for raw in page.values():
-            code = (raw or {}).get("productCode")
-            if isinstance(code, str) and code.strip() and "\x00" not in code:
-                keys.add("mpn:" + code.strip().lower())
-        ctx["keys"] = list(keys)
-        query += " AND q.key=ANY(CAST(:keys AS text[]))"
-    closed = await conn.execute(text(query + " RETURNING origin,term"), ctx)
-    for origin, term in closed:
-        stats["done"][origin] = stats["done"].get(origin, 0) + 1
-        stats["saved_requests"] = stats.get("saved_requests", 0) + 1
-        if origin == "article" and term.isdigit():
-            stats["numeric_saved"] = stats.get("numeric_saved", 0) + 1
+def signature(size):
+    return f"{VERSION}:{MOSCOW}:{size}:asc:price"
 
 
-async def remember_sections(conn, sid, snap, sections, origin):
-    new = []
-    for group in batched(sections, 1000):
-        names = await conn.scalars(
-            text("""
-          INSERT INTO vi_sections(source_id,origin,node,parent,path,snapshot)
-          SELECT :sid,:origin,x.node,x.parent,x.path,:snap
-          FROM jsonb_to_recordset(CAST(:rows AS jsonb)) x(node text,parent text,path text[])
-          ON CONFLICT DO NOTHING RETURNING path[cardinality(path)]"""),
-            dict(sid=sid, snap=snap, origin=origin, rows=json.dumps(group, ensure_ascii=False)),
+async def tree(conn, cycle, storage):
+    ctx = dict(sid=cycle["source_id"], snap=cycle["snapshot"], parent=cycle["parent"])
+    info = (
+        await conn.execute(
+            text("""SELECT p.path,p.sha256,p.summary->>'product_rows' n,
+       extract(epoch FROM j.finished_at-j.started_at) seconds FROM price_lists p
+       LEFT JOIN processing_jobs j ON j.id=:parent
+       WHERE p.id=:snap AND p.source_id=:sid AND p.is_current AND p.accepted_at IS NOT NULL"""),
+            ctx,
         )
-        new.extend(names)
-    return new
-
-
-async def breadcrumbs(conn, cycle, page):
-    paths = set()
-    for item in page:
-        parts = item.get("breadcrumbs")
-        if not isinstance(parts, list) or len(parts) > 100:
-            continue
-        path = ()
-        for part in parts:
-            if not isinstance(part, str) or not part.strip() or len(part) > 240 or "\x00" in part:
-                break
-            path += (part.strip(),)
-            paths.add(path)
-    if not paths:
-        return 0
-    names = await remember_sections(
-        conn, cycle["source_id"], cycle["snapshot"], [dict(path=p) for p in paths], "products"
-    )
-    if not names:
-        return 0
-    inserted = await conn.execute(
-        text("""
-      INSERT INTO vi_queries AS q(source_id,key,term,origin,priority,plan_id)
-      SELECT :sid,'section:'||lower(name),min(name),'category',1,:cid
-      FROM unnest(CAST(:names AS text[])) t(name) GROUP BY lower(name)
-      ON CONFLICT(source_id,key) DO UPDATE SET plan_id=:cid,requests=0
-      WHERE q.plan_id IS DISTINCT FROM :cid"""),
-        dict(sid=cycle["source_id"], names=names, cid=cycle["id"]),
-    )
-    return inserted.rowcount
-
-
-async def load_sections(conn, cycle, storage):
-    sid = cycle["source_id"]
-    archives = await conn.execute(
-        text("""SELECT id,path FROM price_lists
-       WHERE source_id=:sid AND accepted_at IS NOT NULL AND path IS NOT NULL
-       ORDER BY accepted_at"""),
-        dict(sid=sid),
-    )
-    for snap, rel in archives:
-        path = storage.path(rel)
-        if path.is_file():
-            rows = await asyncio.to_thread(read_sections, path)
-            await remember_sections(conn, sid, snap, rows, "xml")
-    # Пути ранее опубликованных дополнений не обязаны быть в XML.
-    await conn.execute(
-        text("""
-        INSERT INTO vi_sections(source_id,origin,path,snapshot)
-        SELECT DISTINCT source_id,'products',string_to_array(source_group_path,' / '),CAST(:snap AS uuid)
-        FROM supplier_offers WHERE source_id=:sid AND vi_state->>'source'='products'
-        AND nullif(source_group_path,'') IS NOT NULL
-        ON CONFLICT DO NOTHING"""),
-        dict(sid=sid, snap=cycle["snapshot"]),
-    )
-    await conn.execute(
-        text("""
-        INSERT INTO vi_queries AS q(source_id,key,term,origin,priority,plan_id)
-        SELECT :sid,'section:'||lower(label),min(label),'category',1,:cid
-        FROM vi_sections CROSS JOIN LATERAL unnest(path) label
-        WHERE source_id=:sid AND length(btrim(label)) BETWEEN 1 AND 240 GROUP BY lower(label)
-        ON CONFLICT(source_id,key) DO UPDATE SET plan_id=:cid,requests=0,attempts=0
-        WHERE q.plan_id IS DISTINCT FROM :cid"""),
-        dict(sid=sid, cid=cycle["id"]),
-    )
-
-
-async def pending(conn, cid):
-    return dict(
+    ).one()
+    rows = await asyncio.to_thread(read_sections, storage.path(info.path))
+    counts = dict(
         (
             await conn.execute(
-                text("""SELECT origin,count(*) FROM vi_queries
-          WHERE plan_id=:cid AND cycle_id IS DISTINCT FROM plan_id GROUP BY origin"""),
-                dict(cid=cid),
+                text("""SELECT original_payload->>'categoryId',count(DISTINCT source_item_key)
+       FROM price_list_items WHERE price_list_id=:snap AND is_primary GROUP BY 1"""),
+                ctx,
             )
         ).all()
     )
+    return rows, leaves(rows, counts), info
 
 
-async def seed(conn, cycle, storage):
-    sid = cycle["source_id"]
-    ctx = dict(sid=sid, cid=cycle["id"], snap=cycle["snapshot"])
-    # Для первого включения по уже принятому архиву восстанавливаем только
-    # реальную разницу с предыдущим XML, без индивидуального обхода истории.
-    if not await conn.scalar(
-        text("""SELECT EXISTS(SELECT FROM vi_cycles
-        WHERE source_id=:sid AND stats ? 'planned')"""),
+# У старого обработчика счётчик requests рос в той же транзакции, что публикация
+# и смещение. По достижении собственного предела он обнулял position. Продолжаем
+# именно за последней полной страницей. Отказ поставщика остаётся неполной фразой.
+_BUILD = """
+WITH groups AS (
+ SELECT term,sum(direct_skus) n FROM vi_leaves WHERE cycle_id=:cid GROUP BY term
+), levels AS (
+ SELECT term, CASE WHEN n=0 THEN 0 WHEN n<40 THEN 1 WHEN n<400 THEN 2 ELSE 3 END b FROM groups
+), ordered AS (
+ SELECT term,b,row_number() OVER(PARTITION BY b ORDER BY md5(term),term) seq FROM levels
+), prior AS (
+ SELECT q.term,bool_or((q.cycle_id IS DISTINCT FROM q.plan_id OR
+ q.outcome NOT IN ('checked','empty')) AND c.status='superseded') pending
+ FROM vi_queries q JOIN vi_cycles c ON c.id=q.plan_id WHERE c.id=(
+ SELECT id FROM vi_cycles WHERE source_id=:sid AND created_at<:start AND stats ? 'planned'
+ ORDER BY created_at DESC LIMIT 1) AND q.origin='category' GROUP BY q.term
+), carry AS (
+ SELECT o.*,q.requests,q.pages,q.checked_at,q.outcome,q.cycle_id,
+ q.cycle_id=:cid AND q.outcome IN ('checked','empty','http_400','http_422','repeated') AS closed,
+ p.pending FROM ordered o LEFT JOIN prior p ON p.term=o.term
+ LEFT JOIN vi_queries q ON :compatible AND q.source_id=:sid AND q.retired_by=:cid
+ AND q.origin='category' AND q.term=o.term AND q.key='section:'||lower(o.term)
+ AND q.requests>0 AND q.checked_at>=:start AND (
+    (q.cycle_id=:cid AND q.outcome IN ('checked','empty','truncated','http_400','http_422','repeated'))
+    OR (q.cycle_id IS DISTINCT FROM :cid AND q.position=q.requests*:size
+    AND cardinality(q.pages)=q.requests))
+)
+INSERT INTO vi_queries(source_id,key,term,origin,priority,plan_id,bucket,
+ position,pages,cycle_id,requests,carried_pages,outcome,checked_at)
+SELECT :sid,'leaf:'||CAST(CAST(:cid AS uuid) AS text)||':'||term,term,'category',
+ CASE WHEN term=:first THEN -3 WHEN requests>0 AND NOT coalesce(closed,false) AND outcome IS DISTINCT FROM 'truncated' THEN -2
+ WHEN pending THEN -1 WHEN outcome='truncated' THEN least(seq,1000)
+ ELSE least(seq,30000) END,:cid,b,
+ CASE WHEN closed AND outcome IN ('checked','empty') THEN 0
+ WHEN outcome='repeated' THEN (requests-1)*:size ELSE coalesce(requests,0)*:size END,
+ coalesce(pages,'{}'),CASE WHEN closed THEN cycle_id END,coalesce(requests,0),coalesce(requests,0),
+ CASE WHEN closed THEN outcome END,checked_at
+FROM carry
+"""
+
+
+async def seed(conn, cycle, storage, size, first=None):
+    if cycle["stats"].get("version") == VERSION:
+        return cycle["stats"]
+    if cycle["previous_plan"] is not None:
+        raise Conflict("Уже выполнен возврат плана ВИ. Требуется отдельный цикл")
+    rows, nodes, info = await tree(conn, cycle, storage)
+    if first and first not in {node["term"] for node in nodes}:
+        raise Conflict("Приоритет разрешён только для точного имени листа")
+    old = cycle["stats"]
+    compatible = old.get("weekly") is True and old.get("page_size") == size
+    ctx = dict(
+        sid=cycle["source_id"],
+        cid=cycle["id"],
+        start=cycle["created_at"],
+        size=size,
+        first=first,
+        compatible=compatible,
+    )
+    if old:
+        await conn.execute(text("""UPDATE vi_cycles SET previous_plan=stats WHERE id=:cid"""), ctx)
+    await conn.execute(
+        text("""UPDATE vi_queries SET retired_by=:cid,plan_id=NULL
+        WHERE source_id=:sid AND plan_id=:cid"""),
         ctx,
-    ):
+    )
+    await conn.execute(
+        text("""INSERT INTO vi_leaves(cycle_id,node,parent,path,term,direct_skus)
+       SELECT :cid,node,parent,path,term,direct_skus FROM jsonb_to_recordset(CAST(:data AS jsonb))
+       AS t(node text,parent text,path text[],term text,direct_skus int)"""),
+        dict(cid=cycle["id"], data=json.dumps(nodes, ensure_ascii=False)),
+    )
+    await conn.execute(text(_BUILD), ctx)
+    # Не подставляем вымышленные SKU и длину последней страницы, которых не было в журнале 0021.
+    await conn.execute(
+        text("""INSERT INTO vi_pages(cycle_id,term,position,raw_count,origin,digest)
+       SELECT :cid,q.term,(n-1)*:size,CASE WHEN n<carried_pages OR
+           outcome IS NULL OR outcome NOT IN ('checked','empty') THEN :size
+           WHEN outcome='empty' THEN 0 END,'legacy',pages[n]
+       FROM vi_queries q CROSS JOIN LATERAL generate_series(1,carried_pages) n
+       WHERE q.plan_id=:cid"""),
+        ctx,
+    )
+    if compatible:
         await conn.execute(
-            text("""WITH prior AS (
-          SELECT id FROM price_lists WHERE source_id=:sid AND NOT is_current
-          AND accepted_at IS NOT NULL ORDER BY accepted_at DESC LIMIT 1)
-          UPDATE supplier_offers o SET vi_state=jsonb_build_object('source','xml','status','pending',
-                'check_required',true,'effective_quantity','0')
-          FROM prior p,price_list_items i WHERE i.price_list_id=p.id AND i.offer_id=o.id AND i.is_primary
-          AND o.source_id=:sid AND NOT o.is_available_in_source AND o.vi_state IS NULL"""),
+            text("""UPDATE vi_page_cache SET signature=:sig
+            WHERE cycle_id=:cid AND signature IS NULL AND observed>=:start
+            AND position%:size=0 AND jsonb_array_length(payload)<=:size"""),
+            dict(ctx, sig=signature(size)),
+        )
+    groups = (
+        await conn.execute(
+            text("""SELECT term,bucket,carried_pages,cycle_id,outcome
+            FROM vi_queries WHERE plan_id=:cid"""),
             ctx,
         )
-    await load_sections(conn, cycle, storage)
-    await conn.execute(text(EXACT), ctx)
-    await conn.execute(
-        text("""UPDATE vi_queries SET plan_id=:cid,priority=2
-         WHERE source_id=:sid AND carry AND origin='control'"""),
-        ctx,
-    )
-    seller = await conn.scalar(text("SELECT supplier_id FROM supplier_sources WHERE id=:sid"), ctx)
-    await conn.execute(text(ARTICLES), dict(ctx, seller=seller))
-    # При наличии полного ответа рубрики отдельный идентичный текстовый поиск не нужен.
-    await conn.execute(
-        text(GROUP_EQUIVALENT),
-        ctx,
-    )
-    # Свежие пробы при переходе используем первыми. Ранее закрытые запросы
-    # текущего снимка не тратят второй HTTP.
-    await conn.execute(
-        text("""UPDATE vi_queries q SET priority=0 WHERE q.plan_id=:cid AND origin='category' AND EXISTS
-        (SELECT FROM vi_page_cache p WHERE p.cycle_id=:cid AND p.term=q.term AND p.position=q.position)"""),
-        ctx,
-    )
-    stats = cycle["stats"]
-    if stats.get("planned"):
-        stats["previous_done"] = stats.get("done", {})
-        stats["prior_pages"] = stats["pages"]
-        stats["rows"] = await conn.scalar(
-            text("SELECT count(*) FROM vi_results WHERE cycle_id=:cid"), ctx
+    ).all()
+    if not groups or len(groups) != len({r["term"] for r in nodes}):
+        raise Conflict("Нарушена полнота очереди конечных категорий")
+    completed = sum(g.outcome in ("checked", "empty") for g in groups)
+    rejected = sum(g.outcome in ("http_400", "http_422") for g in groups)
+    repeated = sum(g.outcome == "repeated" for g in groups)
+    carried = sum(g.carried_pages for g in groups)
+    counts = (
+        dict(
+            (
+                await conn.execute(
+                    text("""SELECT outcome,count(*) FROM vi_results
+       WHERE cycle_id=:cid GROUP BY outcome"""),
+                    ctx,
+                )
+            ).all()
         )
-    stats.update(
-        weekly=True,
-        planned=await pending(conn, cycle["id"]),
-        done={},
-        pages=stats.get("pages", 0),
-        numeric=await conn.scalar(
-            text("""SELECT count(*) FROM vi_queries
-        WHERE plan_id=:cid AND origin='article' AND term ~ '^[0-9]+$'"""),
-            ctx,
+        if old
+        else {}
+    )
+    return dict(
+        version=VERSION,
+        signature=signature(size),
+        page_size=size,
+        region=MOSCOW,
+        xml_seconds=int(info.seconds or 0),
+        xml_rows=int(info.n or 0),
+        sha256=info.sha256,
+        nodes=len(rows),
+        parents=len(rows) - len(nodes),
+        leaves=len(nodes),
+        empty_leaves=sum(not n["direct_skus"] for n in nodes),
+        planned={"category": len(groups)},
+        done={"category": completed},
+        remaining=len(groups) - completed - rejected - repeated,
+        incomplete=rejected + repeated,
+        rejected=rejected,
+        repeated=repeated,
+        pages=carried,
+        carried_pages=carried,
+        prior_pages=old.get("pages", 0),
+        prior_cached=old.get("cached_pages", 0),
+        buckets=dict(Counter(str(g.bucket) for g in groups if not g.cycle_id)),
+        unique_skus=sum(
+            n for k, n in counts.items() if k not in ("no_exact", "repeated", "truncated")
         ),
+        **{k: counts.get(k, 0) for k in ("xml", "created", "attached", "reactivated", "rechecked")},
     )
-    stats.update(remaining=sum(stats["planned"].values()))
-    stats.pop("last_started", None)
-    stats.pop("seconds_per_page", None)
-    stats.pop("eta_hours", None)
-    return stats
 
 
-async def covered(conn, cycle, task):
-    ctx = dict(sid=cycle["source_id"], cid=cycle["id"], term=task["term"])
-    if task["position"] or task["origin"] in ("category", "discovery"):
-        return False
-    if task["origin"] == "article":
-        return bool(
-            task["targets"] and await conn.scalar(text(COVERED), dict(ctx, targets=task["targets"]))
-        )
-    return await conn.scalar(
-        text("""SELECT EXISTS(
-        SELECT FROM vi_results WHERE cycle_id=:cid AND sku=:term
-        AND outcome IN ('xml','attached','reactivated','created','rechecked','unavailable')
-        UNION ALL SELECT FROM supplier_offers WHERE source_id=:sid AND source_item_key=:term
-        AND is_available_in_source AND vi_state IS NULL)"""),
-        ctx,
+async def restore_plan(conn, cycle):
+    """Только на паузе. Публикации и наблюдения не откатываются вместе с планом."""
+    if not cycle["previous_plan"] or cycle["stats"].get("version") != VERSION:
+        raise Conflict("Нет сохранённого плана для возврата")
+    ctx = dict(cid=cycle["id"])
+    await conn.execute(text("""UPDATE vi_queries SET plan_id=NULL WHERE plan_id=:cid"""), ctx)
+    await conn.execute(
+        text("""UPDATE vi_queries SET plan_id=:cid,retired_by=NULL WHERE retired_by=:cid"""), ctx
     )
+    return cycle["previous_plan"]

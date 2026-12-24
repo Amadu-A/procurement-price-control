@@ -97,9 +97,9 @@ export function initializePrices() {
                         }
                         label.textContent = [
                             vi.stage, "HTTP " + (vi.requests || 0),
-                            "Разделы " + (vi.done?.category || 0) + " из " + (vi.planned?.category || 0),
-                            "Осталось запросов без пагинации " + (vi.remaining ?? "—"),
-                            "Подтверждено без отдельного запроса " + (vi.saved_requests || 0),
+                            "Фразы " + (vi.done?.category || 0) + " из " + (vi.planned?.category || 0),
+                            "Ожидают " + (vi.remaining ?? "—"),
+                            "Неполных " + (vi.incomplete || 0),
                         ].join(" · ");
                         continue;
                     }

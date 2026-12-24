@@ -1,18 +1,9 @@
 # app/infrastructure/database/vi_progress.py
-"""Агрегаты единого цикла ВИ. Прогноз отражает неизвестную глубину выдачи."""
+"""Фактические затраты на обход конечных категорий и контроль свежести ВИ."""
 
 from datetime import UTC, datetime
 
 from sqlalchemy import text
-
-PHASES = {
-    "category": "Категории",
-    "discovery": "Поиск по дополнительным запросам",
-    "lost": "Исчезновения из XML",
-    "control": "Контрольные коды",
-    "extra": "Подтверждение предложений",
-    "article": "Артикулы производителей",
-}
 
 
 def phase(stats, name):
@@ -25,37 +16,49 @@ def phase(stats, name):
         stats.update(phase=name, phase_at=now)
 
 
-def progress(stats, origin, complete, interval, observed=None):
-    if complete:
-        stats["done"][origin] = stats["done"].get(origin, 0) + 1
-    phase(stats, PHASES[origin])
-    remaining = sum(stats["planned"].values()) - sum(stats["done"].values())
+def progress(stats, task, outcome, interval, observed=None):
+    now = datetime.now(UTC).timestamp()
+    phase(stats, "Конечные категории")
+    stats.setdefault("sweep_started", now)
+    last = stats.get("last_finished", now)
+    if now - last > 10:
+        stats["idle_seconds"] = round(stats.get("idle_seconds", 0) + now - last, 2)
+    stats.update(last_finished=now, sweep_seconds=round(now - stats["sweep_started"]))
     if observed is not None:
-        rate = stats.get("seconds_per_page", interval)
         delta = observed.timestamp() - stats.get("last_started", observed.timestamp())
-        if 0 < delta <= 60:
-            rate = rate * 0.96 + delta * 0.04
-        stats.update(seconds_per_page=round(rate, 4), last_started=observed.timestamp())
-    rate = max(stats.get("seconds_per_page", interval), interval)
-    sections = stats["planned"].get("category", 0) - stats["done"].get("category", 0)
-    # Среднюю глубину оцениваем по уже завершённым разделам. Сначала
-    # дают ориентир объём XML и число запросов, затем фактические страницы.
-    finished = stats["done"].get("category", 0)
-    baseline = (
-        stats.get("xml_rows", 0)
-        / stats.get("page_size", 40)
-        / max(1, stats["planned"].get("category", 0))
-    )
-    # До репрезентативной выборки снижаем вес единичных крупных рубрик.
-    depth = (stats.get("section_pages", 0) + 100 * baseline) / (finished + 100)
-    depth = max(1, depth)
-    stats.update(
-        remaining=remaining,
-        sections_left=sections,
-        eta_min=round(max(remaining, remaining + sections * (depth * 0.5 - 1)) * rate / 3600, 2),
-        eta_hours=round((remaining + sections * (depth * 2 - 1)) * rate / 3600, 2),
-        depth=round(depth, 2),
-    )
+        if 0 < delta < 10:
+            stats["seconds_per_page"] = round(
+                stats.get("seconds_per_page", interval) * 0.96 + delta * 0.04, 4
+            )
+        stats["last_started"] = observed.timestamp()
+    b = str(task["bucket"])
+    if outcome is not None:
+        stats["remaining"] -= 1
+        stats["buckets"][b] -= 1
+        if outcome in ("checked", "empty"):
+            stats["done"]["category"] += 1
+            if not task["carried_pages"]:
+                sample = stats.setdefault("sample", {}).setdefault(b, [0, 0])
+                sample[0] += 1
+                sample[1] += task["requests"] + 1
+        else:
+            stats["incomplete"] += 1
+            stats["last_incomplete"] = dict(
+                term=task["term"], position=task["position"], reason=outcome
+            )
+    pages = 0.0
+    for bucket, pending in stats["buckets"].items():
+        count, total = stats.get("sample", {}).get(bucket, [0, 0])
+        if pending and count < 5:
+            return
+        if pending:
+            pages += pending * total / count
+    if outcome is None:
+        pages = max(1, pages - task["requests"] - 1)
+    if pages and sum(n for n, _ in stats.get("sample", {}).values()) < 100:
+        return
+    rate = max(interval, stats.get("seconds_per_page", interval))
+    stats.update(eta_hours=round(pages * rate / 3600, 2), estimated_pages=round(pages))
 
 
 async def footprint(conn, cid):
@@ -63,9 +66,11 @@ async def footprint(conn, cid):
         (
             await conn.execute(
                 text("""SELECT count(*) requests,
-       coalesce(max(n),0) peak_rpm,count(*) FILTER(WHERE status IS DISTINCT FROM 200) http_errors
-       FROM (SELECT status,count(*) OVER(ORDER BY started RANGE BETWEEN interval '60 seconds'
-         PRECEDING AND CURRENT ROW) n FROM vi_requests WHERE cycle_id=:cid) a"""),
+       count(term) leaf_http,count(*) FILTER(WHERE status IS DISTINCT FROM 200) http_errors,
+       round(count(*) FILTER(WHERE started>now()-interval '15 minutes')::numeric/15,2)::float rpm_15,
+       round(count(*) FILTER(WHERE started>now()-interval '60 minutes')::numeric/60,2)::float rpm_60,
+       coalesce(sum(wait_ms),0) wait_ms,coalesce(sum(network_ms),0) network_ms
+       FROM vi_requests WHERE cycle_id=:cid"""),
                 dict(cid=cid),
             )
         )
@@ -74,9 +79,34 @@ async def footprint(conn, cid):
     )
 
 
+async def mark_unconfirmed(conn, cycle, complete):
+    """Флаг для нового расчёта. Остатки, проверка и версии цен остаются прежними."""
+    r = await conn.execute(
+        text("""WITH previous AS MATERIALIZED (
+       SELECT o.id,o.vi_state FROM supplier_offers o LEFT JOIN vi_results v
+         ON v.cycle_id=:cid AND v.sku=o.source_item_key
+       WHERE o.source_id=:sid AND o.is_available_in_source AND o.vi_state IS NOT NULL
+       AND o.vi_state->>'unconfirmed' IS DISTINCT FROM 'true'
+       AND ((:complete AND o.updated_at<:start AND
+        (o.vi_state->>'checked_at')::timestamptz<:start)
+        OR (:complete AND v.outcome='unconfirmed' AND (o.vi_state->>'checked_at')::timestamptz<:start
+             AND o.updated_at<=v.observed_at)
+        OR (v.disputed AND o.updated_at<=v.observed_at)) FOR UPDATE OF o),
+       changed AS (UPDATE supplier_offers o SET vi_state=o.vi_state||jsonb_build_object('unconfirmed',true),
+          updated_at=clock_timestamp() FROM previous p WHERE o.id=p.id RETURNING o.id,o.updated_at)
+       INSERT INTO vi_confirmation_changes(cycle_id,offer_id,previous,changed_at)
+       SELECT :cid,p.id,p.vi_state,c.updated_at FROM previous p JOIN changed c ON c.id=p.id"""),
+        dict(cid=cycle["id"], sid=cycle["source_id"], start=cycle["created_at"], complete=complete),
+    )
+    return r.rowcount
+
+
 async def finish_index(conn, cycle, stats):
-    phase(stats, "Индексация")
-    stats.update(remaining=0, eta_hours=0, eta_min=0)
+    if stats.get("phase") != "Индексация":
+        phase(stats, "Индексация")
+        stats.update(remaining=0, eta_hours=0, index_started=datetime.now(UTC).timestamp())
+        stats["needs_confirmation"] = await mark_unconfirmed(conn, cycle, not stats["incomplete"])
+    stats["index_seconds"] = round(datetime.now(UTC).timestamp() - stats["index_started"])
     waiting = await conn.scalar(
         text("""SELECT count(*) FROM product_index_changes x
         WHERE EXISTS(SELECT FROM vi_results r WHERE r.cycle_id=:cid AND r.product_id=x.product_id
@@ -98,29 +128,6 @@ async def finish_index(conn, cycle, stats):
         ).all()
     )
     stats["unique_outcomes"] = outcomes
-    incomplete = any(stats.get(k) for k in ("truncated", "repeated", "invalid", "rejected"))
+    incomplete = stats["incomplete"] or stats.get("invalid")
     phase(stats, "Неполное покрытие" if incomplete else "Обновление завершено")
     return "partial" if incomplete else "succeeded"
-
-
-async def mark_unconfirmed(conn, cycle, task, observed):
-    """Фиксируем неопределённость только конкретного проверяемого SKU."""
-    if task["origin"] not in ("control", "lost", "extra"):
-        return 0
-    return int(
-        bool(
-            await conn.scalar(
-                text("""
-       UPDATE supplier_offers o SET vi_state=(vi_state-'check_required') ||
-          jsonb_build_object('unconfirmed',true,'attempt_at',CAST(:observed AS timestamptz),
-          'status',CASE WHEN is_available_in_source THEN vi_state->>'status' ELSE 'unconfirmed' END),
-          updated_at=:observed
-       WHERE o.source_id=:sid AND o.source_item_key=:term AND o.vi_state IS NOT NULL
-       AND o.updated_at<=:observed AND NOT EXISTS(SELECT FROM vi_results r WHERE
-         r.cycle_id=:cid AND r.sku=o.source_item_key AND r.outcome IN
-         ('created','attached','reactivated','rechecked','xml','unavailable','newer'))
-       RETURNING is_available_in_source"""),
-                dict(sid=cycle["source_id"], term=task["term"], observed=observed, cid=cycle["id"]),
-            )
-        )
-    )

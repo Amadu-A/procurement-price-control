@@ -32,19 +32,34 @@
             {% if row.action=='vi_products' %}
               <a href="#vi-{{ data.cycle }}">{{ data.cycle }}</a>
               <div>XML · {{ data.xml_rows|default('—') }} товаров · {{ data.xml_seconds|default('—') }} с</div>
+              {% if data.leaves %}
+              <div>Конечных ID · {{ data.leaves }} · Пустых в XML · {{ data.empty_leaves }} · Фраз · {{ data.planned.category }}</div>
+              <div>Завершено · {{ data.done.category }} · Неполных · {{ data.incomplete }} · Ожидают · {{ data.remaining }}</div>
+              {% if data.last %}<div>{{ data.last.term }} · offset {{ data.last.position }}</div>{% endif %}
+              <div>HTTP цикла · {{ data.requests|default(0) }} · После перевода · {{ data.leaf_http|default(0) }} · За 15 / 60 мин · {{ data.rpm_15|default('—') }} / {{ data.rpm_60|default('—') }} в минуту</div>
+              <div>Страниц · {{ data.pages }} · Зачтено · {{ data.carried_pages }} · Из кеша · {{ data.cached_pages|default(0) }}</div>
+              <div>Уникальных SKU цикла · {{ data.unique_skus }} · Из XML · {{ data.xml }} · Повторов · {{ data.duplicates|default(0) }}</div>
+              <div>Новых предложений · {{ data.created + data.attached }} · Восстановлено · {{ data.reactivated }} · Расхождений · {{ data.disputed|default(0) }}</div>
+              <div>Обход листьев · {{ data.sweep_seconds|default(0) }} с · В том числе простой · {{ data.idle_seconds|default(0) }} с · Завершение индексации · {{ data.index_seconds|default(0) }} с</div>
+              {% if data.remaining %}<div>Прогноз остатка · {% if data.eta_hours is defined %}{{ data.eta_hours }} ч по глубине завершённых фраз{% else %}недостаточно измерений{% endif %}</div>{% endif %}
+              {% if data.last_incomplete %}<div>Последняя неполная фраза · {{ data.last_incomplete.term }} · offset {{ data.last_incomplete.position }} · {{ data.last_incomplete.reason }}</div>{% endif %}
+              {% else %}
               <div>Разделов обработано · {{ data.get('done',{}).get('category',0) }} из {{ data.get('planned',{}).get('category',0) }}</div>
               <div>HTTP цикла · {{ data.requests|default(0) }} · Страниц · {{ data.pages|default(0) }}{% if data.cached_pages %} · Из кеша · {{ data.cached_pages }}{% endif %} · Товарных строк · {{ data.rows|default(0) }}</div>
               <div>Новых карточек · {{ data.created|default(0) }} · На прежних карточках · {{ data.attached|default(0) }} · Восстановлено · {{ data.reactivated|default(0) }}</div>
               <div>Под заказ · {{ data.order|default(0) }} · Дублей · {{ data.duplicates|default(0) }} · Ошибок · {{ data.errors|default(0) }}</div>
               <div>Осталось запросов без пагинации · {{ data.remaining|default('—') }}</div>
               {% if data.eta_hours %}<div>Оценка остатка · {{ data.eta_min|default(0) }}–{{ data.eta_hours }} ч · глубина по XML и обработанным разделам, {{ data.depth|default('—') }} стр. на запрос</div>{% endif %}
+              {% endif %}
               <details>
                 <summary>Этапы обновления каталога</summary>
                 {% for group, total in data.get('planned', {}).items() %}
                   <div>{{ {'control':'Контроль','extra':'Дополнительные','lost':'Исчезли из XML','article':'Артикулы','category':'Категории','discovery':'Рубрики и бренды','history':'Прежние'}.get(group,group) }} · {{ data.done.get(group,0) }} из {{ total }}</div>
                 {% endfor %}
+                {% if not data.leaves %}
                 <div>Пропущено до HTTP · {{ data.saved_requests|default(0) }} · Есть в XML после HTTP · {{ data.xml|default(0) + data.xml_repeats|default(0) }}</div>
                 <div>Числовые артикулы · {{ data.numeric|default(0) }} · Проверено поиском · {{ data.numeric_done|default(0) }} · Подтверждено до поиска · {{ data.numeric_saved|default(0) }}</div>
+                {% endif %}
                 <div>Повторы · {{ data.repeated|default(0) }} · Усечение · {{ data.truncated|default(0) }} · Требуют подтверждения · {{ data.needs_confirmation|default(0) }}</div>
                 {% if data.last_rejected %}
                   <div>Отклонено запросов · {{ data.rejected }} · Последний · {{ data.last_rejected.term }} · offset {{ data.last_rejected.position }} · HTTP {{ data.last_rejected.http }}</div>

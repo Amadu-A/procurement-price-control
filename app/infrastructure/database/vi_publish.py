@@ -26,7 +26,29 @@ def incompatible(old, values):
     )
 
 
-async def publish_page(conn, publisher, source, cycle, term, found, observed, *, manual=False):
+def commercial_key(product):
+    if not product:
+        return None
+    return fingerprint(
+        [
+            product.get(k)
+            for k in (
+                "name",
+                "brandName",
+                "productCode",
+                "unit",
+                "siteUrl",
+                "prices",
+                "stock",
+                "deliveryDates",
+            )
+        ]
+    )
+
+
+async def publish_page(
+    conn, publisher, source, cycle, term, found, observed, *, manual=False, conflicts=None
+):
     sid = source["id"]
     existing = {
         r["source_item_key"]: r
@@ -40,17 +62,18 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
     }
     # При неполном первом ответе повторный SKU учитываем в пересечениях,
     # но сохраняем шанс подтвердить предложение из другой рубрики.
-    seen = dict(
-        (
+    known_results = {
+        r.sku: r
+        for r in (
             await conn.execute(
                 text("""SELECT sku,outcome IN
-              ('created','attached','reactivated','rechecked','xml','unavailable','newer')
-              FROM vi_results WHERE cycle_id=:cycle AND sku=ANY(CAST(:keys AS text[]))
-              AND outcome NOT IN ('no_exact','truncated','repeated')"""),
+              ('created','attached','reactivated','rechecked','xml','unavailable','newer') confirmed,
+              signature,disputed,outcome FROM vi_results WHERE cycle_id=:cycle
+              AND sku=ANY(CAST(:keys AS text[])) AND outcome NOT IN ('no_exact','truncated','repeated')"""),
                 dict(cycle=cycle, keys=list(found)),
             )
         ).all()
-    )
+    }
     records = {}
     rows = []
     incoming = []
@@ -58,9 +81,29 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
     stats = Counter()
     changed = set()
     for sku, raw in found.items():
-        if sku in seen:
+        prior = known_results.get(sku)
+        if prior:
             stats["duplicates"] += 1
-        if seen.get(sku):
+        else:
+            stats["unique_skus"] += 1
+        if prior and prior.confirmed:
+            if conflicts is not None and prior.outcome != "xml":
+                code = commercial_key(raw)
+                if prior.signature and prior.signature != code:
+                    conflicts[sku] = raw
+                    if not prior.disputed:
+                        await conn.execute(
+                            text("""UPDATE vi_results SET disputed=true
+                           WHERE cycle_id=:cid AND sku=:sku"""),
+                            dict(cid=cycle, sku=sku),
+                        )
+                        stats["disputed"] += 1
+                elif not prior.signature and code:
+                    await conn.execute(
+                        text("""UPDATE vi_results SET signature=:sig WHERE
+                        cycle_id=:cid AND sku=:sku"""),
+                        dict(cid=cycle, sku=sku, sig=code),
+                    )
             if (
                 existing.get(sku)
                 and existing[sku]["vi_state"] is None
@@ -78,6 +121,7 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
             offer=old["id"] if old else None,
             product=old["product_id"] if old else None,
             previous=None,
+            signature=None,
             supply=None,
             outcome="ambiguous",
         )
@@ -86,6 +130,7 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
             continue
         if not raw:
             continue
+        result["signature"] = commercial_key(raw)
         try:
             values, state = read_product(raw, source["config"].get("region_id", MOSCOW), observed)
             facts = known(values)
@@ -192,11 +237,11 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
             raise SourceFormatError("Доступность или данные дополнения ВИ не подтверждены")
     elif records:
         await conn.execute(
-            text("""INSERT INTO vi_results(cycle_id,sku,term,outcome,supply,offer_id,product_id,observed_at,previous)
-            VALUES(:cycle,:sku,:term,:outcome,:supply,:offer,:product,:observed,CAST(:previous AS jsonb))
+            text("""INSERT INTO vi_results(cycle_id,sku,term,outcome,supply,offer_id,product_id,observed_at,previous,signature)
+            VALUES(:cycle,:sku,:term,:outcome,:supply,:offer,:product,:observed,CAST(:previous AS jsonb),:signature)
             ON CONFLICT(cycle_id,sku) DO UPDATE SET term=excluded.term,observed_at=excluded.observed_at,
             outcome=excluded.outcome,supply=excluded.supply,offer_id=excluded.offer_id,
-            product_id=excluded.product_id,previous=excluded.previous
+            product_id=excluded.product_id,previous=coalesce(vi_results.previous,excluded.previous),signature=excluded.signature
             WHERE vi_results.outcome IN ('no_exact','truncated','repeated','unconfirmed','invalid','ambiguous')
               AND excluded.observed_at >= vi_results.observed_at"""),
             list(records.values()),
@@ -218,6 +263,20 @@ async def rollback(conn, sid, cycle, skus):
     await catalog_lock(conn)
     affected = set()
     for sku in set(skus):
+        restored = await conn.scalar(
+            text("""WITH target AS (
+             UPDATE supplier_offers o SET vi_state=m.previous,updated_at=clock_timestamp()
+             FROM vi_confirmation_changes m JOIN vi_cycles c ON c.id=m.cycle_id
+             WHERE o.source_id=:sid AND o.source_item_key=:sku AND m.cycle_id=:cid
+             AND c.source_id=o.source_id AND c.status NOT IN ('running','queued')
+             AND m.offer_id=o.id AND m.changed_at=o.updated_at AND m.restored_at IS NULL
+             RETURNING o.id)
+             UPDATE vi_confirmation_changes SET restored_at=clock_timestamp()
+             WHERE cycle_id=:cid AND offer_id IN (SELECT id FROM target) RETURNING offer_id"""),
+            dict(sid=sid, cid=cycle, sku=sku),
+        )
+        if restored:
+            continue
         row = (
             (
                 await conn.execute(

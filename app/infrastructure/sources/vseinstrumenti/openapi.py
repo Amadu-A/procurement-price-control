@@ -72,7 +72,11 @@ class OpenAPI:
                         self.throttle()
                     with ExitStack() as stack:
                         note = stack.enter_context(
-                            self.window.slot(method, cycle) if self.window else nullcontext()
+                            self.window.slot(method, cycle, source["_vi_trace"])
+                            if self.window and "_vi_trace" in source
+                            else self.window.slot(method, cycle)
+                            if self.window
+                            else nullcontext()
                         )
                         try:
                             result = stack.enter_context(

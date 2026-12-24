@@ -103,7 +103,9 @@ async def test_return_preserves_store_and_time(flow, monkeypatch, legacy):  # no
         lambda r: httpx.Response(200, content=archive(xml))
     )
     monkeypatch.setattr(
-        c.vi, "search", lambda s, term, limit, offset: {"products": [item] if term == sku else []}
+        c.vi,
+        "search",
+        lambda s, term, limit, offset: {"products": [item] if term == "Parts" else []},
     )
 
     async def accept():
@@ -112,7 +114,7 @@ async def test_return_preserves_store_and_time(flow, monkeypatch, legacy):  # no
         assert row["status"] == "succeeded", row.get("error")
 
     await accept()
-    await c.vi_sync.command(sid, "start", skus=[sku], boundary=3)
+    await c.vi_sync.command(sid, "start", boundary=1)
     await c.vi_sync.step()
     for _ in range(3):
         await c.vi_sync.step()
@@ -208,8 +210,8 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
     stock = 5
 
     def search(source, term, limit, offset=0):
-        if not term.isdigit():
-            return {"products": []}
+        assert term == "Parts" or term == extra
+        products = [extra, "0002"] if term == "Parts" else [term]
         return {
             "products": [
                 quoted(77, stock)
@@ -221,6 +223,7 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
                     unit="Штука",
                     deliveryDates={},
                 )
+                for term in products
             ]
         }
 
@@ -257,12 +260,20 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
         raise AssertionError(data)
 
     await refresh()
-    await sync.command(sid, "start", skus=[extra])
+    await sync.command(sid, "start")
     await sync.step()
     got = await asyncio.gather(sync.claim(), sync.claim())
     assert sum(x is not None for x in got) == 1
     cycle, _, task = next(x for x in got if x)
-    await sync.command(sid, "pause")
+    assert (await sync.command(sid, "pause"))["status"] == "pausing"
+    await sync.finish_page(
+        cycle,
+        got[0][1] if got[0] else got[1][1],
+        task,
+        search(None, "Parts", 40)["products"],
+        40,
+        datetime.now(UTC),
+    )
     assert not await sync.step()
     await sync.command(sid, "resume")
     assert (await run())["stats"]["created"] == 1
@@ -293,7 +304,7 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
     assert before["current_version_id"] == (await check(extra))["current_version_id"]
     # На срок плановой проверки 304 всё равно ставит новый цикл. Не потерять хвост.
     body = None
-    prior = await sync.command(sid, "start", skus=[extra])
+    prior = await sync.command(sid, "start")
     await sync.step()
     stale, stale_source, stale_task = await sync.claim()
     async with c.engine.begin() as conn:
@@ -304,17 +315,14 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
                 refresh_interval_hours=168, next_refresh_at=datetime.now(UTC) - timedelta(seconds=5)
             )
         )
-    await c.jobs.schedule_due()
-    async with c.engine.connect() as conn:
-        assert not await conn.scalar(
-            select(jobs.c.id).where(jobs.c.actor == "scheduler", jobs.c.source_id == sid)
-        )
-    await sync.command(sid, "cancel")
     assert await c.jobs.schedule_due() >= 1
     async with c.engine.connect() as conn:
         job = await conn.scalar(
             select(jobs.c.id).where(jobs.c.actor == "scheduler", jobs.c.source_id == sid)
         )
+    # При постановке расписания даём уже полученной странице зафиксироваться.
+    await sync.finish_page(stale, stale_source, stale_task, [], 40, datetime.now(UTC))
+    assert not await sync.claim()
     queued = await consume(c, str(job))
     assert queued["status"] == "succeeded" and queued["progress"]["products_cycle"] != str(
         prior["cycle"]
@@ -329,12 +337,12 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
     stock = 5
     body = xml.replace(b"11:15:00", b"11:16:00")
     await refresh()
-    await sync.command(sid, "start", skus=[extra])
+    await sync.command(sid, "start")
     await run()
     new = await check("0002")
     assert new["id"] == old["id"] and new["listed_price"] == 12 and new["vi_state"] is None
     assert (await check(extra))["id"] == before["id"]
-    await sync.command(sid, "start", skus=[extra])
+    await sync.command(sid, "start")
     await sync.step()
     cycle, source, task = await sync.claim()
     dns = SourceAccessError("Не удалось разрешить имя поставщика")
@@ -405,7 +413,9 @@ async def test_real_responses_offline(flow, monkeypatch):  # noqa: F811
     monkeypatch.setattr(
         c.vi,
         "search",
-        lambda s, term, limit, offset: {"products": [data[term]] if term in data else []},
+        lambda s, term, limit, offset: {
+            "products": list(data.values())[offset : offset + limit] if term == "Parts" else []
+        },
     )
     v = c.vectors
     v.url = os.environ["PPC_VI_QDRANT"]
@@ -413,7 +423,7 @@ async def test_real_responses_offline(flow, monkeypatch):  # noqa: F811
     await v.ensure(name, dict(size=2, model="test", preparation="test", probe=[1, 0]))
     try:
         for i in range(2):
-            await c.vi_sync.command(sid, "start", skus=data)
+            await c.vi_sync.command(sid, "start")
             for _ in range(len(data) + 50):
                 await drain_test_index(c)
                 await c.vi_sync.step()

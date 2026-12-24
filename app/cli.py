@@ -84,7 +84,7 @@ async def execute(args) -> int:
                     args.source_id,
                     args.action,
                     skus=args.sku,
-                    searches=args.search,
+                    first=args.first,
                     boundary=args.stop_after,
                     cycle_id=args.cycle,
                 )
@@ -225,12 +225,23 @@ def main() -> int:
     catalog_review.configure(modes)
     products = modes.add_parser("vi-products", help="Дополнение принятого XML без скачивания файла")
     products.add_argument(
-        "action", choices=("start", "status", "pause", "resume", "cancel", "rollback", "reconcile")
+        "action",
+        choices=(
+            "start",
+            "status",
+            "pause",
+            "resume",
+            "cancel",
+            "rollback",
+            "reconcile",
+            "replan",
+            "restore-plan",
+        ),
     )
     products.add_argument("source_id", type=UUID)
     products.add_argument("--cycle", type=UUID, help="UUID цикла для адресного отката")
     products.add_argument("--sku", action="append", default=[])
-    products.add_argument("--search", action="append", default=[])
+    products.add_argument("--first", help="Приоритет точного имени листа при переводе плана")
     products.add_argument(
         "--stop-after", type=int, help="Пауза после указанного числа страниц цикла"
     )
