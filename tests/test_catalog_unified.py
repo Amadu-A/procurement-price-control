@@ -95,6 +95,18 @@ def test_roles_and_complete_designation():
     } == {"230", "115"}
 
 
+def test_main_type_is_grounded_in_title_not_reconstructed_owner():
+    fact = {"name": "Тип изделия", "value": "группа насосная"}
+    assert u._main_type("Группа насосная правая А-02", fact)
+    assert not u._main_type("Насадка для изделия (группа насосная)", fact)
+    assert not u._main_type("Группа насосная-В", fact)
+    assert not u._main_type("Группа насосная правая", dict(fact, name="Материал"))
+    src = item("Группа насосная правая А-02")
+    v = dict(fact, evidence="Группа насосная", unit=None, owner="Группа насосная А-02")
+    facts, _ = u.extract(u.catalog_row(0, src["fields"]), [v], src)
+    assert any(f["name"] == "Тип изделия" and f.get("usage") != ["search"] for f in facts)
+
+
 def test_fields_and_units():
     raw = dict(param={"Толщина, мм": "2", "Длина": "", "НДС": "20", "Цена": 560, "DN": "32 ф/ф"})
     assert list(raw_parameters(raw)) == [
