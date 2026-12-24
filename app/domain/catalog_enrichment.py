@@ -204,6 +204,16 @@ def merge_text_sources(base, provenance, extractions):
     for name, by_origin in levels.items():
         preferred = structured.get(name) or by_origin.get("rule") or by_origin["vlm"]
         all_values = set().union(preferred, *by_origin.values())
+        # Регистр обычного названия не меняет тип. Коды, модели и единицы не сворачиваем.
+        if (
+            name == "Тип изделия"
+            and len(all_values) > 1
+            and all(
+                not unit and re.fullmatch(r"[а-яёА-ЯЁ -]+", value) for _, value, unit in all_values
+            )
+        ):
+            if len({v.casefold() for _, v, _ in all_values}) == 1:
+                preferred = all_values = {min(preferred)}
         if len(all_values) > 1:
             disputed.add(name)
         if name not in structured and name not in disputed and len(preferred) == 1:

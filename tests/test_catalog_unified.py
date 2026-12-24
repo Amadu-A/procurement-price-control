@@ -107,6 +107,20 @@ def test_main_type_is_grounded_in_title_not_reconstructed_owner():
     assert any(f["name"] == "Тип изделия" and f.get("usage") != ["search"] for f in facts)
 
 
+def test_type_capitalization_is_not_a_technical_conflict():
+    for field, a, b, expected in [
+        ("Тип изделия", "Заглушка", "заглушка", []),
+        ("Тип изделия", "Заглушка", "переходник", ["Тип изделия"]),
+        ("Модель", "АБ-2", "аб-2", ["Модель"]),
+    ]:
+        base = [dict(name=field, value=a, unit=None)]
+        extra = dict(facts=[dict(name=field, value=b, unit=None, origin="vlm")])
+        visible, meta = merge_text_sources(base, dict(sources=[]), [extra])
+        assert visible == base
+        assert meta["text_conflicts"] == expected
+        assert meta["text_sources"] == [extra]
+
+
 def test_fields_and_units():
     raw = dict(param={"Толщина, мм": "2", "Длина": "", "НДС": "20", "Цена": 560, "DN": "32 ф/ф"})
     assert list(raw_parameters(raw)) == [
