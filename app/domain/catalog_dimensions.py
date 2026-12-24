@@ -112,6 +112,8 @@ def _dimensions(text: str) -> Iterator[Fact]:
             (r"знач(?:ок|к[аи]|ков)", "Диаметр значка"),
             (r"зеркал[оа]?", "Диаметр зеркала"),
             (r"вставк(?:ой|а|и)", "Диаметр вставки"),
+            (r"вкладыш(?:а|ем)?", "Диаметр вкладыша"),
+            (r"баз[аы]", "Диаметр базы"),
             (r"зажим[а]?", "Диаметр зажима"),
             (r"отверсти[ея]", "Диаметр отверстия"),
             (r"шар(?: для сублимации)?", "Диаметр шара"),
@@ -313,6 +315,16 @@ def _rules(row: dict) -> Iterator[Fact]:
     yield from _materials(text, str(row.get("category") or ""))
     yield from _film(text)
     yield from _equipment(text)
+    if re.search(r"(?i)\bлестниц[аы]\b", text):
+        for m in re.finditer(r"(?i)(?<![\w.,/–-])(\d+)\s+секци(?:и|й|я)\b", text):
+            yield _fact("Количество секций", m[1], m[0], "шт")
+    for m in re.finditer(r"(?i)\b(офсет|вылет)\s+(\d+(?:[.,]\d+)?)\s*мм\b", text):
+        yield _fact(m[1].capitalize(), _number(m[2]), m[0], "мм", "Размер элемента")
+    for m in re.finditer(r"(?i)\bток\s+(\d+(?:[.,]\d+)?)\s*[АA]\b", text):
+        yield _fact("Ток", _number(m[1]), m[0], "А", "Вид тока не указан")
+    for m in re.finditer(r"(?i)\b(\d+)\s*[ВV][.,;/]\s*(\d+)\s*[ВV]\b", text):
+        for value in m.groups():
+            yield _fact("Напряжение", value, m[0], "В", "Названы разные номиналы")
     # Отдельная маркировка изготовителя. Ни регистр, ни расположение не доказывают бренд.
     for pattern in (
         r"^([A-Z]{4,}(?:-[A-Z]{3,})?)\s+(?=[А-ЯЁ][а-яё])",

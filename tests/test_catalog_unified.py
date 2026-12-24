@@ -73,6 +73,28 @@ def test_thread_and_preserved_model():
     assert any(f["name"] == "Модель" and f["value"] == title for f in facts)
 
 
+def test_roles_and_complete_designation():
+    for title, expected in [
+        ("Медаль d=70 мм, вкладыш d=42 мм", ("Диаметр вкладыша", "42")),
+        ("Лестница, 3 секции по 5 ступеней", ("Количество секций", "3")),
+    ]:
+        src = item(title)
+        facts, _ = u.extract(u.catalog_row(0, src["fields"]), [], src)
+        assert expected in {(f["name"], f["value"]) for f in facts}
+    for title, allowed in [
+        ("Привод АС-100-02", True),
+        ("Привод АС-100-02В", False),
+        ("Блок для АС-100-02", False),
+    ]:
+        prior = dict(name="Модель", value="АС-100-02", unit=None, evidence=title)
+        assert u._supported_prior({"name": title}, prior) is allowed
+    src = item("Коннектор (230V. 115V)")
+    facts, _ = u.extract(u.catalog_row(0, src["fields"]), [], src)
+    assert {
+        f["value"] for f in facts if f["name"] == "Напряжение" and f["usage"] == ["search"]
+    } == {"230", "115"}
+
+
 def test_fields_and_units():
     raw = dict(param={"Толщина, мм": "2", "Длина": "", "НДС": "20", "Цена": 560, "DN": "32 ф/ф"})
     assert list(raw_parameters(raw)) == [
