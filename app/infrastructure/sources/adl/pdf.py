@@ -19,15 +19,22 @@ _LOCK = Lock()
 type Line = tuple[float, float, str]
 
 
-def _lines(page: pymupdf.Page) -> list[Line]:
+def _lines(page: pymupdf.Page) -> tuple[list[Line], list[tuple[float, str]]]:
     rows = []
+    sections = []
     for block in page.get_text("dict", flags=0)["blocks"]:
         for line in block["lines"]:
             x, y, right, bottom = line["bbox"]
             t = clean("".join(s["text"] for s in line["spans"]))
             if t:
                 rows.append(((x + right) / 2, (y + bottom) / 2, t))
-    return sorted(rows, key=lambda r: r[1])
+                # В шаблоне АДЛ раздел набран белым в цветной полосе перед таблицей.
+                # Полоса может начинаться ниже верхнего поля или повторяться на листе.
+                if 110 <= x <= 130 and all(
+                    abs(s["size"] - 14) < 0.5 and s["color"] == 0xFFFFFF for s in line["spans"]
+                ):
+                    sections.append((bottom, t))
+    return sorted(rows, key=lambda r: r[1]), sorted(sections)
 
 
 @dataclass(frozen=True)
@@ -156,13 +163,16 @@ def _block(table: Table, lines: list[Line], words: list[Line]) -> Iterator[dict]
 
 
 def _page(page: pymupdf.Page) -> Iterator[dict]:
-    lines = _lines(page)
+    lines, sections = _lines(page)
     words = [((x + r) / 2, (y + b) / 2, t) for x, y, r, b, t, *_ in page.get_text("words")]
     contacts = [y for _, y, t in words if t == "www.adl.ru" and y > page.rect.height - 30]
     words = [(u, v, t) for u, v, t in words if all(abs(y - v) > 4 for y in contacts)]
     for table in _tables(lines, page.rect.height):
+        prior = [(y, title) for y, title in sections if y <= table.top]
+        titles = {t for y, t in prior if prior[-1][0] - y < 1}
+        section = next(iter(titles)) if len(titles) == 1 else None
         for row in _block(table, lines, words):
-            yield dict(page=page.number + 1, **row)
+            yield dict(page=page.number + 1, pdf_section=section, **row)
 
 
 def promos(path: Path, settings: Settings | None) -> Iterator[dict]:

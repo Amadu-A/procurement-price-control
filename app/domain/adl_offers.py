@@ -1,6 +1,7 @@
 # app/domain/adl_offers.py
 """Исполнение из книг и акций АДЛ с раздельной историей условий."""
 
+import re
 from datetime import date
 from decimal import Decimal
 
@@ -8,6 +9,26 @@ from app.domain.adl_models import product_model
 from app.domain.adl_pricing import evaluate
 from app.domain.catalog import fingerprint
 from app.domain.characteristics import dictionary
+
+
+def section_reason(section: str | None, title: str) -> str:
+    """Основание для решения в отчёте повторного разбора."""
+    prefix = " ".join((section or "").split())
+    phrase = prefix.casefold()
+    if not phrase:
+        return "Нет достоверного раздела"
+    if phrase in {"адл", "содержание", "специальные предложения"}:
+        return "Служебная метка"
+    if re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", " ".join(title.split()).casefold()):
+        return "Уже в названии"
+    return "Добавлен раздел"
+
+
+def full_title(section: str | None, title: str) -> str:
+    """Добавляем только отсутствующий товарный уровень, не меняя написание позиции."""
+    if section and section_reason(section, title) == "Добавлен раздел":
+        return f"{' '.join(section.split())} {title.lstrip()}"
+    return title
 
 
 def evaluated(terms: dict, rate: dict | None, day: date) -> tuple[dict, Decimal | None, str]:
@@ -108,7 +129,8 @@ def offer(product: dict, number: int, rate: dict | None, day: date) -> dict:
     for label, field in (("Расход, м³/ч", "flow"), ("Напор, м", "head")):
         if primary.get(field):
             attributes[label] = primary[field]
-    title = primary.get("display") or primary["name"]
+    original = primary.get("display") or primary["name"]
+    title = full_title(primary.get("sheet") or primary.get("pdf_section"), original)
     group = primary.get("sheet") or "Специальные предложения"
     category = ["АДЛ", group]
     if primary.get("group"):
@@ -135,7 +157,7 @@ def offer(product: dict, number: int, rate: dict | None, day: date) -> dict:
     )
     # В наблюдении и проверке исполнения остаётся строка с уточнениями без общего заголовка.
     raw = dict(
-        name=primary.get("item_display") or title,
+        name=primary.get("item_display") or original,
         adl=True,
         unit=unit,
         param=_facts(attributes),

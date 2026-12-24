@@ -241,6 +241,12 @@ def test_local_manifest_and_source_cells(settings):
     lot = main["632399"]
     assert lot["net"] == Decimal("6814.96") and lot["quantity"] == 5
     assert lot["gross_source"] == Decimal("40889.76") and lot["lot_net"] == Decimal("34074.8")
+    assert {
+        x["pdf_section"] for x in pdf if x["file"] == "Price_ADL.pdf" and x["page"] in (15, 16, 17)
+    } == {"Насосное оборудование"}
+    assert {x["pdf_section"] for x in pdf if x["file"] == "Price_ADL.pdf" and x["page"] == 19} == {
+        "Электрооборудование"
+    }
     pump = main["396966"]
     assert pump["flow"] == "3,5" and pump["head"] == "6" and pump["quantity"] == 1
     assert pump["net"] == Decimal("5408.01")

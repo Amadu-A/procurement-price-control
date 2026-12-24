@@ -62,6 +62,8 @@ def _records(path: Path, item: dict, settings) -> list:
 
 def source_record(row: dict) -> dict:
     """Исходные поля без оформления заголовка. Отпечаток наблюдения остаётся прежним."""
+    if "pdf_section" in row:
+        return {k: v for k, v in row.items() if k != "pdf_section"}
     if "item_display" not in row:
         return row
     raw = row.copy()
@@ -102,7 +104,10 @@ def _collect(documents: dict, rate: dict | None, day):
         r = offer(product, i, rate, day)
         r["raw"]["valuation_day"] = day.isoformat()
         r["raw"]["signature"] = fingerprint(
-            [[source_record(b) for b in product["bases"]], product["promos"]]
+            [
+                [source_record(b) for b in product["bases"]],
+                [source_record(p) for p in product["promos"]],
+            ]
         )
         data.append(r)
         terms = r["raw"]["source_terms"]
@@ -452,7 +457,7 @@ class AdlImport:
         if action == "rollback":
             prior, path = await self._restore(source, key, previous)
             records = prior["records"]
-            if key.startswith("xlsx/") and "item_display" not in records[0]:
+            if ("item_display" if key.startswith("xlsx/") else "pdf_section") not in records[0]:
                 records = await asyncio.to_thread(_records, path, prior["item"], self.settings)
             return action, await self.stage(
                 job, source, key, prior["item"], path, prior["sha256"], records

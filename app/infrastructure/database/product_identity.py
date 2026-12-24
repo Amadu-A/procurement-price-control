@@ -769,6 +769,7 @@ def assign(
 def _adl_titles(plan, cards, raw, incoming):
     """Показываем заголовок после сопоставления, только на собственной карточке АДЛ."""
     previous = {(r["source_id"], r["source_item_key"]): r for r in raw}
+    counts = Counter(r["product_id"] for r in raw)
     for key, values, context in incoming:
         pid = plan.targets[key]
         title = context.get("adl_display", values["name"])
@@ -779,7 +780,7 @@ def _adl_titles(plan, cards, raw, incoming):
             if not old or old["product_id"] != pid or card["name"] != old["original_name"]:
                 continue
             anchor = card["attributes"].get("identity_anchor")
-            if anchor and anchor != owner:
+            if (anchor and anchor != owner) or (not anchor and counts[pid] > 1):
                 continue
             prior = (old.get("facts") or {}).get("model")
             current = card["attributes"].get("model")

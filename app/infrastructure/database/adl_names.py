@@ -8,12 +8,14 @@ import json
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from app.domain.adl_offers import section_reason
 from app.domain.catalog import fingerprint
 from app.infrastructure.database.active_offers import active_offer_sql
 from app.infrastructure.database.adl import _collect, _records, source_record
 from app.infrastructure.database.jobs import Conflict, log
-from app.infrastructure.database.product_identity import catalog_lock
+from app.infrastructure.database.product_identity import ProductIdentityRepository, catalog_lock
 from app.infrastructure.database.schema import adl_files, jobs, operations, sources
+from app.infrastructure.database.source_conflicts import incoming_row
 from app.infrastructure.storage import Storage, digest
 from app.settings import Settings
 
@@ -73,26 +75,70 @@ def _parse(publications, storage: Storage, settings: Settings):
     # Дата нужна лишь для сборки в памяти. Тарифы и курс не записываются.
     day = max(d["received_at"].date() for d in publications)
     parsed = _collect(documents, None, day)
+    index = {x["line_id"]: x for doc in documents.values() for x in doc["records"]}
+    for item in parsed.rows:
+        terms = item["raw"]["source_terms"]
+        line = index[(terms["base"] or terms["promos"][0])["line_id"]]
+        item["previous_title"] = line.get("display") or line["name"]
+        item["section"] = line.get("sheet") or line.get("pdf_section")
     return {r["source_key"]: r for r in parsed.rows}, cached, rows
 
 
-def _titles(row, expected, sid, undo):
+async def _matches(conn, settings, source, parsed, rows):
+    """Два штатных плана на тех же исполнениях. Переименование не переносит связи."""
+    identity = ProductIdentityRepository(conn.engine, settings.import_batch_size)
+
+    async def targets(previous):
+        incoming = []
+        for row in rows:
+            key = row["key"]
+            item = parsed[key]
+            if previous:
+                item = dict(item, values=dict(item["values"], name=row["name"]))
+            incoming.append(incoming_row(source, key, item))
+        plan, _ = await identity.plan(conn, incoming, source)
+        return {key[1]: target for key, target in plan.targets.items()}
+
+    before, after = await targets(True), await targets(False)
+    for row in rows:
+        key = row["key"]
+        row.update(match_before=before[key], match_after=after[key])
+        row["review"] = before[key] != after[key] or after[key] != row["product_id"]
+
+
+def _titles(row, expected, sid, restore):
     values, raw = expected["values"], expected["raw"]
     old, full = raw["name"], values["name"]
+    block = expected["previous_title"]
     if (
         row["signature"] != raw["signature"]
         or row["technical"] != old
         or row["identity_name"] != old
         or row["model"] != values["model"]
         or row["sku"] != values["article"]
-        or row["name"] not in (old, full)
+        or row["name"] not in (old, block, full)
     ):
         raise Conflict(f"Не подтверждена исходная строка АДЛ {row['id']}")
-    name = old if undo else full
+    name = full
+    if restore is not None:
+        name = {"technical": old, "full": full, "block": block}[
+            restore.get(str(row["id"]), "block")
+        ]
     owner = row["anchor"] == [str(sid), row["key"]] if row["anchor"] else not row["shared"]
     card = name if owner and row["card"] == row["name"] else row["card"]
-    base = raw["source_terms"]["base"] or {}
-    return dict(row, target=name, target_card=card, line_id=base.get("line_id"))
+    terms = raw["source_terms"]
+    line = terms["base"] or terms["promos"][0]
+    prior = "block" if row["name"] == block else "technical" if row["name"] == old else "full"
+    return dict(
+        row,
+        target=name,
+        target_card=card,
+        line_id=line["line_id"],
+        prior=prior,
+        section=expected["section"],
+        reason=section_reason(expected["section"], block),
+        block=block,
+    )
 
 
 async def _write(conn, sid, rows, documents, cached, undo):
@@ -151,11 +197,9 @@ async def rename(
     """Повторно проверяем снимок под блокировкой. Возврат допустим только сразу на результате."""
     if action not in {"preview", "apply", "undo"}:
         raise ValueError("Неизвестный шаг")
-    source = select(sources.c.id, sources.c.revision).where(sources.c.adapter == "adl")
-    if action != "preview":
-        await catalog_lock(conn)
-        source = source.with_for_update()
-    sid, revision = (await conn.execute(source)).one()
+    query = select(sources).where(sources.c.adapter == "adl")
+    source = dict((await conn.execute(query)).mappings().one())
+    sid, revision = source["id"], source["revision"]
     if await conn.scalar(
         select(jobs.c.id).where(jobs.c.source_id == sid, jobs.c.status.in_(("queued", "running")))
     ):
@@ -167,9 +211,49 @@ async def rename(
     if set(parsed) != {r["key"] for r in current} or len(parsed) != len(current):
         raise Conflict("Изменился состав предложений АДЛ")
     undo = action == "undo"
-    rows = [_titles(r, parsed[r["key"]], sid, undo) for r in current]
+    journal = None
+    if action != "preview":
+        # Разбор книг и PDF не держит общую блокировку публикации каталога.
+        await catalog_lock(conn)
+        locked = (await conn.execute(query.with_for_update())).mappings().one()
+        if (
+            locked != source
+            or (await _state(conn, sid, revision))[2] != state
+            or await conn.scalar(
+                select(jobs.c.id).where(
+                    jobs.c.source_id == sid, jobs.c.status.in_(("queued", "running"))
+                )
+            )
+        ):
+            raise Conflict("Снимок АДЛ изменился во время проверки")
+    if undo:
+        journal = await conn.scalar(
+            select(operations.c.details)
+            .where(operations.c.action == _ACTION, operations.c.source_id == sid)
+            .order_by(operations.c.id.desc())
+            .limit(1)
+        )
+        if (
+            not journal
+            or journal.get("action") != "apply"
+            or proof != journal.get("after")
+            or state != proof
+            or "restore" not in journal
+        ):
+            raise Conflict("Снимок после переименования изменился")
+        cached = {k: v for k, v in cached.items() if str(k) in journal["converted"]}
+    restore = journal["restore"] if journal else None
+    rows = [_titles(r, parsed[r["key"]], sid, restore) for r in current]
+    if journal:
+        preserve = set(journal["preserve"])
+        for row in rows:
+            if str(row["id"]) in preserve:
+                row["target_card"] = row["card"]
+    else:
+        await _matches(conn, settings, source, parsed, rows)
     summary = dict(
         checked=len(rows),
+        review=sum(r.get("review", False) for r in rows),
         products=len({r["product_id"] for r in rows}),
         shared=sum(r["shared"] for r in rows),
         offers_changed=sum(r["name"] != r["target"] for r in rows),
@@ -181,30 +265,23 @@ async def rename(
     )
     if action == "preview":
         return dict(summary, proof=fingerprint([state, rows, lines]), offers=rows, lines=lines)
-    if undo:
-        journal = await conn.scalar(
-            select(operations.c.details)
-            .where(operations.c.action == _ACTION, operations.c.source_id == sid)
-            .order_by(operations.c.id.desc())
-            .limit(1)
-        )
-        if (
-            not journal
-            or journal["action"] != "apply"
-            or proof != journal["after"]
-            or state != proof
-        ):
-            raise Conflict("Снимок после переименования изменился")
-    elif not proof or proof != fingerprint([state, rows, lines]):
+    if not undo and (not proof or proof != fingerprint([state, rows, lines])):
         raise Conflict("Не совпадает проверенный план АДЛ")
     if not any(summary[k] for k in ("offers_changed", "cards_changed", "files_changed")):
         return dict(summary, after=state)
-    # Обратная сборка должна восстановить ровно одно исходное состояние.
-    if not undo and (
-        any(d["id"] in cached and d["records"] != cached[d["id"]][0] for d in docs)
-        or any(r["name"] != r["technical"] for r in rows)
-    ):
-        raise Conflict("Частично переименованный каталог АДЛ требует отдельной сверки")
+    if not undo:
+        # В журнале только исключения из прежнего формата «блок + позиция».
+        summary.update(
+            restore={str(r["id"]): r["prior"] for r in rows if r["prior"] != "block"},
+            preserve=[
+                str(r["id"]) for r in rows if r["card"] != r["name"] and r["card"] == r["target"]
+            ],
+            converted=[
+                str(d["id"])
+                for d in docs
+                if d["id"] in cached and d["records"] != cached[d["id"]][1]
+            ],
+        )
     await _write(conn, sid, rows, docs, cached, undo)
     saved, actual, after = await _state(conn, sid, revision)
     wanted = [

@@ -224,7 +224,7 @@ async def test_titles_only_reparse_undo_and_repeat(db, site):
     pid = str(original.product_id)
     title = "Шаровой кран BV17.04.065.40., Нерж. сталь"
     heading = "Шаровой кран полнопроходной BV17 (р/р) или BV17 (с/c), DN 8-100"
-    full = heading + " " + title
+    full = "Шаровые краны " + heading + " " + title
 
     async def verify():
         card = (await c.spec_catalog.cards([pid]))[pid]
@@ -289,6 +289,54 @@ async def test_titles_only_reparse_undo_and_repeat(db, site):
     report = await _run(c, await c.adl.enqueue("refresh"))
     assert report["new_versions"] == report["new_offers"] == 0
     await verify()
+
+
+async def test_section_from_current_book_and_promo_cache(db, site, monkeypatch):
+    """Формат предыдущей поставки, проверка повтора, откат и переиздание без смены цен."""
+    c, conn = db
+    book = "Price_ADL_Valves_HVAC.XLSX"
+    site.restrict(book, "Price_ADL.pdf")
+    with monkeypatch.context() as legacy:
+        legacy.setattr("app.domain.adl_offers.full_title", lambda section, title: title)
+        sid = await _initial(c, conn, site)
+    pdf = (
+        await conn.execute(
+            select(adl_files.c.id, adl_files.c.records).where(
+                adl_files.c.source_id == sid, adl_files.c.series.like("promo/%")
+            )
+        )
+    ).one()
+    await conn.execute(
+        update(adl_files)
+        .where(adl_files.c.id == pdf.id)
+        .values(records=[source_record(row) for row in pdf.records])
+    )
+    old = await _current(conn, sid, "CE02A454656")
+    history = await _history(conn, sid)
+
+    async def step(action, proof=""):
+        return await rename(conn, c.storage, c.settings, action, proof)
+
+    plan = await step("preview")
+    assert plan["files_changed"] == 1 and not plan["review"]
+    air = next(r for r in plan["offers"] if r["sku"] == "CE02A454656")
+    assert air["target"] == "Расширительные баки " + air["name"]
+    assert air["model"] == "Airfix R 25"
+    assert air["match_before"] == air["match_after"] == old.product_id
+    assert any(r["section"] == "Электрооборудование" for r in plan["offers"])
+    result = await step("apply", plan["proof"])
+    assert (await step("undo", result["after"]))["after"] == plan["before"]
+    await step("apply", plan["proof"])
+    repeat = await step("preview")
+    assert not any(
+        repeat[k] for k in ("offers_changed", "cards_changed", "files_changed", "review")
+    )
+    site.shift(book, seconds=1)
+    report = await _run(c, await c.adl.enqueue("refresh"))
+    assert report["new_versions"] == report["new_offers"] == 0
+    assert await _current(conn, sid, "CE02A454656") == old
+    assert await _history(conn, sid) == history
+    assert (await step("preview"))["offers_changed"] == 0
 
 
 async def test_reparse_accepted_models_and_rollback(db, site, monkeypatch):
