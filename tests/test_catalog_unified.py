@@ -40,6 +40,21 @@ def item(title, params=()):
     )
 
 
+def test_commercial_labels_do_not_remove_technical_features():
+    assert list(
+        raw_parameters(
+            {
+                "param": {
+                    "Наличие на складе": 10,
+                    "Наличие привода": "да",
+                    "Цена за штуку": 8,
+                    "Цена деления": 0.5,
+                }
+            }
+        )
+    ) == [("Наличие привода", "да", ""), ("Цена деления", "0.5", "")]
+
+
 def test_fields_and_units():
     raw = dict(param={"Толщина, мм": "2", "Длина": "", "НДС": "20", "Цена": 560, "DN": "32 ф/ф"})
     assert list(raw_parameters(raw)) == [
