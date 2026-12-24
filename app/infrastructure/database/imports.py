@@ -537,7 +537,11 @@ class Publisher:
             )
         ):
             await invalidate_changed(conn, source["id"])
-            if selective or source.get("adapter") == "santech":
+            if (
+                selective
+                or source.get("adapter") == "santech"
+                or source["config"].get("parser") == "zenon_xlsx"
+            ):
                 await enqueue_selective(conn, price_id)
             for batch in batched(new_cards, 500):
                 await enqueue_cards(conn, batch)

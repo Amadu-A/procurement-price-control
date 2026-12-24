@@ -165,6 +165,8 @@ async def refresh_products(conn, ids):
         ):
             raw = source.pop("input", {}) or {}
             issues = source.pop("issues", []) or []
+            if source.get("zenon_version"):
+                source["category"] = raw.get("category")
             if not _skip_retag.get() and source.get("dictionary_revision") != dictionary().revision:
                 area = area_for(raw.get("name") or title)
                 existing = source["facts"]
@@ -231,6 +233,18 @@ async def refresh_products(conn, ids):
                             )
                         )
                 for src in extracted[pid]:
+                    if src.get("zenon_version"):
+                        # Заголовок общей карточки может принадлежать другому продавцу.
+                        for fact in src["facts"]:
+                            terms.append(
+                                " ".join(
+                                    filter(None, (fact["name"], fact["value"], fact.get("unit")))
+                                )
+                            )
+                            if fact.get("evidence"):
+                                terms.append(fact["evidence"])
+                        if src.get("category"):
+                            terms.append(src["category"])
                     for f in src["facts"]:
                         if f.get("usage") == ["search"] or f.get("alias_id"):
                             terms.append(

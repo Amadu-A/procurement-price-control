@@ -8,8 +8,13 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import select
 
+from app.domain.catalog_enrichment import model_row
 from app.domain.specification_inputs import prepare
+from app.infrastructure.database.enrichment_inputs import inputs
+from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.schema import offers, price_lists, versions
+from app.infrastructure.database.zenon_repeat import apply
+from app.infrastructure.database.zenon_repeat import prepare as prepare_plan
 from app.infrastructure.sources import coded_xlsx
 from tests.test_lotar_zenon import FIRST, PANEL, SECOND, book
 from tests.test_postgres import consume, ok
@@ -22,7 +27,7 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.asyncio
-async def test_two_books_keep_identity_and_restrict_costs(flow, monkeypatch):
+async def test_two_books_keep_identity_and_restrict_costs(flow, monkeypatch, tmp_path):
     client, c = flow
     buyer = uuid4()
 
@@ -157,7 +162,9 @@ async def test_two_books_keep_identity_and_restrict_costs(flow, monkeypatch):
             )
         else:
             assert not exact
-            assert features["1"]["candidates"][0]["product_id"] == str(current[item[0]].product_id)
+            assert features["1"]["article_candidates"][0]["product_id"] == str(
+                current[item[0]].product_id
+            )
             assert features["1"]["article_decision"]["kind"] == "insufficient"
     for price in (None, 241):
         await send(lotar, book(True, [*reversed(rest), SECOND, (*FIRST[:2], price)]))
@@ -191,4 +198,49 @@ async def test_two_books_keep_identity_and_restrict_costs(flow, monkeypatch):
     selected = (await state(zenon))[PANEL[0]]
     assert selected.is_available_in_source and selected.id == current[PANEL[0]].id
     assert selected.retail_price == 1
+    assert await state(lotar) == updated
+
+    # Приёмка, повтор и адресный откат даже для нескольких предложений одной карточки.
+    snapshot = await state(zenon)
+    sid = UUID(zenon)
+    another = snapshot[fillers[0][0]]
+    await c.terms.initialize()
+    await c.terms.pin()
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            offers.update().where(offers.c.id == another.id).values(product_id=selected.product_id)
+        )
+        data = await inputs(conn, [selected.product_id], offer_ids=[selected.id, another.id])
+        assert len(data) == 2 and all(
+            r["zenon"] and r["fields"]["name"] == r["fields"]["catalog_name"] for r in data.values()
+        )
+        rows = await inputs(
+            conn,
+            [r.product_id for r in snapshot.values()],
+            offer_ids=[r.id for r in snapshot.values()],
+        )
+    answers = {
+        k: dict(request=model_row(i, rows[r.id]["fields"]), proposals=[])
+        for i, (k, r) in enumerate(snapshot.items())
+    }
+    plan = tmp_path / "zenon"
+    report = await prepare_plan(c.engine, sid, plan, answers, "test")
+    digest = report["sha256"]
+    assert report["changed"] == 11
+    with pytest.raises(Conflict):
+        await apply(c.engine, sid, plan, "0" * 64)
+    assert (await apply(c.engine, sid, plan, digest))["updated"] == 11
+    assert (await apply(c.engine, sid, plan, digest))["unchanged"] == 11
+    async with c.engine.connect() as conn:
+        data = await inputs(conn, [selected.product_id], offer_ids=[selected.id, another.id])
+        assert any(f["value"] == "1.22×50" for f in data[selected.id]["previous"]["facts"])
+        assert data[another.id]["previous"]["offer_id"] == str(another.id)
+    assert (await apply(c.engine, sid, plan, digest, undo=True))["updated"] == 11
+    assert (await apply(c.engine, sid, plan, digest, undo=True))["unchanged"] == 11
+    async with c.engine.connect() as conn:
+        data = await inputs(conn, [selected.product_id], offer_ids=[selected.id, another.id])
+        assert all(not r["previous"] for r in data.values())
+    assert {k: r.current_version_id for k, r in (await state(zenon)).items()} == {
+        k: r.current_version_id for k, r in snapshot.items()
+    }
     assert await state(lotar) == updated

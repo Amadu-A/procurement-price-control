@@ -11,12 +11,13 @@ from app.domain.catalog_characteristics import triplet
 from app.domain.catalog_enrichment import PROMPT_VERSION, VALIDATION_VERSION
 from app.domain.characteristics import dictionary
 from app.domain.santech_facts import SUPPLIER_PROMPT_VERSION, SUPPLIER_VALIDATION_VERSION
+from app.domain.zenon_facts import PROFILE_VERSION
 from app.infrastructure.database.active_offers import active_offer_sql
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.enrichment_inputs import (
     ELIGIBLE,
     OFFER_TABLES,
-    SANTECH,
+    SPECIFIC,
     inputs,
     next_products,
 )
@@ -80,7 +81,7 @@ async def enqueue_selective(conn, price_id):
         JOIN products p ON p.id=o.product_id
         JOIN price_list_items i ON i.offer_id=o.id AND i.source_id=o.source_id
         WHERE i.price_list_id=:price AND i.is_primary AND {active_offer_sql()}
-          AND (i.original_payload->>'needs_enrichment'='true' OR {SANTECH})
+          AND (i.original_payload->>'needs_enrichment'='true' OR {SPECIFIC})
           AND (o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale')
     """),
         dict(price=price_id),
@@ -153,7 +154,7 @@ async def invalidate_changed(conn, source_id):
             )
             ids = {r["product_id"] for r in stale}
             await refresh_products(conn, ids)
-            if all(x["santech"] for x in stale):
+            if all(x["santech"] or x["zenon"] for x in stale):
                 await schedule(conn, list(ids), True)
             else:
                 await enqueue_cards(conn, ids, technical_change=True)
@@ -337,11 +338,14 @@ class EnrichmentJobs:
             )
             data = await inputs(conn, ids, params.get("supplier"))
             job["retry"] = bool(batch[0].attempts)
+
             # У профилей разные схемы JSON. Оставшаяся часть ещё не взята в обработку.
-            profile = bool((data.get(ids[0]) or {}).get("santech"))
-            return job, {
-                i: data.get(i) for i in ids if bool((data.get(i) or {}).get("santech")) == profile
-            }
+            def profile(pid):
+                row = data.get(pid) or {}
+                return bool(row.get("santech")), bool(row.get("zenon"))
+
+            first = profile(ids[0])
+            return job, {i: data.get(i) for i in ids if profile(i) == first}
 
     async def _release(self, conn, jid, progress, status, error=None):
         await conn.execute(
@@ -398,7 +402,9 @@ class EnrichmentJobs:
         async with self.engine.begin() as conn:
             await catalog_lock(conn)
             p = await self.locked(conn, job)
-            expected = [i["offer_id"] for i in items.values() if i and i.get("santech")]
+            expected = [
+                i["offer_id"] for i in items.values() if i and (i.get("santech") or i.get("zenon"))
+            ]
             if expected:
                 by_offer = await inputs(
                     conn, list(items), job["parameters"].get("supplier"), offer_ids=expected
@@ -467,9 +473,11 @@ class EnrichmentJobs:
                         supplier_id=str(src["supplier_id"]),
                         dictionary_version=dictionary().version,
                         dictionary_revision=dictionary().revision,
-                        prompt_version=SUPPLIER_PROMPT_VERSION if expected else PROMPT_VERSION,
+                        prompt_version=SUPPLIER_PROMPT_VERSION
+                        if src.get("santech")
+                        else PROMPT_VERSION,
                         validation_version=SUPPLIER_VALIDATION_VERSION
-                        if expected
+                        if src.get("santech")
                         else VALIDATION_VERSION,
                         model=self.s.spec_vlm_model,
                         extracted_at=datetime.now(UTC).isoformat(),
@@ -478,6 +486,8 @@ class EnrichmentJobs:
                         incomplete=state == "failed",
                         input=src["fields"],
                     )
+                    if src.get("zenon"):
+                        source["zenon_version"] = PROFILE_VERSION
                     await conn.execute(
                         text(
                             "UPDATE supplier_offers SET characteristic_extraction=CAST(:value AS jsonb) WHERE id=:offer"

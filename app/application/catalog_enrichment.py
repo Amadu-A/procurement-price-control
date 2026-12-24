@@ -10,6 +10,7 @@ from app.domain.catalog_enrichment import model_row, read_answer, validate_catal
 from app.domain.santech_facts import reconcile
 from app.domain.santech_response import supplier_row
 from app.domain.specification_grounding import valid_shape
+from app.domain.zenon_facts import zenon_facts
 
 
 class CatalogEnrichment:
@@ -89,6 +90,8 @@ class CatalogEnrichment:
                         metrics["incomplete"] += 1
                         continue
                     facts, issues = reconcile(row, proposals, items[pending[idx]])
+                elif items[pending[idx]].get("zenon"):
+                    facts, issues = zenon_facts(row, proposals, items[pending[idx]])
                 else:
                     facts, issues = validate_catalog_row(row, proposals)
                 # Сохраняем подтверждённые поля при частичной ошибке, повтор только при повреждении структуры.

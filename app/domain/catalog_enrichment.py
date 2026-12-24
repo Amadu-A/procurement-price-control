@@ -127,7 +127,7 @@ def tag(f, area):
         result["usage"] = ["search"]
     elif f.get("usage") == ["search"]:
         canonical, value, symbol, error = d.normalized(name, f["value"], unit or "", area)
-        if error:
+        if error or f.get("search_reason"):
             result["usage"] = ["search"]
         else:
             result.update(name=canonical, value=value, unit=symbol)

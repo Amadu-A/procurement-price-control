@@ -18,7 +18,7 @@ from app.infrastructure.term_index import TermIndex, payload
 
 def test_canonical_before_alias_and_pending():
     d = dictionary()
-    assert len(d.index.points) == 14675
+    assert len(d.index.points) == 14680
     for first, second in [("Ду", "dn"), ("PN", "ру"), ("Количество полюсов", "кол-во  полюсов")]:
         assert d.find(first).id == d.find(second).id
     assert d.find("Число полюсов").id != d.find("Количество полюсов").id

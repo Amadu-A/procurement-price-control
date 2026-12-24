@@ -67,7 +67,7 @@ class Registry:
                 return
         return await self.import_file(False)
 
-    async def import_file(self, preview=True, path=RESOURCE):
+    async def import_file(self, preview=True, path=RESOURCE, *, refresh_source=None):
         data = seed(path)
         Dictionary.from_snapshot(data)
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -134,6 +134,19 @@ class Registry:
                 raise Conflict(
                     "Конфликт имён или типов. Сначала проверьте предварительный просмотр"
                 )
+            delta = report
+            if refresh_source:
+                if (
+                    not header["revision"]
+                    or aliases
+                    or not defs
+                    or any(d["status"] != "active" for d in defs)
+                    or header["normalization"] != data["normalization"]
+                    or header["policy"] != data["policy"]
+                ):
+                    raise Conflict("Адресный импорт допускает только добавление определений")
+                # Формат журнала точечных правок позволяет дослать только новые векторы.
+                delta = [dict(table="definitions", id=d["id"], before=None) for d in defs]
             await conn.execute(
                 text("""INSERT INTO characteristic_definitions(id,name,norm,area,status,source,spec,revision,actor)
                 SELECT *, :rev, 'import' FROM jsonb_to_recordset(CAST(:batch AS jsonb))
@@ -162,7 +175,7 @@ class Registry:
                 VALUES(:rev,'import','import',CAST(:body AS jsonb),'{}',:summary)"""),
                 dict(
                     rev=rev,
-                    body=dump(report),
+                    body=dump(delta),
                     summary=f"Импорт v{data['version']}, определений {len(defs)}, связей {len(aliases)}",
                 ),
             )
@@ -171,10 +184,13 @@ class Registry:
                 Dictionary.from_snapshot(await snapshot(conn))
                 names = sorted({e["norm"] for e in defs + aliases if e["status"] == "active"})
                 if names:
+                    selector = dict(names=names)
+                    if refresh_source:
+                        selector["source"] = str(refresh_source)
                     await conn.execute(
                         text("""INSERT INTO characteristic_refresh(id,revision,selector)
                         VALUES(gen_random_uuid(),:rev,CAST(:selector AS jsonb))"""),
-                        dict(rev=rev, selector=dump(dict(names=names))),
+                        dict(rev=rev, selector=dump(selector)),
                     )
             return dict(report, revision=rev)
 

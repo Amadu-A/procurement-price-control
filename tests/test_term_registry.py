@@ -2,6 +2,7 @@
 """Настоящая PostgreSQL. Миграция, публикация ревизии, дедупликация и отмена."""
 
 import asyncio
+import json
 import os
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -13,6 +14,7 @@ from app.domain.catalog_characteristics import compose
 from app.domain.catalog_enrichment import validate_catalog_row
 from app.domain.specification_grounding import grounded
 from app.domain.specification_inputs import prepare
+from app.domain.term_seed import RESOURCE
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.term_edits import browse, decide
 from app.infrastructure.database.term_observations import record
@@ -26,7 +28,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-async def test_registry(settings):
+async def test_registry(settings, tmp_path):
     settings.postgres_port = int(os.environ["PPC_TEST_POSTGRES_PORT"])
     if test_db := os.getenv("PPC_TEST_POSTGRES_DB"):
         assert test_db.startswith("procurement_quality_")
@@ -39,7 +41,7 @@ async def test_registry(settings):
         await r.initialize()
         assert preview["conflicts"] == 0 and (await r.import_file(False))["aliases"] == 0
         data = await r.pin()
-        assert len(data.index.points) == 14675
+        assert len(data.index.points) == 14680
         assert (await browse(engine, "review", "", "alias", 0))["rows"]
         links = await browse(engine, "definitions", "Количество полюсов", "", 0)
         assert any(p["name"] == "Количество полюсов" for p in links["duplicates"])
@@ -151,5 +153,31 @@ async def test_registry(settings):
         assert await advance(engine)
         assert not (await r.status())["refresh"].get("failed")
         assert (await r.export())["registry"]["history"]
+        # Для добавления термина под один профиль нужна только дельта индекса.
+        source = uuid4()
+        data = json.loads(RESOURCE.read_text("utf-8"))
+        data["characteristics"].append(
+            dict(
+                name="Диаметр контрольной оправки",
+                aliases=[],
+                value_type="number",
+                units=["мм"],
+                canonical_unit="мм",
+            )
+        )
+        path = tmp_path / "extended.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        result = await r.import_file(False, path, refresh_source=source)
+        assert result["definitions"] == 1
+        async with engine.connect() as conn:
+            delta, selector = (
+                await conn.execute(
+                    text("""SELECT changes,selector FROM characteristic_changes
+                JOIN characteristic_refresh USING(revision) WHERE revision=:r"""),
+                    dict(r=result["revision"]),
+                )
+            ).one()
+        assert selector["source"] == str(source)
+        assert len(delta) == 1 and delta[0]["table"] == "definitions"
     finally:
         await engine.dispose()
