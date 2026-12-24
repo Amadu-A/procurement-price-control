@@ -541,6 +541,7 @@ class SpecificationCatalog:
                         offers.c.supplier_id,
                         offers.c.source_id,
                         offers.c.sku,
+                        offers.c.vi_state["unconfirmed"].as_boolean().label("vi_unconfirmed"),
                         offers.c.original_name,
                         products.c.name.label("card_name"),
                         products.c.mpn.label("card_mpn"),

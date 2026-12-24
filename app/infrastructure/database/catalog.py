@@ -1702,7 +1702,12 @@ class Catalog:
                     ),
                 )
             )
-            .order_by(jobs.c.created_at.desc())
+            .order_by(
+                func.coalesce(
+                    jobs.c.progress["vi"]["work_status"].astext.in_(("running", "queued")), False
+                ).desc(),
+                jobs.c.created_at.desc(),
+            )
             .limit(limit)
         )
 

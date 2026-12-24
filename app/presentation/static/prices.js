@@ -88,6 +88,20 @@ export function initializePrices() {
             try {
                 for (const card of active) {
                     const job = await api("/api/v1/jobs/" + card.dataset.job);
+                    const vi = job.progress.vi;
+                    if (vi && ["queued", "running"].includes(vi.work_status)) {
+                        const label = card.querySelector("[data-vi-status]");
+                        if (!label) {
+                            location.reload();
+                            return;
+                        }
+                        label.textContent = [
+                            vi.stage, "HTTP " + (vi.requests || 0),
+                            "Разделы " + (vi.done?.category || 0) + " из " + (vi.planned?.category || 0),
+                            "Осталось запросов без пагинации " + (vi.remaining ?? "—"),
+                        ].join(" · ");
+                        continue;
+                    }
                     if (["succeeded", "failed", "cancelled"].includes(job.status)) {
                         location.reload();
                         return;

@@ -235,13 +235,8 @@ async def run() -> None:
 
 async def supplement_vi(container: Container):
     """Отдельный цикл не занимает потребителя импорта, аренда фиксируется на одну страницу."""
-    expire_at = 0
     while True:
         try:
-            now = asyncio.get_running_loop().time()
-            if now >= expire_at:
-                await container.vi_sync.expire()
-                expire_at = now + 60
             await container.terms.pin()
             worked = await container.vi_sync.step()
         except Exception as exc:

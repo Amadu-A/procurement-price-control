@@ -374,6 +374,8 @@ def _adl_offer(row: dict, offer: dict, day: date) -> tuple[dict, str, OrderUnits
 def price_offer(
     row: dict, offer: dict, rules: list, context: dict, supplier_extra: Decimal = ZERO
 ) -> dict:
+    if offer.get("vi_unconfirmed") and not (offer.get("technical_match") or {}).get("manual_only"):
+        raise PriceUnavailable("Не подтверждено при последнем обновлении")
     if offer.get("refresh_status") == "withdrawn":
         raise PriceUnavailable("Поставщик отозвал тариф. Актуальной цены нет")
     formula = ""
@@ -482,7 +484,11 @@ def price_offer(
         raise PriceUnavailable("Дата источника выбранной цены неизвестна")
     day = seen.date() if isinstance(seen, datetime) else seen
     undated = offer.get("undated_price") and not (applied.agreement_date or from_quote)
-    if err := context.get("quote_errors", {}).get(str(offer["offer_id"])):
+    err = context.get("quote_errors", {}).get(str(offer["offer_id"]))
+    if offer.get("vi_unconfirmed"):
+        err = "Не подтверждено при последнем обновлении"
+        warnings.append(err)
+    if err:
         estimated = True
         suffix = "" if undated else f" от {day.isoformat()}"
         warnings.append(f"Обновить не удалось. Использована сохранённая цена{suffix}.")

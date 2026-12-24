@@ -161,6 +161,8 @@ def estimate(
         offer = {**offer, "listed_price": amount, "discount_included": True}
     purchase = commercial_quantity(quantity, offer)
     missing = []
+    if offer.get("vi_unconfirmed"):
+        missing.append("Не подтверждено при последнем обновлении")
     if not (offer.get("pack_quantity") or offer.get("order_increment")):
         missing.append("Упаковка и кратность заказа не подтверждены")
     if not applies(offer, context, context["date"]):

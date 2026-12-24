@@ -22,7 +22,8 @@
   {% for job in jobs %}
     {% set publications = job.progress.series if job.progress.series is sequence and job.progress.series|first is mapping else [] %}
     {% set partial = publications and publications|selectattr('status', 'in', ('missing', 'review', 'error'))|list and job.status == 'succeeded' %}
-    <article class="record" data-job="{{ job.id }}" data-status="{{ job.status }}">
+    {% set vi = job.progress.vi %}
+    <article class="record" data-job="{{ job.id }}" data-status="{{ vi.work_status if vi else job.status }}">
       <span class="record__icon" aria-hidden="true">▤</span>
       <div>
         <strong data-filename>{{ job.filename or job.progress.filename or ('Уточнение цены SKU' if job.kind == 'offer_quote' else 'Обновление прайса') }}</strong>
@@ -33,6 +34,13 @@
           По плану · {{ job.next_refresh_at|local_moment(supplier_timezone) }} {{ supplier_timezone }}</div>{% endif %}
       </div>
       <div data-progress>
+        {% if vi %}
+          <span data-vi-status>{{ vi.stage }} · HTTP {{ vi.requests|default(0) }} · Разделы {{ vi.get('done',{}).get('category',0) }} из {{ vi.get('planned',{}).get('category',0) }}</span>
+          <a href="/journal#vi-{{ vi.cycle }}">Подробности обновления</a>
+        {% elif job.progress.products_cycle %}
+          <a href="/journal#vi-{{ job.progress.products_cycle }}">XML принят · ход обновления ВИ</a>
+        {% elif job.progress.products_error %}{{ job.progress.products_error }}
+        {% else %}
         {% if job.progress.stage and not job.progress.message %}{{ job.progress.stage }}{% if job.error and (not job.progress.blocked or operator) %} · {% endif %}{% endif %}
         {% if job.progress.blocked %}
           {% if operator %}<a href="/journal#listing-{{ job.id }}">Подробности обхода в журнале</a>{% endif %}
@@ -45,9 +53,16 @@
           <div class="muted">Прочитано строк · {{ job.progress.product_rows }}</div>
         {% elif job.progress.product_rows %}Прочитано строк · {{ job.progress.product_rows }}
         {% elif job.status == 'succeeded' %}Завершено{% endif %}
+        {% endif %}
       </div>
+      {% if vi %}
+        <span data-badge class="badge badge--{{ 'failed' if vi.work_status in ('failed','partial') else vi.work_status }}">{{ {'succeeded':'Обновлён','failed':'Ошибка','paused':'Пауза','partial':'Неполное покрытие','cancelled':'Остановлен','superseded':'Передано следующему циклу'}.get(vi.work_status,'Обновляется') }}</span>
+      {% elif job.progress.products_cycle or job.progress.products_error %}
+        <span data-badge class="badge">{{ 'Ошибка' if job.progress.products_error else 'XML принят' }}</span>
+      {% else %}
       <span data-badge class="badge badge--{{ 'failed' if partial else job.status }}">{{ 'Частично обновлено' if partial else 'Остановлен' if job.status == 'cancelled' else 'Неполный обход' if job.progress.incomplete and job.status == 'succeeded' else 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
       {% if publications %}<div class="record__details">{{ series_report(publications, operator) }}</div>{% endif %}
+      {% endif %}
       {% if job.status == 'succeeded' %}<details class="record__details"><summary title="Показать результаты принятого прайса">Сводка</summary>
         {% if job.progress.conflicts %}<p>Расхождений при приёмке · {{ job.progress.conflicts }}. Осталось применить · {{ job.pending }}</p>{% endif %}
         {% if job.progress.published_on %}<p>Дата публикации на сайте · {{ job.progress.published_on }}</p>{% endif %}

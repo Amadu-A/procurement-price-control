@@ -4,7 +4,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.domain.catalog import fingerprint
@@ -189,6 +189,18 @@ class JobRepository:
                         )
                     )
                 return active
+            if source["adapter"] == "vi_openapi" and offer_id is None:
+                cycle = (
+                    await conn.execute(
+                        text("""SELECT parent,status FROM vi_cycles
+                  WHERE source_id=:sid AND status IN ('queued','running')"""),
+                        dict(sid=source_id),
+                    )
+                ).first()
+                if cycle:
+                    if cycle.parent:
+                        return cycle.parent
+                    raise Conflict("Уже выполняется обновление каталога ВИ. Ход работы в журнале")
             if source["adapter"] == PETROVICH:
                 await petrovich_ready(conn, source_id)
             ident = job_id or uuid4()
@@ -424,6 +436,13 @@ class JobRepository:
                 ):
                     continue
                 if self.registry_restriction(source):
+                    continue
+                if source["adapter"] == "vi_openapi" and await conn.scalar(
+                    text(
+                        "SELECT true FROM vi_cycles WHERE source_id=:sid AND status IN ('queued','running')"
+                    ),
+                    dict(sid=ident),
+                ):
                     continue
                 if source["adapter"] == PETROVICH and not await petrovich_ready(
                     conn, ident, scheduled=True

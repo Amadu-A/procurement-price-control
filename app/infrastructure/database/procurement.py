@@ -409,6 +409,7 @@ class ProcurementRepository:
                         products.c.unit.label("product_unit"),
                         sources.c.kind.label("source_kind"),
                         sources.c.config["region_id"].astext.label("region_id"),
+                        offers.c.vi_state["unconfirmed"].as_boolean().label("vi_unconfirmed"),
                         listed.c.purchase_price_field,
                         api.c.quote_region,
                         and_(api.c.quote_region == MOSCOW, versions.c.currency == "RUB").label(

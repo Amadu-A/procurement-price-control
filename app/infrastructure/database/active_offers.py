@@ -4,7 +4,7 @@
 from functools import cache
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, and_, func, or_, select
+from sqlalchemy import ColumnElement, and_, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql import FromClause, Join
 
@@ -41,7 +41,6 @@ def active_offer(
     published = and_(
         o.c.is_available_in_source.is_(True),
         o.c.current_version_id.is_not(None),
-        or_(o.c.vi_until.is_(None), o.c.vi_until > func.statement_timestamp()),
     )
     seller = and_(s.c.archived_at.is_(None), current_source(src, s))
     card = p.c.archived_at.is_(None)

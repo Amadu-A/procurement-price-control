@@ -32,6 +32,15 @@ postgres = pytest.mark.skipif(
 )
 
 
+async def drain_test_index(c):
+    # В изолированной фикстуре общий планировщик индекса не запущен.
+    async with c.engine.begin() as conn:
+        await conn.execute(text("DELETE FROM product_index_changes"))
+        await conn.execute(
+            text("UPDATE vi_cycles SET next_try=now() WHERE stats->>'phase'='Индексация'")
+        )
+
+
 def test_fixed_vi_host_dns_retry_does_not_retry_access_denials():
     exc = SourceAccessError("Не удалось разрешить имя поставщика")
     exc.__cause__ = socket.gaierror(socket.EAI_NONAME, "DNS")
@@ -103,9 +112,10 @@ async def test_return_preserves_store_and_time(flow, monkeypatch, legacy):  # no
         assert row["status"] == "succeeded", row.get("error")
 
     await accept()
-    await c.vi_sync.command(sid, "start", skus=[sku], boundary=1)
+    await c.vi_sync.command(sid, "start", skus=[sku], boundary=3)
     await c.vi_sync.step()
-    await c.vi_sync.step()
+    for _ in range(3):
+        await c.vi_sync.step()
     async with c.engine.connect() as conn:
         oid, pid = (
             await conn.execute(
@@ -239,6 +249,7 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
 
     async def run():
         for _ in range(10):
+            await drain_test_index(c)
             await sync.step()
             data = await sync.command(sid, "status")
             if data["status"] == "succeeded":
@@ -293,6 +304,12 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
                 refresh_interval_hours=168, next_refresh_at=datetime.now(UTC) - timedelta(seconds=5)
             )
         )
+    await c.jobs.schedule_due()
+    async with c.engine.connect() as conn:
+        assert not await conn.scalar(
+            select(jobs.c.id).where(jobs.c.actor == "scheduler", jobs.c.source_id == sid)
+        )
+    await sync.command(sid, "cancel")
     assert await c.jobs.schedule_due() >= 1
     async with c.engine.connect() as conn:
         job = await conn.scalar(
@@ -337,16 +354,20 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
     )
     await sync.fail(cycle, same, SourceAccessError("Отказ", 403))
     assert (await sync.command(sid, "status"))["status"] == "failed"
+    # Смена календарной даты сама по себе больше не выключает товар.
     async with c.engine.begin() as conn:
         await conn.execute(
-            update(offers)
-            .where(offers.c.id == before["id"])
-            .values(vi_until=datetime.now(UTC) - timedelta(seconds=1))
+            text("UPDATE vi_queries SET checked_at=now()-interval '31 days' WHERE source_id=:sid"),
+            dict(sid=sid),
         )
-    with pytest.raises(Conflict):
-        await c.offer_prices.sku(sid, before["id"])
-    await sync.expire()
-    assert not (await check(extra))["is_available_in_source"]
+        await conn.execute(
+            text(
+                "UPDATE supplier_offers SET vi_legacy_until=now()-interval '12 days' WHERE id=:oid"
+            ),
+            dict(oid=before["id"]),
+        )
+    assert await c.offer_prices.sku(sid, before["id"])
+    assert (await check(extra))["is_available_in_source"]
     c.import_store.vi_sync_enabled = False
     body = None
     reply = ok(await client.post(url), 202)
@@ -393,7 +414,8 @@ async def test_real_responses_offline(flow, monkeypatch):  # noqa: F811
     try:
         for i in range(2):
             await c.vi_sync.command(sid, "start", skus=data)
-            for _ in range(len(data) + 20):
+            for _ in range(len(data) + 50):
+                await drain_test_index(c)
                 await c.vi_sync.step()
                 if (await c.vi_sync.command(sid, "status"))["status"] == "succeeded":
                     break
@@ -464,7 +486,7 @@ with RequestWindow(Settings()).slot("probe",None) as note:
         ).all()
         assert len(starts) == 3
         assert (
-            min((b - a).total_seconds() for a, b in zip(starts, starts[1:], strict=False)) >= 2.04
+            min((b - a).total_seconds() for a, b in zip(starts, starts[1:], strict=False)) >= 0.799
         )
 
     def pause():

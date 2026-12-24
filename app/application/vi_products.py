@@ -2,14 +2,13 @@
 """Проверка результатов одного поиска. Условия продажи независимы от принадлежности XML."""
 
 import re
-from datetime import datetime, timedelta
+from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from app.application.source_ports import SourceFormatError
 from app.application.vi_openapi import MOSCOW, amount
 
-VALIDITY = timedelta(days=9)
 MAX_OFFSET = 10000
 
 

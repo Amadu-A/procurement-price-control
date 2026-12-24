@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import insert, select, text, update
 
 from app.application.vi_openapi import ADAPTER, MOSCOW
-from app.application.vi_products import VALIDITY, same_listing
+from app.application.vi_products import same_listing
 from app.infrastructure.database.active_offers import active_offer
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.imports import (
@@ -209,8 +209,7 @@ class OfferPrices:
             rows = await conn.execute(
                 text("""
               WITH prior AS (
-                SELECT DISTINCT offer_id FROM vi_results WHERE observed_at>now()-CAST(:validity AS interval)
-                  AND outcome IN ('created','attached','reactivated','rechecked')
+                SELECT DISTINCT offer_id FROM vi_results WHERE outcome IN ('created','attached','reactivated','rechecked')
               )
               SELECT o.id,o.sku,o.product_id,v.listed_price,v.currency,x.original_payload AS xml,
                      q.id AS item,q.original_payload->'products' AS reply
@@ -227,15 +226,15 @@ class OfferPrices:
                 AND v.currency='RUB' AND v.price_unit IS NULL AND v.pack_quantity IS NULL
                 AND v.wholesale_price IS NULL AND v.retail_price IS NULL AND v.available_quantity IS NULL
                 AND x.id=(SELECT max(id) FROM price_list_items WHERE offer_id=o.id AND is_primary)
-                AND q.price_list_id IS NULL AND q.observed_at>now()-CAST(:validity AS interval)
+                AND q.price_list_id IS NULL AND q.observed_at<=x.observed_at
                 AND q.original_payload->>'quote_region_id'=:region
                 AND prev.source_terms->>'vi_products'='true' AND prev.currency='RUB'
                 AND (prev.wholesale_price>0 OR prev.retail_price>0)
                 AND NOT EXISTS (SELECT FROM vi_results z WHERE z.offer_id=o.id
-                       AND z.observed_at>q.observed_at AND z.outcome IN ('withdrawn','unavailable'))
+                       AND z.observed_at>q.observed_at AND z.outcome NOT IN ('created','attached','reactivated','rechecked','xml'))
               FOR UPDATE OF o
             """),
-                dict(sid=source_id, snap=snapshot["id"], validity=VALIDITY, region=MOSCOW),
+                dict(sid=source_id, snap=snapshot["id"], region=MOSCOW),
             )
             pids = set()
             checked = linked = stock = 0

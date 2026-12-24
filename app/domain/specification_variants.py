@@ -220,6 +220,15 @@ def menu_order(variants: list[dict], selected: str | None) -> list[dict]:
 
 def _variant(row, pid, check, offer, rules, context, origin, chosen):
     reasons = []
+    if offer.get("vi_unconfirmed"):
+        check = dict(
+            check,
+            manual_only=True,
+            pricing_eligibility="excluded",
+            order_allowed=False,
+            requires_confirmation=True,
+            reasons=[*check.get("reasons", []), "Не подтверждено при последнем обновлении"],
+        )
     if chosen.get("total") and chosen["offer_id"] == str(offer["offer_id"]):
         value = dict(chosen)
     else:

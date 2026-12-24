@@ -196,7 +196,7 @@ def observed_quotes(source_id, keys=None):
     query = (
         select(
             last_params.label("params"),
-            offers.c.vi_until.is_not(None).label("supplement"),
+            offers.c.vi_state.is_not(None).label("supplement"),
             versions.c.pack_quantity,
             versions.c.price_unit,
             versions.c.price_quantity,
@@ -215,7 +215,11 @@ def observed_quotes(source_id, keys=None):
         .where(
             observations.c.id >= offers.c.identity_from_item,
             observations.c.source_id == source_id,
-            offers.c.vi_state.is_(None) | (offers.c.vi_until > func.now()),
+            offers.c.vi_state.is_(None)
+            | (
+                offers.c.is_available_in_source
+                & offers.c.vi_state["unconfirmed"].astext.is_distinct_from("true")
+            ),
             observations.c.is_primary,
             raw.has_key("products"),
         )
@@ -584,10 +588,10 @@ class Publisher:
                         {
                             "vi_state": {
                                 "status": "pending",
+                                "check_required": True,
                                 "effective_quantity": "0",
                                 "source": "xml",
                             },
-                            "vi_until": None,
                         }
                         if vi
                         else {}
@@ -665,7 +669,7 @@ class Publisher:
             }
             supplement = row.get("vi_state")
             if source["kind"] == "openapi":
-                offer_values.update(vi_state=supplement, vi_until=row.get("vi_until"))
+                offer_values.update(vi_state=supplement)
             if listing:
                 offer_values["last_seen_at"] = listing_time(row)
             if not old:

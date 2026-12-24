@@ -8,7 +8,7 @@ from sqlalchemy import insert, select, text, update
 
 from app.application.source_ports import SourceFormatError
 from app.application.vi_openapi import MOSCOW
-from app.application.vi_products import VALIDITY, read_product
+from app.application.vi_products import read_product
 from app.domain.catalog import fingerprint, normalized
 from app.domain.product_identity import known
 from app.infrastructure.database.characteristics import refresh_products
@@ -41,7 +41,7 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
         await conn.scalars(
             text(
                 "SELECT sku FROM vi_results WHERE cycle_id=:cycle AND sku=ANY(CAST(:keys AS text[])) "
-                "AND outcome NOT IN ('no_exact','truncated','repeated')"
+                "AND outcome IN ('created','attached','reactivated','rechecked','xml','unavailable','newer')"
             ),
             dict(cycle=cycle, keys=list(found)),
         )
@@ -54,6 +54,12 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
     changed = set()
     for sku, raw in found.items():
         if sku in seen:
+            if (
+                existing.get(sku)
+                and existing[sku]["vi_state"] is None
+                and existing[sku]["is_available_in_source"]
+            ):
+                stats["xml_repeats"] += 1
             stats["duplicates"] += 1
             continue
         old = existing.get(sku)
@@ -80,7 +86,7 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
             state["fingerprint"] = fingerprint(
                 [facts, raw.get("technicalSpecifications"), raw.get("weightAndDimensions")]
             )
-        except (ValueError, TypeError, AttributeError):
+        except (SourceFormatError, ValueError, TypeError, AttributeError):
             result["outcome"] = "invalid"
             continue
         if old and old["updated_at"] > observed:
@@ -96,7 +102,7 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
                 result["previous"] = json.dumps(dict(old), ensure_ascii=False, default=str)
                 patch = {"vi_state": {**prev, "last_check": state}, "updated_at": observed}
                 if supply == "zero":
-                    patch.update(vi_state=state, vi_until=None, is_available_in_source=False)
+                    patch.update(vi_state=state, is_available_in_source=False)
                     if old["is_available_in_source"]:
                         changed.add(old["product_id"])
                 await conn.execute(update(offers).where(offers.c.id == old["id"]).values(**patch))
@@ -125,7 +131,6 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
                 source_key=sku,
                 values=values,
                 vi_state=state,
-                vi_until=observed + VALIDITY,
                 raw={
                     "products": raw,
                     "quote_region_id": state["region"],
@@ -186,7 +191,8 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
             ON CONFLICT(cycle_id,sku) DO UPDATE SET term=excluded.term,observed_at=excluded.observed_at,
             outcome=excluded.outcome,supply=excluded.supply,offer_id=excluded.offer_id,
             product_id=excluded.product_id,previous=excluded.previous
-            WHERE vi_results.outcome IN ('no_exact','truncated','repeated')"""),
+            WHERE vi_results.outcome IN ('no_exact','truncated','repeated','unconfirmed','invalid','ambiguous')
+              AND excluded.observed_at >= vi_results.observed_at"""),
             list(records.values()),
         )
         for r in records.values():
@@ -233,9 +239,9 @@ async def rollback(conn, sid, cycle, skus):
             await conn.execute(
                 text("""UPDATE supplier_offers o SET (
               supplier_article,mpn_raw,original_name,original_manufacturer,original_brand,
-              source_group_path,product_url,current_version_id,vi_state,vi_until,is_available_in_source,last_seen_at,updated_at)
+              source_group_path,product_url,current_version_id,vi_state,is_available_in_source,last_seen_at,updated_at)
               = (p.supplier_article,p.mpn_raw,p.original_name,p.original_manufacturer,p.original_brand,
-              p.source_group_path,p.product_url,p.current_version_id,p.vi_state,p.vi_until,p.is_available_in_source,p.last_seen_at,now())
+              p.source_group_path,p.product_url,p.current_version_id,p.vi_state,p.is_available_in_source,p.last_seen_at,now())
               FROM jsonb_populate_record(NULL::supplier_offers,CAST(:prev AS jsonb)) p WHERE o.id=:oid"""),
                 dict(prev=json.dumps(row["previous"]), oid=row["id"]),
             )
@@ -245,7 +251,6 @@ async def rollback(conn, sid, cycle, skus):
                 .where(offers.c.id == row["id"])
                 .values(
                     is_available_in_source=False,
-                    vi_until=None,
                     updated_at=text("now()"),
                     vi_state=dict(status="withdrawn", effective_quantity="0", source="products"),
                 )

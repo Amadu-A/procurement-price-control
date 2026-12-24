@@ -35,7 +35,7 @@ class OpenAPI:
             wait = self.next_request - monotonic()
             if wait > 0:
                 sleep(wait)
-            self.next_request = monotonic() + 2.05
+            self.next_request = monotonic() + 0.8
 
     @contextmanager
     def response(self, source: dict, method: str, *, params=None, validators=None) -> Iterator:

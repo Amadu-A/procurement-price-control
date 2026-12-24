@@ -349,7 +349,6 @@ offers = Table(
     Column("identity_from_item", BigInteger, nullable=False, server_default="0"),
     Column("is_available_in_source", Boolean, nullable=False, server_default=text("true")),
     Column("vi_state", JSONB(none_as_null=True)),
-    Column("vi_until", DateTime(timezone=True)),
     Column("first_seen_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     Column("last_seen_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     created(),
