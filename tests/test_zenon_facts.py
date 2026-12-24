@@ -100,6 +100,29 @@ def test_series_and_filament():
         assert "Количество слоев" not in result
 
 
+def test_marks_and_two_measurements():
+    title = "Плёнка мономерная, серия 003, *010G, белая, глянцевая, 1×40 м o004"
+    assert extract(title)[0]["Техническое обозначение"][0] == "*010G"
+    result, _, _ = extract("Нож, толщина реза 7.7 мм, толщина лезвия 0,63 мм")
+    assert result["Толщина реза"] == ("7.7", "мм")
+    assert result["Толщина лезвия"] == ("0.63", "мм")
+    assert "Толщина" not in result
+    result, _, _ = extract("Крепление, диаметр внешний 50 мм, диаметр крепления изделия 21 мм")
+    assert result["Наружный диаметр"] == ("50", "мм")
+    assert result["Диаметр крепления"] == ("21", "мм")
+    result, _, _ = extract("Бейдж 70×54 мм с окном 50×15 мм")
+    assert result["Размер"] == ("70×54", "мм")
+
+
+def test_thread_does_not_remove_verified_length():
+    item = sample("Болт стяжной M8х65 мм")
+    length = dict(name="Длина", value="0.065", unit="м", evidence="65 мм", origin="vlm")
+    item["previous"] = dict(offer_id="one", input=item["fields"], facts=[length])
+    facts, _ = zenon_facts(model_row(1, item["fields"]), [], item)
+    assert any(f["name"] == "Длина" and f["value"] == "0.065" for f in facts)
+    assert any(f["name"] == "Размер" and f.get("usage") == ["search"] for f in facts)
+
+
 def test_sheet_suffix_and_component_color():
     assert extract("ПЭТ-Г, толщина 4 мм", "Листовые материалы")[0]["Материал"][0] == "ПЭТ-Г"
     result, _, _ = extract("Гирлянда, чёрный провод, 5 м")

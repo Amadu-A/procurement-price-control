@@ -24,7 +24,7 @@ GAUGE = re.compile(
     re.I,
 )
 THICKNESS = re.compile(
-    rf"\b(?:толщин(?:а|ой|ы|у|е)(?:\s+(?P<part>стенки|материала|лезвия|троса|пл[её]нки))?|(?P<wall>стенка))"
+    rf"\b(?:толщин(?:а|ой|ы|у|е)(?:\s+(?P<part>стенки|реза|линии|(?:закрепляемого )?материала|лезвия|троса|пл[её]нки))?|(?P<wall>стенка))"
     rf"\s*[:=]?\s*(?P<value>{NUMBER}(?:\s*[-–]\s*{NUMBER})?)\s*(?P<unit>мм|мкм|см)\b",
     re.I,
 )
@@ -42,7 +42,7 @@ FILAMENT = re.compile(r"\b(?:filament|филамент)\b", re.I)
 COLOR = re.compile(
     r"(?i)\b(?:бел|черн|чёрн|сер|красн|ж[её]лт|зел[её]н|син|голуб|прозрачн|фиолетов|оранжев|розов|коричнев|золот|серебр|салатов|кремов|бежев|флуоресцентн|натуральн)\w*\b"
 )
-NUMBERED = re.compile(r"(?i)(?<!\w)(?:[a-zа-я]{0,4}\d{2,6}[а-яa-z]{1,3}|[a-zа-я]+\d{3,})(?!\w)")
+NUMBERED = re.compile(r"(?i)(?<!\w)\*?(?:[a-zа-я]{0,4}\d{2,6}[а-яa-z]{1,3}|[a-zа-я]+\d{3,})(?!\w)")
 Fact = tuple[str, str, str | None, str, str]
 
 
@@ -59,7 +59,12 @@ def _dimensions(text: str) -> Iterator[Fact]:
         left = text[: m.start()].lower()
         reason = ""
         label = "Размер"
-        if re.search(r"\bдля\s+[^,;()]{0,40}$", left) and ("(" in left[-42:] or CHAIN.search(left)):
+        if re.search(r"\bс окном\s*$", left):
+            label = "Размер окна"
+            reason = "Размер окна, а не всего изделия"
+        elif re.search(r"\bдля\s+[^,;()]{0,40}$", left) and (
+            "(" in left[-42:] or CHAIN.search(left)
+        ):
             reason = "Размер совместимого изделия"
         elif re.search(r"(?:\bупаковк[аиeе]|\bкоробк[аиeе]|упак\.?)\s*[:=-]?\s*$", left):
             label = "Размер в упаковке"
@@ -76,7 +81,7 @@ def _dimensions(text: str) -> Iterator[Fact]:
         yield _fact(label, "×".join(map(_number, vals)), m[0], m["unit"].lower(), reason)
     for m in THICKNESS.finditer(text):
         part = (m["part"] or ("стенки" if m["wall"] else "")).lower().replace("ё", "е")
-        label = ("Толщина " + part).strip()
+        label = ("Толщина " + part.removeprefix("закрепляемого ")).strip()
         span = re.split("[-–]", m["value"])
         reason = "Диапазон, не точное значение" if len(span) > 1 else ""
         if re.search(r"(?:до|от|под|для|не более|не менее)\s*$", text[: m.start()], re.I):
@@ -87,7 +92,18 @@ def _dimensions(text: str) -> Iterator[Fact]:
     for m in re.finditer(rf"(?i)\b({NUMBER})\s*(?:mm|мм)\s*\(диаметр фрезы\)", text):
         yield _fact("Диаметр фрезы", _number(m[1]), m[0], "мм")
     for m in re.finditer(rf"(?i)\b[dmм]({NUMBER}{AXIS}{NUMBER})\s*мм\b", text):
-        yield _fact("Размер", m[1], m[0], "мм", "Обозначение резьбы или размер оснастки")
+        yield _fact(
+            "Размер",
+            "×".join(map(_number, re.split(AXIS, m[1], flags=re.I))),
+            m[0],
+            "мм",
+            "Обозначение резьбы или размер оснастки",
+        )
+    for m in re.finditer(rf"(?i)\bдиаметр (внешний|крепления изделия)\s*({NUMBER})\s*мм\b", text):
+        label = "Наружный диаметр" if m[1].lower() == "внешний" else "Диаметр крепления"
+        yield _fact(label, _number(m[2]), m[0], "мм")
+    for m in re.finditer(rf"(?i)(?<!\w)[dø⌀]\s*=?\s*({NUMBER}\s*[-–]\s*{NUMBER})\s*мм\b", text):
+        yield _fact("Диаметр", m[1], m[0], "мм", "Диапазон, не точное значение")
     for m in GAUGE.finditer(text):
         left = text[: m.start()].lower()
         role = m["role"]
@@ -280,6 +296,14 @@ def _rules(row: dict) -> Iterator[Fact]:
     text = row["name"]
     yield from _dimensions(text)
     yield from _amounts(text)
+    for m in re.finditer(rf"(?i)(?<!\w)(h\s*=|ширина реза)\s*({NUMBER})\s*({LENGTH})\b", text):
+        label = "Высота" if m[1].lower().startswith("h") else "Ширина реза"
+        if label == "Высота" and re.search(
+            r"(?i)зажим|клипса|букв[ыа]|ножк[аи]", text[: m.start()]
+        ):
+            yield _fact(label, _number(m[2]), m[0], m[3].lower(), "Высота элемента")
+        else:
+            yield _fact(label, _number(m[2]), m[0], m[3].lower())
     yield from _materials(text, row.get("category") or "")
     yield from _film(text)
     yield from _equipment(text)
@@ -355,6 +379,11 @@ def _superseded(f: dict, text: str, names: set[str], axes: set[str]) -> str:
         return "Цвет детали или слоя"
     if name in names:
         return "Уточнено по исходному фрагменту"
+    if (
+        name in {"Диаметр внешней оболочки", "Диаметр крепления изделия"}
+        and "Диаметр крепления" in names
+    ):
+        return "Роль определена по подписи диаметра"
     if name == "Диаметр" and any(
         n.lower().startswith("диаметр ") or n.lower().endswith(" диаметр") for n in names
     ):
@@ -411,7 +440,7 @@ def zenon_facts(row: dict, proposals: list, item: dict) -> tuple[list, list]:
             f = dict(name=name, value=value, unit=unit, usage=["search"], search_reason=reason)
         else:
             claimed.add(name)
-        if name.startswith("Размер") and "×" in value:
+        if name.startswith("Размер") and "×" in value and not re.match(r"(?i)[dmм]\d", evidence):
             axes.update(value.split("×"))
         result = tag(dict(f, origin="rule", evidence=evidence), area)
         chosen[triplet(result)] = result
