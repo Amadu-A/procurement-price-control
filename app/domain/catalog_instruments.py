@@ -112,11 +112,13 @@ def _scales(text: str, kind: str) -> list[dict]:
 
 def _thread(text: str) -> list[dict]:
     """Соединение с одной явно указанной резьбой. Дробь G не является длиной."""
-    found = list(THREAD.finditer(text))
+    # В прайсах приборов встречаются обе косые черты в дробях. Цитата остаётся оригинальной.
+    normalized = re.sub(r"(?i)(?<=[GR]\d)\\(?=\d)", "/", text)
+    found = list(THREAD.finditer(normalized))
     if len(found) != 1:
         return []
     m = found[0]
-    evidence = m[0].strip()
+    evidence = text[m.start() : m.end()].strip()
     result = []
     if m["pipe"]:
         value = re.sub(r"\s*/\s*", "/", m["pipe"].upper())

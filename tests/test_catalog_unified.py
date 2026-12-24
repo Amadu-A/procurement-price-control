@@ -55,6 +55,24 @@ def test_commercial_labels_do_not_remove_technical_features():
     ) == [("Наличие привода", "да", ""), ("Цена деления", "0.5", "")]
 
 
+def test_thread_and_preserved_model():
+    src = item(r"Манометр МД02-100мм 0..40бар G1\2")
+    facts, _ = u.extract(u.catalog_row(0, src["fields"]), [], src)
+    assert any(
+        f["name"] == "Резьба присоединения" and f["value"] == "G1/2" and f["evidence"] == r"G1\2"
+        for f in facts
+    )
+    src = item("AX-32/4.15-B PN6")
+    title = src["fields"]["name"]
+    src["previous"] = dict(
+        offer_id=src["offer_id"],
+        input=src["fields"],
+        facts=[dict(name="Модель", value=title, unit=None, origin="rule", evidence=title)],
+    )
+    facts, _ = u.extract(u.catalog_row(0, src["fields"]), [], src)
+    assert any(f["name"] == "Модель" and f["value"] == title for f in facts)
+
+
 def test_fields_and_units():
     raw = dict(param={"Толщина, мм": "2", "Длина": "", "НДС": "20", "Цена": 560, "DN": "32 ф/ф"})
     assert list(raw_parameters(raw)) == [
