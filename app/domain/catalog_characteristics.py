@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import re
 from collections import Counter, defaultdict
 
 from app.domain.characteristics import dictionary
@@ -10,7 +11,7 @@ from app.domain.terms import area_for
 from app.domain.valve_requirements import SUPPLEMENT_VERSION, valve_properties
 
 
-def raw_parameters(raw: dict):
+def _columns(raw: dict):
     """Возвращает исходные тройки. Коммерческие поля сюда не входят."""
 
     def unpack(entries):
@@ -50,6 +51,41 @@ def raw_parameters(raw: dict):
                 yield label[0], str(value), label[1]
             elif value is not None:
                 yield key, str(value), ""
+
+
+_UNIT = re.compile(
+    r"(?i)^(.+?)\s*(?:,\s*|\s*[\[(])\s*(мм|см|м|мкм|кг|г|МПа|бар|Гц|Вт|кВт|В|А|°[CС]|л|мм²|м²)\s*[\])]?$"
+)
+_COMMERCIAL = re.compile(
+    r"(?i)^(?:цена|стоимость|ндс|остаток|наличие|скидка|код (?:поставщика|продавца)|номер строки|артикул поставщика|№\s*(?:п/п)?$|price|stock|sku|vat|row_number)\b"
+)
+_NOMINAL = re.compile(r"(?i)(?:DN|Ду)?\s*(\d+(?:[.,]\d+)?)\s*(?:мм)?[ ,;]+([ФВНМР]/[ФВНМР])")
+
+
+def columns(raw):
+    """Связь нормализованных полей с неподменённой ячейкой или полем API."""
+    for original in _columns(raw):
+        name, value, unit = (s.strip() for s in original)
+        if not value or value in {"—", "-", "–"} or _COMMERCIAL.search(name):
+            continue
+        if not unit and (m := _UNIT.fullmatch(name)):
+            name, unit = m.groups()
+        if name.lower() in {
+            "условный проход",
+            "dn",
+            "ду",
+            "диаметр условный",
+            "номинальный диаметр",
+        } and (m := _NOMINAL.fullmatch(value)):
+            yield original, ("Условный проход", m[1], "")
+            yield original, ("Присоединение", m[2].lower(), "")
+        else:
+            yield original, (name, value, unit)
+
+
+def raw_parameters(raw: dict):
+    for _, field in columns(raw):
+        yield field
 
 
 def triplet(fact):
@@ -127,7 +163,8 @@ def compose(observations: list, previous: dict):
     records = []
     seen = set()
     for row in ordered:
-        params = list(raw_parameters(row["raw"])) if row["raw"] else []
+        cells = list(columns(row["raw"])) if row["raw"] else []
+        params = [field for _, field in cells]
         if not params:
             continue
         digest = hashlib.sha256(json.dumps(params, ensure_ascii=False).encode()).hexdigest()
@@ -137,7 +174,7 @@ def compose(observations: list, previous: dict):
                 str(row.get("supplier_id") or row["source_id"]),
                 str(row.get("sku") or row["offer_id"]),
             )
-            records.append((signature, row, params, group, bool(row.get("reference"))))
+            records.append((signature, row, cells, group, bool(row.get("reference"))))
             seen.add(signature)
     if (
         previous.get("revision") == d.revision
@@ -161,10 +198,10 @@ def compose(observations: list, previous: dict):
     versions = defaultdict(set)
     preferred = None
     best = None
-    for signature, row, params, group, reference in records:
+    for signature, row, cells, group, reference in records:
         values, issues, bindings = set(), [], []
         area = area_for(row.get("title", ""))
-        for name, value, unit in params:
+        for _, (name, value, unit) in cells:
             n, v, u, issue = d.normalized(name, value, unit, area)
             link = d.describe(name, unit, area)
             if issue:
@@ -208,6 +245,11 @@ def compose(observations: list, previous: dict):
                 issues=issues,
                 bindings=bindings,
                 area=area,
+                **(
+                    {"cells": [[original, field] for original, field in cells if original != field]}
+                    if any(a != b for a, b in cells)
+                    else {}
+                ),
                 **({"supplement": SUPPLEMENT_VERSION} if row.get("supplement") else {}),
             )
         )

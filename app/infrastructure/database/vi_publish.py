@@ -12,6 +12,7 @@ from app.application.vi_products import read_product
 from app.domain.catalog import fingerprint, normalized
 from app.domain.product_identity import known
 from app.infrastructure.database.characteristics import refresh_products
+from app.infrastructure.database.enrichment_jobs import enqueue_observations
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.schema import observations, offers
@@ -206,6 +207,7 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
                 stats[r["supply"]] += 1
     if changed:
         await refresh_products(conn, list(changed))
+        await enqueue_observations(conn, list(changed))
     return stats
 
 
@@ -266,4 +268,5 @@ async def rollback(conn, sid, cycle, skus):
         )
         affected.add(row["product_id"])
     await refresh_products(conn, list(affected))
+    await enqueue_observations(conn, list(affected))
     return dict(withdrawn=len(set(skus)), cycle=cycle)

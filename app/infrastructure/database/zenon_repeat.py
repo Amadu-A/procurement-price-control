@@ -11,12 +11,13 @@ from uuid import UUID
 
 from sqlalchemy import text
 
-from app.domain.catalog_enrichment import PROMPT_VERSION, VALIDATION_VERSION, model_row
+from app.domain.catalog_characteristics_extractor import PROMPT_VERSION, VALIDATION_VERSION
+from app.domain.catalog_enrichment import input_hash, model_row
 from app.domain.characteristics import dictionary
 from app.domain.zenon_facts import PROFILE_VERSION, zenon_facts
 from app.infrastructure.database.active_offers import active_offer_sql
 from app.infrastructure.database.characteristics import refresh_products, skip_retag
-from app.infrastructure.database.enrichment_inputs import OFFER_TABLES, ZENON, inputs
+from app.infrastructure.database.enrichment_inputs import OFFER_TABLES, inputs
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.rosma_rollback import save_plan
@@ -37,7 +38,7 @@ async def _scope(conn, source: UUID) -> list:
         FROM {OFFER_TABLES}
         JOIN products p ON p.id=o.product_id
         JOIN price_lists v ON v.source_id=o.source_id AND v.is_current
-        WHERE {ZENON} AND {active_offer_sql()} AND o.source_id=:sid
+        WHERE src.config->>'parser'='zenon_xlsx' AND {active_offer_sql()} AND o.source_id=:sid
         ORDER BY o.id"""),
             dict(sid=source),
         )
@@ -100,6 +101,16 @@ def _target(item: dict, answer: dict | None, model: str, when: str) -> dict:
     ):
         return old
     return result
+
+
+def _matches(row, item, sku):
+    # Для отката старого плана допустим именно прежний хеш того же входа.
+    current = _identity(item, sku)
+    fields = {k: v for k, v in item["fields"].items() if k != "catalog_name"}
+    return all(row[k] == v for k, v in current.items() if k != "hash") and row["hash"] in (
+        current["hash"],
+        input_hash(dict(fields, zenon_version=PROFILE_VERSION)),
+    )
 
 
 def _identity(item: dict, sku: str) -> dict:
@@ -195,12 +206,7 @@ async def _write(conn, source, plan, part, undo: bool) -> Counter:
     touched = set()
     for ident, row in zip(ids, part, strict=True):
         item = live.get(ident)
-        if (
-            not item
-            or not item["zenon"]
-            or ident not in skus
-            or any(row[k] != v for k, v in _identity(item, skus[ident]).items())
-        ):
+        if not item or ident not in skus or not _matches(row, item, skus[ident]):
             raise Conflict("Изменился исходный товар. Нужен новый план")
         if item["previous"] == row[after]:
             continue

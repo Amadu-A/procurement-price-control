@@ -288,16 +288,25 @@ async def test_auto_worker_restarts_with_second_offer_and_own_title(db):
     )
     model = AsyncMock()
     model.extract_catalog.return_value = response(entry(0))
-    for _ in range(2):
+    active = dict(
+        (
+            await conn.execute(
+                select(offers.c.id, offers.c.original_name).where(
+                    offers.c.product_id == pid, offers.c.is_available_in_source
+                )
+            )
+        ).all()
+    )
+    assert first in active and second in active
+    for _ in range(len(active)):
         worker = CatalogEnrichment(EnrichmentJobs(container.engine, config), model, config)
         assert await worker.step()
     actual = await _state(conn, pid)
-    assert {call.args[0][0]["catalog_name"] for call in model.extract_catalog.await_args_list} == {
-        SELLER["name"],
-        "Клапан Ду15 PN25",
-    }
+    assert {
+        call.args[0][0]["catalog_name"] for call in model.extract_catalog.await_args_list
+    } == set(active.values())
     for k, data in actual.items():
-        if k not in {first, second}:
+        if k not in active:
             assert data == baseline[k]
             continue
         doc = data["characteristic_extraction"]

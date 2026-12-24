@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 from app import term_cli
 from app.application.vi_openapi import BASE, profile
 from app.composition.container import Container
-from app.infrastructure.database import adl_registration, fiztech
+from app.infrastructure.database import adl_registration, catalog_review, fiztech
 from app.infrastructure.database.characteristics import backfill, inventory
 from app.infrastructure.database.conflict_review import apply_source_updates
 from app.infrastructure.messaging import check
@@ -72,6 +72,9 @@ async def execute(args) -> int:
             output(await term_cli.execute(container, args))
             return 0
         await container.terms.pin()
+        if args.command == "catalog-review":
+            output(await catalog_review.execute(container, args, output))
+            return 0
         if args.command == "vi-products":
             if args.action == "reconcile":
                 output(await container.offer_prices.reconcile_returned(args.source_id))
@@ -219,6 +222,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="command", required=True)
     term_cli.configure(modes)
+    catalog_review.configure(modes)
     products = modes.add_parser("vi-products", help="Дополнение принятого XML без скачивания файла")
     products.add_argument(
         "action", choices=("start", "status", "pause", "resume", "cancel", "rollback", "reconcile")

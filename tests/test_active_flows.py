@@ -185,7 +185,7 @@ async def test_only_active_offers_feed_characteristics(db):
         await conn.execute(update(products).where(products.c.id == pid).values(attributes=attrs))
         return await next_products(conn, None, 10, sid)
 
-    assert await reference(sid, oid) == []
+    assert await reference(sid, oid) == [pid]
     assert await reference(uuid4(), uuid4()) == [pid]
 
 

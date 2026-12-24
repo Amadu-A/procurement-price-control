@@ -15,11 +15,11 @@ from uuid import UUID
 
 from app.application.specification_name_matching import SearchUnavailable
 from app.application.timing import timed
+from app.domain.catalog_characteristics_extractor import valid_proposal as valid_shape
 from app.domain.catalog_enrichment import input_hash, read_answer
 from app.domain.characteristics import dictionary
 from app.domain.santech_facts import SUPPLIER_PROMPT_VERSION, SUPPLIER_VALIDATION_VERSION, reconcile
 from app.domain.santech_response import supplier_row
-from app.domain.specification_grounding import valid_shape
 
 ATTEMPTS = 3
 

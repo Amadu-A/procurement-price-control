@@ -165,7 +165,8 @@ async def refresh_products(conn, ids):
         ):
             raw = source.pop("input", {}) or {}
             issues = source.pop("issues", []) or []
-            if source.get("zenon_version"):
+            source.pop("model_cache", None)
+            if source.get("schema_version") or source.get("zenon_version"):
                 source["category"] = raw.get("category")
             if not _skip_retag.get() and source.get("dictionary_revision") != dictionary().revision:
                 area = area_for(raw.get("name") or title)
@@ -233,7 +234,7 @@ async def refresh_products(conn, ids):
                             )
                         )
                 for src in extracted[pid]:
-                    if src.get("zenon_version"):
+                    if src.get("schema_version") or src.get("zenon_version"):
                         # Заголовок общей карточки может принадлежать другому продавцу.
                         for fact in src["facts"]:
                             terms.append(

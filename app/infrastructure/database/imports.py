@@ -25,7 +25,6 @@ from app.domain.product_identity import known
 from app.domain.xlsx_profile import RASHWORK_PROFILES
 from app.infrastructure.database.characteristics import refresh_file_changes, refresh_products
 from app.infrastructure.database.enrichment_jobs import (
-    enqueue_cards,
     enqueue_selective,
     invalidate_changed,
 )
@@ -416,10 +415,6 @@ class Publisher:
         totals["new_products"] = len(new_cards)
         totals["merged_products"] = len(plan.redirects)
         targets = plan.targets
-        # Парсеры с полным набором полей направляют в очередь только сложные описания.
-        selective = parsed.counts.get("selective_enrichment")
-        if selective:
-            new_cards = set()
         del incoming, plan, old
         saved = None
         quotes = {}
@@ -509,9 +504,7 @@ class Publisher:
                     {
                         "price_id": price_id,
                         "ids": [links[k][0] for k in batch],
-                        "clear": recovery
-                        or source["kind"] == "openapi"
-                        or bool(source["config"].get("structured_only")),
+                        "clear": recovery,
                     },
                 )
             )
@@ -525,26 +518,9 @@ class Publisher:
         if affected:
             await refresh_products(conn, affected)
         totals["unchanged_items"] = totals["updated_offers"] - totals["changed_items"]
-        if (
-            not recovery
-            and not source["config"].get("structured_only")
-            and source["kind"] != "openapi"
-            and not await conn.scalar(
-                text(
-                    "SELECT EXISTS(SELECT 1 FROM supplier_sources WHERE supplier_id=:supplier AND adapter='vi_openapi')"
-                ),
-                {"supplier": source["supplier_id"]},
-            )
-        ):
+        if not recovery:
             await invalidate_changed(conn, source["id"])
-            if (
-                selective
-                or source.get("adapter") == "santech"
-                or source["config"].get("parser") == "zenon_xlsx"
-            ):
-                await enqueue_selective(conn, price_id)
-            for batch in batched(new_cards, 500):
-                await enqueue_cards(conn, batch)
+            await enqueue_selective(conn, price_id, previous_id)
         if recovery:
             return {**totals, "links": links, "selected": rows.selected}
         if listing:

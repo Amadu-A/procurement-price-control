@@ -5,31 +5,17 @@ from sqlalchemy import text
 
 from app.domain.catalog_characteristics import raw_parameters
 from app.domain.catalog_enrichment import input_hash
-from app.domain.characteristics import key
-from app.domain.zenon_facts import PROFILE_VERSION
+from app.domain.characteristics import dictionary
 from app.infrastructure.database.active_offers import active_offer_sql
 
 OFFER_TABLES = """supplier_offers o JOIN suppliers s ON s.id=o.supplier_id
     JOIN supplier_sources src ON src.id=o.source_id"""
 ACTIVE_FOR_PRODUCT = f"SELECT 1 FROM {OFFER_TABLES} WHERE {active_offer_sql()}"
-# Для эталонной номенклатуры по-прежнему достаточно структурированных полей без VLM.
-OTHER = """NOT EXISTS
-    (SELECT 1 FROM supplier_sources vi WHERE vi.supplier_id=o.supplier_id AND vi.adapter='vi_openapi')
-    AND src.config->>'structured_only' IS DISTINCT FROM 'true'"""
+PENDING = """(o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale')"""
 ELIGIBLE = f"""p.archived_at IS NULL AND EXISTS
-    ({ACTIVE_FOR_PRODUCT} AND {OTHER} AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid)))
-    AND NOT (coalesce(p.attributes#>>'{{characteristic_provenance,authoritative}}','false')='true'
-             AND EXISTS ({ACTIVE_FOR_PRODUCT}
-                 AND o.supplier_id::text=p.attributes#>>'{{characteristic_provenance,reference_group,0}}'
-                 AND coalesce(nullif(o.sku,''),o.id::text)=p.attributes#>>'{{characteristic_provenance,reference_group,1}}')
-             AND CASE WHEN p.attributes->'characteristic_provenance' ? 'text_names'
-                 THEN EXISTS (SELECT 1 FROM jsonb_array_elements(p.attributes->'characteristics') f
-                   WHERE f->>'name' <> 'Единица измерения' AND NOT
-                   ((p.attributes#>'{{characteristic_provenance,text_names}}') ? (f->>'name')))
-                 ELSE p.attributes @? '$.characteristics[*] ? (@.name != "Единица измерения")' END)"""
-UNPROCESSED = f"""NOT EXISTS ({ACTIVE_FOR_PRODUCT}
-    AND o.characteristic_extraction IS NOT NULL AND src.config->>'structured_only' IS DISTINCT FROM 'true'
-    AND NOT (o.characteristic_extraction ? 'stale'))"""
+    ({ACTIVE_FOR_PRODUCT} AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid)))"""
+UNPROCESSED = f"""EXISTS ({ACTIVE_FOR_PRODUCT} AND {PENDING}
+    AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid)))"""
 
 CATEGORY = """CASE WHEN p.name ~* 'флан(ец|цы)' THEN 'фланцы'
     WHEN p.name ~* 'манометр|термометр|измерител|счетчик|счётчик' THEN 'приборы'
@@ -50,80 +36,111 @@ async def next_products(conn, after, size, supplier, sample=False):
     return list(await conn.scalars(stmt, dict(after=after, size=size, supplier=supplier)))
 
 
-# Приоритет у новых сведений из конкретного предложения. Наличие эталона
-# на карточке не означает, что он исчерпывает техническое описание.
-SANTECH = "((src.adapter='santech' AND s.slug='santech') IS TRUE)"
-ZENON = "((src.config->>'parser'='zenon_xlsx') IS TRUE)"
-SPECIFIC = f"({SANTECH} OR {ZENON})"
-PENDING = f"""((obs.requested OR {SPECIFIC}) AND (o.characteristic_extraction IS NULL
-             OR o.characteristic_extraction ? 'stale'))"""
+def technical_fields(row):
+    raw = row.get("raw") or {}
+    fields = {k: row[k] for k in ("name", "article", "mpn", "brand", "manufacturer", "category")}
+    fields["catalog_name"] = fields["name"]
+    if row.get("own_model"):
+        fields["own_model"] = row["own_model"]
+    fields["description"] = (
+        row.get("technical") or raw.get("technical_characteristics") or raw.get("description")
+    )
+    fields["structured"] = sorted(
+        [n, v, u]
+        for data in (raw, row.get("api") or {})
+        for n, v, u in raw_parameters(data)
+        if n != "unit"
+    )
+    return fields
 
 
-async def inputs(conn, ids, supplier=None, *, offer_ids=None, selective_only=False):
-    if not ids:
+def build_item(row):
+    fields = technical_fields(row)
+    result = {
+        k: row.get(k)
+        for k in (
+            "product_id",
+            "offer_id",
+            "source_id",
+            "supplier_id",
+            "version_id",
+            "observation_id",
+            "api_id",
+        )
+    }
+    if row.get("own_model"):
+        result["own_model"] = row["own_model"]
+    return dict(
+        result,
+        fields=fields,
+        previous=row.get("ex"),
+        hash=input_hash({k: v for k, v in fields.items() if k != "catalog_name"}),
+    )
+
+
+# Заголовок раздела, добавленный адаптером к витринному названию, не цитата.
+PROJECTION = """o.product_id,o.id offer_id,o.source_id,o.supplier_id,o.current_version_id version_id,
+    CASE WHEN src.adapter='adl' THEN coalesce(nullif(obs.own,''),o.original_name) ELSE o.original_name END name,
+    CASE WHEN src.adapter='adl' THEN obs.own_model END own_model,
+    o.supplier_article article,o.mpn_raw mpn,o.original_brand brand,o.original_manufacturer manufacturer,
+    o.source_group_path category,o.characteristic_extraction ex,
+    obs.observation_id,obs.raw,obs.technical, api.api_id,api.raw api"""
+
+OBSERVATIONS = """
+    LEFT JOIN LATERAL (
+        SELECT i.id observation_id,i.original_payload->>'name' own,i.original_payload#>>'{_identity,model}' own_model,
+            i.original_payload#>>'{_identity,technical_characteristics}' technical,
+            (SELECT jsonb_object_agg(k,v) FROM jsonb_each(i.original_payload) f(k,v)
+             WHERE k=ANY(CAST(:fields AS text[]))) raw
+        FROM price_list_items i WHERE i.offer_id=o.id AND i.source_id=o.source_id AND i.id>=o.identity_from_item
+        AND i.is_primary AND i.price_list_id IS NOT NULL ORDER BY i.id DESC LIMIT 1) obs ON true
+    LEFT JOIN LATERAL (
+        SELECT i.id api_id,jsonb_build_object('technicalSpecifications',i.original_payload#>'{products,technicalSpecifications}',
+            'weightAndDimensions',i.original_payload#>'{products,weightAndDimensions}') raw
+        FROM price_list_items i WHERE i.offer_id=o.id AND i.source_id=o.source_id AND i.id>=o.identity_from_item
+        AND i.is_primary AND i.original_payload ? 'products' ORDER BY i.observed_at DESC,i.id DESC LIMIT 1) api ON true
+"""
+
+
+def input_columns():
+    return [
+        "param",
+        "technicalSpecifications",
+        "weightAndDimensions",
+        "description",
+        "technical_characteristics",
+        *dictionary().data["normalization"]["source_fields"],
+    ]
+
+
+async def inputs(
+    conn, ids, supplier=None, *, offer_ids=None, selective_only=False, all_offers=False
+):
+    """План всегда по offer_id. В очереди карточки берём следующий ещё не обработанный SKU."""
+    if not ids or offer_ids == []:
         return {}
-    # В ответ не попадает original_payload целиком. Варианты разных SKU читаются раздельно.
-    stmt = text(f"""SELECT DISTINCT ON (o.product_id,o_key) p.id product_id,CASE WHEN {SPECIFIC} THEN o.original_name ELSE p.name END catalog_name,
-        {SANTECH} AS santech, {ZENON} AS zenon, o.current_version_id AS version_id,obs.observation_id,
-        o.id offer_id,o.source_id,o.supplier_id,o.original_name name,o.supplier_article article,
-        o.mpn_raw mpn,o.original_brand brand,o.original_manufacturer manufacturer,o.source_group_path category,
-        obs.description,obs.params,o.characteristic_extraction previous,
-        CASE WHEN CAST(:offer_ids AS uuid[]) IS NOT NULL THEN o.id END o_key
+    stmt = text(f"""SELECT {PROJECTION}
         FROM {OFFER_TABLES} JOIN products p ON o.product_id=p.id
-        LEFT JOIN LATERAL (SELECT i.id observation_id,coalesce(i.original_payload->'_identity'->>'technical_characteristics',
-            i.original_payload->>'technical_characteristics',i.original_payload->>'description') description,
-            i.original_payload->'param' params, (i.original_payload->>'needs_enrichment'='true') IS TRUE requested
-            FROM price_list_items i WHERE i.offer_id=o.id AND i.source_id=o.source_id
-            AND (NOT {SPECIFIC} OR i.id>=o.identity_from_item)
-            AND i.is_primary AND i.price_list_id IS NOT NULL
-            ORDER BY i.id DESC LIMIT 1) obs ON true
-        WHERE p.id=ANY(CAST(:ids AS uuid[])) AND {active_offer_sql()}
-        AND ({PENDING} OR ((obs.requested OR {SPECIFIC}) AND CAST(:offer_ids AS uuid[]) IS NOT NULL)
-             OR (NOT :selective_only AND {ELIGIBLE}))
-        AND {OTHER}
+        {OBSERVATIONS}
+        WHERE o.product_id=ANY(CAST(:ids AS uuid[])) AND {active_offer_sql()}
+        AND (NOT :selective_only OR {PENDING})
         AND (CAST(:offer_ids AS uuid[]) IS NULL OR o.id=ANY(CAST(:offer_ids AS uuid[])))
         AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid))
-        ORDER BY o.product_id,o_key,{PENDING} DESC NULLS LAST,(o.characteristic_extraction IS NOT NULL) DESC,length(o.original_name) DESC,o.id""")
+        ORDER BY o.product_id,{PENDING} DESC,o.id""")
     result = {}
     for row in (
         await conn.execute(
             stmt,
-            dict(ids=ids, supplier=supplier, offer_ids=offer_ids, selective_only=selective_only),
+            dict(
+                ids=list(ids),
+                supplier=supplier,
+                offer_ids=offer_ids,
+                selective_only=selective_only,
+                fields=input_columns(),
+            ),
         )
     ).mappings():
-        fields = {
-            k: row[k]
-            for k in (
-                "name",
-                "article",
-                "mpn",
-                "brand",
-                "manufacturer",
-                "category",
-                "description",
-                "catalog_name",
-            )
-        }
-        fields["structured"] = sorted(
-            (n, v, u)
-            for n, v, u in raw_parameters({"param": row["params"]})
-            if not any(w in key(n) for w in ("цен", "налич", "скидк", "остаток"))
-        )
-        # Имя объединённой карточки даёт контекст, доказательством служит текст конкретного SKU.
-        technical = {k: v for k, v in fields.items() if k != "catalog_name"}
-        if row["zenon"]:
-            technical["zenon_version"] = PROFILE_VERSION
-        signature = input_hash(technical)
-        entry = {
-            k: row[k] for k in ("product_id", "offer_id", "source_id", "supplier_id", "previous")
-        }
-        result[row["offer_id"] if offer_ids is not None else row["product_id"]] = {
-            **entry,
-            "santech": row["santech"],
-            "zenon": row["zenon"],
-            "version_id": row["version_id"],
-            "observation_id": row["observation_id"],
-            "fields": fields,
-            "hash": signature,
-        }
+        key = row["offer_id"] if offer_ids is not None or all_offers else row["product_id"]
+        if key not in result:
+            result[key] = build_item(row)
     return result

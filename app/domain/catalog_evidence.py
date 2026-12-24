@@ -1,5 +1,5 @@
-# app/domain/santech_evidence.py
-"""Значения с явным назначением в прайсе Сантехкомплекта. Категория не служит цитатой."""
+# app/domain/catalog_evidence.py
+"""Значения с явным назначением в прайсе товара. Категория не служит цитатой."""
 
 import re
 from collections.abc import Iterator

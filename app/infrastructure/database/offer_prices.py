@@ -11,6 +11,7 @@ from app.application.vi_openapi import ADAPTER, MOSCOW
 from app.application.vi_products import same_listing
 from app.infrastructure.database.active_offers import active_offer
 from app.infrastructure.database.characteristics import refresh_products
+from app.infrastructure.database.enrichment_jobs import enqueue_observations
 from app.infrastructure.database.imports import (
     commercial_hash,
     latest,
@@ -175,6 +176,7 @@ class OfferPrices:
                 select(offers.c.product_id).where(offers.c.id == job["offer_id"])
             )
             await refresh_products(conn, [product_id])
+            await enqueue_observations(conn, [product_id])
             await self.jobs.finish(
                 conn,
                 job,
@@ -275,6 +277,7 @@ class OfferPrices:
                 stock += int(commercial["available_quantity"] is not None)
             if pids:
                 await refresh_products(conn, list(pids))
+                await enqueue_observations(conn, list(pids))
             return dict(checked=checked, linked=linked, stock=stock, snapshot=snapshot["id"])
 
     async def restore(self, source_id: UUID, batch_size: int) -> dict:

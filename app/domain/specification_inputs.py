@@ -5,6 +5,7 @@ import re
 from collections.abc import Iterable
 from contextvars import ContextVar
 
+from app.domain.catalog_dimensions import title_requirements
 from app.domain.characteristics import dictionary, key
 from app.domain.energy_request import request as energy_request
 from app.domain.kpsr_request import request as valve_request
@@ -18,7 +19,6 @@ from app.domain.specification_technical import FAMILIES, requirements, technical
 from app.domain.structured_matching import comparison_input
 from app.domain.terms import area_for
 from app.domain.valve_requirements import requested
-from app.domain.zenon_facts import title_requirements
 
 _area = ContextVar("term_area", default="")
 

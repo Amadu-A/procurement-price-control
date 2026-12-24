@@ -346,7 +346,7 @@ async def test_rashwork_partial_series_preserve_identity_and_prices(flow, main_f
             )
             == 4
         )
-        assert not await inputs(conn, [pid], offer_ids=[oid])
+        assert oid in await inputs(conn, [pid], offer_ids=[oid])
     grouped, _ = await c.spec_catalog.commercial([pid])
     offer = next(o for o in grouped[str(pid)] if o["supplier_id"] == sid)
     assert offer["source_terms"]["discount_percent"] == "35"
@@ -618,8 +618,8 @@ async def test_selective_enrichment_for_existing_product(flow, xlsx, monkeypatch
 
     monkeypatch.setattr(c.models, "extract_catalog", model)
     while await c.catalog_enrichment.step():
-        assert len(calls) <= 1
-    assert calls == [name]
+        assert len(calls) <= 2
+    assert sorted(calls) == sorted([name, "Фланец плоский стальной приварной"])
     async with c.engine.connect() as conn:
         facts = await conn.scalar(
             text("""SELECT p.attributes->'characteristics'
@@ -629,7 +629,7 @@ async def test_selective_enrichment_for_existing_product(flow, xlsx, monkeypatch
         )
     assert any(v["name"] == "Условный проход" for v in facts)
     assert await publish(b, name, 15) == 0
-    assert not await c.catalog_enrichment.step() and calls == [name]
+    assert not await c.catalog_enrichment.step() and len(calls) == 2
 
 
 @pytest.mark.asyncio
@@ -3318,7 +3318,7 @@ async def test_econ_identity_partial_series_and_revisions(flow):
         assert actual == [
             (Decimal(v), Decimal(v), "EUR", "included", None) for v in ("40.11", "45.22")
         ]
-        assert not await inputs(conn, [pid], offer_ids=[oid])
+        assert oid in await inputs(conn, [pid], offer_ids=[oid])
         assert (
             await conn.scalar(
                 select(func.count()).select_from(observations).where(observations.c.offer_id == oid)

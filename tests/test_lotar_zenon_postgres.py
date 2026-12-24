@@ -212,7 +212,8 @@ async def test_two_books_keep_identity_and_restrict_costs(flow, monkeypatch, tmp
         )
         data = await inputs(conn, [selected.product_id], offer_ids=[selected.id, another.id])
         assert len(data) == 2 and all(
-            r["zenon"] and r["fields"]["name"] == r["fields"]["catalog_name"] for r in data.values()
+            "zenon" not in r and r["fields"]["name"] == r["fields"]["catalog_name"]
+            for r in data.values()
         )
         rows = await inputs(
             conn,

@@ -8,7 +8,7 @@ import httpx
 
 from app.application.specification_name_matching import SearchUnavailable
 from app.application.specification_prompts import SCHEMA, inputs, prompt
-from app.domain import santech_response
+from app.domain import catalog_characteristics_extractor as catalog
 
 
 async def request(method, url, *, payload=None, timeout=90, limit=32_000_000):
@@ -82,25 +82,12 @@ class SharedModels:
         )
 
     async def extract_catalog(self, rows):
-        if rows and all(row.get("santech") for row in rows):
-            reply = await self._chat(
-                [santech_response.context(row) for row in rows],
-                santech_response.PROMPT,
-                min(self.s.catalog_vlm_max_tokens, 256 + 50 * len(rows)),
-                self.s.catalog_vlm_timeout,
-                santech_response.schema(rows),
-            )
-            entries = santech_response.decode(reply["content"])
-            return dict(reply, content=json.dumps({"items": entries}, ensure_ascii=False))
-        system = prompt(rows) + (
-            "\nТип фланца|literal|\nРяд фланца|literal|\nИсполнение уплотнительной поверхности|literal|"
-            "\nИзвлеки свойства каждого конкретного предложения. Категория и имя общей карточки дают контекст. "
-            "Доказательство — цитата из имени, описания или технического поля этого предложения. "
-            "Для фланца с явной маркировкой тип, ряд и исполнение поверхности укажи раздельно. "
-            "Коммерческие условия пропускай. Запиши по одному объекту на каждый row_id."
-        )
         return await self._chat(
-            rows, system, self.s.catalog_vlm_max_tokens, self.s.catalog_vlm_timeout
+            [catalog.context(r) for r in rows],
+            catalog.PROMPT,
+            self.s.catalog_vlm_max_tokens,
+            self.s.catalog_vlm_timeout,
+            catalog.SCHEMA,
         )
 
     async def resolve_terms(self, rows):

@@ -3,21 +3,18 @@
 
 import json
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import text
 
 from app.domain.catalog_characteristics import triplet
-from app.domain.catalog_enrichment import PROMPT_VERSION, VALIDATION_VERSION
-from app.domain.characteristics import dictionary
-from app.domain.santech_facts import SUPPLIER_PROMPT_VERSION, SUPPLIER_VALIDATION_VERSION
-from app.domain.zenon_facts import PROFILE_VERSION
+from app.domain.catalog_characteristics_extractor import source_record
 from app.infrastructure.database.active_offers import active_offer_sql
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.enrichment_inputs import (
     ELIGIBLE,
     OFFER_TABLES,
-    SPECIFIC,
+    input_columns,
     inputs,
     next_products,
 )
@@ -73,18 +70,26 @@ async def add_items(conn, jid, ids):
     return len(result.all())
 
 
-async def enqueue_selective(conn, price_id):
+async def enqueue_selective(conn, price_id, previous_id=None):
     """Включает также новые предложения на старых карточках, не ставит в очередь смену цены."""
     ids = await conn.scalars(
         text(f"""
         SELECT DISTINCT o.product_id FROM {OFFER_TABLES}
         JOIN products p ON p.id=o.product_id
         JOIN price_list_items i ON i.offer_id=o.id AND i.source_id=o.source_id
+        LEFT JOIN price_list_items prior ON prior.price_list_id=:previous AND prior.offer_id=i.offer_id AND prior.is_primary
         WHERE i.price_list_id=:price AND i.is_primary AND {active_offer_sql()}
-          AND (i.original_payload->>'needs_enrichment'='true' OR {SPECIFIC})
+          AND (prior.id IS NULL OR o.characteristic_extraction IS NOT NULL OR
+              (SELECT jsonb_object_agg(k,v) FROM jsonb_each(i.original_payload) f(k,v) WHERE k=ANY(CAST(:fields AS text[])))
+              IS DISTINCT FROM
+              (SELECT jsonb_object_agg(k,v) FROM jsonb_each(prior.original_payload) f(k,v) WHERE k=ANY(CAST(:fields AS text[]))))
           AND (o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale')
     """),
-        dict(price=price_id),
+        dict(
+            price=price_id,
+            previous=previous_id,
+            fields=input_columns() + ["_identity", "name", "_groups"],
+        ),
     )
     await schedule(conn, list(ids), True)
 
@@ -126,7 +131,7 @@ async def schedule(conn, eligible, technical_change):
         )
 
 
-async def invalidate_changed(conn, source_id):
+async def invalidate_changed(conn, source_id=None, *, products=None):
     """Проверяет только ранее извлечённые источники. Коммерческие поля в хеш не входят."""
     after = None
     while True:
@@ -134,18 +139,28 @@ async def invalidate_changed(conn, source_id):
             await conn.execute(
                 text(f"""SELECT o.id,o.product_id FROM {OFFER_TABLES}
             JOIN products p ON p.id=o.product_id
-            WHERE o.source_id=:source AND {active_offer_sql()}
+            WHERE (CAST(:source AS uuid) IS NULL OR o.source_id=:source) AND {active_offer_sql()}
+            AND (CAST(:products AS uuid[]) IS NULL OR o.product_id=ANY(CAST(:products AS uuid[])))
             AND o.characteristic_extraction IS NOT NULL AND NOT (o.characteristic_extraction ? 'stale')
             AND (CAST(:after AS uuid) IS NULL OR o.id>:after)
             ORDER BY o.id LIMIT 500"""),
-                dict(source=source_id, after=after),
+                dict(source=source_id, after=after, products=products),
             )
         ).all()
         if not rows:
             break
         after = rows[-1].id
         selected = await inputs(conn, [r.product_id for r in rows], offer_ids=[r.id for r in rows])
-        stale = [v for v in selected.values() if v["previous"]["hash"] != v["hash"]]
+        stale = [
+            v
+            for v in selected.values()
+            if v["previous"].get("hash") != v["hash"]
+            and any(
+                v["previous"].get("input", {}).get(k) != field
+                for k, field in v["fields"].items()
+                if k != "catalog_name"
+            )
+        ]
         if stale:
             await conn.execute(
                 text("""UPDATE supplier_offers SET characteristic_extraction=characteristic_extraction
@@ -154,10 +169,16 @@ async def invalidate_changed(conn, source_id):
             )
             ids = {r["product_id"] for r in stale}
             await refresh_products(conn, ids)
-            if all(x["santech"] or x["zenon"] for x in stale):
-                await schedule(conn, list(ids), True)
-            else:
-                await enqueue_cards(conn, ids, technical_change=True)
+            await schedule(conn, list(ids), True)
+
+
+async def enqueue_observations(conn, products):
+    """API-наблюдения без отдельного файла обрабатываются наравне с прайсами."""
+    if not products:
+        return
+    await invalidate_changed(conn, products=list(products))
+    pending = await inputs(conn, list(products), selective_only=True)
+    await schedule(conn, list(pending), True)
 
 
 class EnrichmentJobs:
@@ -252,6 +273,92 @@ class EnrichmentJobs:
                 lease_until=job["lease_until"],
             )
 
+    async def review(self, offer_ids):
+        """Собирает ответы в журнале задания. Рабочие извлечения не изменяются."""
+        ids = sorted({str(UUID(str(ident))) for ident in offer_ids})
+        if not ids:
+            raise ValueError("Нет предложений для повторной проверки")
+        async with self.engine.begin() as conn:
+            jid = await register(conn, "review", dict(offers=ids))
+            await conn.execute(
+                text(
+                    """UPDATE processing_jobs SET progress=jsonb_set(progress,'{selected}',to_jsonb(CAST(:n AS int))) WHERE id=:job"""
+                ),
+                dict(job=jid, n=len(ids)),
+            )
+            return dict(job_id=jid, selected=len(ids))
+
+    async def _review_batch(self, conn, params, state, size):
+        retry = state.get("retry_ids", {})
+        start = state.get("cursor", 0)
+        batch = list(retry) if retry else params["offers"][start : start + size]
+        ids = [UUID(oid) for oid in batch]
+        pids = list(
+            await conn.scalars(
+                text("SELECT product_id FROM supplier_offers WHERE id=ANY(CAST(:ids AS uuid[]))"),
+                dict(ids=ids),
+            )
+        )
+        records = await inputs(conn, pids, offer_ids=ids)
+        return {oid: records.get(oid) for oid in ids}
+
+    async def _review_save(self, conn, job, items, ready, metrics):
+        p = await self.locked(conn, job)
+        tries = p.get("retry_ids", {})
+        if not tries:
+            p["cursor"] = p.get("cursor", 0) + len(items)
+        again = {}
+        for oid, (status, value) in ready.items():
+            src = items[oid]
+            if status == "retry":
+                attempt = tries.get(str(oid), 0) + 1
+                if attempt < 3:
+                    again[str(oid)] = attempt
+                    continue
+                status = "failed"
+            if src and isinstance(value, dict) and value.get("cache"):
+                # Статус pending зарезервирован для публикаций. Сохраняем несколько SKU карточки.
+                await conn.execute(
+                    text("""INSERT INTO catalog_enrichment_items(job_id,product_id,status,partial)
+                    VALUES(:job,:pid,:status,CAST(:values AS jsonb))
+                    ON CONFLICT (job_id,product_id) DO UPDATE SET partial=catalog_enrichment_items.partial||excluded.partial"""),
+                    dict(
+                        job=job["id"],
+                        pid=src["product_id"],
+                        status=status,
+                        values=json.dumps({str(oid): value["cache"]}, ensure_ascii=False),
+                    ),
+                )
+            p["processed"] += 1
+            p[status] = p.get(status, 0) + 1
+        p["retry_ids"] = again
+        for key in (
+            "requests",
+            "seconds",
+            "prompt_tokens",
+            "completion_tokens",
+            "incomplete",
+            "sent",
+        ):
+            p[key] = round(p.get(key, 0) + metrics[key], 3)
+        p["last_batch"] = metrics
+        p.pop("retry_at", None)
+        p.pop("service_failures", None)
+        await self._release(conn, job["id"], p, "paused" if p.get("pause_requested") else "queued")
+
+    async def review_answers(self, jid):
+        async with self.engine.connect() as conn:
+            entries = await conn.scalars(
+                text("""SELECT i.partial FROM catalog_enrichment_items i JOIN processing_jobs j ON j.id=i.job_id
+                WHERE j.id=:id AND j.kind=:kind AND j.parameters->>'mode'='review'"""),
+                dict(id=jid, kind=KIND),
+            )
+            return {
+                k: dict(hash=v["key"], proposals=v["proposals"], model=v["model"])
+                for entry in entries
+                for k, v in entry.items()
+            }
+
     async def claim(self):
         async with self.engine.begin() as conn:
             if not await conn.scalar(
@@ -301,7 +408,12 @@ class EnrichmentJobs:
                     )
                 ).all()
 
-            batch = await pending()
+            review = params["mode"] == "review"
+            if review:
+                data = await self._review_batch(conn, params, state, size)
+                batch = list(data)
+            else:
+                batch = await pending()
             if not batch and params["mode"] == "initial" and not state.get("scan_done"):
                 remaining = params["limit"] - state["selected"] if params.get("limit") else size
                 count = remaining if params.get("sample") else min(size, remaining)
@@ -318,12 +430,12 @@ class EnrichmentJobs:
                 )
                 batch = await pending()
             if not batch:
-                complete = params["mode"] == "auto" or state.get("scan_done")
+                complete = params["mode"] in ("auto", "review") or state.get("scan_done")
                 await self._release(conn, job["id"], state, "succeeded" if complete else "queued")
                 return None
-            if batch[0].attempts:
+            if not review and batch[0].attempts:
                 batch = [r for r in batch if r.attempts][: max(1, size // 2)]
-            ids = [r.product_id for r in batch]
+            ids = [] if review else [r.product_id for r in batch]
             job["lease_token"] = uuid4()
             job["progress"] = state
             await conn.execute(
@@ -336,16 +448,13 @@ class EnrichmentJobs:
                     state=json.dumps(state),
                 ),
             )
+            if review:
+                job["retry"] = bool(state.get("retry_ids"))
+                return job, data
             data = await inputs(conn, ids, params.get("supplier"))
             job["retry"] = bool(batch[0].attempts)
 
-            # У профилей разные схемы JSON. Оставшаяся часть ещё не взята в обработку.
-            def profile(pid):
-                row = data.get(pid) or {}
-                return bool(row.get("santech")), bool(row.get("zenon"))
-
-            first = profile(ids[0])
-            return job, {i: data.get(i) for i in ids if profile(i) == first}
+            return job, {i: data.get(i) for i in ids}
 
     async def _release(self, conn, jid, progress, status, error=None):
         await conn.execute(
@@ -400,11 +509,12 @@ class EnrichmentJobs:
 
     async def save(self, job, items, ready, metrics):
         async with self.engine.begin() as conn:
+            if job["parameters"]["mode"] == "review":
+                await self._review_save(conn, job, items, ready, metrics)
+                return
             await catalog_lock(conn)
             p = await self.locked(conn, job)
-            expected = [
-                i["offer_id"] for i in items.values() if i and (i.get("santech") or i.get("zenon"))
-            ]
+            expected = [i["offer_id"] for i in items.values() if i]
             if expected:
                 by_offer = await inputs(
                     conn, list(items), job["parameters"].get("supplier"), offer_ids=expected
@@ -419,7 +529,15 @@ class EnrichmentJobs:
                 if not actual:
                     state, payload = "skipped", None
                 elif expected and any(
-                    src[k] != actual[k] for k in ("previous", "version_id", "observation_id")
+                    src[k] != actual[k]
+                    for k in (
+                        "previous",
+                        "version_id",
+                        "observation_id",
+                        "api_id",
+                        "product_id",
+                        "source_id",
+                    )
                 ):
                     state, payload = "retry", "Изменилась редакция предложения"
                 elif not src or (src["hash"], src["offer_id"]) != (
@@ -438,11 +556,13 @@ class EnrichmentJobs:
                     .mappings()
                     .one()
                 )
-                partial = {} if expected else item["partial"] or {}
+                partial = item["partial"] or {}
                 facts = {
                     (triplet(f), f.get("original_name"), f.get("role")): f
                     for f in partial.get("facts", [])
-                    if actual and partial.get("hash") == actual["hash"]
+                    if actual
+                    and partial.get("hash") == actual["hash"]
+                    and partial.get("offer_id") == str(actual["offer_id"])
                 }
                 reason = None
                 if isinstance(payload, dict):
@@ -458,36 +578,13 @@ class EnrichmentJobs:
                         state = "failed"
                 if state in ("enriched", "empty"):
                     state = "enriched" if facts else "empty"
-                if state in ("enriched", "empty") or (
-                    state == "failed"
-                    and facts
-                    and src
-                    and actual
-                    and src["hash"] == actual["hash"]
-                    and src["offer_id"] == actual["offer_id"]
-                ):
-                    source = dict(
-                        hash=src["hash"],
-                        offer_id=str(src["offer_id"]),
-                        source_id=str(src["source_id"]),
-                        supplier_id=str(src["supplier_id"]),
-                        dictionary_version=dictionary().version,
-                        dictionary_revision=dictionary().revision,
-                        prompt_version=SUPPLIER_PROMPT_VERSION
-                        if src.get("santech")
-                        else PROMPT_VERSION,
-                        validation_version=SUPPLIER_VALIDATION_VERSION
-                        if src.get("santech")
-                        else VALIDATION_VERSION,
-                        model=self.s.spec_vlm_model,
-                        extracted_at=datetime.now(UTC).isoformat(),
-                        facts=list(facts.values()),
-                        issues=payload["issues"] if isinstance(payload, dict) else [reason],
-                        incomplete=state == "failed",
-                        input=src["fields"],
+                if state in ("enriched", "empty"):
+                    source = source_record(
+                        src,
+                        dict(payload, facts=list(facts.values())),
+                        self.s.spec_vlm_model,
+                        datetime.now(UTC).isoformat(),
                     )
-                    if src.get("zenon"):
-                        source["zenon_version"] = PROFILE_VERSION
                     await conn.execute(
                         text(
                             "UPDATE supplier_offers SET characteristic_extraction=CAST(:value AS jsonb) WHERE id=:offer"
@@ -505,7 +602,11 @@ class EnrichmentJobs:
                         status="pending" if state == "retry" else state,
                         reason=reason,
                         partial=json.dumps(
-                            {"hash": src["hash"], "facts": list(facts.values())}
+                            {
+                                "hash": src["hash"],
+                                "offer_id": str(src["offer_id"]),
+                                "facts": list(facts.values()),
+                            }
                             if state in ("retry", "failed") and facts and src
                             else {}
                         ),
@@ -517,8 +618,10 @@ class EnrichmentJobs:
             if updated:
                 await refresh_products(conn, updated)
                 # У одной карточки могут появиться два новых предложения за один пакет.
-                more = await inputs(conn, updated, selective_only=True)
-                if more and job["parameters"]["mode"] == "auto":
+                more = await inputs(
+                    conn, updated, job["parameters"].get("supplier"), selective_only=True
+                )
+                if more:
                     await conn.execute(
                         text("""UPDATE catalog_enrichment_items
                         SET status='pending', attempts=0, partial=NULL, reason=NULL
