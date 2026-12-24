@@ -282,3 +282,25 @@ def test_pooled_connection_rejects_another_endpoint():
         for url in ("http://example.org/", "https://example.net/", "https://example.org:8443/"):
             with pytest.raises(SourceAccessError, match="хоста"):
                 transport.handle_request(httpx.Request("GET", url))
+
+
+def test_protocol_disconnect_uses_bounded_page_retry_and_fresh_connection():
+    from app.infrastructure.database.vi_sync import retry_delay
+
+    calls = []
+
+    def endpoint(request):
+        calls.append(int(request.url.params["offset"]))
+        if len(calls) == 1:
+            raise httpx.RemoteProtocolError("unexpected disconnect")
+        return httpx.Response(200, json={"regionId": MOSCOW, "products": []})
+
+    api = client(endpoint)
+    src = dict(SOURCE, _vi_cycle="cycle")
+    with pytest.raises(SourceAccessError, match="RemoteProtocolError") as error:
+        api.search(src, "Parts", 40, 7760)
+    assert api._catalog_client is None and calls == [7760]
+    assert retry_delay(error.value, 0) == 5 and retry_delay(error.value, 5) is None
+    assert api.search(src, "Parts", 40, 7760)["products"] == []
+    assert calls == [7760, 7760]
+    api.close()

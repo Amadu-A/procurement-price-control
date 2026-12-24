@@ -54,7 +54,7 @@ WITH groups AS (
  SELECT term,b,row_number() OVER(PARTITION BY b ORDER BY md5(term),term) seq FROM levels
 ), prior AS (
  SELECT q.term,bool_or((q.cycle_id IS DISTINCT FROM q.plan_id OR
- q.outcome NOT IN ('checked','empty')) AND c.status='superseded') pending
+ q.outcome NOT IN ('checked','empty')) AND c.status IN ('superseded','partial')) pending
  FROM vi_queries q JOIN vi_cycles c ON c.id=q.plan_id WHERE c.id=(
  SELECT id FROM vi_cycles WHERE source_id=:sid AND created_at<:start AND stats ? 'planned'
  ORDER BY created_at DESC LIMIT 1) AND q.origin='category' GROUP BY q.term
@@ -73,7 +73,7 @@ INSERT INTO vi_queries(source_id,key,term,origin,priority,plan_id,bucket,
  position,pages,cycle_id,requests,carried_pages,outcome,checked_at)
 SELECT :sid,'leaf:'||CAST(CAST(:cid AS uuid) AS text)||':'||term,term,'category',
  CASE WHEN term=:first THEN -3 WHEN requests>0 AND NOT coalesce(closed,false) AND outcome IS DISTINCT FROM 'truncated' THEN -2
- WHEN pending THEN -1 WHEN outcome='truncated' THEN least(seq,1000)
+ WHEN pending THEN -1 WHEN outcome='truncated' THEN least(seq,30000)
  ELSE least(seq,30000) END,:cid,b,
  CASE WHEN closed AND outcome IN ('checked','empty') THEN 0
  WHEN outcome='repeated' THEN (requests-1)*:size ELSE coalesce(requests,0)*:size END,

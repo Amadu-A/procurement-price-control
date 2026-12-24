@@ -177,8 +177,17 @@ class OpenAPI:
                         )
         except (httpx.TimeoutException, httpx.NetworkError):
             raise SourceAccessError("Ошибка соединения с OpenAPI", temporary=True) from None
-        except httpx.HTTPError:
-            raise SourceAccessError("Ошибка защищённого соединения с OpenAPI") from None
+        except httpx.RemoteProtocolError:
+            # Сервер может закрыть соединение между страницами. Контекст уже
+            # освобождён. Повтором того же offset управляет очередь, а не HTTP-клиент.
+            raise SourceAccessError(
+                "Прерван ответ OpenAPI (RemoteProtocolError)",
+                temporary=bool(source.get("_vi_cycle")),
+            ) from None
+        except httpx.HTTPError as error:
+            raise SourceAccessError(
+                f"Ошибка защищённого соединения с OpenAPI ({type(error).__name__})"
+            ) from None
 
     def search(
         self,

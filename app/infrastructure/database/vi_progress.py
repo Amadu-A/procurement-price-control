@@ -57,7 +57,14 @@ def progress(stats, task, outcome, interval, observed=None):
         pages = max(1, pages - task["requests"] - 1)
     if pages and sum(n for n, _ in stats.get("sample", {}).values()) < 100:
         return
-    rate = max(interval, stats.get("seconds_per_page", interval))
+    # Предпочитаем фактическое среднее за проход без длительных пауз.
+    active = stats["sweep_seconds"] - stats.get("idle_seconds", 0)
+    count = stats["pages"] - stats.get("carried_pages", 0) - stats.get("cached_pages", 0)
+    rate = max(
+        interval,
+        active / max(1, count),
+        stats.get("seconds_per_page", interval) if count < 100 else interval,
+    )
     stats.update(eta_hours=round(pages * rate / 3600, 2), estimated_pages=round(pages))
 
 
