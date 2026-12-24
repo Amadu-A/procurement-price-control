@@ -18,6 +18,7 @@ from app.domain.specification_technical import FAMILIES, requirements, technical
 from app.domain.structured_matching import comparison_input
 from app.domain.terms import area_for
 from app.domain.valve_requirements import requested
+from app.domain.zenon_facts import title_requirements
 
 _area = ContextVar("term_area", default="")
 
@@ -414,6 +415,12 @@ def _prepare(row, proposals, names):
     explicit = valve_request(row) or energy_request(row)
     verified = explicit[1] if explicit else parsed_constraints(row, family, parsed)
     ordinary = not (custom or family)
+    if ordinary and not explicit and names:
+        for fact in title_requirements(row["name"]):
+            if not any(
+                f["name"] == fact["name"] and comparable(f) == comparable(fact) for f in verified
+            ):
+                verified.append(fact)
     model = model_facts(row, proposals, family, verified, ordinary and not explicit)
     comparison = comparison_input(row, verified, parsed)
     options = requested(row)

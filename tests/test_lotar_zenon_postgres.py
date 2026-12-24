@@ -240,6 +240,12 @@ async def test_two_books_keep_identity_and_restrict_costs(flow, monkeypatch, tmp
     async with c.engine.connect() as conn:
         data = await inputs(conn, [selected.product_id], offer_ids=[selected.id, another.id])
         assert all(not r["previous"] for r in data.values())
+    # Вернуть раздельные карточки до проверок общих счётчиков и повторных публикаций.
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            offers.update().where(offers.c.id == another.id).values(product_id=another.product_id)
+        )
+    assert await state(zenon) == snapshot
     assert {k: r.current_version_id for k, r in (await state(zenon)).items()} == {
         k: r.current_version_id for k, r in snapshot.items()
     }

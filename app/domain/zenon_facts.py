@@ -285,6 +285,58 @@ def _rules(row: dict) -> Iterator[Fact]:
     yield from _equipment(text)
 
 
+def title_requirements(text: str) -> list[dict]:
+    """Те же явно подписанные исполнения в строке запроса, без сведений из каталога."""
+    tooling = re.search(
+        r"(?i)\b(?:пресс(?:а)? для вальцовки (?:значков|зеркал)|резак для вырубки бумажных заготовок)\b",
+        text,
+    )
+    sheet_material = re.match(r"(?i)^(?:АБС|ПЭТ(?:-Г)?|Полистирол)\b", text)
+    sheet = (
+        sheet_material
+        and re.search(r"(?i)\bтиснение\s*\d+", text)
+        and THICKNESS.search(text)
+        and CHAIN.search(text)
+    )
+    if not tooling and not sheet:
+        return []
+    verified = []
+    for name, value, unit, quote, reason in _rules({"name": text}):
+        if reason:
+            continue
+        fact, error = dictionary().fact(name, value, unit)
+        if not error:
+            verified.append(dict(fact, origin="rule", evidence=quote))
+    fields = {f["name"] for f in verified}
+    if sheet and {"Размер", "Толщина", "Тиснение"} <= fields:
+        # Только полная запись листового пластика с размером, рельефом и толщиной.
+        verified.extend(
+            [
+                dict(name="Тип изделия", value="Лист", unit=None, origin="rule", evidence=text),
+                dict(
+                    name="Материал",
+                    value=sheet_material[0],
+                    unit=None,
+                    origin="rule",
+                    evidence=sheet_material[0],
+                ),
+            ]
+        )
+        if m := re.search(r"(?i)(?:^|,\s*)(серый|ч[её]рный|белый)(?=\s*,)", text):
+            verified.append(
+                dict(
+                    name="Цвет",
+                    value=m[1].lower().replace("ё", "е"),
+                    unit=None,
+                    origin="rule",
+                    evidence=m[1],
+                )
+            )
+    elif not (tooling and fields & {"Диаметр значка", "Диаметр зеркала"}):
+        return []
+    return verified
+
+
 def _previous(item: dict) -> list:
     old = item.get("previous") or {}
     fields = item["fields"]

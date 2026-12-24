@@ -7,6 +7,8 @@ import pytest
 
 from app.application.catalog_enrichment import CatalogEnrichment
 from app.domain.catalog_enrichment import merge_text_sources, model_row
+from app.domain.specification_inputs import prepare
+from app.domain.structured_matching import evaluate
 from app.domain.zenon_facts import zenon_facts
 
 
@@ -110,6 +112,30 @@ def test_component_and_multiplication():
     assert "Размер" not in result
     assert extract("Плёнка, белый клей, белая, глянцевая")[0]["Цвет"][0] == "белый"
     assert extract("Нож, угол заточки 45°")[0]["Угол заточки"] == ("45", "град")
+
+
+@pytest.mark.parametrize(
+    "title,section",
+    [
+        ("Оснастка. Сменная оснастка пресса для вальцовки значков диаметром {} мм", ""),
+        ("АБС, тиснение 02, толщина {} мм, серый, 1230 х 2410 мм", "Пластики листовые"),
+    ],
+)
+def test_matching_across_executions(title, section):
+    row = dict(row_id=1, name=title.format(3), article="", unit="", note="", brand="")
+    cards = {}
+    for k in ("3", "4"):
+        name = title.format(k)
+        _, facts, _ = extract(name, section)
+        cards[k] = dict(
+            name=name,
+            common=[],
+            provenance={"text_sources": [dict(offer_id=k, facts=facts)]},
+            offer_facts=[dict(id=k, name=name, brand=None, mpn=None)],
+        )
+    choice, diagnostic = evaluate(row, prepare(row, []), [("4", None), ("3", None)], cards)
+    assert choice[0] == "3" and diagnostic[0]["offers"][0]["conflicting_characteristics"]
+    assert not prepare(dict(row, name="Пластик, 3 мм"), [])["comparison"]["sufficient"]
 
 
 def test_not_dimension():
