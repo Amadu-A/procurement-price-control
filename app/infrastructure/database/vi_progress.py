@@ -98,7 +98,7 @@ async def finish_index(conn, cycle, stats):
         ).all()
     )
     stats["unique_outcomes"] = outcomes
-    incomplete = any(stats.get(k) for k in ("truncated", "repeated", "invalid"))
+    incomplete = any(stats.get(k) for k in ("truncated", "repeated", "invalid", "rejected"))
     phase(stats, "Неполное покрытие" if incomplete else "Обновление завершено")
     return "partial" if incomplete else "succeeded"
 

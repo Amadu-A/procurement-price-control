@@ -137,7 +137,8 @@ async def announce(conn, cycle, status, stats, error=None):
                 ),
                 dict(id=cycle["id"]),
             )
-        ),
+        )
+        + (stats.get("xml_seconds") or 0),
         **stats,
     )
     if error:

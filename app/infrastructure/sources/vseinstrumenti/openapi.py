@@ -13,6 +13,7 @@ from pydantic import SecretStr
 
 from app.application.source_ports import SourceAccessError, SourceDownload, SourceFormatError
 from app.application.vi_openapi import profile
+from app.application.vi_products import RejectedSearch
 from app.infrastructure.sources.http import PinnedTransport, limited_chunks, retry_delay
 from app.infrastructure.sources.vseinstrumenti.catalog_parser import MAX_ZIP, inspect_catalog
 
@@ -128,6 +129,8 @@ class OpenAPI:
                                 status,
                                 temporary=False,
                             )
+                        if method == "products" and status in (400, 422) and cycle:
+                            raise RejectedSearch(status)
                         if (
                             not cycle
                             and method != "catalog"

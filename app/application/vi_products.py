@@ -6,10 +6,17 @@ from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
-from app.application.source_ports import SourceFormatError
+from app.application.source_ports import SourceAccessError, SourceFormatError
 from app.application.vi_openapi import MOSCOW, amount
 
 MAX_OFFSET = 10000
+
+
+class RejectedSearch(SourceAccessError):
+    """Поставщик отклонил параметры конкретной страницы без отказа в авторизации."""
+
+    def __init__(self, status):
+        super().__init__(f"OpenAPI /v1/products вернул HTTP {status}", status)
 
 
 def delivery(product, now):

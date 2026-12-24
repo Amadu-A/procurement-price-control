@@ -67,16 +67,47 @@ WHERE q.plan_id IS DISTINCT FROM :cid
 
 # Результат HTTP не используется как признак идентичности. Охват артикула
 # доказан, только если все исходные карточки уже имеют предложение ВИ.
-COVERED = """
-SELECT NOT EXISTS(
- SELECT FROM unnest(CAST(:targets AS uuid[])) p(id)
+_COVERED = """NOT EXISTS(
+ SELECT FROM unnest({targets}) p(id)
  WHERE NOT EXISTS(
  SELECT FROM supplier_offers o WHERE o.product_id=p.id AND o.source_id=:sid
  AND o.is_available_in_source AND (o.vi_state IS NULL OR
  (o.vi_state->>'unconfirmed' IS DISTINCT FROM 'true' AND EXISTS(
  SELECT FROM vi_results r WHERE r.cycle_id=:cid AND r.sku=o.source_item_key
- AND r.outcome IN ('created','attached','rechecked','reactivated','xml'))))))
-"""
+ AND r.outcome IN ('created','attached','rechecked','reactivated','xml'))))))"""
+COVERED = "SELECT " + _COVERED.format(targets="CAST(:targets AS uuid[])")
+_SETTLE = """
+UPDATE vi_queries q SET cycle_id=:cid,outcome='already_checked',
+ attempts=0,checked_at=clock_timestamp(),carry=false
+WHERE q.source_id=:sid AND q.plan_id=:cid AND q.cycle_id IS DISTINCT FROM q.plan_id
+ AND q.position=0 AND (
+  (q.origin IN ('lost','extra','control') AND EXISTS (
+    SELECT FROM vi_results r WHERE r.cycle_id=:cid AND r.sku=q.term
+    AND r.outcome IN ('xml','attached','reactivated','created','rechecked','unavailable')))
+  OR (q.origin='article' AND cardinality(q.targets)>0 AND {covered}))
+""".format(covered=_COVERED.format(targets="q.targets"))
+
+
+async def settle(conn, cycle, stats, page=None):
+    """Снимаем подтверждённые цели без HTTP. Ключ лишь сужает набор проверяемых карточек."""
+    ctx = dict(sid=cycle["source_id"], cid=cycle["id"])
+    query = _SETTLE
+    if page is not None:
+        if not page:
+            return
+        keys = set(page)
+        for raw in page.values():
+            code = (raw or {}).get("productCode")
+            if isinstance(code, str) and code.strip() and "\x00" not in code:
+                keys.add("mpn:" + code.strip().lower())
+        ctx["keys"] = list(keys)
+        query += " AND q.key=ANY(CAST(:keys AS text[]))"
+    closed = await conn.execute(text(query + " RETURNING origin,term"), ctx)
+    for origin, term in closed:
+        stats["done"][origin] = stats["done"].get(origin, 0) + 1
+        stats["saved_requests"] = stats.get("saved_requests", 0) + 1
+        if origin == "article" and term.isdigit():
+            stats["numeric_saved"] = stats.get("numeric_saved", 0) + 1
 
 
 async def remember_sections(conn, sid, snap, sections, origin):

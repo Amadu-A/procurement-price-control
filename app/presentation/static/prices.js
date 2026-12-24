@@ -37,7 +37,7 @@ export function initializePrices() {
             const catalog = option?.dataset.kind === "openapi";
             download.disabled = option?.dataset.online !== "yes";
             download.textContent = catalog ? "Обновить каталог" : "Обновить прайс";
-            download.title = catalog ? "Получить каталог без массового запроса индивидуальных цен" :
+            download.title = catalog ? "Обновить XML и дополнить каталог по рубрикам и оставшимся кодам" :
                 "Скачать и обработать прайс выбранного источника";
             drop.hidden = catalog;
             file.disabled = catalog;
@@ -99,6 +99,7 @@ export function initializePrices() {
                             vi.stage, "HTTP " + (vi.requests || 0),
                             "Разделы " + (vi.done?.category || 0) + " из " + (vi.planned?.category || 0),
                             "Осталось запросов без пагинации " + (vi.remaining ?? "—"),
+                            "Подтверждено без отдельного запроса " + (vi.saved_requests || 0),
                         ].join(" · ");
                         continue;
                     }

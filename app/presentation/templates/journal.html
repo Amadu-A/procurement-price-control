@@ -14,7 +14,8 @@
         {% set anchor = crawl and row.job_id and row.job_id not in linked.jobs %}
         {% if anchor %}{% set linked.jobs = linked.jobs + [row.job_id] %}{% endif %}
         <tr{% if anchor %} id="listing-{{ row.job_id }}"{% elif row.action=='vi_products' %} id="vi-{{ data.cycle }}"{% endif %}>
-          <td>{{ row.created_at|local_moment('Europe/Moscow') ~ ' МСК' if crawl else row.created_at.strftime('%d.%m.%Y %H:%M') }}</td>
+          {% set vi_start = (row.started_at or row.created_at) if row.action == 'vi_products' else row.created_at %}
+          <td>{{ vi_start|local_moment('Europe/Moscow') ~ ' МСК' if crawl or row.action == 'vi_products' else row.created_at.strftime('%d.%m.%Y %H:%M') }}</td>
           <td>{{ 'Обход каталога' if crawl else 'Каталог ВИ' if row.action=='vi_products' else row.action }}</td>
           <td>{{ row.supplier_name or '—' }}</td>
           <td>{{ row.source_name or '—' }}</td>
@@ -32,7 +33,7 @@
               <a href="#vi-{{ data.cycle }}">{{ data.cycle }}</a>
               <div>XML · {{ data.xml_rows|default('—') }} товаров · {{ data.xml_seconds|default('—') }} с</div>
               <div>Разделов обработано · {{ data.get('done',{}).get('category',0) }} из {{ data.get('planned',{}).get('category',0) }}</div>
-              <div>HTTP · {{ data.requests|default(0) }} · Страниц · {{ data.pages|default(0) }} · Товарных строк · {{ data.rows|default(0) }}</div>
+              <div>HTTP цикла · {{ data.requests|default(0) }} · Страниц · {{ data.pages|default(0) }}{% if data.cached_pages %} · Из кеша · {{ data.cached_pages }}{% endif %} · Товарных строк · {{ data.rows|default(0) }}</div>
               <div>Новых карточек · {{ data.created|default(0) }} · На прежних карточках · {{ data.attached|default(0) }} · Восстановлено · {{ data.reactivated|default(0) }}</div>
               <div>Под заказ · {{ data.order|default(0) }} · Дублей · {{ data.duplicates|default(0) }} · Ошибок · {{ data.errors|default(0) }}</div>
               <div>Осталось запросов без пагинации · {{ data.remaining|default('—') }}</div>
@@ -43,7 +44,11 @@
                   <div>{{ {'control':'Контроль','extra':'Дополнительные','lost':'Исчезли из XML','article':'Артикулы','category':'Категории','discovery':'Рубрики и бренды','history':'Прежние'}.get(group,group) }} · {{ data.done.get(group,0) }} из {{ total }}</div>
                 {% endfor %}
                 <div>Пропущено до HTTP · {{ data.saved_requests|default(0) }} · Есть в XML после HTTP · {{ data.xml|default(0) + data.xml_repeats|default(0) }}</div>
+                <div>Числовые артикулы · {{ data.numeric|default(0) }} · Проверено поиском · {{ data.numeric_done|default(0) }} · Подтверждено до поиска · {{ data.numeric_saved|default(0) }}</div>
                 <div>Повторы · {{ data.repeated|default(0) }} · Усечение · {{ data.truncated|default(0) }} · Требуют подтверждения · {{ data.needs_confirmation|default(0) }}</div>
+                {% if data.last_rejected %}
+                  <div>Отклонено запросов · {{ data.rejected }} · Последний · {{ data.last_rejected.term }} · offset {{ data.last_rejected.position }} · HTTP {{ data.last_rejected.http }}</div>
+                {% endif %}
                 <div>Ожидает индексации · {{ data.index_pending|default('—') }}</div>
                 {% for stage, seconds in data.get('durations',{}).items() %}<div>{{ stage }} · {{ seconds }} с</div>{% endfor %}
               </details>

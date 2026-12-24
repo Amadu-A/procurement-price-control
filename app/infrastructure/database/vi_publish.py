@@ -37,14 +37,18 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
             )
         ).mappings()
     }
-    seen = set(
-        await conn.scalars(
-            text(
-                "SELECT sku FROM vi_results WHERE cycle_id=:cycle AND sku=ANY(CAST(:keys AS text[])) "
-                "AND outcome IN ('created','attached','reactivated','rechecked','xml','unavailable','newer')"
-            ),
-            dict(cycle=cycle, keys=list(found)),
-        )
+    # При неполном первом ответе повторный SKU учитываем в пересечениях,
+    # но сохраняем шанс подтвердить предложение из другой рубрики.
+    seen = dict(
+        (
+            await conn.execute(
+                text("""SELECT sku,outcome IN
+              ('created','attached','reactivated','rechecked','xml','unavailable','newer')
+              FROM vi_results WHERE cycle_id=:cycle AND sku=ANY(CAST(:keys AS text[]))
+              AND outcome NOT IN ('no_exact','truncated','repeated')"""),
+                dict(cycle=cycle, keys=list(found)),
+            )
+        ).all()
     )
     records = {}
     rows = []
@@ -54,13 +58,14 @@ async def publish_page(conn, publisher, source, cycle, term, found, observed, *,
     changed = set()
     for sku, raw in found.items():
         if sku in seen:
+            stats["duplicates"] += 1
+        if seen.get(sku):
             if (
                 existing.get(sku)
                 and existing[sku]["vi_state"] is None
                 and existing[sku]["is_available_in_source"]
             ):
                 stats["xml_repeats"] += 1
-            stats["duplicates"] += 1
             continue
         old = existing.get(sku)
         prev = (old or {}).get("vi_state") or {}

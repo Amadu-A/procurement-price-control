@@ -10,7 +10,7 @@ from test_postgres import flow as flow
 from test_vi_openapi import XML, archive, quoted
 from test_vi_products import drain_test_index, postgres
 
-from app.application.source_ports import SourceFormatError
+from app.application.source_ports import SourceAccessError, SourceFormatError
 from app.application.vi_openapi import BASE, MOSCOW
 from app.domain.specification_prices import PriceUnavailable, price_offer
 from app.infrastructure.database.schema import offers, sources
@@ -88,6 +88,11 @@ async def test_categories_before_codes_repeat_and_stale(flow, monkeypatch):  # n
     await sync.command(sid, "start", skus=[sku])
     await sync.step()
     await sync.step()
+    interim = await sync.command(sid, "status")
+    assert interim["stats"]["done"]["control"] == 1
+    assert interim["stats"]["saved_requests"] == 1
+    sections = next(g for g in interim["groups"] if g["origin"] == "category")
+    assert sections["estimate_range_hours"][0] <= sections["estimate_range_hours"][1]
     await sync.command(sid, "pause")
     assert not await sync.step()
     await sync.command(sid, "resume")
@@ -213,3 +218,54 @@ async def test_numeric_mpn_is_not_a_seller_sku(flow, monkeypatch):  # noqa: F811
         await conn.execute(
             update(offers).where(offers.c.source_id == other).values(is_available_in_source=False)
         )
+
+
+@postgres
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_bad_offset_keeps_pages_and_continues(flow, monkeypatch, legacy):  # noqa: F811
+    client, c = flow
+    sid = await prepare(client, c)
+    sync = c.vi_sync
+    c.settings.vi_products_page_size = 1
+    await sync.command(sid, "start", searches=["zz"])
+    calls = []
+
+    def serve(request):
+        q = request.url.params
+        key = q["search"], int(q["offset"])
+        calls.append(key)
+        if key == ("Parts", 1):
+            if legacy:
+                raise SourceAccessError("OpenAPI /v1/products вернул HTTP 400", 400)
+            return httpx.Response(400, json={"detail": "offset"})
+        return httpx.Response(
+            200, json={"regionId": MOSCOW, "products": [quoted()] if key == ("Parts", 0) else []}
+        )
+
+    monkeypatch.setattr(c.vi, "transport", lambda: httpx.MockTransport(serve))
+    await sync.step()
+    await sync.step()
+    await sync.step()
+    if legacy:
+        assert (await sync.command(sid, "status"))["status"] == "failed"
+        await sync.command(sid, "resume")
+    result = await run(c, sid)
+    assert result["status"] == "partial"
+    assert result["stats"]["xml"] == result["stats"]["rejected"] == 1
+    assert result["stats"]["last_rejected"] == dict(term="Parts", position=1, http=400)
+    assert calls.count(("Parts", 1)) == 1 and ("zz", 0) in calls
+
+    # Одинаковый HTTP при отказе в авторизации останавливает цикл.
+    await sync.command(sid, "start")
+    monkeypatch.setattr(
+        c.vi,
+        "transport",
+        lambda: httpx.MockTransport(
+            lambda req: httpx.Response(400, json={"detail": "authorization"})
+        ),
+    )
+    await sync.step()
+    await sync.step()
+    stopped = await sync.command(sid, "status")
+    assert stopped["status"] == "failed" and "авторизац" in stopped["error"]
+    await sync.command(sid, "cancel")

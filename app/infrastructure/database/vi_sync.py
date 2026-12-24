@@ -11,11 +11,11 @@ from uuid import uuid4
 from sqlalchemy import select, text
 
 from app.application.source_ports import SourceAccessError, SourceFormatError
-from app.application.vi_products import MAX_OFFSET, distinct
+from app.application.vi_products import MAX_OFFSET, RejectedSearch, distinct
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.schema import price_lists
-from app.infrastructure.database.vi_plan import breadcrumbs, covered, seed
+from app.infrastructure.database.vi_plan import breadcrumbs, covered, seed, settle
 from app.infrastructure.database.vi_progress import (
     finish_index,
     footprint,
@@ -84,18 +84,56 @@ class ProductSync:
                 raise Conflict("Нет незаконченного дополнения")
             if action == "resume" and row["status"] not in ("failed", "paused"):
                 return dict(cycle=row["id"], status=row["status"])
+            if action == "resume" and row["status"] == "failed":
+                await self.recover_rejection(conn, row)
             if action == "resume" and self.settings.vi_products_sync_enabled:
                 await conn.execute(
                     text("UPDATE vi_cycles SET manual=false WHERE id=:id"), dict(id=row["id"])
                 )
             await conn.execute(
                 text("""UPDATE vi_cycles SET status=:status,token=NULL,lease_until=NULL,
-                error=NULL,next_try=clock_timestamp(),boundary=:boundary,
+                stats=CAST(:stats AS jsonb),error=NULL,next_try=clock_timestamp(),boundary=:boundary,
                 finished_at=CASE WHEN :status='cancelled' THEN now() END WHERE id=:id"""),
-                dict(status=status, id=row["id"], boundary=boundary),
+                dict(
+                    status=status, id=row["id"], boundary=boundary, stats=json.dumps(row["stats"])
+                ),
             )
             await announce(conn, row, status, row["stats"])
             return dict(cycle=row["id"], status=status)
+
+    async def recover_rejection(self, conn, cycle):
+        """Перенос отказа предыдущей версии при возобновлении без повторного HTTP."""
+        for code in (400, 422):
+            if cycle["error"] == str(RejectedSearch(code)):
+                task = (
+                    (
+                        await conn.execute(
+                            text("""SELECT * FROM vi_queries WHERE plan_id=:cid
+                           AND cycle_id IS DISTINCT FROM plan_id AND outcome='error'
+                           AND attempts>0 ORDER BY priority,key LIMIT 2"""),
+                            dict(cid=cycle["id"]),
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
+                if len(task) == 1:
+                    await self.reject(conn, cycle, task[0], code, cycle["stats"])
+
+    async def reject(self, conn, cycle, task, status, stats):
+        """Сохраняем неполное покрытие отдельно от успешного конца выдачи."""
+        await conn.execute(
+            text("""UPDATE vi_queries SET cycle_id=:cid,position=0,pages='{}',carry=false,
+              attempts=0,outcome=:reason,checked_at=clock_timestamp()
+              WHERE source_id=:sid AND key=:key AND plan_id=:cid"""),
+            dict(cid=cycle["id"], sid=cycle["source_id"], key=task["key"], reason=f"http_{status}"),
+        )
+        stats["rejected"] = stats.get("rejected", 0) + 1
+        stats["consecutive_rejections"] = stats.get("consecutive_rejections", 0) + 1
+        stats["last_rejected"] = dict(term=task["term"], position=task["position"], http=status)
+        if task["origin"] == "category":
+            stats["section_pages"] = stats.get("section_pages", 0) + len(task["pages"])
+        progress(stats, task["origin"], True, self.settings.vi_openapi_interval_seconds)
 
     async def report(self, conn, sid):
         row = (
@@ -128,12 +166,21 @@ class ProductSync:
         ]
         result.update(await footprint(conn, row["id"]))
         elapsed = ((row["finished_at"] or datetime.now(UTC)) - row["created_at"]).total_seconds()
-        result["elapsed_seconds"] = round(elapsed)
+        result["elapsed_seconds"] = round(elapsed) + (row["stats"].get("xml_seconds") or 0)
         rate = max(
             self.settings.vi_openapi_interval_seconds, row["stats"].get("seconds_per_page", 0)
         )
         for group in result["groups"]:
-            group["estimate_hours"] = round(group["pending"] * rate / 3600, 2)
+            depth = row["stats"].get("depth", 1) if group["origin"] == "category" else 1
+            base = group["pending"] * rate / 3600
+            group["estimate_hours"] = round(base * depth, 2)
+            if group["origin"] == "category":
+                group["estimate_range_hours"] = [
+                    round(base * max(1, depth * 0.5), 2),
+                    round(base * depth * 2, 2),
+                ]
+                group["basis"] = "Глубина по XML и завершённым разделам, страниц на запрос"
+                group["pages_per_section"] = depth
         return result
 
     async def claim(self):
@@ -242,6 +289,8 @@ class ProductSync:
                     dict(id=cycle["id"], sid=source["id"], key=task["key"]),
                 )
                 stats["saved_requests"] = stats.get("saved_requests", 0) + 1
+                if task["origin"] == "article" and task["term"].isdigit():
+                    stats["numeric_saved"] = stats.get("numeric_saved", 0) + 1
                 progress(stats, task["origin"], True, self.settings.vi_openapi_interval_seconds)
                 await self.release(conn, cycle, "running", stats)
                 return False
@@ -314,6 +363,13 @@ class ProductSync:
             if delay is None:
                 await mark_unconfirmed(conn, cycle, task, datetime.now(UTC))
             stats.update(await footprint(conn, cycle["id"]))
+            if isinstance(exc, RejectedSearch):
+                if stats.get("consecutive_rejections", 0) < 2:
+                    await self.reject(conn, cycle, task, exc.http_status, stats)
+                    await self.release(conn, cycle, "running", stats)
+                    return
+                # Серия отказов может означать изменение контракта для всех запросов.
+                exc = SourceAccessError(f"Три отказа products подряд · HTTP {exc.http_status}")
             await conn.execute(
                 text("""UPDATE vi_queries SET attempts=:n,outcome='error'
                     WHERE source_id=:sid AND key=:key"""),
@@ -363,6 +419,7 @@ class ProductSync:
                 raise Conflict("Изменился принятый XML")
             stats = dict(cycle["stats"])
             origin = task["origin"]
+            stats["consecutive_rejections"] = 0
             stats["rows"] = stats.get("rows", 0) + len(page)
             if task.get("saved"):
                 await conn.execute(
@@ -383,6 +440,13 @@ class ProductSync:
             if counts:
                 for k, v in counts.items():
                     stats[k] = stats.get(k, 0) + v
+            if origin == "category":
+                # Сверяем весь накопленный остаток при переходе со старого плана и
+                # на границе этапа. Для остальных страниц достаточно ключей выдачи.
+                last = complete and stats["done"].get(origin, 0) + 1 == stats["planned"][origin]
+                prior = not stats.get("settling") and stats["pages"] > 0
+                await settle(conn, cycle, stats, None if last or prior else unique)
+                stats["settling"] = True
             if complete:
                 if exact and not found:
                     await conn.execute(
