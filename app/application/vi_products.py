@@ -3,7 +3,7 @@
 
 import re
 from datetime import datetime, timedelta
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from app.application.source_ports import SourceFormatError
@@ -108,6 +108,30 @@ def read_product(raw, region, now):
         region=region,
         source="products",
         effective_quantity=str(qty) if supply == "stock" else None if supply == "order" else "0",
+    )
+
+
+def same_listing(xml: dict, product: dict, sku: str) -> bool:
+    """Общий идентификатор карточки ВИ из offer/@id и документированной ссылки products."""
+    try:
+        parts = urlsplit(product.get("siteUrl") or "")
+    except ValueError:
+        return False
+    page = str(xml.get("offer_id") or "")
+    brand = str(xml.get("vendor") or "").strip().casefold()
+    code = str(xml.get("vendorCode") or "").strip().casefold()
+    other_code = str(product.get("productCode") or "").strip().casefold()
+    return bool(
+        sku
+        and sku == str(product.get("sku")) == str(xml.get("sku"))
+        and parts.scheme == "https"
+        and parts.netloc in ("www.vseinstrumenti.ru", "vseinstrumenti.ru")
+        and parts.path == "/view_goods_by_id_redirect.php"
+        and page.isdigit()
+        and parse_qs(parts.query).get("id") == [page]
+        and brand
+        and brand == str(product.get("brandName") or "").strip().casefold()
+        and (not code or code == other_code)
     )
 
 

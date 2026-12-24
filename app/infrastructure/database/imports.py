@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.application.source_ports import SourceFormatError, SourcePriceList
 from app.application.vi_openapi import MOSCOW, quote_values
+from app.application.vi_products import same_listing
 from app.domain.adl_offers import commercial_key as adl_key
 from app.domain.adl_offers import evaluated as adl_evaluated
 from app.domain.catalog import fingerprint, normalized
@@ -195,6 +196,7 @@ def observed_quotes(source_id, keys=None):
     query = (
         select(
             last_params.label("params"),
+            offers.c.vi_until.is_not(None).label("supplement"),
             versions.c.pack_quantity,
             versions.c.price_unit,
             versions.c.price_quantity,
@@ -721,14 +723,26 @@ class Publisher:
             }
             observed = quotes.get(ident)
             if observed and (
-                (observed.params is not None and observed.params != row["raw"].get("param"))
-                or any(
+                any(
                     # Единица только из /products сама по себе не меняет упаковку XML.
                     getattr(observed, field) != commercial[field]
                     for field in ("price_unit", "price_quantity", "pack_quantity", "currency")
                     if field not in ("price_unit", "price_quantity")
                     or commercial[field] is not None
                 )
+            ):
+                reset.add(key)
+            elif observed and observed.supplement:
+                # У products нет части полей XML (например, model). Идентификатор страницы,
+                # SKU и производитель подтверждают переход между каналами одной серии.
+                if same_listing(row["raw"], observed.product, key):
+                    reset.discard(key)
+                else:
+                    reset.add(key)
+            elif (
+                observed
+                and observed.params is not None
+                and observed.params != row["raw"].get("param")
             ):
                 reset.add(key)
             if (

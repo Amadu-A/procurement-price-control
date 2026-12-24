@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import insert, select, text, update
 
 from app.application.vi_openapi import ADAPTER, MOSCOW
+from app.application.vi_products import VALIDITY, same_listing
 from app.infrastructure.database.active_offers import active_offer
 from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.imports import (
@@ -184,6 +185,98 @@ class OfferPrices:
                     "new_versions": int(changed),
                 },
             )
+
+    async def reconcile_returned(self, source_id: UUID) -> dict:
+        """Восстанавливает свежие условия products, отделённые при возврате в XML до исправления."""
+        async with self.engine.begin() as conn:
+            await catalog_lock(conn)
+            source = (
+                (
+                    await conn.execute(
+                        select(sources).where(sources.c.id == source_id).with_for_update()
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            snapshot = await latest(conn, source_id)
+            if (
+                source["adapter"] != ADAPTER
+                or not snapshot
+                or source["config"].get("region_id") != MOSCOW
+            ):
+                raise Conflict("Не найдена московская серия ВИ")
+            rows = await conn.execute(
+                text("""
+              WITH prior AS (
+                SELECT DISTINCT offer_id FROM vi_results WHERE observed_at>now()-CAST(:validity AS interval)
+                  AND outcome IN ('created','attached','reactivated','rechecked')
+              )
+              SELECT o.id,o.sku,o.product_id,v.listed_price,v.currency,x.original_payload AS xml,
+                     q.id AS item,q.original_payload->'products' AS reply
+              FROM prior r JOIN supplier_offers o ON o.id=r.offer_id
+              JOIN offer_versions v ON v.id=o.current_version_id
+              JOIN price_list_items x ON x.id=o.identity_from_item AND x.offer_id=o.id
+              JOIN LATERAL (
+                 SELECT id,observed_at,original_payload,offer_version_id,price_list_id
+                   FROM price_list_items WHERE offer_id=o.id AND source_id=o.source_id AND is_primary
+                   AND id<x.id ORDER BY id DESC LIMIT 1
+              ) q ON true JOIN offer_versions prev ON prev.id=q.offer_version_id
+              WHERE o.source_id=:sid AND o.vi_state IS NULL AND o.is_available_in_source
+                AND x.price_list_id=:snap AND x.is_primary AND x.offer_version_id=o.current_version_id
+                AND v.currency='RUB' AND v.price_unit IS NULL AND v.pack_quantity IS NULL
+                AND v.wholesale_price IS NULL AND v.retail_price IS NULL AND v.available_quantity IS NULL
+                AND x.id=(SELECT max(id) FROM price_list_items WHERE offer_id=o.id AND is_primary)
+                AND q.price_list_id IS NULL AND q.observed_at>now()-CAST(:validity AS interval)
+                AND q.original_payload->>'quote_region_id'=:region
+                AND prev.source_terms->>'vi_products'='true' AND prev.currency='RUB'
+                AND (prev.wholesale_price>0 OR prev.retail_price>0)
+                AND NOT EXISTS (SELECT FROM vi_results z WHERE z.offer_id=o.id
+                       AND z.observed_at>q.observed_at AND z.outcome IN ('withdrawn','unavailable'))
+              FOR UPDATE OF o
+            """),
+                dict(sid=source_id, snap=snapshot["id"], validity=VALIDITY, region=MOSCOW),
+            )
+            pids = set()
+            checked = linked = stock = 0
+            for row in rows:
+                checked += 1
+                if not same_listing(row.xml, row.reply, row.sku):
+                    continue
+                commercial = price_record(
+                    dict(
+                        price_flags={"listed_price": "numeric" if row.listed_price else "missing"},
+                        listed_price=row.listed_price,
+                        currency=row.currency,
+                        vat_mode="unknown",
+                    ),
+                    "price_list",
+                )
+                extra = quote_terms(commercial, row.reply, row.sku, MOSCOW)
+                version = uuid4()
+                await conn.execute(
+                    insert(versions).values(
+                        id=version,
+                        offer_id=row.id,
+                        value_hash=commercial_hash(commercial, extra),
+                        **commercial,
+                    )
+                )
+                await conn.execute(
+                    update(offers)
+                    .where(offers.c.id == row.id)
+                    .values(
+                        current_version_id=version,
+                        identity_from_item=row.item,
+                        updated_at=text("now()"),
+                    )
+                )
+                pids.add(row.product_id)
+                linked += 1
+                stock += int(commercial["available_quantity"] is not None)
+            if pids:
+                await refresh_products(conn, list(pids))
+            return dict(checked=checked, linked=linked, stock=stock, snapshot=snapshot["id"])
 
     async def restore(self, source_id: UUID, batch_size: int) -> dict:
         started = monotonic()

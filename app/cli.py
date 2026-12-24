@@ -73,6 +73,9 @@ async def execute(args) -> int:
             return 0
         await container.terms.pin()
         if args.command == "vi-products":
+            if args.action == "reconcile":
+                output(await container.offer_prices.reconcile_returned(args.source_id))
+                return 0
             output(
                 await container.vi_sync.command(
                     args.source_id,
@@ -218,7 +221,7 @@ def main() -> int:
     term_cli.configure(modes)
     products = modes.add_parser("vi-products", help="Дополнение принятого XML без скачивания файла")
     products.add_argument(
-        "action", choices=("start", "status", "pause", "resume", "cancel", "rollback")
+        "action", choices=("start", "status", "pause", "resume", "cancel", "rollback", "reconcile")
     )
     products.add_argument("source_id", type=UUID)
     products.add_argument("--cycle", type=UUID, help="UUID цикла для адресного отката")

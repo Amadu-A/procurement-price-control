@@ -20,7 +20,7 @@ from test_vi_openapi import XML, archive, quoted
 
 from app.application.source_ports import SourceAccessError
 from app.application.vi_openapi import BASE, MOSCOW
-from app.application.vi_products import distinct, read_product
+from app.application.vi_products import distinct, read_product, same_listing
 from app.domain.specification_prices import source_tariffs
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.schema import jobs, offers, sources, versions
@@ -39,6 +39,98 @@ def test_fixed_vi_host_dns_retry_does_not_retry_access_denials():
     assert retry_delay(SourceAccessError("Непубличный адрес"), 0) is None
     assert retry_delay(SourceAccessError("Нет доступа", 403), 0) is None
     assert retry_delay(SourceAccessError("Ограничение", 429, retry_after=80), 1) == 80
+
+
+def test_return_requires_same_page_and_brand():
+    xml = dict(offer_id="109", sku="0001", vendor="Sample", vendorCode="AB-01")
+    item = dict(
+        sku="0001",
+        brandName="Sample",
+        productCode="AB-01",
+        siteUrl="https://www.vseinstrumenti.ru/view_goods_by_id_redirect.php?id=109",
+    )
+    assert same_listing(xml, item, "0001")
+    for different in [
+        dict(offer_id="19"),
+        dict(vendor="Other"),
+        dict(vendorCode="AB-02"),
+        dict(sku="1"),
+    ]:
+        assert not same_listing(xml | different, item, "0001")
+
+
+@postgres
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_return_preserves_store_and_time(flow, monkeypatch, legacy):  # noqa: F811
+    client, c = flow
+    _, saved = await create_supplier(client, "ВИ, возврат " + uuid4().hex)
+    sid = UUID(saved["id"])
+    async with c.engine.begin() as conn:
+        await conn.execute(
+            update(sources)
+            .where(sources.c.id == sid)
+            .values(
+                kind="openapi",
+                adapter="vi_openapi",
+                url=BASE,
+                enabled=True,
+                config={"region_id": MOSCOW},
+            )
+        )
+    c.vi.token = SecretStr(uuid4().hex)
+    c.vi.window = None
+    monkeypatch.setattr(c.vi, "throttle", lambda: None)
+    xml = XML
+    sku = "00107"
+    item = quoted(45, 12) | dict(
+        name="Tool for test 107",
+        brandName="Test brand",
+        productCode="VI-107",
+        sku=sku,
+        unit="Штука",
+        siteUrl="https://www.vseinstrumenti.ru/view_goods_by_id_redirect.php?id=881",
+    )
+    c.vi.transport = lambda: httpx.MockTransport(
+        lambda r: httpx.Response(200, content=archive(xml))
+    )
+    monkeypatch.setattr(
+        c.vi, "search", lambda s, term, limit, offset: {"products": [item] if term == sku else []}
+    )
+
+    async def accept():
+        reply = ok(await client.post(f"/api/v1/sources/{sid}/refresh"), 202)
+        row = await consume(c, reply["id"])
+        assert row["status"] == "succeeded", row.get("error")
+
+    await accept()
+    await c.vi_sync.command(sid, "start", skus=[sku], boundary=1)
+    await c.vi_sync.step()
+    await c.vi_sync.step()
+    async with c.engine.connect() as conn:
+        oid, pid = (
+            await conn.execute(
+                select(offers.c.id, offers.c.product_id).where(
+                    offers.c.source_id == sid, offers.c.sku == sku
+                )
+            )
+        ).one()
+    before = (await c.spec_catalog.commercial([pid]))[0][str(pid)]
+    seen = next(o["quote_seen"] for o in before if o["offer_id"] == oid)
+    xml = XML.replace(
+        b"</offers>",
+        b'<offer id="881"><sku>00107</sku><name>Tool for test 107</name><model>Model-107</model><vendor>Test brand</vendor><currencyId>RUR</currencyId><price>50</price></offer></offers>',
+    )
+    if legacy:
+        monkeypatch.setattr("app.infrastructure.database.imports.same_listing", lambda *a: False)
+    await accept()
+    result = await c.offer_prices.reconcile_returned(sid)
+    assert result["stock"] == int(legacy)
+    assert (await c.offer_prices.reconcile_returned(sid))["linked"] == 0
+    after = (await c.spec_catalog.commercial([pid]))[0][str(pid)]
+    row = next(o for o in after if o["offer_id"] == oid)
+    assert row["quote_seen"] == seen and row["listed_price"] == 50
+    assert row["available_quantity"] == 12 and row["wholesale_price"] == 45
+    await c.vi_sync.command(sid, "cancel")
 
 
 def test_availability_and_deduplication():
