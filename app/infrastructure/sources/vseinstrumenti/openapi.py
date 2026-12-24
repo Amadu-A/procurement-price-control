@@ -29,6 +29,34 @@ class OpenAPI:
         self.window = window
         self.slots = BoundedSemaphore(1)
         self.next_request = 0.0
+        self._catalog_client = None
+
+    def close(self):
+        if self._catalog_client is not None:
+            self._catalog_client.close()
+            self._catalog_client = None
+
+    @contextmanager
+    def connection(self, base, cycle):
+        """Сессия только для последовательных страниц фиксированного API. Cookies не переносим."""
+        options = dict(trust_env=False, follow_redirects=False, timeout=self.timeout)
+        if not cycle:
+            with httpx.Client(transport=self.transport(), **options) as client:
+                yield client
+            return
+        if self._catalog_client is None:
+            transport = (
+                PinnedTransport(single_host=httpx.URL(base).host)
+                if self.transport is PinnedTransport
+                else self.transport()
+            )
+            self._catalog_client = httpx.Client(transport=transport, **options)
+        try:
+            self._catalog_client.cookies.clear()
+            yield self._catalog_client
+        except BaseException:
+            self.close()
+            raise
 
     def throttle(self) -> None:
         # Только автономные тестовые клиенты. Рабочий клиент использует окно БД.
@@ -57,16 +85,8 @@ class OpenAPI:
                 if value:
                     headers[name] = value
         try:
-            with (
-                self.slots,
-                httpx.Client(
-                    transport=self.transport(),
-                    trust_env=False,
-                    follow_redirects=False,
-                    timeout=self.timeout,
-                ) as client,
-            ):
-                cycle = source.get("_vi_cycle")
+            cycle = source.get("_vi_cycle")
+            with self.slots, self.connection(base, cycle) as client:
                 for attempt in range(2):
                     if not self.window:
                         self.throttle()
@@ -189,10 +209,13 @@ class OpenAPI:
                 if monotonic() > deadline:
                     raise SourceAccessError("Превышено время поиска товара OpenAPI")
                 payload.extend(chunk)
+            before_decode = monotonic()
             try:
                 body = json.loads(payload)
             except (UnicodeError, ValueError):
                 raise SourceFormatError("OpenAPI вернул некорректный JSON товаров", 200) from None
+            if "_vi_trace" in source:
+                source["_vi_trace"]["decode_ms"] = round((monotonic() - before_decode) * 1000)
         if not isinstance(body, dict):
             raise SourceFormatError("Неизвестная структура ответа OpenAPI", 200)
         result = body.get("result", body)

@@ -45,6 +45,10 @@ def retry_delay(exc, attempts: int) -> float | None:
     return max(_BACKOFF[attempts], exc.retry_after)
 
 
+def page_digest(page):
+    return hashlib.sha256("|".join(sorted(str(r["sku"]) for r in page)).encode()).hexdigest()
+
+
 class ProductSync:
     def __init__(self, store, client, settings):
         self.engine = store.jobs.engine
@@ -307,41 +311,110 @@ class ProductSync:
         if res.rowcount:
             await announce(conn, cycle, status, stats, error)
 
-    async def step(self):
+    async def fetch(self, cycle, source, task, limit):
+        now = datetime.now(UTC)
+        response = await asyncio.to_thread(
+            self.client.search, source, task["term"], limit, task["position"]
+        )
+        page = response["products"]
+        async with self.engine.begin() as conn:
+            if not await self.owns(conn, cycle):
+                return None
+            await conn.execute(
+                text("""INSERT INTO vi_page_cache(cycle_id,term,position,
+                 observed,payload,signature) VALUES(:cid,:term,:pos,:ts,CAST(:payload AS jsonb),:sig)
+                 ON CONFLICT(cycle_id,term,position) DO UPDATE SET payload=excluded.payload,
+                 observed=excluded.observed,signature=excluded.signature"""),
+                dict(
+                    cid=cycle["id"],
+                    term=task["term"],
+                    pos=task["position"],
+                    ts=now,
+                    sig=cycle["stats"]["signature"],
+                    payload=json.dumps(page, ensure_ascii=False),
+                ),
+            )
+        return page, now
+
+    async def following(self, cycle, task, page, limit):
+        """Разрешаем один ответ вперёд только для той же непрерывной выдачи."""
+        if len(page) != limit or cycle["boundary"] or task["saved"]:
+            return None
+        try:
+            distinct(page)
+        except SourceFormatError:
+            return None
+        digest = page_digest(page)
+        if digest in task["pages"]:
+            return None
+        pos = task["position"] + limit
+        async with self.engine.connect() as conn:
+            ready = await conn.scalar(
+                text("""SELECT true FROM vi_cycles c WHERE c.id=:cid
+                AND c.token=:token AND c.status='running' AND c.boundary IS NULL
+                AND c.lease_until>clock_timestamp()+interval '100 seconds'
+                AND NOT EXISTS(SELECT FROM processing_jobs WHERE source_id=c.source_id
+                    AND status IN ('queued','running') AND kind IN ('refresh','offer_quote'))
+                AND NOT EXISTS(SELECT FROM vi_page_cache WHERE cycle_id=c.id AND term=:term AND position=:pos)
+                """),
+                dict(cid=cycle["id"], token=cycle["token"], term=task["term"], pos=pos),
+            )
+        if not ready:
+            return None
+        return dict(
+            task,
+            attempts=0,
+            position=pos,
+            requests=task["requests"] + 1,
+            pages=[*task["pages"], digest],
+            entered=monotonic(),
+        )
+
+    async def step(self, *, pipeline=False):
         entered = monotonic()
         batch = await self.claim()
         if not batch:
             return False
         cycle, source, task = batch
+        task["entered"] = entered
         try:
-            task["entered"] = entered
-            now = datetime.now(UTC)
             limit = self.settings.vi_products_page_size
-            if task.get("saved"):
-                page, now = task["saved"]
-            else:
-                response = await asyncio.to_thread(
-                    self.client.search, source, task["term"], limit, task["position"]
+            result = task["saved"] or await self.fetch(cycle, source, task, limit)
+            while result:
+                page, now = result
+                following = await self.following(cycle, task, page, limit) if pipeline else None
+                if not following:
+                    await self.finish_page(cycle, source, task, page, limit, now)
+                    break
+                next_source = dict(
+                    source, _vi_trace=dict(term=task["term"], position=following["position"])
                 )
-                page = response["products"]
+                # Аренда остаётся за этим worker. Полученный ответ сохраняется
+                # отдельно, смещение меняет только транзакция публикации.
+                state, result = await asyncio.gather(
+                    self.finish_page(cycle, source, dict(task, ahead=True), page, limit, now),
+                    self.fetch(cycle, next_source, following, limit),
+                    return_exceptions=True,
+                )
+                if isinstance(state, BaseException):
+                    raise state
+                if state is None:
+                    break
+                cycle = dict(cycle, stats=state)
+                task, source = following, next_source
+                if isinstance(result, BaseException):
+                    raise result
+                if not result:
+                    break
                 async with self.engine.begin() as conn:
-                    if not await self.owns(conn, cycle):
-                        return True
-                    await conn.execute(
-                        text("""INSERT INTO vi_page_cache(cycle_id,term,position,
-                         observed,payload,signature) VALUES(:cid,:term,:pos,:ts,CAST(:payload AS jsonb),:sig)
-                         ON CONFLICT(cycle_id,term,position) DO UPDATE SET payload=excluded.payload,
-                         observed=excluded.observed,signature=excluded.signature"""),
-                        dict(
-                            cid=cycle["id"],
-                            term=task["term"],
-                            pos=task["position"],
-                            ts=now,
-                            sig=cycle["stats"]["signature"],
-                            payload=json.dumps(page, ensure_ascii=False),
-                        ),
+                    boundary = await conn.scalar(
+                        text("""SELECT boundary FROM vi_cycles
+                        WHERE id=:cid AND token=:token FOR UPDATE"""),
+                        dict(cid=cycle["id"], token=cycle["token"]),
                     )
-            await self.finish_page(cycle, source, task, page, limit, now)
+                    if boundary and state["pages"] >= boundary:
+                        await self.release(conn, cycle, "paused", state)
+                        break
         except (SourceAccessError, SourceFormatError) as exc:
             await self.fail(cycle, task, exc)
         except Exception as exc:
@@ -406,7 +479,7 @@ class ProductSync:
         except SourceFormatError as exc:
             raise SourceFormatError(str(exc), 200) from None
         skus = [str(item["sku"]) for item in page]
-        digest = hashlib.sha256("|".join(sorted(skus)).encode()).hexdigest()
+        digest = page_digest(page)
         repeated = digest in task["pages"] and len(page) == limit
         term = task["term"]
         offset = task["position"] + len(page)
@@ -430,7 +503,7 @@ class ProductSync:
                 )
             ):
                 raise Conflict("Изменился принятый XML")
-            stats = dict(cycle["stats"])
+            stats = json.loads(json.dumps(cycle["stats"]))
             stats["consecutive_rejections"] = 0
             stats["rows"] = stats.get("rows", 0) + len(page)
             if task.get("saved"):
@@ -466,7 +539,7 @@ class ProductSync:
                 self.settings.vi_openapi_interval_seconds,
                 None if task.get("saved") else observed,
             )
-            if stats["pages"] % 50 == 0 or "requests" not in stats:
+            if stats["pages"] % 50 == 0 or "requests" not in stats or outcome:
                 stats.update(await footprint(conn, cycle["id"]))
             elif not task.get("saved"):
                 stats["requests"] += 1
@@ -513,11 +586,20 @@ class ProductSync:
                         [r.get("breadcrumbs") or [] for r in page], ensure_ascii=False
                     ),
                     disputes=json.dumps(conflicts, ensure_ascii=False) if conflicts else None,
-                    parse=round((parsed - started) * 1000),
+                    parse=round((parsed - started) * 1000) + trace.get("decode_ms", 0),
                     write=round((monotonic() - parsed) * 1000),
                     service=service,
                 ),
             )
+            if task.get("ahead"):
+                await conn.execute(
+                    text("""UPDATE vi_cycles SET stats=CAST(:data AS jsonb),
+                    lease_until=clock_timestamp()+interval '240 seconds',error=NULL
+                    WHERE id=:id AND token=:token"""),
+                    dict(data=json.dumps(stats), id=cycle["id"], token=cycle["token"]),
+                )
+                await announce(conn, cycle, "running", stats)
+                return stats
             boundary = await conn.scalar(text("SELECT boundary FROM vi_cycles WHERE id=:cid"), ctx)
             pause = boundary and stats["pages"] >= boundary
             await self.release(conn, cycle, "paused" if pause else "running", stats)

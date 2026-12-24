@@ -93,7 +93,9 @@ class RequestWindow:
                 try:
                     yield note
                 finally:
-                    trace["network_ms"] = round((monotonic() - started) * 1000)
+                    trace["network_ms"] = max(
+                        0, round((monotonic() - started) * 1000) - trace.get("decode_ms", 0)
+                    )
                     loop.run(
                         conn.execute(
                             "UPDATE vi_requests SET network_ms=$2 WHERE id=$1",

@@ -245,3 +245,38 @@ def test_matching_region_sku_and_shape(tmp_path):
         assert any(row.get("check_duplicate") for row in parsed.rows)
     finally:
         parsed.rows.close()
+
+
+def test_sequential_products_share_tls_session_without_cookies():
+    made = []
+
+    def endpoint(request):
+        assert request.url.host == "api.vseinstrumenti.ru" and "cookie" not in request.headers
+        return httpx.Response(
+            200,
+            headers={"set-cookie": "sample=yes; Path=/"},
+            json={"regionId": MOSCOW, "products": []},
+        )
+
+    def transport():
+        made.append(True)
+        return httpx.MockTransport(endpoint)
+
+    api = client(endpoint)
+    api.transport = transport
+    for pos in (0, 40):
+        api.search(dict(SOURCE, _vi_cycle="cycle"), "Parts", 40, pos)
+    assert len(made) == 1
+    api.close()
+    api.search(SOURCE, "Parts", 40, 0)
+    assert len(made) == 2
+
+
+def test_pooled_connection_rejects_another_endpoint():
+    from app.infrastructure.sources.http import PinnedTransport
+
+    transport = PinnedTransport(single_host="example.org")
+    with transport:
+        for url in ("http://example.org/", "https://example.net/", "https://example.org:8443/"):
+            with pytest.raises(SourceAccessError, match="хоста"):
+                transport.handle_request(httpx.Request("GET", url))

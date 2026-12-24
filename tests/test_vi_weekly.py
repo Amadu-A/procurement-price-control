@@ -10,7 +10,7 @@ from test_postgres import flow as flow
 from test_vi_openapi import XML, archive, quoted
 from test_vi_products import drain_test_index, postgres
 
-from app.application.source_ports import SourceFormatError
+from app.application.source_ports import SourceAccessError, SourceFormatError
 from app.application.vi_openapi import BASE, MOSCOW
 from app.domain.specification_prices import PriceUnavailable, price_offer
 from app.infrastructure.database.schema import offers, sources
@@ -56,10 +56,10 @@ async def prepare(client, c, xml=XML):
     return sid
 
 
-async def run(c, sid):
+async def run(c, sid, pipeline=False):
     for _ in range(60):
         await drain_test_index(c)
-        await c.vi_sync.step()
+        await c.vi_sync.step(pipeline=pipeline)
         data = await c.vi_sync.command(sid, "status")
         if data["status"] in ("succeeded", "partial"):
             return data
@@ -175,7 +175,7 @@ async def test_pages_by_raw_count(flow, monkeypatch, size):  # noqa: F811
 
     monkeypatch.setattr(c.vi, "search", search)
     await c.vi_sync.command(sid, "start")
-    report = await run(c, sid)
+    report = await run(c, sid, pipeline=True)
     assert calls == [("Parts", 40, pos) for pos in range(0, size + 1, 40)]
     assert report["stats"]["rows"] == size
     assert report["status"] == "succeeded"
@@ -210,7 +210,7 @@ async def test_bad_offset_keeps_pages_and_continues(flow, monkeypatch):  # noqa:
         return httpx.Response(200, json={"regionId": MOSCOW, "products": items})
 
     monkeypatch.setattr(c.vi, "transport", lambda: httpx.MockTransport(serve))
-    result = await run(c, sid)
+    result = await run(c, sid, pipeline=True)
     assert result["status"] == "partial"
     assert result["stats"]["rejected"] == 1
     assert result["stats"]["last_rejected"] == dict(term="Parts", position=600, http=400)
@@ -374,3 +374,81 @@ async def test_crash_before_commit_and_reparent(flow, monkeypatch):  # noqa: F81
     await sync.command(sid, "start")
     await run(c, sid)
     assert calls[2:] == [("Equipment", 0), ("Equipment", 40)]
+
+
+@postgres
+@pytest.mark.parametrize("fail_next", [False, True])
+async def test_buffer_keeps_offset_on_failure(flow, monkeypatch, fail_next):  # noqa: F811
+    client, c = flow
+    sid = await prepare(client, c)
+    calls = []
+    sync = c.vi_sync
+    c.settings.vi_products_page_size = 2
+
+    def search(s, t, n, p):
+        calls.append(p)
+        if p == 2 and fail_next and len(calls) == 2:
+            raise SourceAccessError("Отказ", 403)
+        if p == 0:
+            return {"products": [quoted(), quoted()]}
+        return {"products": [quoted(33, 2) | dict(sku="211001")]}
+
+    async def crash(*args):
+        raise RuntimeError("Отказ публикации")
+
+    monkeypatch.setattr(c.vi, "search", search)
+    await sync.command(sid, "start")
+    await sync.step()
+    if fail_next:
+        await sync.step(pipeline=True)
+    else:
+        with monkeypatch.context() as m:
+            m.setattr(sync, "finish_page", crash)
+            with pytest.raises(RuntimeError):
+                await sync.step(pipeline=True)
+    failed = await sync.command(sid, "status")
+    assert failed["status"] == "failed" and calls == [0, 2]
+    assert failed["stats"]["pages"] == int(fail_next)
+    await sync.command(sid, "resume")
+    result = await run(c, sid, pipeline=True)
+    assert result["status"] == "succeeded" and result["stats"]["pages"] == 2
+    assert calls == ([0, 2, 2] if fail_next else [0, 2])
+    if not fail_next:
+        assert result["stats"]["cached_pages"] == 2
+
+
+@postgres
+async def test_conflicting_prices_retain_first_and_require_review(flow, monkeypatch):  # noqa: F811
+    client, c = flow
+    sid = await prepare(client, c)
+    sku = "9918800"
+    c.settings.vi_products_page_size = 2
+
+    def search(s, t, n, p):
+        return {
+            "products": [quoted(35) | dict(sku=sku)]
+            if p
+            else [quoted(), quoted(77) | dict(sku=sku)]
+        }
+
+    monkeypatch.setattr(c.vi, "search", search)
+    await c.vi_sync.command(sid, "start")
+    result = await run(c, sid, pipeline=True)
+    assert result["stats"]["disputed"] == 1
+    async with c.engine.connect() as conn:
+        row = (
+            await conn.execute(
+                text("""SELECT v.wholesale_price,o.vi_state FROM supplier_offers o
+               JOIN offer_versions v ON v.id=o.current_version_id WHERE o.source_id=:sid AND o.sku=:sku"""),
+                dict(sid=sid, sku=sku),
+            )
+        ).one()
+        assert row.wholesale_price == 77 and row.vi_state["unconfirmed"]
+        assert (
+            await conn.scalar(
+                text("""SELECT count(*) FROM vi_pages WHERE cycle_id=:cid
+               AND conflicts IS NOT NULL"""),
+                dict(cid=result["id"]),
+            )
+            == 1
+        )

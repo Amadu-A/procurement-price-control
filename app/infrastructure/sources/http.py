@@ -103,13 +103,25 @@ def public_ip(host: str, port: int) -> str:
 class PinnedTransport(httpx.BaseTransport):
     """Фиксирует публичный IP, оставляя логический URL для проверки TLS и cookies."""
 
-    def __init__(self) -> None:
-        self.transport = httpx.HTTPTransport(
-            limits=httpx.Limits(max_keepalive_connections=0), trust_env=False
+    def __init__(self, *, single_host: str | None = None) -> None:
+        # Повторное соединение с IP допустимо только для одного фиксированного
+        # HTTPS-узла. Публичность адреса проверяется и при каждом новом запросе.
+        self.single_host = single_host
+        limits = (
+            httpx.Limits(max_connections=1, max_keepalive_connections=1, keepalive_expiry=20)
+            if single_host
+            else httpx.Limits(max_keepalive_connections=0)
         )
+        self.transport = httpx.HTTPTransport(limits=limits, trust_env=False)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
+        if self.single_host and (
+            host != self.single_host
+            or request.url.scheme != "https"
+            or request.url.port not in (None, 443)
+        ):
+            raise SourceAccessError("Адрес запроса отличается от хоста защищённой сессии")
         address = public_ip(
             host, request.url.port or (443 if request.url.scheme == "https" else 80)
         )

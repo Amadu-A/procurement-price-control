@@ -230,6 +230,7 @@ async def run() -> None:
                 logger.warning("Обработчик переподключается, тип ошибки %s", type(error).__name__)
                 await asyncio.sleep(5)
     finally:
+        container.vi.close()
         await container.engine.dispose()
 
 
@@ -238,7 +239,7 @@ async def supplement_vi(container: Container):
     while True:
         try:
             await container.terms.pin()
-            worked = await container.vi_sync.step()
+            worked = await container.vi_sync.step(pipeline=True)
         except Exception as exc:
             logger.error("Дополнение ВИ приостановлено (%s)", type(exc).__name__)
             worked = False

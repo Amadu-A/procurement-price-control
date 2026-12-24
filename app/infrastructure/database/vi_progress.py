@@ -79,7 +79,7 @@ async def footprint(conn, cid):
     )
 
 
-async def mark_unconfirmed(conn, cycle, complete):
+async def mark_unconfirmed(conn, cycle):
     """Флаг для нового расчёта. Остатки, проверка и версии цен остаются прежними."""
     r = await conn.execute(
         text("""WITH previous AS MATERIALIZED (
@@ -87,16 +87,14 @@ async def mark_unconfirmed(conn, cycle, complete):
          ON v.cycle_id=:cid AND v.sku=o.source_item_key
        WHERE o.source_id=:sid AND o.is_available_in_source AND o.vi_state IS NOT NULL
        AND o.vi_state->>'unconfirmed' IS DISTINCT FROM 'true'
-       AND ((:complete AND o.updated_at<:start AND
-        (o.vi_state->>'checked_at')::timestamptz<:start)
-        OR (:complete AND v.outcome='unconfirmed' AND (o.vi_state->>'checked_at')::timestamptz<:start
-             AND o.updated_at<=v.observed_at)
+       AND (((o.vi_state->>'checked_at')::timestamptz<:start AND
+        (o.updated_at<:start OR (v.outcome='unconfirmed' AND o.updated_at<=v.observed_at)))
         OR (v.disputed AND o.updated_at<=v.observed_at)) FOR UPDATE OF o),
        changed AS (UPDATE supplier_offers o SET vi_state=o.vi_state||jsonb_build_object('unconfirmed',true),
           updated_at=clock_timestamp() FROM previous p WHERE o.id=p.id RETURNING o.id,o.updated_at)
        INSERT INTO vi_confirmation_changes(cycle_id,offer_id,previous,changed_at)
        SELECT :cid,p.id,p.vi_state,c.updated_at FROM previous p JOIN changed c ON c.id=p.id"""),
-        dict(cid=cycle["id"], sid=cycle["source_id"], start=cycle["created_at"], complete=complete),
+        dict(cid=cycle["id"], sid=cycle["source_id"], start=cycle["created_at"]),
     )
     return r.rowcount
 
@@ -105,7 +103,7 @@ async def finish_index(conn, cycle, stats):
     if stats.get("phase") != "Индексация":
         phase(stats, "Индексация")
         stats.update(remaining=0, eta_hours=0, index_started=datetime.now(UTC).timestamp())
-        stats["needs_confirmation"] = await mark_unconfirmed(conn, cycle, not stats["incomplete"])
+        stats["needs_confirmation"] = await mark_unconfirmed(conn, cycle)
     stats["index_seconds"] = round(datetime.now(UTC).timestamp() - stats["index_started"])
     waiting = await conn.scalar(
         text("""SELECT count(*) FROM product_index_changes x
