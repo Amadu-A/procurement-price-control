@@ -30,6 +30,7 @@ class OpenAPI:
         self.slots = BoundedSemaphore(1)
         self.next_request = 0.0
         self._catalog_client = None
+        self._cycle = None
 
     def close(self):
         if self._catalog_client is not None:
@@ -44,6 +45,9 @@ class OpenAPI:
             with httpx.Client(transport=self.transport(), **options) as client:
                 yield client
             return
+        if cycle != self._cycle:
+            self.close()
+            self._cycle = cycle
         if self._catalog_client is None:
             transport = (
                 PinnedTransport(single_host=httpx.URL(base).host)

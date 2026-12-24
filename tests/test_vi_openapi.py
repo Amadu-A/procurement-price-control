@@ -267,9 +267,11 @@ def test_sequential_products_share_tls_session_without_cookies():
     for pos in (0, 40):
         api.search(dict(SOURCE, _vi_cycle="cycle"), "Parts", 40, pos)
     assert len(made) == 1
+    api.search(dict(SOURCE, _vi_cycle="next"), "Parts", 40, 0)
+    assert len(made) == 2
     api.close()
     api.search(SOURCE, "Parts", 40, 0)
-    assert len(made) == 2
+    assert len(made) == 3
 
 
 def test_pooled_connection_rejects_another_endpoint():

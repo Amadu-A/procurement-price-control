@@ -89,7 +89,7 @@ async def mark_unconfirmed(conn, cycle):
        AND o.vi_state->>'unconfirmed' IS DISTINCT FROM 'true'
        AND (((o.vi_state->>'checked_at')::timestamptz<:start AND
         (o.updated_at<:start OR (v.outcome='unconfirmed' AND o.updated_at<=v.observed_at)))
-        OR (v.disputed AND o.updated_at<=v.observed_at)) FOR UPDATE OF o),
+        OR (v.disputed AND (o.vi_state->>'checked_at')::timestamptz=v.observed_at)) FOR UPDATE OF o),
        changed AS (UPDATE supplier_offers o SET vi_state=o.vi_state||jsonb_build_object('unconfirmed',true),
           updated_at=clock_timestamp() FROM previous p WHERE o.id=p.id RETURNING o.id,o.updated_at)
        INSERT INTO vi_confirmation_changes(cycle_id,offer_id,previous,changed_at)
