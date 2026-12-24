@@ -4,7 +4,7 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from test_postgres import consume, create_supplier, ok
 from test_postgres import flow as flow
 from test_vi_openapi import XML, archive, quoted
@@ -14,7 +14,7 @@ from app.application.source_ports import SourceFormatError
 from app.application.vi_openapi import BASE, MOSCOW
 from app.domain.specification_prices import PriceUnavailable, price_offer
 from app.infrastructure.database.schema import offers, sources
-from app.infrastructure.database.vi_plan import covered
+from app.infrastructure.database.vi_plan import GROUP_EQUIVALENT, covered
 from app.infrastructure.sources.vseinstrumenti.sections import section_rows
 
 
@@ -92,6 +92,16 @@ async def test_categories_before_codes_repeat_and_stale(flow, monkeypatch):  # n
     assert not await sync.step()
     await sync.command(sid, "resume")
     report = await run(c, sid)
+    async with c.engine.begin() as conn:
+        # Проверяем доступность адресного плана при пустой статистике plan_id.
+        await conn.execute(text("SET LOCAL enable_seqscan=off"))
+        explain = await conn.scalars(
+            text("EXPLAIN " + GROUP_EQUIVALENT), dict(sid=sid, cid=report["id"])
+        )
+        plan = list(explain)
+        assert any(
+            "Index Cond" in line and "source_id" in line and "key =" in line for line in plan
+        ), plan
     assert calls[:2] == [("Parts", 0), ("Parts", 2)]
     assert not any(t == sku for t, _ in calls)
     assert report["status"] == "partial"

@@ -41,6 +41,15 @@ ON CONFLICT(source_id,key) DO UPDATE SET plan_id=:cid,targets=excluded.targets,p
 WHERE q.plan_id IS DISTINCT FROM :cid
 """
 
+# Обе части составного ключа обязательны. До первого ANALYZE нового
+# plan_id PostgreSQL может сканировать всю очередь для каждого артикула.
+GROUP_EQUIVALENT = """
+UPDATE vi_queries a SET plan_id=NULL
+WHERE a.plan_id=:cid AND a.source_id=:sid AND a.origin IN ('article','discovery')
+  AND a.plan_id=(SELECT s.plan_id FROM vi_queries s
+      WHERE s.source_id=a.source_id AND s.key='section:'||lower(a.term) AND s.origin='category')
+"""
+
 EXACT = """
 INSERT INTO vi_queries AS q(source_id,key,term,origin,priority,plan_id)
 SELECT :sid,o.source_item_key,o.source_item_key,
@@ -194,9 +203,7 @@ async def seed(conn, cycle, storage):
     await conn.execute(text(ARTICLES), dict(ctx, seller=seller))
     # При наличии полного ответа рубрики отдельный идентичный текстовый поиск не нужен.
     await conn.execute(
-        text("""UPDATE vi_queries a SET plan_id=NULL
-        FROM vi_queries s WHERE a.plan_id=:cid AND a.origin IN ('article','discovery')
-          AND s.plan_id=a.plan_id AND s.origin='category' AND s.key='section:'||lower(a.term)"""),
+        text(GROUP_EQUIVALENT),
         ctx,
     )
     # Свежие пробы при переходе используем первыми. Ранее закрытые запросы
