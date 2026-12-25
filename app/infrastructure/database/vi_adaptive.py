@@ -13,7 +13,7 @@ from app.application.vi_openapi import MOSCOW
 from app.application.vi_probes import probe_summary
 from app.infrastructure.database.jobs import Conflict, log
 from app.infrastructure.database.vi_adaptive_report import checkpoint, folder, write_file
-from app.infrastructure.database.vi_coverage import adaptive_coverage
+from app.infrastructure.database.vi_coverage import adaptive_coverage, prepare_paths
 from app.infrastructure.database.vi_plan import signature, tree
 from app.infrastructure.database.vi_queue import announce
 from app.infrastructure.database.vi_roots import baseline, root_signature
@@ -227,6 +227,7 @@ async def start_adaptive(conn, leaf, storage, size, ident=None, previous=None):
         t(node text,parent text,term text,path text[],direct_skus int,subtree int)"""),
         dict(ctx, data=json.dumps(nodes, ensure_ascii=False)),
     )
+    await prepare_paths(conn, cid)
     await baseline(conn, ctx)
     await conn.execute(
         text("""INSERT INTO vi_scope
@@ -235,10 +236,8 @@ async def start_adaptive(conn, leaf, storage, size, ident=None, previous=None):
         ctx,
     )
     await conn.execute(
-        text("""WITH paths AS (SELECT array_to_string(path,' / ') path_name,min(node) node
-        FROM vi_branches WHERE cycle_id=:cid GROUP BY 1 HAVING count(*)=1)
-        INSERT INTO vi_scope SELECT :cid,b.sku,p.node,false,true FROM vi_root_baseline b
-        JOIN supplier_offers o ON o.id=b.offer_id LEFT JOIN paths p ON p.path_name=o.source_group_path
+        text("""INSERT INTO vi_scope SELECT :cid,b.sku,p.node,false,true FROM vi_root_baseline b
+        JOIN supplier_offers o ON o.id=b.offer_id LEFT JOIN vi_paths p ON p.full_path=o.source_group_path
         WHERE b.cycle_id=:cid AND b.active ON CONFLICT DO NOTHING"""),
         ctx,
     )
@@ -280,6 +279,8 @@ async def expand(conn, cycle, stats, storage):
         .mappings()
         .all()
     )
+    if stats.get("round"):
+        await prepare_paths(conn, cycle["id"])
     direct, hits = await adaptive_coverage(conn, cycle, stats)
     existing = {
         (q.term, q.direction): q.outcome

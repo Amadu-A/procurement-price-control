@@ -218,6 +218,23 @@ async def compare_roots(conn, cycle, stats):
     return not reasons
 
 
+async def prepare_paths(conn, cid):
+    """Материализуем уникальные пути один раз на уровень с собственной статистикой.
+
+    До фиксации цикла у таблицы ветвей ещё нет статистики новой выборки.
+    Оценка HAVING count(*)=1 в одну строку приводит к перебору всего дерева для каждого SKU.
+    """
+    await conn.execute(text("SET LOCAL work_mem='48MB'"))
+    await conn.execute(text("SET LOCAL jit=off"))
+    await conn.execute(
+        text("""CREATE TEMP TABLE vi_paths ON COMMIT DROP AS
+      SELECT array_to_string(path,' / ') full_path,min(node) node FROM vi_branches
+      WHERE cycle_id=:cid GROUP BY 1 HAVING count(*)=1"""),
+        dict(cid=cid),
+    )
+    await conn.execute(text("ANALYZE vi_paths"))
+
+
 async def adaptive_coverage(conn, cycle, stats):
     """Транзакционные таблицы живут одну сверку, их объём пропорционален выдаче."""
     ctx = dict(
@@ -235,29 +252,24 @@ async def adaptive_coverage(conn, cycle, stats):
     await conn.execute(text("ANALYZE vi_scope"))
     # Для предложения без XML путь должен однозначно соответствовать целой цепочке ID.
     await conn.execute(
-        text("""WITH paths AS (
-      SELECT array_to_string(path,' / ') full_path,min(node) node FROM vi_branches
-      WHERE cycle_id=:cid GROUP BY 1 HAVING count(*)=1
-    ), extra AS (
+        text("""WITH extra AS (
       SELECT DISTINCT sku FROM vi_hits h WHERE NOT EXISTS(
         SELECT FROM vi_scope s WHERE s.cycle_id=:cid AND s.sku=h.sku)
     ) INSERT INTO vi_scope SELECT :cid,e.sku,p.node,false,false FROM extra e
       LEFT JOIN supplier_offers o ON o.source_id=:sid AND o.source_item_key=e.sku
-      LEFT JOIN paths p ON p.full_path=o.source_group_path ON CONFLICT DO NOTHING"""),
+      LEFT JOIN vi_paths p ON p.full_path=o.source_group_path ON CONFLICT DO NOTHING"""),
         ctx,
     )
     # При отсутствии карточки (например, явный ноль) можно использовать
     # только уникальный полный путь, подтверждённый всеми ответами для SKU.
     await conn.execute(
-        text("""WITH names AS (
-       SELECT path,min(node) node FROM vi_branches WHERE cycle_id=:cid GROUP BY path HAVING count(*)=1
-    ), paths AS (
-       SELECT p.skus[i] sku,ARRAY(SELECT jsonb_array_elements_text(p.branches->(i-1))) path
+        text("""WITH paths AS MATERIALIZED (
+       SELECT DISTINCT p.skus[i] sku,array_to_string(ARRAY(SELECT jsonb_array_elements_text(p.branches->(i-1))),' / ') full_path
        FROM vi_pages p CROSS JOIN LATERAL generate_subscripts(p.skus,1) i
        JOIN vi_scope s ON s.cycle_id=:cid AND s.sku=p.skus[i] AND NOT s.xml AND s.node IS NULL
        WHERE p.cycle_id=:cid AND jsonb_typeof(p.branches->(i-1))='array'
     ), mapped AS (
-       SELECT sku,min(node) node FROM paths LEFT JOIN names USING(path) WHERE cardinality(path)>0
+       SELECT sku,min(node) node FROM paths LEFT JOIN vi_paths USING(full_path) WHERE full_path<>''
        GROUP BY sku HAVING count(node)=count(*) AND count(DISTINCT node)=1
     ) UPDATE vi_scope s SET node=m.node FROM mapped m WHERE s.cycle_id=:cid AND s.sku=m.sku AND s.node IS NULL"""),
         ctx,
