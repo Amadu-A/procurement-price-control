@@ -1,11 +1,11 @@
 # app/domain/specification_quantities.py
-"""Единица продажи, ценовая база и округление партий для одной строки спецификации."""
+"""Общая партия спецификации и плана закупки. Ценовая база не задаёт кратность."""
 
 import re
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
+from math import lcm
 
-from app.domain.pricing import commercial_quantity, informational_pack
 from app.domain.xlsx_profile import header_key, normalize_unit
 
 ONE = Decimal(1)
@@ -23,6 +23,7 @@ _PACKS = {
     "катушка": "катушка",
     "короб": "коробка",
     "коробка": "коробка",
+    "кор": "коробка",
     "кор.": "коробка",
     "пачка": "пачка",
     "рул.": "рулон",
@@ -46,6 +47,12 @@ def number(value) -> Decimal | None:
         return value if value.is_finite() and 0 < value <= Decimal("1e16") else None
     except (InvalidOperation, ValueError):
         return None
+
+
+def money(value: Decimal) -> Decimal:
+    with localcontext() as precision:
+        precision.prec = max(precision.prec, value.adjusted() + 4)
+        return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def display(value: Decimal) -> str:
@@ -75,21 +82,86 @@ def unit(value) -> str:
     return _PACKS.get(name, name)
 
 
-@dataclass(frozen=True)
+def informational_pack(offer: dict) -> bool:
+    """Для розницы за штуку размер транспортной коробки сам по себе не задаёт кратность."""
+    terms = offer.get("source_terms") or {}
+    if "pack_informational" in terms:
+        return bool(terms["pack_informational"])
+    return bool(
+        terms.get("retail_only")
+        and offer.get("pack_quantity")
+        and unit(offer.get("price_unit")) == "шт."
+        and number(offer.get("price_quantity")) == ONE
+    )
+
+
+def _quantity(value, label: str) -> Decimal:
+    result = number(value)
+    if not result or result.normalize().as_tuple().exponent < -8:
+        raise PriceUnavailable(f"{label} не подтверждён или выходит за точность учёта")
+    return result
+
+
+def commercial_quantity(quantity: Decimal, offer: dict) -> Decimal:
+    """Минимум и все обязательные шаги в одной единице, кратность отсчитывается от нуля."""
+    minimum = offer.get("minimum_order_quantity")
+    if minimum is not None:
+        quantity = max(quantity, _quantity(minimum, "Минимальный заказ"))
+    steps = []
+    if not informational_pack(offer) and offer.get("pack_quantity") is not None:
+        steps.append(_quantity(offer["pack_quantity"], "Размер упаковки"))
+    if offer.get("order_increment") is not None:
+        steps.append(_quantity(offer["order_increment"], "Шаг заказа"))
+    if not steps:
+        return quantity
+    scale = Decimal(100_000_000)
+    step = Decimal(lcm(*(int(inc * scale) for inc in steps))) / scale
+    return (quantity / step).to_integral_value(rounding=ROUND_CEILING) * step
+
+
+@dataclass(frozen=True, kw_only=True)
 class OrderUnits:
-    label: str
+    """Партия, покрытие в единицах запроса и количество в единицах тарифа."""
+
+    supplier_unit: str
     quantity: Decimal
     pack: Decimal | None
+    content_unit: str | None
     actual: Decimal
     surplus: Decimal
-    price_factor: Decimal
+    tariff_quantity: Decimal
+    tariff_unit: str
+    basis: Decimal
     note: str | None
     converted: bool
+    describe_pack: bool = False
+    package_price: Decimal | None = None
+    listed: Decimal | None = None
+
+    @property
+    def label(self) -> str:
+        if self.describe_pack:
+            return f"{self.supplier_unit} ({display(self.pack)} {self.content_unit})"
+        return self.supplier_unit
+
+    @property
+    def price_factor(self) -> Decimal:
+        """Множитель для отображения цены за единицу продажи."""
+        if self.package_price:
+            return self.package_price / self.listed
+        return self.tariff_quantity / self.quantity / self.basis
+
+    def cost(self, price: Decimal, *, fixed: bool = False) -> Decimal:
+        """Сначала умножаем, чтобы периодическая дробь в цене единицы не исказила итог."""
+        if self.package_price and not fixed:
+            return self.quantity * self.package_price * price / self.listed
+        return price * self.tariff_quantity / self.basis
 
 
 def parameters(offer: dict) -> dict[str, list]:
     result = {}
-    for field in offer.get("catalog_parameters") or []:
+    fields = offer.get("catalog_parameters") or []
+    for field in [fields] if isinstance(fields, dict) else fields:
         if isinstance(field, dict) and field.get("name") and field.get("value"):
             result.setdefault(str(field["name"]).casefold().strip(), []).append(field)
     return result
@@ -224,7 +296,7 @@ def package(
             if unit(field.get("unit")) == "м":
                 counts.add((number(field["value"]), "м"))
     structured = number(offer.get("pack_quantity"))
-    product_unit = unit(offer.get("source_unit") or offer.get("product_unit") or price_unit)
+    product_unit = unit(offer.get("source_unit", offer.get("product_unit")) or price_unit)
     if structured:
         if counts and any(n != structured for n, _ in counts):
             raise PriceUnavailable("Размер упаковки в коммерческих данных и описании различается")
@@ -238,51 +310,114 @@ def package(
     return kind, size, content
 
 
+def _whole(
+    wanted,
+    offer,
+    basis,
+    kind,
+    size,
+    content,
+    *,
+    request_pack=False,
+    price_per_content=False,
+    note=None,
+    describe=False,
+    package_price=None,
+):
+    """Перевод в единицы тарифа до применения минимума, кратности и проверки наличия."""
+    size = _quantity(size, "Размер упаковки")
+    if price_per_content:
+        amount = wanted * size if request_pack else wanted
+        tariff = commercial_quantity(amount, {**offer, "pack_quantity": size, "source_terms": {}})
+        count = tariff / size
+    else:
+        amount = wanted if request_pack else wanted / size
+        tariff = count = commercial_quantity(
+            amount, {**offer, "pack_quantity": ONE, "source_terms": {}}
+        )
+    actual = count if request_pack else count * size
+    if not note and actual > wanted:
+        note = "Количество увеличено до допустимой партии."
+    listed = number(offer.get("listed_price"))
+    if package_price is not None and (not listed or not number(package_price)):
+        raise PriceUnavailable("Не подтверждена отдельная цена упаковки или исходная цена")
+    return OrderUnits(
+        supplier_unit=kind,
+        quantity=count,
+        pack=size,
+        content_unit=content,
+        actual=actual,
+        surplus=actual - wanted,
+        tariff_quantity=tariff,
+        tariff_unit=content if price_per_content else unit(offer.get("price_unit")) or kind,
+        basis=basis,
+        note=note,
+        converted=not request_pack or price_per_content,
+        describe_pack=describe,
+        package_price=number(package_price),
+        listed=listed,
+    )
+
+
 def documented_package(wanted, requested, quoted, basis, offer, terms):
-    """Использует подтверждённое содержимое и исходную цену упаковки конкретного предложения."""
+    """Содержимое и отдельная цена упаковки только из выбранного предложения."""
     data = terms.get("package_conversion") or {}
-    size = number(data.get("quantity"))
+    if not isinstance(data, dict):
+        raise PriceUnavailable("Не подтверждён состав упаковки")
     kind, content = unit(data.get("unit")), unit(data.get("content_unit"))
-    piece = number(terms.get("piece_length_m"))
-    if requested == "шт." and quoted == "м" and piece:
-        bought = commercial_quantity(wanted, {"order_increment": ONE})
-        check_stock(offer, bought * piece)
-        return OrderUnits(
-            requested, bought, piece, bought, bought - wanted, piece / basis, None, True
+    if requested == "шт." and quoted == "м" and terms.get("piece_length_m") is not None:
+        size = _quantity(terms["piece_length_m"], "Размер отрезка")
+        return _whole(
+            wanted, offer, basis, requested, size, quoted, request_pack=True, price_per_content=True
         )
-    if not size or not kind or not content:
+    if not data:
         return None
+    if requested == quoted == content and kind != content:
+        return None
+    if not kind or not content or kind == content:
+        raise PriceUnavailable("Не подтверждены единицы упаковки и содержимого")
+    size = _quantity(data.get("quantity"), "Размер упаковки")
+    if offer.get("pack_quantity") is not None and number(offer["pack_quantity"]) != size:
+        raise PriceUnavailable("Размер упаковки в коммерческих данных и описании различается")
     if requested == kind and quoted == content:
-        # Покупатель явно запросил упаковки. В исходной единице доступна также покупка без округления.
-        bought = commercial_quantity(
-            wanted * size, {**offer, "pack_quantity": size, "source_terms": {}}
-        )
-        count = bought / size
-        check_stock(offer, bought)
-        factor = size / basis
-        package_price, listed = number(data.get("price")), number(offer.get("listed_price"))
-        if package_price and listed:
-            factor = package_price / listed
-        return OrderUnits(kind, count, size, count, count - wanted, factor, None, True)
-    if requested == content and quoted == kind:
-        count = commercial_quantity(
-            wanted / size, {**offer, "pack_quantity": ONE, "source_terms": {}}
-        )
-        check_stock(offer, count)
-        return OrderUnits(
+        return _whole(
+            wanted,
+            offer,
+            basis,
             kind,
-            count,
             size,
-            count * size,
-            count * size - wanted,
-            ONE / basis,
-            f"Цена за целую упаковку по {display(size)} {content}.",
-            True,
+            content,
+            request_pack=True,
+            price_per_content=True,
+            package_price=data.get("price"),
         )
+    if requested in (kind, content) and quoted == kind:
+        return _whole(
+            wanted,
+            offer,
+            basis,
+            kind,
+            size,
+            content,
+            request_pack=requested == kind,
+            note=f"Цена за целую упаковку по {display(size)} {content}.",
+        )
+    if requested != quoted:
+        raise PriceUnavailable("Единицы потребности и тарифа не соответствуют пересчёту упаковки")
     return None
 
 
-def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderUnits:
+def order_units(
+    row: dict, offer: dict, *, catalog_unit: bool = False, validate_stock: bool = True
+) -> OrderUnits:
+    """Для спецификации дефицит исключает тариф. В плане он блокирует сравнение отдельно."""
+    result = _order_units(row, offer, catalog_unit=catalog_unit)
+    if validate_stock:
+        check_stock(offer, result.tariff_quantity)
+    return result
+
+
+def _order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderUnits:
     wanted = number(row["quantity"])
     requested = unit(row["unit"])
     if not wanted or not requested:
@@ -294,7 +429,7 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
     basis = number(offer.get("price_quantity"))
     if not quoted and xml_unit and catalog_unit:
         quoted, basis = xml_unit, ONE
-    if not quoted or not basis:
+    if not quoted or not basis or basis.normalize().as_tuple().exponent < -8:
         raise PriceUnavailable(
             "Не подтверждена единица цены или количество, за которое указана цена"
         )
@@ -354,29 +489,30 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
             raise PriceUnavailable("Длины отрезка в источнике противоречат друг другу")
         if lengths and not (offer.get("pack_quantity") or terms.get("package_conversion")):
             size = next(iter(lengths))
-            count = commercial_quantity(wanted / size, {**offer, "pack_quantity": ONE})
-            check_stock(offer, count)
-            return OrderUnits(
+            return _whole(
+                wanted,
+                offer,
+                basis,
                 "шт.",
-                count,
                 size,
-                count * size,
-                count * size - wanted,
-                ONE / basis,
-                f"Цена за отрезок {display(size)} м. Проверьте раскрой.",
-                True,
+                "м",
+                note=f"Цена за отрезок {display(size)} м. Проверьте раскрой.",
             )
-    if requested != quoted and (terms.get("package_conversion") or terms.get("piece_length_m")):
+    if terms.get("package_conversion") or terms.get("piece_length_m"):
         converted = documented_package(wanted, requested, quoted, basis, offer, terms)
         if converted is not None:
             return converted
     informational = informational_pack(offer)
+    if requested == quoted and quoted in _PACKS.values() and informational:
+        return same_units(wanted, requested, offer, basis, pack_step=ONE)
     if requested == quoted and (
-        informational or (quoted == "м" and not offer.get("pack_quantity"))
+        informational or (quoted == "м" and offer.get("pack_quantity") is None)
     ):
         return same_units(wanted, requested, offer, basis, pack_step=None)
-    if informational:
+    if informational and quoted not in _PACKS.values():
         raise PriceUnavailable("Количество в упаковке указано справочно, пересчёт не подтверждён")
+    if offer.get("pack_quantity") is not None:
+        _quantity(offer["pack_quantity"], "Размер упаковки")
     kind, size, content = package(offer, params, quoted, requested)
     if (
         offer.get("source_kind") == "openapi"
@@ -405,53 +541,37 @@ def order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> OrderU
         pack_price == kind
         and size
         and basis == size
-        and unit(offer.get("source_unit") or offer.get("product_unit")) == content
+        and unit(offer.get("source_unit", offer.get("product_unit"))) == content
     )
     if container and (
         requested == kind or (requested == "шт." and content != "шт." and quoted == "шт.")
     ):
         if legacy:
-            bought = commercial_quantity(wanted * size, {**offer, "pack_quantity": size})
-            check_stock(offer, bought)
-            count = bought / size
-            note = "Количество увеличено до допустимой партии." if count > wanted else None
-            return OrderUnits(requested, count, size, count, count - wanted, ONE, note, False)
-        return same_units(wanted, requested, offer, basis, pack_step=ONE, size=size)
+            return _whole(
+                wanted, offer, basis, kind, size, content, request_pack=True, price_per_content=True
+            )
+        return same_units(
+            wanted, requested, offer, basis, pack_step=ONE, size=size, content=content
+        )
+    if not kind and size == ONE and requested == quoted == content:
+        return same_units(wanted, requested, offer, basis, pack_step=ONE)
     if container and not size:
         raise PriceUnavailable(f"Не подтверждён размер упаковки «{kind}» в единицах «{requested}»")
     if size and (kind or offer.get("pack_quantity")) and requested == content:
-        label = f"{kind or 'упак.'} ({display(size)} {content})"
-        if container:
-            # У прежних прайсов цена упаковки могла быть выражена за N единиц содержимого.
-            factor = ONE if legacy else ONE / basis
-            if legacy:
-                bought = commercial_quantity(wanted, {**offer, "pack_quantity": size})
-                count = bought / size
-                stock_used = bought
-            else:
-                terms = {**offer, "pack_quantity": ONE}
-                count = commercial_quantity(wanted / size, terms)
-                stock_used = count
-        elif quoted == content:
-            factor = size / basis
-            bought = commercial_quantity(wanted, {**offer, "pack_quantity": size})
-            count = bought / size
-            stock_used = bought
-        else:
+        if not container and quoted != content:
             raise PriceUnavailable(
                 f"Единица цены «{quoted}» не соответствует содержимому упаковки «{content}»"
             )
-        check_stock(offer, stock_used)
-        actual = count * size
-        return OrderUnits(
-            label,
-            count,
+        return _whole(
+            wanted,
+            offer,
+            basis,
+            kind or "упак.",
             size,
-            actual,
-            actual - wanted,
-            factor,
-            f"Продажа целыми упаковками по {display(size)} {content}.",
-            True,
+            content,
+            price_per_content=legacy or not container,
+            describe=True,
+            note=f"Продажа целыми упаковками по {display(size)} {content}.",
         )
     if quoted != requested:
         if kind or quoted in _PACKS.values():
@@ -474,13 +594,24 @@ def check_stock(offer: dict, count: Decimal) -> None:
         raise PriceUnavailable("Остатка поставщика недостаточно для необходимой партии")
 
 
-def same_units(wanted, requested, offer, basis, *, pack_step, size=None):
-    terms = {**offer, "pack_quantity": pack_step}
+def same_units(wanted, requested, offer, basis, *, pack_step, size=None, content=None):
+    terms = {**offer, "pack_quantity": pack_step, "source_terms": {}}
     bought = commercial_quantity(wanted, terms)
-    check_stock(offer, bought)
     note = (
         "Количество увеличено до минимальной партии или кратности заказа."
         if bought > wanted
         else None
     )
-    return OrderUnits(requested, bought, size, bought, bought - wanted, ONE / basis, note, False)
+    return OrderUnits(
+        supplier_unit=requested,
+        quantity=bought,
+        pack=size,
+        content_unit=content,
+        actual=bought,
+        surplus=bought - wanted,
+        tariff_quantity=bought,
+        tariff_unit=requested,
+        basis=basis,
+        note=note,
+        converted=False,
+    )

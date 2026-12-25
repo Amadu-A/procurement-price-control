@@ -1,43 +1,30 @@
 # app/domain/pricing.py
 """Детерминированные цены, скидки и пересчёт упаковок."""
 
+from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_CEILING, Decimal
-from math import lcm
+from decimal import Decimal
 from typing import Any
 
 from app.domain import currency as fx_rates
 from app.domain import valtec
-from app.domain.xlsx_profile import normalize_unit
+from app.domain.specification_quantities import (
+    OrderUnits,
+    PriceUnavailable,
+    check_stock,
+    money,
+    number,
+    order_units,
+)
+from app.domain.specification_quantities import (
+    commercial_quantity as commercial_quantity,
+)
+from app.domain.specification_quantities import (
+    unit as normalize_unit,
+)
 
 ZERO = Decimal(0)
 HUNDRED = Decimal(100)
-SCALE = Decimal(100_000_000)
-
-
-def informational_pack(offer: dict) -> bool:
-    """Для розницы за штуку размер транспортной коробки сам по себе не задаёт кратность."""
-    terms = offer.get("source_terms") or {}
-    if "pack_informational" in terms:
-        return bool(terms["pack_informational"])
-    return bool(
-        terms.get("retail_only")
-        and offer.get("pack_quantity")
-        and normalize_unit(offer.get("price_unit") or "") == "шт."
-        and offer.get("price_quantity") == 1
-    )
-
-
-def commercial_quantity(quantity: Decimal, offer: dict) -> Decimal:
-    steps = (
-        ("order_increment",) if informational_pack(offer) else ("pack_quantity", "order_increment")
-    )
-    increments = [offer[k] for k in steps if offer.get(k)]
-    minimum = max(quantity, offer.get("minimum_order_quantity") or ZERO)
-    if not increments:
-        return minimum
-    step = Decimal(lcm(*(int(inc * SCALE) for inc in increments))) / SCALE
-    return (minimum / step).to_integral_value(rounding=ROUND_CEILING) * step
 
 
 def applies(terms: dict, context: dict, day: date) -> bool:
@@ -102,30 +89,105 @@ def discount_candidates(
     return sorted(applicable, key=lambda rule: (-rule["priority"], str(rule["id"])))
 
 
+@dataclass(frozen=True)
+class Tariff:
+    amount: Decimal
+    field: str
+    basis: str
+    rate: Decimal | None
+    source_mode: str
+    comparable: bool
+    warning: str | None = None
+
+
+def tax(offer: dict, field: str, amount: Decimal, desired: str) -> Tariff:
+    selected = offer.get("purchase_price_field")
+    term = (offer.get("vat_by_field") or {}).get(field, {})
+    fallback = ((offer.get("source_terms") or {}).get("vat_by_field") or {}).get(field)
+    if not term and fallback:
+        term = fallback if isinstance(fallback, dict) else {"vat_mode": fallback}
+    mode, rate = term.get("vat_mode"), term.get("vat_rate")
+    if mode is None:
+        if field in ("price_with_vat", "price_without_vat"):
+            mode = "included" if field == "price_with_vat" else "excluded"
+            if offer.get("vat_mode") == "no_vat":
+                mode = "no_vat"
+            rate = offer.get("vat_rate")
+        elif offer.get("source_kind") != "openapi" and (
+            selected == field
+            or (
+                not selected
+                and field in ("retail_price", "wholesale_price", "listed_price")
+                and sum(
+                    offer.get(k) is not None
+                    for k in (
+                        "retail_price",
+                        "wholesale_price",
+                        "listed_price",
+                        "price_without_vat",
+                        "price_with_vat",
+                    )
+                )
+                == 1
+            )
+            or (field == "listed_price" and selected in (None, "purchase_price", "listed_price"))
+        ):
+            mode, rate = offer.get("vat_mode"), offer.get("vat_rate")
+    mode = mode or "unknown"
+    rate = Decimal(str(rate)) if rate is not None else None
+    target = "without_vat" if desired == "without_vat" else "with_vat"
+    basis = {"included": "with_vat", "excluded": "without_vat", "no_vat": "no_vat"}.get(
+        mode, "unknown"
+    )
+    comparable = basis in (target, "no_vat")
+    warning = None
+    if not comparable and rate is not None and basis != "unknown":
+        multiplier = 1 + rate / HUNDRED
+        amount = amount * multiplier if target == "with_vat" else amount / multiplier
+        basis, comparable = target, True
+    if not comparable:
+        warning = (
+            "Ставка НДС неизвестна, указана исходная цена без НДС."
+            if basis == "without_vat"
+            else "Ставка неизвестна, указана исходная цена с НДС."
+            if basis == "with_vat"
+            else "Налоговые условия выбранной цены неизвестны."
+        )
+    return Tariff(amount, field, basis, rate, mode, comparable, warning)
+
+
 def apply_discounts(
     subtotal: Decimal,
-    purchase: Decimal,
-    basis_quantity: Decimal,
+    units: OrderUnits,
     rules: list[dict],
-) -> tuple[Decimal, list[str], bool]:
+    offer: dict,
+    field: str,
+    desired: str,
+) -> tuple[Decimal, list[str], bool, Tariff | None]:
+    """Денежная скидка относится к исходному тарифу, окончательная цена имеет свой НДС."""
     if not rules:
-        return subtotal, [], False
+        return subtotal, [], False, None
     if len(rules) > 1 and any(rule["stacking_mode"] == "exclusive" for rule in rules):
         if rules[0]["priority"] == rules[1]["priority"]:
-            return subtotal, [], True
+            return subtotal, [], True, None
         rules = rules[:1]
+    fixed = [r for r in rules if r["discount_type"] == "fixed_price"]
+    if fixed:
+        if len({r["discount_value"] for r in fixed}) > 1:
+            raise PriceUnavailable("В соглашениях указаны разные окончательные договорные цены")
+        rule = fixed[0]
+        tariff = tax(offer, "contract_price", rule["discount_value"], desired)
+        return units.cost(tariff.amount, fixed=True), [str(rule["id"])], False, tariff
     result = subtotal
     for rule in rules:
         value = rule["discount_value"]
         match rule["discount_type"]:
             case "percentage":
                 result *= 1 - value / HUNDRED
-            case "fixed_price":
-                result = value * purchase / basis_quantity
             case "fixed_amount":
-                result -= value
+                result -= tax(offer, field, value, desired).amount
         result = max(ZERO, result)
-    return result, [str(rule["id"]) for rule in rules], False
+    return result, [str(rule["id"]) for rule in rules], False, None
 
 
 def conditional_amount(offer: dict, context: dict) -> Decimal | None:
@@ -150,6 +212,31 @@ def needs_public_retail(offer: dict, context: dict) -> bool:
     )
 
 
+def plan_units(quantity: Decimal, unit: str | None, offer: dict) -> OrderUnits | str:
+    """Сохраняем отказ на уровне строки, чтобы остальные позиции остались в расчёте."""
+    try:
+        return order_units(dict(quantity=quantity, unit=unit), offer, validate_stock=False)
+    except PriceUnavailable as error:
+        return str(error)
+
+
+def _conversion(offer: dict, batch: OrderUnits | None) -> dict:
+    """В снимке остаются и основания округления, даже если итоговая сумма не изменилась."""
+    terms = offer.get("source_terms") or {}
+    return {
+        "source_unit": offer.get("source_unit", offer.get("product_unit")),
+        "pack_quantity": offer.get("pack_quantity"),
+        "pack_informational": terms.get("pack_informational"),
+        "package_conversion": terms.get("package_conversion"),
+        "piece_length_m": terms.get("piece_length_m"),
+        "minimum_order_quantity": offer.get("minimum_order_quantity"),
+        "order_increment": offer.get("order_increment"),
+        "tariff_quantity": batch.tariff_quantity if batch else None,
+        "tariff_unit": batch.tariff_unit if batch else None,
+        "price_bases": batch.tariff_quantity / batch.basis if batch else None,
+    }
+
+
 def estimate(
     quantity: Decimal,
     unit: str | None,
@@ -158,12 +245,22 @@ def estimate(
     rules: list[dict],
     *,
     supplier_subtotal: Decimal | None = None,
+    order: OrderUnits | str | None = None,
 ) -> dict[str, Any]:
     offer = fx_rates.for_calculation(offer, context)
     if amount := conditional_amount(offer, context):
         offer = {**offer, "listed_price": amount, "discount_included": True}
-    purchase = commercial_quantity(quantity, offer)
+    order = plan_units(quantity, unit, offer) if order is None else order
+    batch = order if isinstance(order, OrderUnits) else None
+    purchase = batch.actual if batch else None
     missing = []
+    if isinstance(order, str):
+        missing.append(order)
+    else:
+        try:
+            check_stock(offer, order.tariff_quantity)
+        except PriceUnavailable:
+            missing.append("Недостаточно доступного количества")
     terms = offer.get("source_terms") or {}
     if offer.get("vi_unconfirmed"):
         missing.append("Не подтверждено при последнем обновлении")
@@ -171,19 +268,19 @@ def estimate(
         missing.append("Упаковка и кратность заказа не подтверждены")
     if not applies(offer, context, context["date"]):
         missing.append("Условия предложения не подходят к потребности")
-    if (
-        not unit
-        or not offer.get("product_unit")
-        or unit.casefold() != offer["product_unit"].casefold()
+    source_unit = normalize_unit(offer.get("source_unit", offer.get("product_unit")))
+    if batch and (
+        not source_unit
+        or (not batch.converted and not batch.pack and source_unit != normalize_unit(unit))
     ):
         missing.append("Единицы товара и потребности не подтверждены")
-    terms = offer.get("source_terms") or {}
     if (
-        offer.get("available_quantity") is not None
-        and purchase > offer["available_quantity"]
-        and not (terms.get("vi_products") and terms.get("order"))
+        terms.get("adl")
+        and batch
+        and normalize_unit((terms.get("chosen") or {}).get("unit")) != batch.tariff_unit
     ):
-        missing.append("Недостаточно доступного количества")
+        missing.append("Единица тарифа АДЛ не соответствует партии")
+        batch = purchase = None
     if offer.get("required_delivery_date"):
         lead = offer.get("lead_time_days")
         if lead is None or (offer["required_delivery_date"] - context["date"]).days < lead:
@@ -196,24 +293,23 @@ def estimate(
         api_catalog
         and wholesale is not None
         and offer.get("quote_seen")
+        and offer.get("region_id")
         and offer.get("quote_region") == offer.get("region_id")
+        and (
+            "quote_sku" not in offer
+            or (offer.get("sku") and str(offer["quote_sku"]) == str(offer["sku"]))
+        )
+        and ("observed_wholesale" not in offer or number(offer["observed_wholesale"]) == wholesale)
     )
     chosen_wholesale = wholesale is not None and (
         confirmed_api or offer.get("purchase_price_field") == "wholesale_price"
     )
     if api_catalog and not confirmed_api:
         missing.append("Договорная оптовая цена для региона не подтверждена")
-    base = None if api_catalog and not confirmed_api else offer.get("price_quantity")
-    if (
-        confirmed_api
-        and base
-        and unit
-        and offer.get("price_unit")
-        and normalize_unit(unit) != normalize_unit(offer["price_unit"])
-    ):
-        missing.append("Единица цены отличается от единицы потребности")
-    if not base or not offer.get("price_unit"):
-        missing.append("Не указано количество, к которому относится цена")
+    base = offer.get("price_quantity")
+    if api_catalog and not confirmed_api:
+        batch = None
+        purchase = None
     field = (
         "price_without_vat" if context["tax_comparison_mode"] == "without_vat" else "price_with_vat"
     )
@@ -273,12 +369,23 @@ def estimate(
     ):
         missing.append(terms.get("currency_assumption") or "Закупочная цена не подтверждена")
         known_price = price = None
-    goods = known_price * purchase / base if known_price is not None and base else None
+    goods = batch.cost(known_price) if known_price is not None and batch else None
+    discount_base_total = goods
     rule_ids, discount_amount = [], None
     if goods is not None and price is not None:
-        discounts = discount_candidates(rules, offer, context, purchase, goods, supplier_subtotal)
+        discounts = discount_candidates(
+            rules, offer, context, batch.tariff_quantity, goods, supplier_subtotal
+        )
         if discounts and offer.get("discount_included") is False:
-            total, rule_ids, ambiguous = apply_discounts(goods, purchase, base, discounts)
+            try:
+                total, rule_ids, ambiguous, fixed = apply_discounts(
+                    goods, batch, discounts, offer, basis_field, context["tax_comparison_mode"]
+                )
+            except PriceUnavailable as error:
+                missing.append(str(error))
+                total, ambiguous, fixed = goods, False, None
+            if fixed and not fixed.comparable and fixed.source_mode != "unknown":
+                missing.append("Налоговая база договорной цены не подтверждена")
             if ambiguous:
                 missing.append("Порядок применения скидок неоднозначен")
             discount_amount = goods - total
@@ -321,12 +428,22 @@ def estimate(
             fx = None
     if currency and fx is None:
         missing.append("Не указан курс валюты")
+    if goods is not None:
+        goods = money(goods)
     return {
         "purchase_quantity": purchase,
-        "excess_quantity": purchase - quantity,
+        "excess_quantity": batch.surplus if batch else None,
+        "supplier_quantity": batch.quantity if batch else None,
+        "supplier_unit": batch.supplier_unit if batch else None,
+        "pack_size": batch.pack if batch else None,
+        "pack_content_unit": batch.content_unit if batch else None,
+        "price_unit": offer.get("price_unit"),
+        "quantity_note": batch.note if batch else None,
+        "conversion": _conversion(offer, batch),
         "allocated_quantity": quantity,
         "currency": currency,
         "goods_total": goods,
+        "discount_base_total": discount_base_total if goods is not None else None,
         "discount_amount": discount_amount,
         "discount_rule_ids": rule_ids,
         "unit_price": goods / purchase if goods is not None else None,

@@ -111,7 +111,9 @@ def test_partial_estimate_does_not_invent_vat_and_fx(context, offer):
         context,
         [],
     )
-    assert partial["goods_total"] == 1000
+    assert partial["source_price"] == 1000
+    assert partial["goods_total"] is partial["unit_price"] is None
+    assert any("пересчёт" in reason for reason in partial["missing"])
     assert partial["goods_comparison"] is None
     assert len(partial["missing"]) == 3
     context.update(rates={"USD": {"value": "100", "date": "2026-12-04"}})

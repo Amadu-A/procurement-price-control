@@ -1,13 +1,68 @@
 // app/presentation/static/procurement.js
 import {api, element, formValues, message, withFeedback} from "./api.js";
 
+const decimal = new Intl.NumberFormat("ru-RU", {maximumFractionDigits: 8});
+const money = new Intl.NumberFormat("ru-RU", {minimumFractionDigits: 2, maximumFractionDigits: 8});
+const plurals = new Intl.PluralRules("ru-RU");
+const cases = {
+    "коробка": ["коробка", "коробки", "коробок"],
+    "бухта": ["бухта", "бухты", "бухт"],
+    "бобина": ["бобина", "бобины", "бобин"],
+    "катушка": ["катушка", "катушки", "катушек"],
+    "рулон": ["рулон", "рулона", "рулонов"],
+    "пачка": ["пачка", "пачки", "пачек"],
+};
+
+function amount(value, code) {
+    if (value == null) return "—";
+    const currency = code === "RUB" ? "₽" : code;
+    return [money.format(value), currency].filter(Boolean).join(" ");
+}
+
+function quantity(value, unit) {
+    if (value == null) return "—";
+    const kind = plurals.select(value);
+    const label = cases[unit]?.[kind === "one" ? 0 : kind === "few" ? 1 : 2] ?? unit;
+    return [decimal.format(value), label].filter(Boolean).join(" ");
+}
+
+function tariff(price, priceQuantity, priceUnit, currency) {
+    if (price == null) return "Цена не указана";
+    const basis = Number(priceQuantity) > 0 && priceUnit ? " за " + quantity(priceQuantity, priceUnit) : "";
+    return amount(price, currency) + basis;
+}
+
+export function previewLine(line, comparisonCurrency) {
+    const required = quantity(line.allocated_quantity, line.unit_code);
+    const ordered = quantity(line.supplier_quantity, line.supplier_unit);
+    const parts = ["Требуется " + required];
+    if (line.purchase_quantity == null) {
+        parts.push("Количество заказа не определено");
+    } else {
+        const content = line.pack_size && line.pack_content_unit
+            ? " по " + quantity(line.pack_size, line.pack_content_unit) : "";
+        parts.push("Заказать " + ordered + content);
+        if (content || line.supplier_unit !== line.unit_code || Number(line.excess_quantity) > 0) {
+            parts.push("Получим " + quantity(line.purchase_quantity, line.unit_code));
+            parts.push("Излишек " + quantity(line.excess_quantity, line.unit_code));
+        }
+    }
+    parts.push("Товар " + amount(line.goods_total, line.currency));
+    if (line.goods_total == null || line.pack_size || Number(line.source_price_quantity) !== 1) {
+        parts.push("Тариф " + tariff(line.source_price, line.source_price_quantity,
+            line.conversion?.tariff_unit || line.price_unit, line.currency));
+    }
+    parts.push("Сопоставимая стоимость " + amount(line.comparison_total, comparisonCurrency));
+    return parts.join(" · ");
+}
+
 function candidateRow(candidate) {
     const row = element("tr");
     row.dataset.candidate = candidate.id;
     row.dataset.supplier = candidate.supplier_id ?? "";
     row.append(element("td", candidate.supplier_name + " · " + candidate.name));
-    row.append(element("td", [candidate.price_with_vat ?? "Цена не указана", candidate.currency,
-        candidate.price_unit, candidate.pack_quantity ? "упаковка " + candidate.pack_quantity : ""].filter(Boolean).join(" ")));
+    row.append(element("td", tariff(candidate.price_with_vat, candidate.price_quantity,
+        candidate.price_unit, candidate.currency)));
     for (const [field, label, type] of [["quantity", "Распределённое количество", "number"],
         ["excess", "Подтверждаю излишек", "checkbox"], ["delivery", "Доставка поставщика", "number"]]) {
         const cell = element("td");
@@ -111,9 +166,8 @@ export function initializeProcurement() {
                 const block = element("article");
                 block.append(element("h3", plan.supplier_name));
                 for (const line of plan.lines) {
-                    block.append(element("p", "Закупка " + line.purchase_quantity + " · " +
-                        "излишек " + line.excess_quantity + " · товар " + (line.goods_total ?? "—") +
-                        " " + (line.currency ?? "") + " · сопоставимая стоимость " + (line.comparison_total ?? "—")));
+                    block.append(element("p", previewLine(line, data.comparison_currency)));
+                    if (line.quantity_note) block.append(element("p", line.quantity_note));
                     if (line.missing.length) block.append(element("p", line.missing.join(". ")));
                 }
                 if (plan.missing_onec_fields.length) block.append(element("p", "Для 1С: " + plan.missing_onec_fields.join(", ")));

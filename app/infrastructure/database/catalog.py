@@ -125,10 +125,18 @@ def undated_price(listed):
     ).label("undated_price")
 
 
-def price_observations(owner, at=None, *, specification=False):
+def price_observations(owner, at=None, *, specification=False, current_version=False):
     """Последняя исходная строка прайса и независимый ответ products на момент чтения."""
     raw = observations.c.original_payload
     conditions = [observations.c.offer_id == owner.c.id, observations.c.is_primary]
+    if current_version:
+        # В плане нельзя заимствовать фасовку даже из прежней версии этого предложения.
+        conditions.extend(
+            (
+                observations.c.source_id == owner.c.source_id,
+                observations.c.offer_version_id == owner.c.current_version_id,
+            )
+        )
     if at is not None:
         conditions.append(observations.c.observed_at <= at)
     else:
@@ -187,6 +195,14 @@ def price_observations(owner, at=None, *, specification=False):
             raw["quote_region_id"].astext.label("quote_region"),
             raw["products"]["deliveryDates"].label("delivery_dates"),
             raw["products"]["productCode"].astext.label("quote_article"),
+            *(
+                [
+                    raw["products"]["unit"].astext.label("quote_unit"),
+                    raw["products"]["technicalSpecifications"].label("quote_parameters"),
+                ]
+                if current_version
+                else []
+            ),
             raw["products"]["prices"]["price"].astext.label("observed_wholesale"),
             *(
                 [
@@ -226,7 +242,9 @@ class CurrentPrices:
         self.rate = snapshot
         self.loaded = snapshot is not None
 
-    async def current(self, row: dict, prefix: str = "", *, quantity: Decimal = Decimal(1)) -> dict:
+    async def current(
+        self, row: dict, prefix: str = "", *, quantity: Decimal | None = Decimal(1)
+    ) -> dict:
         terms = row.pop("adl_terms", None) or row.get(prefix + "source_terms")
         details = row.get("source_details") or {}
         if details.get("profile") == "valtec_public":

@@ -5,7 +5,8 @@ from collections import defaultdict
 from decimal import ROUND_HALF_UP, Decimal
 
 from app.domain.catalog import fingerprint, json_value
-from app.domain.pricing import estimate
+from app.domain.pricing import estimate, plan_units
+from app.domain.specification_quantities import OrderUnits
 
 
 def grouped_key(row: dict, context: dict) -> str:
@@ -21,9 +22,18 @@ def grouped_key(row: dict, context: dict) -> str:
     )
 
 
-def calculate(rows: list[dict], rule_groups: dict, context: dict) -> dict:
+def calculate(
+    rows: list[dict],
+    rule_groups: dict,
+    context: dict,
+    *,
+    orders: list[OrderUnits | str] | None = None,
+) -> dict:
+    if orders is None:
+        orders = [plan_units(r["allocated_quantity"], r["unit_code"], r) for r in rows]
     preliminary = [
-        estimate(row["allocated_quantity"], row["unit_code"], row, context, []) for row in rows
+        estimate(row["allocated_quantity"], row["unit_code"], row, context, [], order=order)
+        for row, order in zip(rows, orders, strict=True)
     ]
     supplier_totals = defaultdict(Decimal)
     incomplete = set()
@@ -32,10 +42,10 @@ def calculate(rows: list[dict], rule_groups: dict, context: dict) -> dict:
         if line["goods_total"] is None or line["price_basis"] is None:
             incomplete.add(group)
         else:
-            supplier_totals[group] += line["goods_total"]
+            supplier_totals[group] += line["discount_base_total"]
     groups = defaultdict(list)
     by_supplier = defaultdict(list)
-    for row in rows:
+    for row, order in zip(rows, orders, strict=True):
         group = grouped_key(row, context)
         line = estimate(
             row["allocated_quantity"],
@@ -43,6 +53,7 @@ def calculate(rows: list[dict], rule_groups: dict, context: dict) -> dict:
             row,
             context,
             rule_groups.get(row["supplier_id"], []),
+            order=order,
             supplier_subtotal=None if group in incomplete else supplier_totals[group],
         )
         snapshot = {
@@ -66,7 +77,11 @@ def calculate(rows: list[dict], rule_groups: dict, context: dict) -> dict:
         }
         if row["match_status"] != "exact":
             snapshot["missing"].append("Подтвердите соответствие номенклатуры")
-        if line["excess_quantity"] > 0 and not row["excess_confirmed"]:
+        if (
+            line["excess_quantity"] is not None
+            and line["excess_quantity"] > 0
+            and not row["excess_confirmed"]
+        ):
             snapshot["missing"].append("Подтвердите излишек упаковки")
         groups[group].append(snapshot)
         by_supplier[row["supplier_id"]].append(snapshot)

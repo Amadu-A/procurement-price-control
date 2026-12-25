@@ -14,11 +14,13 @@ from app.domain.adl_pricing import evaluate as evaluate_adl
 from app.domain.fiztech_pricing import evaluate, requested_row
 from app.domain.pricing import (
     HUNDRED,
+    Tariff,
     applies,
     apply_discounts,
     conditional_amount,
     discount_candidates,
     needs_public_retail,
+    tax,
 )
 from app.domain.specification_quantities import (
     OrderUnits,
@@ -28,13 +30,11 @@ from app.domain.specification_quantities import (
     order_units,
     unit,
 )
+from app.domain.specification_quantities import (
+    money as money,
+)
 
-CENT = Decimal(".01")
 ZERO = Decimal(0)
-
-
-def money(value: Decimal) -> Decimal:
-    return value.quantize(CENT, rounding=ROUND_HALF_UP)
 
 
 def unit_amount(value: Decimal | None) -> str | None:
@@ -46,73 +46,6 @@ def unit_amount(value: Decimal | None) -> str | None:
         if cents == value
         else display(value.quantize(Decimal("1e-12"), rounding=ROUND_HALF_UP))
     )
-
-
-@dataclass(frozen=True)
-class Tariff:
-    amount: Decimal
-    field: str
-    basis: str
-    rate: Decimal | None
-    source_mode: str
-    comparable: bool
-    warning: str | None = None
-
-
-def tax(offer: dict, field: str, amount: Decimal, desired: str) -> Tariff:
-    selected = offer.get("purchase_price_field")
-    term = (offer.get("vat_by_field") or {}).get(field, {})
-    fallback = ((offer.get("source_terms") or {}).get("vat_by_field") or {}).get(field)
-    if not term and fallback:
-        term = fallback if isinstance(fallback, dict) else {"vat_mode": fallback}
-    mode, rate = term.get("vat_mode"), term.get("vat_rate")
-    if mode is None:
-        if field in ("price_with_vat", "price_without_vat"):
-            mode = "included" if field == "price_with_vat" else "excluded"
-            if offer.get("vat_mode") == "no_vat":
-                mode = "no_vat"
-            rate = offer.get("vat_rate")
-        elif offer.get("source_kind") != "openapi" and (
-            selected == field
-            or (
-                not selected
-                and field in ("retail_price", "wholesale_price", "listed_price")
-                and sum(
-                    offer.get(k) is not None
-                    for k in (
-                        "retail_price",
-                        "wholesale_price",
-                        "listed_price",
-                        "price_without_vat",
-                        "price_with_vat",
-                    )
-                )
-                == 1
-            )
-            or (field == "listed_price" and selected in (None, "purchase_price", "listed_price"))
-        ):
-            mode, rate = offer.get("vat_mode"), offer.get("vat_rate")
-    mode = mode or "unknown"
-    rate = Decimal(str(rate)) if rate is not None else None
-    target = "without_vat" if desired == "without_vat" else "with_vat"
-    basis = {"included": "with_vat", "excluded": "without_vat", "no_vat": "no_vat"}.get(
-        mode, "unknown"
-    )
-    comparable = basis in (target, "no_vat")
-    warning = None
-    if not comparable and rate is not None and basis != "unknown":
-        multiplier = 1 + rate / HUNDRED
-        amount = amount * multiplier if target == "with_vat" else amount / multiplier
-        basis, comparable = target, True
-    if not comparable:
-        warning = (
-            "Ставка НДС неизвестна, указана исходная цена без НДС."
-            if basis == "without_vat"
-            else "Ставка неизвестна, указана исходная цена с НДС."
-            if basis == "with_vat"
-            else "Налоговые условия выбранной цены неизвестны."
-        )
-    return Tariff(amount, field, basis, rate, mode, comparable, warning)
 
 
 def source_tariffs(offer: dict, context: dict):
@@ -239,7 +172,7 @@ class AdjustedPrice:
 
 
 def apply_agreement(base, kind, units, offer, rules, context, supplier_extra):
-    subtotal = base.amount * units.price_factor * units.quantity
+    subtotal = units.cost(base.amount)
     regular = AdjustedPrice(base, kind, subtotal)
     terms = offer.get("source_terms") or {}
     if (
@@ -254,7 +187,7 @@ def apply_agreement(base, kind, units, offer, rules, context, supplier_extra):
         rules,
         offer,
         context,
-        units.actual,
+        units.tariff_quantity,
         subtotal,
         supplier_extra + subtotal if base.comparable else None,
     )
@@ -268,32 +201,21 @@ def apply_agreement(base, kind, units, offer, rules, context, supplier_extra):
     if not candidates:
         regular.discount_unknown = included is None
         return regular
-    # Денежные скидки относятся к базе соглашения. Фиксированная договорная цена имеет собственный НДС.
-    normalized = []
-    for r in candidates:
-        value = r["discount_value"]
-        if r["discount_type"] == "fixed_amount":
-            value = tax(offer, base.field, value, context["tax_comparison_mode"]).amount
-        normalized.append({**r, "discount_value": value})
-    adjusted, ids, ambiguous = apply_discounts(subtotal, units.quantity, Decimal(1), normalized)
+    adjusted, ids, ambiguous, fixed = apply_discounts(
+        subtotal, units, candidates, offer, base.field, context["tax_comparison_mode"]
+    )
     if ambiguous:
         regular.discount_unknown = True
         regular.warning = "У действующих соглашений совпал приоритет несовместимых правил."
         return regular
-    fixed = [r for r in normalized if str(r["id"]) in ids and r["discount_type"] == "fixed_price"]
     if fixed:
-        if len({r["discount_value"] for r in fixed}) > 1:
-            raise PriceUnavailable("В соглашениях указаны разные окончательные договорные цены")
-        rule = fixed[0]
-        tariff = tax(
-            offer, "contract_price", rule["discount_value"], context["tax_comparison_mode"]
-        )
+        rule = next(r for r in candidates if str(r["id"]) == ids[0])
         return AdjustedPrice(
-            tariff,
+            fixed,
             "contract",
-            tariff.amount * units.price_factor * units.quantity,
+            adjusted,
             agreement_date=rule.get("agreement_date"),
-            rule_ids=(str(rule["id"]),),
+            rule_ids=tuple(ids),
         )
     percent = (subtotal - adjusted) * HUNDRED / subtotal if subtotal else ZERO
     return AdjustedPrice(base, "discounted_" + kind, adjusted, percent, rule_ids=tuple(ids))
@@ -314,12 +236,12 @@ def standalone_contract(row, offer, rules, context, supplier_extra, failure):
     eligible = []
     for r in dated:
         tariff = tax(offer, "contract_price", r["discount_value"], context["tax_comparison_mode"])
-        subtotal = tariff.amount * units.price_factor * units.quantity
+        subtotal = units.cost(tariff.amount, fixed=True)
         if discount_candidates(
             [r],
             offer,
             context,
-            units.actual,
+            units.tariff_quantity,
             subtotal,
             supplier_extra + subtotal if tariff.comparable else None,
         ):
@@ -338,7 +260,7 @@ def standalone_contract(row, offer, rules, context, supplier_extra, failure):
     return units, AdjustedPrice(
         tariff,
         "contract",
-        tariff.amount * units.price_factor * units.quantity,
+        units.cost(tariff.amount, fixed=True),
         agreement_date=rule["agreement_date"],
         rule_ids=(str(rule["id"]),),
     )
@@ -348,7 +270,7 @@ def _adl_offer(row: dict, offer: dict, day: date) -> tuple[dict, str, OrderUnits
     """Цена за единицу зависит от фактической партии и действующего курса, без сетевых обращений."""
     terms = offer["source_terms"]
     units = order_units(row, offer)
-    verdict = evaluate_adl(terms, units.actual, day)
+    verdict = evaluate_adl(terms, units.tariff_quantity, day)
     note = " ".join(filter(None, [verdict["reason"], verdict["warning"]]))
     if not (amount := verdict["amount"]):
         raise PriceUnavailable(note)
@@ -474,7 +396,7 @@ def price_offer(
                 "available_quantity": None,
             }
         units = adl_units or order_units(row, terms, catalog_unit=terms is not offer)
-        discount_base_total = base.amount * units.price_factor * units.quantity
+        discount_base_total = units.cost(base.amount)
         applied = apply_agreement(base, kind, units, offer, rules, context, supplier_extra)
     base, kind, total = applied.tariff, applied.kind, applied.total
     valuation = fx_rates.selected(offer.get("source_terms") or {}, base.field)

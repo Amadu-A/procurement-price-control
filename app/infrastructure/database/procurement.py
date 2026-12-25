@@ -13,7 +13,8 @@ from app.application.procurement import calculate
 from app.application.vi_openapi import MOSCOW
 from app.domain import currency
 from app.domain.catalog import fingerprint, json_value, normalized
-from app.domain.pricing import commercial_quantity
+from app.domain.pricing import plan_units
+from app.domain.specification_quantities import OrderUnits
 from app.infrastructure.database.active_offers import active_offer
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import (
@@ -260,6 +261,7 @@ class ProcurementRepository:
                         versions.c.price_with_vat,
                         versions.c.currency,
                         versions.c.price_unit,
+                        versions.c.price_quantity,
                         versions.c.pack_quantity,
                         mapped_filter.label("mapped")
                         if line["onec_guid"]
@@ -418,7 +420,7 @@ class ProcurementRepository:
             return {"id": ident, "revision": fresh}
 
     async def build_preview(self, conn: AsyncConnection, session: dict, options: dict) -> dict:
-        listed, api = price_observations(offers)
+        listed, api = price_observations(offers, specification=True, current_version=True)
         rows = [
             dict(r)
             for r in (
@@ -449,7 +451,15 @@ class ProcurementRepository:
                         sources.c.kind.label("source_kind"),
                         sources.c.config["region_id"].astext.label("region_id"),
                         offers.c.vi_state["unconfirmed"].as_boolean().label("vi_unconfirmed"),
+                        func.coalesce(api.c.quote_unit, listed.c.source_unit).label("source_unit"),
+                        func.coalesce(listed.c.catalog_parameters, api.c.quote_parameters).label(
+                            "catalog_parameters"
+                        ),
+                        listed.c.vat_by_field,
                         listed.c.purchase_price_field,
+                        offers.c.sku,
+                        api.c.quote_sku,
+                        api.c.observed_wholesale,
                         listed.c.adl_terms,
                         listed.c.price_date,
                         *currency_columns(),
@@ -511,11 +521,11 @@ class ProcurementRepository:
         effective = await self.agreements.effective_rules(conn, {r["supplier_id"] for r in rows})
         prices = CurrentPrices(conn, target=runtime["comparison_currency"])
         prices.day = runtime["date"]
-        rows = [
-            await prices.current(r, quantity=commercial_quantity(r["allocated_quantity"], r))
-            for r in rows
-        ]
-        return calculate(rows, effective, runtime)
+        orders = [plan_units(r["allocated_quantity"], r["unit_code"], r) for r in rows]
+        for i, order in enumerate(orders):
+            quantity = order.tariff_quantity if isinstance(order, OrderUnits) else None
+            rows[i] = await prices.current(rows[i], quantity=quantity)
+        return calculate(rows, effective, runtime, orders=orders)
 
     async def preview(self, ident: UUID, revision: int, options: dict, actor: str) -> dict:
         async with self.engine.begin() as conn:
