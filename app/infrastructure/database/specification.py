@@ -4,7 +4,7 @@
 import re
 from collections import defaultdict
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import wraps
 from uuid import UUID
 
@@ -533,6 +533,8 @@ class SpecificationCatalog:
             nullcontext(connection) if connection is not None else self.engine.connect()
         ) as conn:
             prices = AdlPrices(conn)
+            document_prices = AdlPrices(conn)
+            document_prices.valuation_day = datetime.now(UTC).date()
             for offset in range(0, len(keys), 512):
                 stmt = (
                     select(
@@ -560,6 +562,7 @@ class SpecificationCatalog:
                         undated_price(listed),
                         listed.c.purchase_price_field,
                         listed.c.adl_terms,
+                        offers.c.source_details,
                         listed.c.vat_by_field,
                         listed.c.catalog_parameters,
                         listed.c.source_unit,
@@ -592,7 +595,12 @@ class SpecificationCatalog:
                     # При фиксации решения версия и доступность не меняются до конца транзакции.
                     stmt = stmt.with_for_update(of=offers, read=True)
                 for mapping in (await conn.execute(stmt)).mappings():
-                    row = await prices.current(dict(mapping))
+                    snapshot = (
+                        document_prices
+                        if (mapping.get("source_details") or {}).get("profile") == "gazovik"
+                        else prices
+                    )
+                    row = await snapshot.current(dict(mapping))
                     if (row.get("source_terms") or {}).get("adl"):
                         row["adl_day"] = prices.day
                     row["quote_currency_confirmed"] = (

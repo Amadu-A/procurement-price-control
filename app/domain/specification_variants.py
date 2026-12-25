@@ -100,6 +100,8 @@ def shortlist(extraction: dict) -> list[tuple]:
 
 def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
     """Показываем доступный тариф без суммы при неподтверждённом пересчёте."""
+    if (offer.get("source_terms") or {}).get("valuation"):
+        return calculated or {}
     if (offer.get("source_terms") or {}).get("adl"):
         # У АДЛ цена одной штуки может быть недействительна для этой партии.
         return calculated or {}
@@ -299,6 +301,7 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
         ),
         reasons=check.get("reasons", []) + reasons,
         warnings=tariff.get("warnings", []),
+        **({"valuation": tariff["valuation"]} if tariff.get("valuation") else {}),
     )
     for k in (
         "purchase_price",

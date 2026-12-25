@@ -9,13 +9,14 @@ from openpyxl.utils import column_index_from_string
 
 from app.application.source_ports import SourceFormatError
 from app.domain.catalog import fingerprint, normalized
+from app.domain.gazovik import payment, title
 from app.infrastructure.sources.gazovik_facts import described, read_fields, variant_facts
 from app.infrastructure.sources.gazovik_layout import layouts
 from app.infrastructure.sources.generic import GenericParser, product_row
 from app.infrastructure.sources.matrix_book import cents, finish, flat, grids, money
 from app.infrastructure.sources.santech.rules import prices
 
-VERSION = "gazovik-gas-equipment-v1"
+VERSION = "gazovik-gas-equipment-v2"
 DASH = re.compile(r"^[-–—−\s]+$")
 PAIR = re.compile(r"^([\d\s.,]+)\s*\|\s*([\d\s.,]+)$")
 STATES = ("numeric", "pair", "on_request", "free", "dash")
@@ -240,6 +241,7 @@ def read_item(grid, r, col, group, sub, model, raw, state, notes):
             params["Климатическое исполнение по прайсу"] = (climate, None)
         if "**" in model and "**" in note and "обычном исполнении" in note:
             params["Энергосберегающее исполнение"] = ("нет", None)
+    heading = group
     if grid.title == "КЛАПАНЫ" and "КЭГ-" in model:
         group = "Клапаны электромагнитные КЭГ"
     category = group
@@ -307,7 +309,7 @@ def read_item(grid, r, col, group, sub, model, raw, state, notes):
         ]
     )
     source_values = dict(
-        name=full_name,
+        name=title(heading, full_name),
         unit="компл." if model.lower().startswith("комплект ") else "шт.",
         model=model if col.mode not in ("element", "axial") else None,
         article=code,
@@ -330,8 +332,19 @@ def read_item(grid, r, col, group, sub, model, raw, state, notes):
         )
     row = product_row(source_values, {}, grid.title, r)
     row["source_key"] = identity
+    row["source_details"] = {
+        "profile": "gazovik",
+        "name": full_name,
+        "sheet": grid.title,
+        "row": r,
+        "group": heading,
+        "cell": grid.anchor(r, col.price),
+    }
+    if notes.get("payment_cell") and payment(notes.get("payment")):
+        row["source_details"].update(rule="CBR_EUR_PAYMENT", payment_cell=notes["payment_cell"])
     row["values"]["category_path"] = list(dict.fromkeys([grid.title, category]))
     row["raw"].update(
+        name=full_name,
         param=[dict(name=k, value=v, unit=u) for k, (v, u) in params.items()],
         source_terms={
             "supplier_note": notes["warning"],
@@ -361,16 +374,16 @@ def read_sheet(grid, lanes, checkpoint):
         starts = []
         for r in range(1, grid.height + 1):
             matched = [
-                (len(mark), grid.text(r, at, direct=True), cols)
+                (len(mark), grid.text(r, at, direct=True), cols, at)
                 for at, mark, cols in lane
                 if canonical(grid.text(r, at, direct=True)).startswith(canonical(mark))
             ]
             if matched:
-                _, group, cols = max(matched, key=lambda candidate: candidate[0])
-                starts.append((r, group, cols))
-        for i, (r, group, cols) in enumerate(starts):
+                _, group, cols, at = max(matched, key=lambda candidate: candidate[0])
+                starts.append((r, group, cols, at))
+        for i, (r, group, cols, at) in enumerate(starts):
             blocks.append(
-                (r, starts[i + 1][0] if i + 1 < len(starts) else grid.height + 1, group, cols)
+                (r, starts[i + 1][0] if i + 1 < len(starts) else grid.height + 1, group, cols, at)
             )
     notes = {
         "warning": next(
@@ -398,11 +411,19 @@ def read_sheet(grid, lanes, checkpoint):
     )
     notes["footnotes"] = footnotes
     if grid.title.startswith("MADAS_"):
-        notes["payment"] = next((t for t in footnotes if "Оплата в рублях" in t), "")
+        payment_cells = [
+            (grid.anchor(n, c), flat(v))
+            for n in range(1, grid.height + 1)
+            for c, v in grid.line(n).items()
+            if "оплата в рублях" in flat(v).casefold()
+        ]
+        notes["payment"] = next((t for _, t in payment_cells), "")
+        if len({t for _, t in payment_cells}) == 1:
+            notes["payment_cell"] = payment_cells[0][0]
     cells = {}
     rows = []
     skipped = {}
-    for start, stop, group, cols in blocks:
+    for start, stop, group, cols, at in blocks:
         contexts = {}
         for col in cols:
             if col.mode == "thermo":
@@ -435,6 +456,9 @@ def read_sheet(grid, lanes, checkpoint):
                     # координата остаётся доступной и для нескольких моделей в ячейке.
                     item["sheet"] = f"{grid.title} · {col.model}/{col.price}" + (
                         f" №{ordinal}" if ordinal > 1 else ""
+                    )
+                    item["source_details"].update(
+                        group_cell=grid.anchor(start, at), start=start, stop=stop - 1
                     )
                     item["raw"].update(sheet=grid.title, row=r)
                     rows.append(item)

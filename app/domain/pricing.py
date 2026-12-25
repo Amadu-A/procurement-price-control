@@ -6,6 +6,7 @@ from decimal import ROUND_CEILING, Decimal
 from math import lcm
 from typing import Any
 
+from app.domain import gazovik
 from app.domain.xlsx_profile import normalize_unit
 
 ZERO = Decimal(0)
@@ -157,10 +158,17 @@ def estimate(
     *,
     supplier_subtotal: Decimal | None = None,
 ) -> dict[str, Any]:
+    if (offer.get("source_details") or {}).get("profile") == "gazovik":
+        offer = gazovik.evaluate(offer, context["date"], offer.get("cbr_rate"))
     if amount := conditional_amount(offer, context):
         offer = {**offer, "listed_price": amount, "discount_included": True}
     purchase = commercial_quantity(quantity, offer)
     missing = []
+    terms = offer.get("source_terms") or {}
+    valuation = terms.get("valuation")
+    if valuation:
+        missing.append(terms["assessment"])
+        rules = []
     if offer.get("vi_unconfirmed"):
         missing.append("Не подтверждено при последнем обновлении")
     if not (offer.get("pack_quantity") or offer.get("order_increment")):
@@ -279,6 +287,10 @@ def estimate(
         if currency == context["comparison_currency"]
         else (Decimal(str(rate_record["value"])) if rate_record else None)
     )
+    if valuation:
+        rate_record = None
+        if valuation.get("error") or valuation["day"] != context["date"].isoformat():
+            fx = None
     if currency and fx is None:
         missing.append("Не указан курс валюты")
     return {
@@ -302,6 +314,7 @@ def estimate(
         "source_price_quantity": base,
         "vat_rate": offer.get("vat_rate"),
         "rate": rate_record,
+        **({"valuation": valuation} if valuation else {}),
         "fx": fx,
         "goods_comparison": goods * fx if goods is not None and fx else None,
         "missing": missing,

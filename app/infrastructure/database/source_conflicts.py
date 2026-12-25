@@ -70,12 +70,16 @@ def incoming_row(source, key, row):
     if source.get("adapter") == "adl" and row["raw"].get("adl"):
         # Полное название предназначено для выдачи, диапазон блока не описывает исполнение.
         values = dict(values, name=row["raw"]["name"])
+    if detail := row.get("source_details"):
+        values = dict(values, name=detail["name"])
     facts = known(
         dict(values, param=row["raw"].get("param")) if "ТЭР" in values["name"].upper() else values
     )
     context = {} if values.get("brand") else {"missing_order_brand": True}
     if values["name"] != row["values"]["name"]:
-        context["adl_display"] = row["values"]["name"]
+        context["source_display" if row.get("source_details") else "adl_display"] = row["values"][
+            "name"
+        ]
     return ((source["id"], key), facts, context)
 
 

@@ -12,8 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.application.procurement import calculate
 from app.application.vi_openapi import MOSCOW
+from app.domain import gazovik
 from app.domain.catalog import fingerprint, json_value, normalized
 from app.infrastructure.database.active_offers import active_offer
+from app.infrastructure.database.adl_rates import rate_for
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import like, price_observations
 from app.infrastructure.database.jobs import Conflict, NotFound, log
@@ -403,6 +405,7 @@ class ProcurementRepository:
                         offers.c.supplier_article,
                         offers.c.source_group_path,
                         offers.c.original_name,
+                        offers.c.source_details,
                         suppliers.c.name.label("supplier_name"),
                         suppliers.c.onec_guid.label("supplier_onec_guid"),
                         products.c.manufacturer_id,
@@ -467,6 +470,12 @@ class ProcurementRepository:
         if runtime.get("contract_guid"):
             runtime["contract_guid"] = UUID(str(runtime["contract_guid"]))
         effective = await self.agreements.effective_rules(conn, {r["supplier_id"] for r in rows})
+        if any(
+            gazovik.confirmed(r.get("source_details") or {}, r.get("source_terms") or {})
+            for r in rows
+        ):
+            rate = await rate_for(conn, runtime["date"])
+            rows = [gazovik.evaluate(r, runtime["date"], rate) for r in rows]
         return calculate(rows, effective, runtime)
 
     async def preview(self, ident: UUID, revision: int, options: dict, actor: str) -> dict:

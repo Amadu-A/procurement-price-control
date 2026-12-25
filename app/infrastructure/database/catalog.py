@@ -37,6 +37,7 @@ from app.application.supplier_connections import (
 from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
+from app.domain import gazovik
 from app.domain.adl_offers import evaluated
 from app.domain.catalog import normalized
 from app.domain.catalog_characteristics import visible_attributes
@@ -213,15 +214,20 @@ class AdlPrices:
     def __init__(self, conn: AsyncConnection) -> None:
         self.conn = conn
         self.day: date | None = None
+        self.valuation_day: date | None = None
         self.rate: dict | None = None
 
     async def current(self, row: dict, prefix: str = "") -> dict:
         terms = row.pop("adl_terms", None) or row.get(prefix + "source_terms")
-        if not terms or not terms.get("adl"):
+        details = row.get("source_details") or {}
+        madas = gazovik.confirmed(details, terms or {})
+        if not madas and (not terms or not terms.get("adl")):
             return row
         if self.day is None:
-            self.day = adl_rates.today()
+            self.day = self.valuation_day or adl_rates.today()
             self.rate = await adl_rates.rate_for(self.conn, self.day)
+        if madas:
+            return gazovik.evaluate(row, self.day, self.rate, prefix)
         terms, amount, status = evaluated(terms, self.rate, self.day)
         row[prefix + "source_terms"] = terms
         row[prefix + "price_status"] = status
@@ -326,6 +332,9 @@ def price_options(row, prefix="") -> list[dict]:
             key, value("vat_mode") if tax else "unknown"
         )
         note = []
+        if assessment := source_terms.get("assessment"):
+            label = "Оценка по курсу ЦБ" if currency == "RUB" else "Цена в прайсе"
+            note.append(assessment)
         if not currency:
             note.append("Валюта не указана")
         if mode in (None, "unknown") and key not in {"price_with_vat", "price_without_vat"}:
@@ -366,7 +375,7 @@ def price_options(row, prefix="") -> list[dict]:
     if choices and choices[0]["field"] == "price_with_vat":
         choices[0]["secondary"] = value("price_without_vat")
     if not (
-        (document_date or source_terms.get("single_gross_price"))
+        (document_date or source_terms.get("single_gross_price") or source_terms.get("valuation"))
         and value("vat_mode") == "included"
         and value("listed_price") == value("price_with_vat")
     ):
@@ -1185,6 +1194,7 @@ class Catalog:
                         listed.c.price_region,
                         listed.c.purchase_price_field,
                         listed.c.adl_terms,
+                        offers.c.source_details,
                         api.c.quote_seen,
                         api.c.quote_region,
                         *(versions.c[field] for field in _QUOTE_COLUMNS),
@@ -1291,7 +1301,14 @@ class Catalog:
                 if all(r[key] is not None for r in current):
                     minimum = min(r[key] for r in current)
                     currency = current[0]["currency"]
-                    basis = label
+                    basis = (
+                        "Оценка по курсу ЦБ · " + label
+                        if any(
+                            (r.get("source_terms") or {}).get("valuation") and r[key] == minimum
+                            for r in current
+                        )
+                        else label
+                    )
                     break
         articles = list(
             dict.fromkeys(r["supplier_article"] for r in current if r["supplier_article"])

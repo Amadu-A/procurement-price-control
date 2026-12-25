@@ -25,7 +25,11 @@ async def ensure_rate(engine, timeout: int) -> dict | None:
     async with engine.begin() as conn:
         current = await rate_for(conn, day)
         if current or not await conn.scalar(
-            select(sources.c.id).where(sources.c.adapter == "adl").limit(1)
+            select(sources.c.id)
+            .where(
+                (sources.c.adapter == "adl") | (sources.c.config["parser"].astext == "gazovik_xlsx")
+            )
+            .limit(1)
         ):
             return current
         await conn.execute(select(func.pg_advisory_xact_lock(func.hashtext("procurement/adl/eur"))))

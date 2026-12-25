@@ -647,6 +647,8 @@ class Publisher:
                 "source_group_path": " / ".join(val.get("category_path", [])) or None,
                 "product_url": val.get("info_url"),
             }
+            if row.get("source_details") or source["config"].get("parser") == "gazovik_xlsx":
+                offer_values["source_details"] = row.get("source_details")
             supplement = row.get("vi_state")
             if source["kind"] == "openapi":
                 offer_values.update(vi_state=supplement)

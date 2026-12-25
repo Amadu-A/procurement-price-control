@@ -124,6 +124,7 @@ MENU_FIELDS = (
     "order_allowed",
     "is_estimated",
     "warnings",
+    "valuation",
     "reasons",
     "source_description",
 )

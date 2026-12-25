@@ -374,7 +374,7 @@ class Plan:
 _LOAD = """
 SELECT o.id, o.product_id, o.supplier_id, o.source_id, o.source_item_key,
        o.original_name, o.supplier_article, o.mpn_raw, o.original_brand, o.original_manufacturer,
-       i.facts, i.adl_name
+       i.facts, coalesce(i.adl_name, o.source_details->>'name') AS adl_name
 FROM supplier_offers o
 LEFT JOIN LATERAL (
     SELECT CASE WHEN original_payload->>'adl'='true' THEN original_payload->>'name' END AS adl_name,
@@ -766,6 +766,28 @@ def assign(
             )
 
 
+def _supplier_titles(plan, cards, raw, incoming):
+    """Название после сопоставления. Чужие и исправленные вручную заголовки не меняем."""
+    previous = {(r["source_id"], r["source_item_key"]): r for r in raw}
+    counts = Counter(r["product_id"] for r in raw)
+    for key, _, context in incoming:
+        if not (title := context.get("source_display")):
+            continue
+        pid = plan.targets[key]
+        owner = [str(key[0]), key[1]]
+        old = previous.get(key)
+        card = plan.cards.get(pid) or cards[pid]
+        anchor = card["attributes"].get("identity_anchor")
+        if anchor and anchor != owner:
+            continue
+        if pid in cards:
+            if not old or old["product_id"] != pid or cards[pid]["name"] != old["original_name"]:
+                continue
+            if (not anchor and counts[pid] != 1) or cards[pid]["name"] == title:
+                continue
+        plan.cards.setdefault(pid, card.copy())["name"] = title
+
+
 def _adl_titles(plan, cards, raw, incoming):
     """Показываем заголовок после сопоставления, только на собственной карточке АДЛ."""
     previous = {(r["source_id"], r["source_item_key"]): r for r in raw}
@@ -979,6 +1001,8 @@ class ProductIdentityRepository:
             )
             if source and source.get("adapter") == "adl":
                 _adl_titles(plan, cards, raw, incoming or [])
+            if incoming and any("source_display" in c for _, _, c in incoming):
+                _supplier_titles(plan, cards, raw, incoming)
             return plan
 
         return await asyncio.to_thread(compute), cards

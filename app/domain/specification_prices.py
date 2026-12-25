@@ -8,6 +8,7 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from zoneinfo import ZoneInfo
 
+from app.domain import gazovik
 from app.domain.adl_pricing import evaluate as evaluate_adl
 from app.domain.fiztech_pricing import evaluate, requested_row
 from app.domain.pricing import (
@@ -379,6 +380,17 @@ def price_offer(
     if offer.get("refresh_status") == "withdrawn":
         raise PriceUnavailable("Поставщик отозвал тариф. Актуальной цены нет")
     formula = ""
+    if (offer.get("source_details") or {}).get("profile") == "gazovik":
+        offer = gazovik.evaluate(offer, context["date"], offer.get("cbr_rate"))
+    terms = offer.get("source_terms") or {}
+    valuation = terms.get("valuation")
+    if valuation:
+        if valuation.get("error"):
+            raise PriceUnavailable(terms["assessment"])
+        if valuation["day"] != context["date"].isoformat():
+            raise PriceUnavailable("Дата оценки изменилась. Требуется актуальный курс ЦБ")
+        formula = terms["assessment"]
+        rules = []
     adl_units = None
     if (offer.get("source_terms") or {}).get("adl"):
         day = (
@@ -462,7 +474,8 @@ def price_offer(
     if retail_estimate:
         warnings.append("Использована розничная цена. Закупочные условия не подтверждены.")
     estimated = (
-        not base.comparable
+        bool(valuation)
+        or not base.comparable
         or kind in ("catalog", "wholesale")
         or applied.discount_unknown
         or retail_estimate
@@ -544,6 +557,8 @@ def price_offer(
         + " — "
         + offer["supplier_name"],
     )
+    if valuation:
+        result.update(valuation=valuation, order_allowed=False)
     if err:
         result["quote_warning"] = err
     assessment = offer.get("technical_match") or {}
@@ -575,6 +590,7 @@ def price_offer(
         for name, applies_here in (
             ("split_delivery", split),
             ("unknown_vat", not base.comparable),
+            ("payment_rate", bool(valuation)),
             ("retail_only", retail_estimate),
             ("unknown_discount", applied.discount_unknown),
             ("catalog_tariff", kind in ("catalog", "wholesale")),
