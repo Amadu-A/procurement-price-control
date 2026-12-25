@@ -38,6 +38,11 @@ def pairs(rows, links, current):
             continue
         if not new["variant"]:
             valtec.display(links[a["key"]], old)
+        elif not old["variant"]:
+            # После возврата полной колонки ссылка на прошлый выпуск больше не нужна
+            # у закрытой пустой строки. Само наблюдение остаётся в истории.
+            old.pop("evidence", None)
+            valtec.display(links[b["key"]])
         old["successor"] = a["key"]
         result[b["key"]] = a["key"]
     return result

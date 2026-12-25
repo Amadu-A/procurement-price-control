@@ -96,6 +96,12 @@ def test_public_grid(tmp_path, settings):
         and missing["source_details"]["evidence"]["variant_cell"] == "D5"
     )
 
+    item["source_details"].pop("successor")
+    item["source_details"]["edition"] = "2026-12-24"
+    assert pairs(rows, links, "old") == {"new": "old"}
+    assert "evidence" not in missing["source_details"]
+    assert missing["values"]["name"] == NAME + " · " + CODE
+
 
 def test_public_is_not_agreed():
     assert not valtec.public_source(
