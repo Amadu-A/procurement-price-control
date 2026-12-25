@@ -165,10 +165,6 @@ def estimate(
     purchase = commercial_quantity(quantity, offer)
     missing = []
     terms = offer.get("source_terms") or {}
-    valuation = terms.get("valuation")
-    if valuation:
-        missing.append(terms["assessment"])
-        rules = []
     if offer.get("vi_unconfirmed"):
         missing.append("Не подтверждено при последнем обновлении")
     if not (offer.get("pack_quantity") or offer.get("order_increment")):
@@ -222,12 +218,13 @@ def estimate(
         "price_without_vat" if context["tax_comparison_mode"] == "without_vat" else "price_with_vat"
     )
     price = offer.get(field)
-    alternative = offer.get(
-        "price_with_vat" if field == "price_without_vat" else "price_without_vat"
-    )
+    other = "price_with_vat" if field == "price_without_vat" else "price_without_vat"
+    alternative = offer.get(other)
+    basis_field = field
     mode, rate = offer.get("vat_mode"), offer.get("vat_rate")
     public_retail = needs_public_retail(offer, context)
     if public_retail:
+        basis_field = other = "retail_price"
         retail = offer.get("retail_price")
         price, alternative = (retail, None) if field == "price_with_vat" else (None, retail)
     if confirmed_api:
@@ -235,12 +232,18 @@ def estimate(
         price, alternative, mode, rate = None, None, "unknown", None
     if price is None:
         if mode == "no_vat":
+            basis_field = (
+                "wholesale_price"
+                if chosen_wholesale
+                else (other if alternative is not None else "listed_price")
+            )
             price = (
                 wholesale
                 if chosen_wholesale
                 else (alternative if alternative is not None else offer.get("listed_price"))
             )
         elif alternative is not None and rate is not None:
+            basis_field = other
             multiplier = 1 + rate / HUNDRED
             price = (
                 alternative / multiplier
@@ -249,19 +252,27 @@ def estimate(
             )
         else:
             missing.append("Цена на выбранной налоговой базе не подтверждена")
-    known_price = next(
+    basis_field, known_price = next(
         (
-            v
-            for v in (
-                price,
-                wholesale if chosen_wholesale else None,
-                None if public_retail else offer.get("listed_price"),
-                alternative,
+            (k, v)
+            for k, v in (
+                (basis_field, price),
+                ("wholesale_price", wholesale if chosen_wholesale else None),
+                ("listed_price", None if public_retail else offer.get("listed_price")),
+                (other, alternative),
             )
             if v is not None
         ),
-        None,
+        (field, None),
     )
+    valuation = fx_rates.selected(terms, basis_field)
+    if (
+        terms.get("unconfirmed_client_prices")
+        or terms.get("unconfirmed_price")
+        or terms.get("currency_assumption")
+    ):
+        missing.append(terms.get("currency_assumption") or "Закупочная цена не подтверждена")
+        known_price = price = None
     goods = known_price * purchase / base if known_price is not None and base else None
     rule_ids, discount_amount = [], None
     if goods is not None and price is not None:
@@ -274,6 +285,12 @@ def estimate(
             goods = total
         elif discounts and offer.get("discount_included") is None:
             missing.append("Неизвестно, включена ли скидка в цену")
+    if valuation and any(
+        r["discount_type"] == "fixed_price" and str(r["id"]) in rule_ids for r in rules
+    ):
+        valuation = None
+    if valuation:
+        missing.append(valuation.get("assessment") or terms["assessment"])
     currency = (
         offer.get("currency")
         if not confirmed_api or offer.get("quote_currency_confirmed")
@@ -315,7 +332,9 @@ def estimate(
         "unit_price": goods / purchase if goods is not None else None,
         "price_basis": field if price is not None else None,
         "source_price": known_price,
-        "commercial_price_type": "retail_price"
+        "commercial_price_type": basis_field
+        if valuation
+        else "retail_price"
         if public_retail
         else "wholesale_price"
         if chosen_wholesale

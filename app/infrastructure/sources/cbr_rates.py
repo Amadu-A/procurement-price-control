@@ -38,7 +38,7 @@ class Bulletin:
         return sha256(self.xml).hexdigest()
 
 
-def parse(body: bytes, day: date, url: str, codes: tuple[str, ...] = CODES) -> Bulletin:
+def parse(body: bytes, day: date, url: str, codes: tuple[str, ...] | None = None) -> Bulletin:
     """Нарушение структуры документа блокирует всё. Ошибка валюты блокирует только её."""
     try:
         table = fromstring(body, forbid_dtd=True)
@@ -48,12 +48,15 @@ def parse(body: bytes, day: date, url: str, codes: tuple[str, ...] = CODES) -> B
     except (DefusedXmlException, ParseError, LookupError, ValueError) as error:
         raise SourceFormatError("ЦБ РФ не вернул справочник на дату оценки") from error
     quotes = {}
-    for code in codes:
-        rows = [
-            v
-            for v in table.findall("Valute")
-            if any((n.text or "").strip() == code for n in v.findall("CharCode"))
-        ]
+    indexed = {}
+    for entry in table.findall("Valute"):
+        for node in entry.findall("CharCode"):
+            code = (node.text or "").strip()
+            if re.fullmatch("[A-Z]{3}", code) and code not in {"RUB", "RUR", "XXX", "XTS"}:
+                indexed.setdefault(code, []).append(entry)
+    for code, rows in indexed.items():
+        if codes is not None and code not in codes:
+            continue
         if len(rows) != 1 or any(
             len(rows[0].findall(k)) != 1 for k in ("CharCode", "Nominal", "Value")
         ):
@@ -70,7 +73,7 @@ def parse(body: bytes, day: date, url: str, codes: tuple[str, ...] = CODES) -> B
     return Bulletin(effective, url, quotes, body)
 
 
-def fetch(day: date, timeout: int, codes: tuple[str, ...] = CODES) -> Bulletin:
+def fetch(day: date, timeout: int, codes: tuple[str, ...] | None = None) -> Bulletin:
     """Один документ для всех запрошенных валют, без перенаправлений и повторов."""
     url = f"https://www.cbr.ru/scripts/XML_daily.asp?date_req={day:%d/%m/%Y}"
     deadline = monotonic() + 2 * timeout
@@ -91,5 +94,5 @@ def fetch(day: date, timeout: int, codes: tuple[str, ...] = CODES) -> Bulletin:
                     raise SourceAccessError("Истекло время ожидания курсов ЦБ РФ", temporary=True)
                 data.extend(chunk)
     except (httpx.HTTPError, OSError) as error:
-        raise SourceAccessError("Не удалось получить курс EUR ЦБ РФ", temporary=True) from error
+        raise SourceAccessError("Не удалось получить справочник ЦБ РФ", temporary=True) from error
     return parse(bytes(data), day, url, codes)

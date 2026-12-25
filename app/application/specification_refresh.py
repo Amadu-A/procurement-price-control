@@ -54,8 +54,8 @@ def commercial_key(offer: dict, rules: dict, context: dict) -> str:
         )
     ]
     pricing = offer.get("source_terms") or {}
-    if pricing.get("valuation") or pricing.get("adl"):
-        terms.append(pricing.get("valuation") or pricing.get("rate"))
+    if pricing.get("valuations") or pricing.get("valuation") or pricing.get("adl"):
+        terms.append(pricing.get("valuations") or pricing.get("valuation") or pricing.get("rate"))
     return fingerprint(
         [
             channel(offer, context),

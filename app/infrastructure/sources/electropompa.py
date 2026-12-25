@@ -56,15 +56,17 @@ def tariffs(grid, n, counts, warnings):
             continue
         terms["formats"][col] = cell.number_format
         if cell.data_type == "f":
-            raise ValueError(f"{col}: вместо цены получена формула")
+            warnings.append(f"{col}: вместо цены получена формула")
+            counts["price_errors"] += 1
+            continue
         if cell.data_type == "e":
             warnings.append(f"{col}: ошибка Excel {cell.value}")
             counts[str(cell.value)] += 1
             continue
         try:
             value = decimal(cell.value, col)
-            if not value:
-                raise ValueError(f"{col}: нулевая цена")
+            if value <= 0 or cents(value) == "0.00":
+                raise ValueError("неположительная цена")
             iso = currency(cell.number_format)
         except ValueError as exc:
             warnings.append(f"{col}: {exc}")

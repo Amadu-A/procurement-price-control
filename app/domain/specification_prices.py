@@ -62,6 +62,9 @@ class Tariff:
 def tax(offer: dict, field: str, amount: Decimal, desired: str) -> Tariff:
     selected = offer.get("purchase_price_field")
     term = (offer.get("vat_by_field") or {}).get(field, {})
+    fallback = ((offer.get("source_terms") or {}).get("vat_by_field") or {}).get(field)
+    if not term and fallback:
+        term = fallback if isinstance(fallback, dict) else {"vat_mode": fallback}
     mode, rate = term.get("vat_mode"), term.get("vat_rate")
     if mode is None:
         if field in ("price_with_vat", "price_without_vat"):
@@ -386,14 +389,13 @@ def price_offer(
     formula = ""
     offer = fx_rates.for_calculation(offer, context)
     terms = offer.get("source_terms") or {}
-    valuation = terms.get("valuation")
-    if valuation:
-        if valuation.get("error"):
-            raise PriceUnavailable(terms["assessment"])
-        if valuation["day"] != context["date"].isoformat():
-            raise PriceUnavailable("Дата оценки изменилась. Требуется актуальный курс ЦБ")
-        formula = terms["assessment"]
-        rules = []
+    preview = terms.get("valuation")
+    if preview and preview.get("error") and not rules:
+        raise PriceUnavailable(terms["assessment"])
+    if terms.get("currency_assumption"):
+        raise PriceUnavailable(terms["currency_assumption"])
+    if terms.get("unconfirmed_client_prices"):
+        raise PriceUnavailable("Розница и акция для клиента не подтверждены как закупочная цена")
     adl_units = None
     if (offer.get("source_terms") or {}).get("adl"):
         day = (
@@ -410,6 +412,16 @@ def price_offer(
         )
     if not offer.get("currency"):
         raise PriceUnavailable("Валюта цены не подтверждена")
+    if preview and preview.get("error") and rules:
+        rules = [
+            r
+            for r in rules
+            if r.get("currency") == context["comparison_currency"]
+            and r["discount_type"] == "fixed_price"
+        ]
+        if not rules:
+            raise PriceUnavailable(terms["assessment"])
+        offer = dict(offer, currency=context["comparison_currency"], price_status="missing")
     if offer["currency"] != context["comparison_currency"]:
         raise PriceUnavailable(
             f"Валюта {offer['currency']} отличается от валюты расчёта {context['comparison_currency']}"
@@ -465,6 +477,11 @@ def price_offer(
         discount_base_total = base.amount * units.price_factor * units.quantity
         applied = apply_agreement(base, kind, units, offer, rules, context, supplier_extra)
     base, kind, total = applied.tariff, applied.kind, applied.total
+    valuation = fx_rates.selected(offer.get("source_terms") or {}, base.field)
+    if valuation:
+        if valuation.get("error") or valuation["day"] != context["date"].isoformat():
+            raise PriceUnavailable("Нет подтверждённого курса ЦБ на дату оценки")
+        formula = valuation.get("assessment") or offer["source_terms"]["assessment"]
     if context["tax_comparison_mode"] != "estimate" and not base.comparable:
         raise PriceUnavailable(base.warning or "Не подтверждена требуемая налоговая база")
     contract = total / units.quantity if kind == "contract" else None
@@ -500,7 +517,7 @@ def price_offer(
         raise PriceUnavailable("Дата источника выбранной цены неизвестна")
     day = seen.date() if isinstance(seen, datetime) else seen
     undated = (
-        offer.get("undated_price") or (fx_rates.kipa(offer) and not offer.get("price_date"))
+        offer.get("undated_price") or (valuation and not valuation.get("price_date"))
     ) and not (applied.agreement_date or from_quote)
     err = context.get("quote_errors", {}).get(str(offer["offer_id"]))
     if offer.get("vi_unconfirmed"):
@@ -597,8 +614,8 @@ def price_offer(
         for name, applies_here in (
             ("split_delivery", split),
             ("unknown_vat", not base.comparable),
-            ("payment_rate", bool(valuation and valuation.get("rule") != "kipa")),
-            ("cbr_estimate", bool(valuation and valuation.get("rule") == "kipa")),
+            ("payment_rate", bool(valuation and valuation.get("rule") in {"payment", "madas"})),
+            ("cbr_estimate", bool(valuation and valuation.get("rule") not in {"payment", "madas"})),
             ("retail_only", retail_estimate),
             ("unknown_discount", applied.discount_unknown),
             ("catalog_tariff", kind in ("catalog", "wholesale")),

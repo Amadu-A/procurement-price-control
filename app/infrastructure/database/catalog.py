@@ -238,10 +238,12 @@ class CurrentPrices:
             )
             if "published_on" in row:
                 row["published_on"] = details.get("edition")
-            return row
+            terms = row[prefix + "source_terms"]
         rule = fx_rates.rule(row, prefix)
         if not rule or (rule != "adl" and self.target != "RUB"):
             return row
+        if rule == "unspecified":
+            return fx_rates.evaluate(row, self.day, None, prefix)
         if not self.loaded:
             self.rate = await currencies.rate_for(self.conn, self.day)
             self.loaded = True
@@ -340,11 +342,16 @@ def price_options(row, prefix="") -> list[dict]:
             amount = value(key)
         if amount is None:
             return
+        if not isinstance(amount, Decimal):
+            amount = number(amount)
+        if amount is None or not amount.is_finite() or amount <= 0:
+            return
         if document_date:
             when = date.fromisoformat(document_date)
         elif prefix == "terms_" and "confirmed_" + key in row:
             when = row["confirmed_" + key]
-        currency = (source_terms.get("currency_by_field") or {}).get(key) or value("currency")
+        currency = (source_terms.get("currency_by_field") or {}).get(key, value("currency"))
+        fx = fx_rates.selected(source_terms, key)
         if (
             vi
             and key in {"wholesale_price", "retail_price"}
@@ -355,20 +362,34 @@ def price_options(row, prefix="") -> list[dict]:
             key, value("vat_mode") if tax else "unknown"
         )
         note = []
-        if assessment := source_terms.get("assessment"):
-            label = (
-                "Оценка по курсу ЦБ · с НДС"
-                if currency == "RUB"
-                else "Цена в прайсе с НДС · нет курса ЦБ"
-            )
-            note.append(assessment)
+        label = (source_terms.get("price_labels") or {}).get(key, label)
+        if fx:
+            if fx.get("rule") in {"kipa", "madas"}:
+                label = (
+                    "Оценка по курсу ЦБ · с НДС"
+                    if currency == "RUB"
+                    else "Цена в прайсе с НДС · нет курса ЦБ"
+                )
+            else:
+                label += " · " + ("оценка по ЦБ" if currency == "RUB" else "нет курса ЦБ")
+            note.append(fx.get("assessment") or source_terms.get("assessment") or "")
+            mode = fx.get("vat_mode", mode)
+        if assumption := source_terms.get("currency_assumption"):
+            note.append(assumption)
+        if source_terms.get("source_currency") and not currency:
+            note.append("Не подтверждён курс условной единицы")
         if not currency:
             note.append("Валюта не указана")
+        if isinstance(mode, dict):
+            mode = mode.get("vat_mode")
         if mode in (None, "unknown") and key not in {"price_with_vat", "price_without_vat"}:
             if value("vat_rate") is not None:
                 note.append("Включение НДС не указано")
             else:
-                note = ["Валюта и НДС не указаны" if not currency else "НДС не указан"]
+                if not currency and note == ["Валюта не указана"]:
+                    note = ["Валюта и НДС не указаны"]
+                elif not fx:
+                    note.append("НДС не указан")
         elif key not in {"price_with_vat", "price_without_vat"} and mode in (
             "included",
             "excluded",
@@ -377,11 +398,12 @@ def price_options(row, prefix="") -> list[dict]:
             note.append("С НДС" if mode == "included" else "Без НДС")
         if source_terms.get("public_note"):
             label = "Публичная цена VALTEC"
-            note = [source_terms["public_note"]]
+            note = [source_terms["public_note"], *note] if fx else [source_terms["public_note"]]
         choices.append(
             {
                 "field": key,
-                "label": (source_terms.get("price_labels") or {}).get(key, label),
+                "label": label,
+                **({"valuation": fx} if fx else {}),
                 "amount": amount,
                 "date": when,
                 "currency": currency,
@@ -402,18 +424,35 @@ def price_options(row, prefix="") -> list[dict]:
         )
     add("price_with_vat", "Цена с НДС", listed_date)
     add("price_without_vat", "Цена без НДС", listed_date)
-    if choices and choices[0]["field"] == "price_with_vat":
+    if choices and choices[0]["field"] == "price_with_vat" and not source_terms.get("valuations"):
         choices[0]["secondary"] = value("price_without_vat")
-    if not (
+
+    def same_source(left: str, right: str) -> bool:
+        if value(left) is None or value(left) != value(right):
+            return False
+        rates = source_terms.get("valuations") or {}
+        if left not in rates and right not in rates:
+            return True
+        return all(
+            rates.get(left, {}).get(k) == rates.get(right, {}).get(k)
+            for k in ("original", "currency")
+        )
+
+    listed_alias = (
         (document_date or source_terms.get("single_gross_price") or source_terms.get("valuation"))
         and value("vat_mode") == "included"
-        and value("listed_price") == value("price_with_vat")
-    ):
+        and same_source("listed_price", "price_with_vat")
+    ) or (
+        source_terms.get("valuations")
+        and value("vat_mode") == "excluded"
+        and same_source("listed_price", "price_without_vat")
+    )
+    if not listed_alias:
         add("listed_price", "Цена каталога" if vi else "Цена по прайсу", listed_date, unit=not vi)
     if region_ok and not (
         source_terms.get("retail_only")
         and choices
-        and choices[0]["amount"] == value("retail_price")
+        and same_source(choices[0]["field"], "retail_price")
     ):
         add(
             "retail_price",
@@ -425,6 +464,8 @@ def price_options(row, prefix="") -> list[dict]:
     for label, raw in (source_terms.get("additional_prices") or {}).items():
         if amount := number(raw):
             add(label, label, listed_date, amount=amount)
+    if source_terms.get("valuations"):
+        choices.sort(key=lambda q: q["currency"] != "RUB")
     return choices
 
 
@@ -1329,13 +1370,25 @@ class Catalog:
                     r.get("vat_mode") == "no_vat" for r in current
                 ):
                     continue
-                if all(r[key] is not None for r in current):
+                if any(
+                    (r.get("source_terms") or {}).get("unconfirmed_client_prices") for r in current
+                ):
+                    continue
+                if all(
+                    r[key] is not None
+                    and ((r.get("source_terms") or {}).get("currency_by_field") or {}).get(
+                        key, r["currency"]
+                    )
+                    == "RUB"
+                    for r in current
+                ):
                     minimum = min(r[key] for r in current)
                     currency = current[0]["currency"]
                     basis = (
                         "Оценка по курсу ЦБ · " + label
                         if any(
-                            (r.get("source_terms") or {}).get("valuation") and r[key] == minimum
+                            fx_rates.selected(r.get("source_terms") or {}, key)
+                            and r[key] == minimum
                             for r in current
                         )
                         else label

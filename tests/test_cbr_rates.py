@@ -200,9 +200,11 @@ def test_same_document_three_rules_and_independent_failure():
         ]
         == "b"
     )
+    for row in (pump(supplier_inn="x"), pump(parser_profile="x")):
+        other = currency.evaluate(row, DAY, snap())
+        assert other["currency"] == "RUB"
+        assert other["source_terms"]["valuation"]["rule"] == "cbr"
     for row in (
-        pump(supplier_inn="x"),
-        pump(parser_profile="x"),
         pump(price_status="invalid"),
         pump(vat_mode="excluded"),
         pump(listed_price=0),
@@ -309,3 +311,43 @@ async def test_workers_recovery_midnight_and_history(pg, monkeypatch):
                 await conn.execute(
                     text(f"delete from {table} where day between '2026-12-24' and '2026-12-26'")
                 )
+
+
+async def test_expand_previous_download_without_network(pg, monkeypatch):
+    async with pg.begin() as conn:
+        old = cbr.parse(XML, DAY, URL)
+        await fx._store(conn, DAY, old, await conn.scalar(text("select now()")))
+        data = cbr.parse(
+            XML.replace(
+                b"</ValCurs>",
+                b"<Valute><CharCode>TRY</CharCode><Nominal>10</Nominal><Value>22,50</Value></Valute></ValCurs>",
+            ),
+            DAY,
+            URL,
+        )
+        await conn.execute(
+            sync.insert().values(
+                day=DAY,
+                attempts=1,
+                digest=data.digest,
+                bulletin=data.xml,
+                checked_at=text("now()"),
+                retry_at=None,
+            )
+        )
+
+    def deny(*args):
+        raise AssertionError("Повторная загрузка справочника")
+
+    monkeypatch.setattr(cbr, "fetch", deny)
+    monkeypatch.setattr(fx, "today", lambda: DAY)
+    try:
+        for _ in range(2):
+            await fx.synchronize(pg, 3)
+            status = await fx.status(pg, DAY)
+            assert status["snapshot"]["rates"]["TRY"]["unit"] == "2.25"
+            assert status["sync"]["attempts"] == 1
+    finally:
+        async with pg.begin() as conn:
+            for table in ("currency_rates", "currency_sync"):
+                await conn.execute(text(f"delete from {table} where day='2026-12-25'"))

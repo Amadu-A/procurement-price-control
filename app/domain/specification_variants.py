@@ -102,13 +102,16 @@ def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
     """Показываем доступный тариф без суммы при неподтверждённом пересчёте."""
     if (offer.get("source_details") or {}).get("profile") == "valtec_public":
         return {}
-    if fx := (offer.get("source_terms") or {}).get("valuation"):
+    terms = offer.get("source_terms") or {}
+    if terms.get("unconfirmed_client_prices") or terms.get("currency_assumption"):
+        return {}
+    if fx := terms.get("valuation"):
         return calculated or dict(
             valuation=fx,
-            purchase_price=fx.get("original"),
+            purchase_price=fx.get("rub") or fx.get("original"),
             supplier_unit=fx.get("unit"),
-            currency=fx.get("currency"),
-            warnings=[offer["source_terms"]["assessment"]],
+            currency="RUB" if fx.get("rub") else fx.get("currency"),
+            warnings=[terms["assessment"]],
         )
     if (offer.get("source_terms") or {}).get("adl"):
         # У АДЛ цена одной штуки может быть недействительна для этой партии.

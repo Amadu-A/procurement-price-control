@@ -83,9 +83,12 @@
         {% if offer.source_kind == 'openapi' and offer.terms_wholesale_price is none %}{{ entry('Оптовая цена','Не обновлена') }}{% endif %}
         {{ entry('Код для заказа',offer.raw_item_code or offer.sku) }}
         {% if offer.terms_source_terms %}
-          {% set fx = offer.terms_source_terms.valuation %}
+          {% set fx = offer.quote.valuation %}
+          {% for item in offer.terms_source_terms.conflict_valuations %}
+            {{ entry('Спорная цена · ' ~ loop.index, item.formula or item.error) }}
+          {% endfor %}
           {% if fx and fx.original %}
-            {{ entry('Цена в прайсе', fx.original|replace('.', ',') ~ ' ' ~ fx.currency ~ (' / ' ~ fx.unit if fx.unit else '') ~ ' с НДС') }}
+            {{ entry('Цена в прайсе', fx.original|replace('.', ',') ~ ' ' ~ fx.currency ~ (' / ' ~ fx.unit if fx.unit else '') ~ (' с НДС' if fx.vat_mode == 'included' else ' без НДС' if fx.vat_mode in ('excluded','no_vat') else ' · НДС не указан')) }}
             {% if fx.rate %}
             <div><dt>Курс ЦБ РФ</dt><dd>{{ evidence_link(fx.rate|replace('.', ',') ~ ' ₽/' ~ fx.currency ~ ' от ' ~ (fx.effective|publication_stamp), fx.url|adl_evidence(rate=true)) }}</dd></div>
             {{ entry('Дата оценки', fx.day|publication_stamp) }}
@@ -96,6 +99,14 @@
           {% if offer.terms_source_terms.branch %}{{ entry('Филиал',offer.terms_source_terms.branch) }}{% endif %}
           {% if offer.terms_source_terms.discount_percent is defined %}{{ entry('Скидка в цене','%g'|format(offer.terms_source_terms.discount_percent|float) ~ ' %') }}{% endif %}
           {% if offer.terms_vat_rate is not none %}{{ entry('Ставка НДС','%g'|format(offer.terms_vat_rate) ~ ' %') }}{% endif %}
+          {% if offer.terms_source_terms.original_price and offer.terms_source_terms.original_currency and offer.terms_source_terms.original_currency != 'RUB' and offer.terms_currency == 'RUB' %}
+            {{ entry('Исходная цена', offer.terms_source_terms.original_price ~ ' ' ~ offer.terms_source_terms.original_currency) }}
+            {{ entry('Курс прайса',offer.terms_source_terms.exchange_rate ~ ' ₽/' ~ offer.terms_source_terms.original_currency) }}
+          {% elif offer.terms_source_terms.retail_usd and offer.terms_currency == 'RUB' %}
+            {{ entry('Розница в прайсе',offer.terms_source_terms.retail_usd ~ ' USD') }}
+            {{ entry('Оптовая цена в прайсе',offer.terms_source_terms.wholesale_usd ~ ' USD') }}
+            {{ entry('Курс прайса',offer.terms_source_terms.exchange_rate ~ ' ₽/USD') }}
+          {% endif %}
           {% if offer.terms_source_terms.rub_per_cny %}{{ entry('Курс прайса',offer.terms_source_terms.rub_per_cny ~ ' ₽/CNY') }}{% endif %}
         {% endif %}
         {% if offer.source_kind == 'openapi' %}{{ entry('Регион каталога','Москва') }}
@@ -139,7 +150,7 @@
           {% endif %}
           {% if terms.confirmation %}{{ entry('Цена подтверждена',terms.confirmation.basis) }}{% endif %}
         {% elif offer.source_kind != 'openapi' %}
-          {% set file_date = offer.price_date or (none if offer.undated_price or terms.valuation else offer.catalog_seen) %}
+          {% set file_date = offer.price_date or (none if offer.undated_price or terms.valuation or terms.valuations else offer.catalog_seen) %}
           {{ entry('Дата прайса', offer.published_on.split('-')|reverse|join('.') if offer.published_on else file_date.strftime('%d.%m.%Y') if file_date else 'Не указана') }}
         {% endif %}
       </dl>

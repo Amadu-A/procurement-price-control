@@ -99,6 +99,27 @@ async def _store(conn, day: date, bulletin: cbr.Bulletin, received: datetime) ->
         )
 
 
+async def _expand_saved(conn, day: date, current: dict) -> dict:
+    """Дополняет прежний снимок USD/EUR из того же XML без сетевого запроса."""
+    if len(current["rates"]) > len(cbr.CODES):
+        return current
+    saved = (
+        await conn.execute(
+            select(sync.c.bulletin, sync.c.digest, sync.c.checked_at).where(sync.c.day == day)
+        )
+    ).one_or_none()
+    if not saved or not saved.bulletin or not saved.checked_at:
+        return current
+    try:
+        doc = cbr.parse(saved.bulletin, day, current["rates"]["USD"]["url"])
+    except SourceFormatError:
+        return current
+    if doc.digest != saved.digest or not (doc.quotes.keys() - current["rates"].keys()):
+        return current
+    await _store(conn, day, doc, saved.checked_at)
+    return await rate_for(conn, day)
+
+
 async def ensure_rate(engine, timeout: int, day: date | None = None) -> dict | None:
     day = day or today()
     if day > today():
@@ -119,7 +140,7 @@ async def ensure_rate(engine, timeout: int, day: date | None = None) -> dict | N
                 .where(key, sync.c.retry_at.is_not(None))
                 .values(retry_at=None, last_error=None)
             )
-            return current
+            return await _expand_saved(conn, day, current)
         await request_day(conn, day)
         state = (await conn.execute(select(sync.c.attempts, sync.c.retry_at).where(key))).one()
         if state.retry_at and state.retry_at > datetime.now(UTC):
