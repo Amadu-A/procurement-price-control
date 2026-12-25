@@ -114,6 +114,13 @@
         {% elif offer.terms_pack_quantity is not none %}{{ entry('Упаковка','%g'|format(offer.terms_pack_quantity)) }}
         {% elif terms.source_multiple and terms.packaging_kind == 'упак' %}{{ entry('Кратность по прайсу',terms.source_multiple|replace('.',',')) }}{% endif %}
         {{ entry('Категория',offer.source_group_path) }}{{ entry('Оплата',offer.terms_payment_terms) }}{{ entry('Доставка',offer.terms_delivery_terms) }}
+        {% if offer.source_details and offer.source_details.profile == 'valtec_public' %}
+          {% set detail = offer.source_details %}
+          {% set ref = detail.evidence or detail %}
+          {{ entry('Источник', 'VALTEC · ' ~ detail.sheet ~ ' · ' ~ detail.article_cell ~ ', ' ~ detail.name_cell ~ ', ' ~ detail.cell) }}
+          {% if ref.variant %}{{ entry('Исполнение по прайсу', ref.variant ~ ' · ' ~ ref.variant_cell ~ ' от ' ~ ref.edition.split('-')|reverse|join('.')) }}{% endif %}
+          {% if detail.evidence %}{{ entry('Уточнение', 'В текущем выпуске поле пустое. Исполнение подтверждено предыдущей строкой этого артикула.') }}{% endif %}
+        {% endif %}
         {% if terms.adl %}
           {{ adl_basis(terms, offer.quote.note) }}
         {% elif terms.fiztech and offer.document_edition %}

@@ -14,6 +14,7 @@ from app.application.specification_pricing import SpecificationPricing
 from app.application.specification_review import SpecificationReview
 from app.application.supplier_connections import SupplierConnections
 from app.application.term_resolution import Resolution
+from app.domain import valtec
 from app.domain.xlsx_profile import (
     ECON_PROFILE,
     EFI_PROFILES,
@@ -316,7 +317,10 @@ class Container:
                         table, source["config"], checkpoint
                     )
                 else:
-                    parsed = generic.parse_configured(table, source["config"], checkpoint)
+                    config = source["config"]
+                    if valtec.public_source(source):
+                        config = dict(config, _valtec_public=True)
+                    parsed = generic.parse_configured(table, config, checkpoint)
                 parsed.counts["file_format"] = extension
                 return parsed
 
@@ -363,6 +367,8 @@ class Container:
                 return KATVUL_VERSION
             if source["config"].get("parser") in RASHWORK_PROFILES:
                 return RASHWORK_VERSION
+            if valtec.public_source(source):
+                return valtec.VERSION
             return SANTECH_VERSION if source["adapter"] == "santech" else XLSX_VERSION
 
         self.listings = Listings(self.jobs)

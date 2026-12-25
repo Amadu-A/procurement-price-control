@@ -8,7 +8,7 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from zoneinfo import ZoneInfo
 
-from app.domain import gazovik
+from app.domain import gazovik, valtec
 from app.domain.adl_pricing import evaluate as evaluate_adl
 from app.domain.fiztech_pricing import evaluate, requested_row
 from app.domain.pricing import (
@@ -379,6 +379,8 @@ def price_offer(
         raise PriceUnavailable("Не подтверждено при последнем обновлении")
     if offer.get("refresh_status") == "withdrawn":
         raise PriceUnavailable("Поставщик отозвал тариф. Актуальной цены нет")
+    if (offer.get("source_details") or {}).get("profile") == "valtec_public":
+        raise PriceUnavailable(valtec.LIMITATION)
     formula = ""
     if (offer.get("source_details") or {}).get("profile") == "gazovik":
         offer = gazovik.evaluate(offer, context["date"], offer.get("cbr_rate"))

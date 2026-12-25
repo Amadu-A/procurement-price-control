@@ -11,19 +11,22 @@ from uuid import UUID
 from sqlalchemy import select, text
 
 from app.domain.catalog import fingerprint, json_value
+from app.domain.valtec import public_source
+from app.infrastructure.database.characteristics import refresh_products, skip_retag
 from app.infrastructure.database.jobs import Conflict, log
 from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.schema import operations, price_lists, sources
 from app.infrastructure.database.supplier_sheet import parse
+from app.infrastructure.database.valtec import CONDITIONS, pairs
 from app.settings import Settings
 
-_STATE = """
+_STATE = f"""
 SELECT o.id, o.source_item_key AS key, o.product_id, o.original_name AS name,
   o.supplier_article AS article, o.is_available_in_source AS active, o.source_details AS detail,
   o.current_version_id AS version, p.name AS card, p.attributes->'identity_anchor' AS anchor,
   EXISTS (SELECT FROM supplier_offers x WHERE x.product_id=p.id AND x.id<>o.id) AS shared,
   i.price_list_id AS file, i.id AS observation, i.sheet_name AS sheet, i.row_number AS num,
-  md5(to_jsonb(v)::text) AS commercial,
+  {CONDITIONS} AS conditions, md5(to_jsonb(v)::text) AS commercial,
   md5((to_jsonb(o)-'source_details'-'original_name'-'is_available_in_source')::text) AS relation,
   md5(to_jsonb(p)::text) AS card_hash, md5(to_jsonb(i)::text) AS raw_hash
 FROM supplier_offers o JOIN products p ON p.id=o.product_id
@@ -171,13 +174,32 @@ def targets(rows, links, sid):
 
 async def preview(conn, app, sid, profile):
     source, files, rows, before = await state(conn, sid)
-    if source["config"].get("parser") != "gazovik_xlsx":
+    if not (
+        (profile == "gazovik" and source["config"].get("parser") == "gazovik_xlsx")
+        or (profile == "valtec" and public_source(source))
+    ):
         raise Conflict("Не тот профиль прайса")
     books = await asyncio.to_thread(
         parse, profile, files, source["config"], app.storage, app.settings
     )
     trace, links = await inspect_rows(conn, files, rows, books)
+    if profile == "valtec":
+        pairs(rows, links, next(f["id"] for f in files if f["is_current"]))
+        for t in trace:
+            if t["key"] in links:
+                t["current_name"] = links[t["key"]]["values"]["name"]
     changes, cards = targets(rows, links, sid)
+    attributes = []
+    if profile == "valtec" and changes:
+        attributes = [
+            dict(id=k, attributes=a)
+            for k, a in await conn.execute(
+                text("""
+        SELECT id,attributes::text FROM products WHERE id=ANY(CAST(:ids AS uuid[])) ORDER BY id
+        """),
+                dict(ids=list({c["product_id"] for c in changes})),
+            )
+        ]
     summary = dict(
         offers=len(rows),
         active=sum(r["active"] for r in rows),
@@ -197,6 +219,7 @@ async def preview(conn, app, sid, profile):
             profile=profile,
             sid=sid,
             before=before,
+            attributes=attributes,
             changes=changes,
             cards=cards,
             summary=summary,
@@ -238,6 +261,18 @@ async def write(conn, plan, undo):
     ids = sorted({UUID(r["product_id"]) for r in changes} | {UUID(c["id"]) for c in cards})
     if not ids:
         return
+    if plan["attributes"]:
+        if undo:
+            await conn.execute(
+                text("""
+                UPDATE products p SET attributes=r.attributes::jsonb
+                FROM jsonb_to_recordset(CAST(:data AS jsonb)) r(id uuid,attributes text)
+                WHERE p.id=r.id"""),
+                dict(data=json.dumps(plan["attributes"])),
+            )
+        else:
+            with skip_retag():
+                await refresh_products(conn, ids)
     await conn.execute(
         text("""
         INSERT INTO product_index_changes(product_id)
@@ -301,7 +336,7 @@ async def main():
     from app.composition.container import Container
 
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("profile", choices=["gazovik"])
+    cli.add_argument("profile", choices=["gazovik", "valtec"])
     cli.add_argument("source", type=UUID)
     cli.add_argument("action", choices=["preview", "apply", "undo"])
     args = cli.parse_args()

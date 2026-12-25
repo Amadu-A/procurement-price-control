@@ -40,6 +40,8 @@ from app.infrastructure.database.schema import (
 )
 from app.infrastructure.database.source_conflicts import item_key as item_key
 from app.infrastructure.database.source_conflicts import prepare, supersede
+from app.infrastructure.database.valtec import edition as valtec_edition
+from app.infrastructure.database.valtec import successors
 
 _COMMERCIAL = (
     "currency",
@@ -390,6 +392,7 @@ class Publisher:
             totals["matched_series_offers"] = promoted + len(historical)
         if source.get("adapter") == "santech":
             await resolve_santech_articles(conn, parsed.rows)
+        public = await valtec_edition(conn, source, parsed, price_id) if not recovery else None
         incoming, rows = await prepare(conn, source, parsed.rows, historical, price_id)
         identity_start = perf_counter()
         if listing:
@@ -513,6 +516,8 @@ class Publisher:
                 totals["disabled_items"] = await self.disable_missing(
                     conn, source["id"], links, vi=source["kind"] == "openapi"
                 )
+            if public:
+                affected.update(await successors(conn, source["id"], price_id, previous_id))
             await supersede(conn, source, links)
             await refresh_file_changes(conn, price_id, previous_id)
         if affected:

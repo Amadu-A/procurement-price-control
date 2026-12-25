@@ -100,6 +100,8 @@ def shortlist(extraction: dict) -> list[tuple]:
 
 def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
     """Показываем доступный тариф без суммы при неподтверждённом пересчёте."""
+    if (offer.get("source_details") or {}).get("profile") == "valtec_public":
+        return {}
     if (offer.get("source_terms") or {}).get("valuation"):
         return calculated or {}
     if (offer.get("source_terms") or {}).get("adl"):

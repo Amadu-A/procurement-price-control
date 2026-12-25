@@ -6,7 +6,7 @@ from decimal import ROUND_CEILING, Decimal
 from math import lcm
 from typing import Any
 
-from app.domain import gazovik
+from app.domain import gazovik, valtec
 from app.domain.xlsx_profile import normalize_unit
 
 ZERO = Decimal(0)
@@ -279,6 +279,9 @@ def estimate(
         if not confirmed_api or offer.get("quote_currency_confirmed")
         else None
     )
+    if (offer.get("source_details") or {}).get("profile") == "valtec_public":
+        missing.append(valtec.LIMITATION)
+        goods = price = known_price = None
     if not currency:
         missing.append("Валюта предложения неизвестна")
     rate_record = context.get("rates", {}).get(currency)

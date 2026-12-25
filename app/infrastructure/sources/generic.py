@@ -17,6 +17,7 @@ from openpyxl.worksheet._read_only import ReadOnlyWorksheet
 
 from app.application.source_ports import SourceFormatError, SourcePriceList
 from app.application.supplier_enrichment import product_url
+from app.domain import valtec
 from app.domain.catalog import fingerprint, json_value, normalize_text, normalized
 from app.domain.xlsx_profile import (
     KEY_FIELDS,
@@ -392,6 +393,24 @@ class GenericParser(SantechParser):
                 sections,
             ):
                 mark_duplicate(item, signatures)
+                if config.get("_valtec_public"):
+                    if not variant_grid or [
+                        head.fields[k]
+                        for k in ("article", "name", "technical_characteristics", "listed_price")
+                    ] != [1, 2, 3, 4]:
+                        raise SourceFormatError(
+                            f"{sheet.title} — изменилась структура публичного прайса VALTEC"
+                        )
+                    n = item["row"]
+                    start = next(
+                        (
+                            m.top
+                            for m in shape.merges
+                            if m.left == m.right == 3 and m.top <= n <= m.bottom
+                        ),
+                        n,
+                    )
+                    valtec.describe(item, f"C{start}")
                 rows.append(item)
             completed += shape.rows - head.last
             checkpoint(completed, row_total)
@@ -426,7 +445,7 @@ class GenericParser(SantechParser):
             groups,
             result,
             [],
-            XLSX_VERSION,
+            valtec.VERSION if config.get("_valtec_public") else XLSX_VERSION,
         )
 
     def read_rows_for_sheet(

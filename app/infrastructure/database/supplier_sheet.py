@@ -5,9 +5,11 @@ from collections import defaultdict
 
 from openpyxl import load_workbook
 
+from app.domain.valtec import publication
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.sources.gazovik import GazovikParser, canonical
 from app.infrastructure.sources.gazovik_layout import layouts
+from app.infrastructure.sources.generic import GenericParser
 from app.infrastructure.sources.matrix_book import flat
 from app.infrastructure.storage import digest
 
@@ -51,16 +53,41 @@ def verify_gas(book, rows):
             raise Conflict("Условие оплаты не подтверждено листом")
 
 
+def verify_public(book, rows, day):
+    if not day:
+        raise Conflict("Не подтверждён выпуск публичного прайса")
+    for row in rows:
+        meta = row["source_details"]
+        sheet = book[meta["sheet"]]
+        for col, field in (
+            ("article_cell", "article"),
+            ("variant_cell", "variant"),
+            ("name_cell", "name"),
+        ):
+            actual = sheet[meta[col]].value
+            if flat(actual) != flat(meta[field]):
+                raise Conflict(f"Изменилась ячейка {sheet.title} {meta[col]}")
+        meta["edition"] = day.isoformat()
+
+
 def parse(profile, files, config, storage, settings):
     result = {}
     for file in files:
         path = storage.path(file["path"])
         if digest(path) != file["sha256"]:
             raise Conflict("Хеш принятой книги изменился")
-        parsed = GazovikParser(settings).parse_configured(path, config, lambda *_: None)
+        if profile == "valtec":
+            parsed = GenericParser(settings).parse_configured(
+                path, dict(config, _valtec_public=True), lambda *_: None
+            )
+        else:
+            parsed = GazovikParser(settings).parse_configured(path, config, lambda *_: None)
         book = load_workbook(path, data_only=True, keep_links=False)
         try:
-            verify_gas(book, parsed.rows)
+            if profile == "valtec":
+                verify_public(book, parsed.rows, publication(file))
+            else:
+                verify_gas(book, parsed.rows)
         finally:
             book.close()
         result[file["id"]] = parsed

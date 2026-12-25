@@ -84,7 +84,10 @@ PROJECTION = """o.product_id,o.id offer_id,o.source_id,o.supplier_id,o.current_v
     CASE WHEN src.adapter='adl' THEN obs.own_model END own_model,
     o.supplier_article article,o.mpn_raw mpn,o.original_brand brand,o.original_manufacturer manufacturer,
     o.source_group_path category,o.characteristic_extraction ex,
-    obs.observation_id,obs.raw,obs.technical, api.api_id,api.raw api"""
+    obs.observation_id,CASE WHEN o.source_details->>'profile'='valtec_public' THEN
+        jsonb_build_object('param',o.source_details->'params')
+        ELSE obs.raw END AS raw,coalesce(o.source_details#>>'{evidence,variant}',
+        o.source_details->>'variant',obs.technical) AS technical,api.api_id,api.raw api"""
 
 OBSERVATIONS = """
     LEFT JOIN LATERAL (

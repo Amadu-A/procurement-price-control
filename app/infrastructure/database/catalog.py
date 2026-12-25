@@ -37,7 +37,7 @@ from app.application.supplier_connections import (
 from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
-from app.domain import gazovik
+from app.domain import gazovik, valtec
 from app.domain.adl_offers import evaluated
 from app.domain.catalog import normalized
 from app.domain.catalog_characteristics import visible_attributes
@@ -220,6 +220,13 @@ class AdlPrices:
     async def current(self, row: dict, prefix: str = "") -> dict:
         terms = row.pop("adl_terms", None) or row.get(prefix + "source_terms")
         details = row.get("source_details") or {}
+        if details.get("profile") == "valtec_public":
+            row[prefix + "source_terms"] = dict(
+                terms or {}, price_date=details.get("edition"), public_note=valtec.LIMITATION
+            )
+            if "published_on" in row:
+                row["published_on"] = details.get("edition")
+            return row
         madas = gazovik.confirmed(details, terms or {})
         if not madas and (not terms or not terms.get("adl")):
             return row
@@ -348,6 +355,9 @@ def price_options(row, prefix="") -> list[dict]:
             "no_vat",
         ):
             note.append("С НДС" if mode == "included" else "Без НДС")
+        if source_terms.get("public_note"):
+            label = "Публичная цена VALTEC"
+            note = [source_terms["public_note"]]
         choices.append(
             {
                 "field": key,

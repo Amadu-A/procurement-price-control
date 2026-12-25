@@ -168,6 +168,10 @@ def compose(observations: list, previous: dict):
         if not params:
             continue
         digest = hashlib.sha256(json.dumps(params, ensure_ascii=False).encode()).hexdigest()
+        if origin := row["raw"].get("variant_source"):
+            digest = hashlib.sha256(
+                json.dumps([digest, origin], sort_keys=True).encode()
+            ).hexdigest()
         signature = (str(row["offer_id"]), str(row["source_id"]), row["origin"], digest)
         if signature not in seen:
             group = (
@@ -205,7 +209,7 @@ def compose(observations: list, previous: dict):
             n, v, u, issue = d.normalized(name, value, unit, area)
             link = d.describe(name, unit, area)
             if issue:
-                if row["raw"].get("fiztech") is True or row["raw"].get("adl") is True:
+                if any(row["raw"].get(k) is True for k in ("fiztech", "adl", "valtec")):
                     # Ячейка и привязка к исполнению проверены профильным парсером.
                     # Сохраняем исходную подпись, не создавая строгий алиас в словаре.
                     values.add((name, value, unit))
@@ -239,6 +243,11 @@ def compose(observations: list, previous: dict):
             dict(
                 signature=list(signature),
                 observation_id=row.get("observation_id"),
+                **(
+                    {"variant_source": row["raw"]["variant_source"]}
+                    if row["raw"].get("variant_source")
+                    else {}
+                ),
                 observed_at=str(row.get("observed_at") or ""),
                 group=list(group),
                 reference=reference,

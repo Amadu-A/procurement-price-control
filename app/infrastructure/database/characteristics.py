@@ -48,7 +48,7 @@ def projection(column):
 
 _LOAD = """
     SELECT o.product_id, o.id AS offer_id, o.source_id, o.supplier_id, o.sku,
-           coalesce(snap.adl_name, o.original_name) AS title,
+           coalesce(snap.adl_name,o.source_details->>'name', o.original_name) AS title,
            EXISTS (SELECT 1 FROM supplier_sources vi WHERE vi.supplier_id=o.supplier_id
                    AND vi.adapter='vi_openapi') AS reference,
            snap.origin, snap.observation_id, snap.observed_at, snap.raw, snap.supplement
@@ -57,7 +57,12 @@ _LOAD = """
         SELECT DISTINCT ON (h.origin,h.raw,h.supplement) h.* FROM (
         SELECT 'file' AS origin, i.id AS observation_id, i.observed_at,
                CASE WHEN src.adapter='adl' THEN i.original_payload->>'name' END AS adl_name,
-               CASE WHEN src.adapter IN ('fiztech','adl') THEN
+               CASE WHEN o.source_details->>'profile'='valtec_public' THEN
+                 jsonb_build_object('valtec',true,'param',o.source_details->'params',
+                    'variant_source',coalesce(o.source_details->'evidence',
+                      jsonb_build_object('edition',o.source_details->'edition','sheet',o.source_details->'sheet',
+                      'variant_cell',o.source_details->'variant_cell','variant',o.source_details->'variant')))
+               WHEN src.adapter IN ('fiztech','adl') THEN
                  jsonb_build_object(src.adapter,true,'param',i.original_payload->'param','unit',i.original_payload->'unit')
                ELSE {file} END AS raw,
                (src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))) IS TRUE AS supplement
