@@ -1,6 +1,7 @@
 # app/infrastructure/sources/vseinstrumenti/sections.py
 """Восстановление дерева из шапки принятого архива, включая пустые узлы."""
 
+from collections import defaultdict
 from pathlib import Path
 
 from app.application.source_ports import SourceFormatError
@@ -51,3 +52,46 @@ def leaves(rows, counts):
         for row in rows
         if row["node"] not in parents
     ]
+
+
+def root_nodes(rows, counts):
+    """Однократно обходим дерево от корней. Контейнером считаем только явную шапку."""
+    children = defaultdict(list)
+    by_id = {}
+    for row in rows:
+        key = row["node"]
+        if not key or key in by_id:
+            raise SourceFormatError("Неуникальный ID рубрики ВИ")
+        by_id[key] = row
+        children[row["parent"]].append(key)
+    roots = children[None]
+    container = None
+    if len(roots) == 1:
+        top = roots[0]
+        if (
+            len(children[top]) > 1
+            and not counts.get(top)
+            and by_id[top]["path"][-1].strip().casefold()
+            in {"каталог", "каталог товаров", "все товары", "все категории"}
+        ):
+            container = top
+            roots = children[top]
+    stack = [(k, k, None) for k in roots]
+    mapped = {}
+    while stack:
+        key, root, branch = stack.pop()
+        if key in mapped:
+            raise SourceFormatError("Повторный обход узла ВИ")
+        mapped[key] = dict(
+            node=key,
+            parent=by_id[key]["parent"],
+            root=root,
+            term=by_id[root]["path"][-1],
+            branch=branch,
+            leaf=not children[key],
+            direct_skus=counts.get(key, 0),
+        )
+        stack.extend((child, root, branch or child) for child in children[key])
+    if not mapped or len(mapped) + bool(container) != len(rows):
+        raise SourceFormatError("Цикл или отсутствующий родитель рубрики ВИ")
+    return list(mapped.values()), container

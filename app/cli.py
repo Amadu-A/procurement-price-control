@@ -236,6 +236,8 @@ def main() -> int:
             "reconcile",
             "replan",
             "restore-plan",
+            "roots",
+            "return-leaves",
         ),
     )
     products.add_argument("source_id", type=UUID)

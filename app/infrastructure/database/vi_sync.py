@@ -27,8 +27,16 @@ from app.infrastructure.database.vi_publish import publish_page, rollback
 from app.infrastructure.database.vi_queue import (
     OPEN,
     announce,
+    close_standby,
     register,
     source_for,
+)
+from app.infrastructure.database.vi_roots import (
+    ROOT_VERSION,
+    approved,
+    return_leaves,
+    root_signature,
+    start_roots,
 )
 
 # Рабочий домен ВИ фиксирован. Краткая потеря DNS на хосте возможна даже
@@ -60,7 +68,7 @@ class ProductSync:
     async def command(self, sid, action, *, skus=(), first=None, boundary=None, cycle_id=None):
         async with self.engine.begin() as conn:
             if action == "status":
-                return await self.report(conn, sid)
+                return await self.report(conn, sid, cycle_id)
             if action == "rollback":
                 return await rollback(conn, sid, cycle_id, skus)
             source = await source_for(conn, sid)
@@ -79,6 +87,8 @@ class ProductSync:
                 "resume": "queued",
                 "replan": "paused",
                 "restore-plan": "paused",
+                "roots": "paused",
+                "return-leaves": "paused",
             }[action]
             row = (
                 (
@@ -93,7 +103,10 @@ class ProductSync:
             )
             if not row:
                 raise Conflict("Нет незаконченного дополнения")
-            if action in ("replan", "restore-plan"):
+            if cycle_id and row["id"] != cycle_id:
+                raise Conflict("Указанный цикл ВИ уже не является активным")
+            roots = row["stats"].get("mode") == "roots"
+            if action in ("replan", "restore-plan", "roots", "return-leaves"):
                 if (
                     row["status"] != "paused"
                     or row["token"]
@@ -101,12 +114,24 @@ class ProductSync:
                     or row["revision"] != source["revision"]
                 ):
                     raise Conflict("Укажите приостановленный цикл текущего источника")
+                if action == "roots" and not roots:
+                    return await start_roots(
+                        conn, row, self.storage, self.settings.vi_products_page_size
+                    )
+                if roots or action == "return-leaves":
+                    if action != "return-leaves" or not roots:
+                        raise Conflict("Укажите соответствующий тип приостановленного плана")
+                    return await self.cancel_roots(conn, row)
                 stats = (
                     await seed(conn, row, self.storage, self.settings.vi_products_page_size, first)
                     if action == "replan"
                     else await restore_plan(conn, row)
                 )
                 row = dict(row, stats=stats)
+            if action == "cancel" and roots:
+                if row["token"]:
+                    raise Conflict("Сначала приостановите корневую проверку на границе страницы")
+                return await self.cancel_roots(conn, row)
             if action == "pause" and row["token"] and row["lease_until"] > datetime.now(UTC):
                 await conn.execute(
                     text("""UPDATE vi_cycles SET boundary=:n WHERE id=:id"""),
@@ -117,7 +142,7 @@ class ProductSync:
                 return dict(cycle=row["id"], status=row["status"])
             if action == "resume" and row["stats"].get("consecutive_rejections"):
                 row["stats"]["consecutive_rejections"] = 0
-            if action == "resume" and row["stats"].get("version") == VERSION:
+            if action == "resume" and row["stats"].get("version") in (VERSION, ROOT_VERSION):
                 await conn.execute(
                     text("""UPDATE vi_queries SET attempts=0 WHERE plan_id=:cid
                      AND cycle_id IS DISTINCT FROM plan_id AND attempts>0"""),
@@ -138,9 +163,19 @@ class ProductSync:
             await announce(conn, row, status, row["stats"])
             return dict(cycle=row["id"], status=status)
 
-    async def reject(self, conn, cycle, task, status, stats):
+    @staticmethod
+    async def cancel_roots(conn, row):
+        await conn.execute(
+            text("""UPDATE vi_cycles SET status='cancelled',finished_at=clock_timestamp()
+            WHERE id=:cid"""),
+            dict(cid=row["id"]),
+        )
+        await announce(conn, row, "cancelled", row["stats"])
+        return await return_leaves(conn, row, row["stats"], pause=True)
+
+    async def reject(self, conn, cycle, task, status, stats, *, reason=None):
         """Отказ на конкретном offset не удаляет подтверждённый префикс."""
-        reason = f"http_{status}" if status else "invalid_format"
+        reason = reason or (f"http_{status}" if status else "invalid_format")
         await conn.execute(
             text("""UPDATE vi_queries SET cycle_id=:cid,attempts=0,outcome=:reason,
              checked_at=clock_timestamp() WHERE source_id=:sid AND key=:key AND plan_id=:cid"""),
@@ -151,13 +186,14 @@ class ProductSync:
         stats["last_rejected"] = dict(term=task["term"], position=task["position"], http=status)
         progress(stats, task, reason, self.settings.vi_openapi_interval_seconds)
 
-    async def report(self, conn, sid):
+    async def report(self, conn, sid, cycle_id=None):
         row = (
             (
                 await conn.execute(
-                    text("""SELECT * FROM vi_cycles WHERE source_id=:sid
-                ORDER BY created_at DESC LIMIT 1"""),
-                    dict(sid=sid),
+                    text(f"""SELECT * FROM vi_cycles WHERE source_id=:sid
+                AND (CAST(:cid AS uuid) IS NULL OR id=:cid)
+                ORDER BY (status IN {OPEN}) DESC,coalesce(finished_at,created_at) DESC LIMIT 1"""),
+                    dict(sid=sid, cid=cycle_id),
                 )
             )
             .mappings()
@@ -236,18 +272,26 @@ class ProductSync:
                             conn, cycle, self.storage, self.settings.vi_products_page_size
                         )
                         phase(stats, "План подготовлен")
+                        size = self.settings.vi_products_page_size
+                        if await approved(conn, cycle, size):
+                            await self.release(conn, cycle, "paused", stats)
+                            standby = dict(cycle, status="paused", token=None, stats=stats)
+                            await start_roots(conn, standby, self.storage, size, weekly=True)
+                            return None
                 except Exception as exc:
                     await self.release(
                         conn,
                         cycle,
                         "failed",
-                        stats,
+                        cycle["stats"],
                         "Подготовка очереди ВИ · " + type(exc).__name__,
                     )
                     return None
                 await self.release(conn, cycle, "running", stats)
                 return None
-            if stats.get("signature") != signature(self.settings.vi_products_page_size):
+            root = stats.get("mode") == "roots"
+            sign = root_signature if root else signature
+            if stats.get("signature") != sign(self.settings.vi_products_page_size):
                 await self.release(
                     conn,
                     cycle,
@@ -268,10 +312,36 @@ class ProductSync:
                 .first()
             )
             if not task:
-                status = await finish_index(conn, cycle, stats)
-                await self.release(
-                    conn, cycle, status, stats, delay=10 if status == "running" else 0
-                )
+                try:
+                    async with conn.begin_nested():
+                        stats = json.loads(json.dumps(stats))
+                        status = await finish_index(conn, cycle, stats)
+                        await self.release(
+                            conn, cycle, status, stats, delay=10 if status == "running" else 0
+                        )
+                        if root and status == "partial":
+                            await return_leaves(conn, cycle, stats)
+                        elif root and status == "succeeded":
+                            await close_standby(conn, stats)
+                except Exception as exc:
+                    await self.release(
+                        conn,
+                        cycle,
+                        "failed",
+                        cycle["stats"],
+                        "Сверка плана ВИ · " + type(exc).__name__,
+                    )
+                    raise
+                return None
+            if (task["origin"] == "root") != root:
+                await self.release(conn, cycle, "failed", stats, "Неверный режим плана ВИ")
+                return None
+            if root and (
+                task["position"] != task["requests"] * stats["page_size"]
+                or len(task["pages"]) != task["requests"]
+            ):
+                await self.reject(conn, cycle, task, None, stats, reason="gap")
+                await self.release(conn, cycle, "running", stats)
                 return None
             cached = (
                 await conn.execute(
@@ -338,6 +408,9 @@ class ProductSync:
 
     async def following(self, cycle, task, page, limit):
         """Разрешаем один ответ вперёд только для той же непрерывной выдачи."""
+        if task["origin"] == "root" and not task["position"]:
+            # Сначала по первой странице каждой фразы. Далее обычный конвейер по offset.
+            return None
         if len(page) != limit or cycle["boundary"] or task["saved"]:
             return None
         try:
@@ -490,6 +563,10 @@ class ProductSync:
             if len(page) < limit
             else None
         )
+        if task["origin"] == "root" and not page and offset and offset % 1000 == 0:
+            # Видимая выдача закончилась ровно на круглой границе. Это не
+            # доказательство полноты ветви и не повод прекращать полную страницу.
+            outcome = "round_boundary"
         conflicts = {k: [r for r in page if str(r["sku"]) == k] for k, v in unique.items() if not v}
         parsed = monotonic()
         async with self.engine.begin() as conn:
@@ -506,6 +583,8 @@ class ProductSync:
             stats = json.loads(json.dumps(cycle["stats"]))
             stats["consecutive_rejections"] = 0
             stats["rows"] = stats.get("rows", 0) + len(page)
+            if outcome == "round_boundary":
+                stats["truncated"] = stats.get("truncated", 0) + 1
             if task.get("saved"):
                 stats["cached_pages"] = stats.get("cached_pages", 0) + 1
             if not repeated:
@@ -526,7 +605,7 @@ class ProductSync:
                 stats[k] = stats.get(k, 0) + v
             stats["pages"] += 1
             stats["last"] = dict(
-                group="category",
+                group=task["origin"],
                 term=term,
                 position=task["position"],
                 result=outcome or "next",
@@ -546,6 +625,7 @@ class ProductSync:
                 stats["leaf_http"] += 1
             await conn.execute(
                 text("""UPDATE vi_queries SET position=:offset,pages=:pages,
+                priority=CASE WHEN origin='root' THEN 1 ELSE priority END,
                 attempts=0,outcome=:outcome,checked_at=clock_timestamp(),requests=requests+1,cycle_id=:cid
                 WHERE source_id=:sid AND key=:key"""),
                 dict(

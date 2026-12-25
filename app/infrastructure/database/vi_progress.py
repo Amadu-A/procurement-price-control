@@ -5,6 +5,8 @@ from datetime import UTC, datetime
 
 from sqlalchemy import text
 
+from app.infrastructure.database.vi_coverage import compare_roots
+
 
 def phase(stats, name):
     key = stats.get("phase")
@@ -18,7 +20,8 @@ def phase(stats, name):
 
 def progress(stats, task, outcome, interval, observed=None):
     now = datetime.now(UTC).timestamp()
-    phase(stats, "Конечные категории")
+    roots = stats.get("mode") == "roots"
+    phase(stats, "Главные категории" if roots else "Конечные категории")
     stats.setdefault("sweep_started", now)
     last = stats.get("last_finished", now)
     if now - last > 10:
@@ -49,13 +52,13 @@ def progress(stats, task, outcome, interval, observed=None):
     pages = 0.0
     for bucket, pending in stats["buckets"].items():
         count, total = stats.get("sample", {}).get(bucket, [0, 0])
-        if pending and count < 5:
+        if pending and count < (3 if roots else 5):
             return
         if pending:
             pages += pending * total / count
     if outcome is None:
         pages = max(1, pages - task["requests"] - 1)
-    if pages and sum(n for n, _ in stats.get("sample", {}).values()) < 100:
+    if pages and sum(n for n, _ in stats.get("sample", {}).values()) < (3 if roots else 100):
         return
     # Предпочитаем фактическое среднее за проход без длительных пауз.
     active = stats["sweep_seconds"] - stats.get("idle_seconds", 0)
@@ -106,11 +109,31 @@ async def mark_unconfirmed(conn, cycle):
     return r.rowcount
 
 
+async def flag_disputes(conn, cycle):
+    """Проверка корней вправе пометить только реально полученные спорные цены."""
+    r = await conn.execute(
+        text("""WITH previous AS MATERIALIZED (
+       SELECT o.id,o.vi_state FROM vi_results v JOIN supplier_offers o ON o.id=v.offer_id
+       WHERE v.cycle_id=:cid AND v.disputed AND o.source_id=:sid AND o.is_available_in_source
+       AND o.vi_state->>'unconfirmed' IS DISTINCT FROM 'true'
+       AND (o.vi_state->>'checked_at')::timestamptz=v.observed_at FOR UPDATE OF o),
+       changed AS (UPDATE supplier_offers o SET vi_state=o.vi_state||jsonb_build_object('unconfirmed',true),
+          updated_at=clock_timestamp() FROM previous p WHERE o.id=p.id RETURNING o.id,o.updated_at)
+       INSERT INTO vi_confirmation_changes(cycle_id,offer_id,previous,changed_at)
+       SELECT :cid,p.id,p.vi_state,c.updated_at FROM previous p JOIN changed c ON c.id=p.id"""),
+        dict(cid=cycle["id"], sid=cycle["source_id"]),
+    )
+    return r.rowcount
+
+
 async def finish_index(conn, cycle, stats):
+    roots = stats.get("mode") == "roots"
     if stats.get("phase") != "Индексация":
         phase(stats, "Индексация")
         stats.update(remaining=0, eta_hours=0, index_started=datetime.now(UTC).timestamp())
-        stats["needs_confirmation"] = await mark_unconfirmed(conn, cycle)
+        stats["needs_confirmation"] = await (flag_disputes if roots else mark_unconfirmed)(
+            conn, cycle
+        )
     stats["index_seconds"] = round(datetime.now(UTC).timestamp() - stats["index_started"])
     waiting = await conn.scalar(
         text("""SELECT count(*) FROM product_index_changes x
@@ -134,5 +157,7 @@ async def finish_index(conn, cycle, stats):
     )
     stats["unique_outcomes"] = outcomes
     incomplete = stats["incomplete"] or stats.get("invalid")
+    if roots:
+        incomplete = not await compare_roots(conn, cycle, stats)
     phase(stats, "Неполное покрытие" if incomplete else "Обновление завершено")
     return "partial" if incomplete else "succeeded"

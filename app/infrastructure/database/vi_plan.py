@@ -18,7 +18,7 @@ def signature(size):
     return f"{VERSION}:{MOSCOW}:{size}:asc:price"
 
 
-async def tree(conn, cycle, storage):
+async def tree(conn, cycle, storage, *, roots=False):
     ctx = dict(sid=cycle["source_id"], snap=cycle["snapshot"], parent=cycle["parent"])
     info = (
         await conn.execute(
@@ -39,7 +39,7 @@ async def tree(conn, cycle, storage):
             )
         ).all()
     )
-    return rows, leaves(rows, counts), info
+    return rows, counts if roots else leaves(rows, counts), info
 
 
 # У старого обработчика счётчик requests рос в той же транзакции, что публикация
@@ -56,7 +56,7 @@ WITH groups AS (
  SELECT q.term,bool_or((q.cycle_id IS DISTINCT FROM q.plan_id OR
  q.outcome NOT IN ('checked','empty')) AND c.status IN ('superseded','partial')) pending
  FROM vi_queries q JOIN vi_cycles c ON c.id=q.plan_id WHERE c.id=(
- SELECT id FROM vi_cycles WHERE source_id=:sid AND created_at<:start AND stats ? 'planned'
+ SELECT id FROM vi_cycles WHERE source_id=:sid AND created_at<:start AND stats ? 'planned' AND stats->>'mode' IS DISTINCT FROM 'roots'
  ORDER BY created_at DESC LIMIT 1) AND q.origin='category' GROUP BY q.term
 ), carry AS (
  SELECT o.*,q.requests,q.pages,q.checked_at,q.outcome,q.cycle_id,
