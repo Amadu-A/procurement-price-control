@@ -20,8 +20,9 @@ CODE = "VT.043.G.0601"
 EXPECTED = NAME + " 1″, 5–50 кПа, 15–2000 л/ч, с имп. трубкой 1 м · " + CODE
 
 
-def example(variant=VARIANT):
+def example(variant=VARIANT, edition=""):
     w = Workbook()
+    w.properties.title = edition
     sh = w.active
     sh.title = "Арматура"
     sh.append(["Арматура"])

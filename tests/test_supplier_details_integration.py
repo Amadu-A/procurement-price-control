@@ -32,7 +32,7 @@ async def test_public_replay(flow, monkeypatch):  # noqa:F811
 
     async def publish(day, variant):
         def download(source, target, conditional):
-            target.write_bytes(example(variant))
+            target.write_bytes(example(variant, day))
             return SourceDownload(
                 f"https://valtec.ru/document/valtec-full-price-2026-12-{day}.xlsx"
             )

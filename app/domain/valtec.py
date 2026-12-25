@@ -9,7 +9,6 @@ VERSION = "valtec-public-xlsx-v1"
 LIMITATION = (
     "Публичный прайс VALTEC. Закупочная цена, валюта, НДС и единица продажи не подтверждены."
 )
-_QUOTES = str.maketrans({ch: "″" for ch in '”„“″"'})
 _DASH = re.compile(r"(?<=\d)\s*[-–—−]\s*(?=\d)")
 _RANGE = r"\d+(?:[.,]\d+)?(?:–\d+(?:[.,]\d+)?)?"
 _INCH = r"(?:\d+\s+)?\d+(?:/\d+)?\s*″"
@@ -45,7 +44,7 @@ def publication(file: dict) -> date | None:
 
 
 def clean(text: str) -> str:
-    return _DASH.sub("–", " ".join(text.split()).translate(_QUOTES))
+    return _DASH.sub("–", re.sub(r'(?<=\d)\s*["”„“″]', "″", " ".join(text.split())))
 
 
 def contains(name: str, part: str) -> bool:
