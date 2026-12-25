@@ -460,6 +460,9 @@ class SpecificationCatalog:
                             offers.c.supplier_article,
                             offers.c.original_name,
                             (_adl_item_name() if structured else literal(None)).label("adl_name"),
+                            (offers.c.source_details if structured else literal(None)).label(
+                                "sheet_detail"
+                            ),
                             offers.c.sku,
                             offers.c.supplier_id,
                             offers.c.original_brand,
@@ -487,6 +490,14 @@ class SpecificationCatalog:
                                 {
                                     "id": str(row["id"]),
                                     "name": row["original_name"],
+                                    **(
+                                        {
+                                            "sheet_profile": row["sheet_detail"]["profile"],
+                                            "row_name": row["sheet_detail"]["name"],
+                                        }
+                                        if row.get("sheet_detail")
+                                        else {}
+                                    ),
                                     "sku": row["sku"],
                                     "sku_owner": row["sku_owner"],
                                     "supplier_id": str(row["supplier_id"]),

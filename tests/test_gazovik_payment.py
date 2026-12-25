@@ -135,3 +135,39 @@ def test_unavailable_rate(rate):
         price_offer(query("Регулятор"), madas(source_details={}), [], CONTEXT)
     line = estimate(Decimal(2), "шт.", data, {**CONTEXT, "rates": {"EUR": {"value": 1}}}, [])
     assert line["goods_comparison"] is None
+
+
+def test_gas_execution_agreement_requires_same_diameter():
+    from app.domain.structured_matching import assess
+
+    wanted = [
+        dict(name="Исполнение", value="фланцевый", unit=None),
+        dict(name="Условный проход", value="65", unit=None),
+    ]
+
+    def test_variant(execution, dn):
+        own = [
+            dict(name="Исполнение", value=execution, unit=None),
+            dict(name="Условный проход", value=dn, unit=None),
+        ]
+        offer = dict(
+            name=f"Регуляторы давления газа X · {execution}, DN{dn}",
+            sheet_profile="gazovik",
+            row_name=f"X · {execution}, DN{dn}",
+        )
+        return assess(
+            query("Регулятор фланцевый DN65"),
+            wanted,
+            offer,
+            own,
+            own,
+            set(),
+            set(),
+            "регулятор",
+            False,
+            article_match=True,
+        )
+
+    assert test_variant("Фланцевое", "65")["accepted"]
+    assert not test_variant("Фланцевое", "80")["accepted"]
+    assert not test_variant("Резьбовое", "65")["accepted"]

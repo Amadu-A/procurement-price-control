@@ -141,7 +141,12 @@ def assess(
     configured = str(offer.get("configuration_key") or "").startswith("ter-")
     valve = valve_core(kind)
     energy = kind == "энерготехномаш"
-    named_facts = [] if configured or valve or energy else [f for f, _ in interpreted(desc, desc)]
+    # Название блока не задаёт характеристик исполнения. Параметры варианта
+    # публичной таблицы уже разобраны из собственной колонки, вне артикула.
+    technical = offer.get("row_name") or desc
+    named_facts = (
+        [] if configured or valve or energy else [f for f, _ in interpreted(technical, technical)]
+    )
     extras, sources, documented = offer_evidence(offer, [*own, *named_facts], req, desc)
     title = facts_by_name(named_facts)
     properties = facts_by_name([*own, *extras, *documented])
@@ -213,6 +218,11 @@ def assess(
         actual = title[n] | properties[n]
         local = matches_value(role, f, properties[n], req)
         named = matches_value(role, f, title[n], req)
+        if role == "execution" and offer.get("sheet_profile") == "gazovik":
+            # «Фланцевый регулятор» и «фланцевое исполнение» — одна отметка в полосе.
+            forms = {("фланцевый", ""), ("фланцевое", "")}
+            if comparable(f) in forms and actual and actual <= forms:
+                local, named = True, None
         if n in shared and not actual and matches_value(role, f, reference[n], req) is False:
             local = False
             actual = reference[n]
