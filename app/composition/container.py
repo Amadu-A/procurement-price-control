@@ -153,7 +153,7 @@ class Container:
         )
         self.catalog = Catalog(
             self.engine,
-            settings.catalog_counts_ttl,
+            settings.catalog_stats_interval_seconds,
             settings.catalog_choices_ttl,
             settings.supplier_timezone,
         )

@@ -10,6 +10,7 @@ import pytest
 from lxml import html
 from sqlalchemy import func, insert, select, update
 
+from app.infrastructure.database import catalog_stats
 from app.infrastructure.database.schema import (
     jobs,
     mappings,
@@ -237,6 +238,7 @@ async def test_active_catalog_across_filters_and_drawers(db, settings):
         "offers": 7,
         "suppliers": 2,
     }
+    assert await catalog_stats.publish(catalog.engine, 0) == "published"
     counts = await catalog.offer_counts()
     assert (counts[a], counts[b]) == (5, 2)
     assert all(not counts.get(s) for s in (empty, archived, vi))

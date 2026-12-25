@@ -7,13 +7,9 @@ from decimal import Decimal
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
-    ARRAY,
     Numeric,
     Text,
-    Uuid,
     and_,
-    any_,
-    bindparam,
     case,
     func,
     insert,
@@ -23,7 +19,6 @@ from sqlalchemy import (
     union_all,
     update,
 )
-from sqlalchemy.dialects.postgresql import aggregate_order_by, array_agg
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -50,10 +45,12 @@ from app.domain.ld_fittings import ld_source_key
 from app.domain.source_schedule import PETROVICH, next_check
 from app.domain.specification_quantities import number
 from app.domain.xlsx_profile import GRANDFAR_PROFILE, KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
+from app.infrastructure.database import catalog_stats as stats
 from app.infrastructure.database import currencies
-from app.infrastructure.database.active_offers import active_offer, has_active_offer, offer_tables
+from app.infrastructure.database.active_offers import active_offer, offer_tables
 from app.infrastructure.database.adl_registration import INN as ADL_INN
 from app.infrastructure.database.catalog_cache import CatalogCache
+from app.infrastructure.database.catalog_page import CatalogPages
 from app.infrastructure.database.fiztech import named_products, thermometer_products
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.product_identity import canonical_id
@@ -489,25 +486,17 @@ def quote(row, prefix: str = "") -> dict:
 
 class Catalog:
     def __init__(
-        self, engine: AsyncEngine, counts_ttl: int, choices_ttl: int, timezone: str
+        self, engine: AsyncEngine, stats_interval: int, choices_ttl: int, timezone: str
     ) -> None:
         self.timezone = timezone
         self.engine = engine
         self.reader = engine.execution_options(isolation_level="REPEATABLE READ")
         self.cache = CatalogCache(engine)
-        self.counts_ttl, self.choices_ttl = counts_ttl, choices_ttl
+        self.stats_interval, self.choices_ttl = stats_interval, choices_ttl
+        self.pages = CatalogPages()
 
     async def supplier_choices(self):
-        return await self.cache.get(
-            "suppliers",
-            self.choices_ttl,
-            lambda: self.rows(
-                select(suppliers.c.id, suppliers.c.name)
-                .where(suppliers.c.archived_at.is_(None))
-                .order_by(suppliers.c.name)
-                .limit(200)
-            ),
-        )
+        return (await self.directory())[0]
 
     async def personal_buyers(self) -> list[dict]:
         """Показываем операторам только настроенные идентификаторы покупателей."""
@@ -525,10 +514,18 @@ class Catalog:
         )
 
     async def source_choices(self):
-        return await self.cache.get(
-            "sources",
-            self.choices_ttl,
-            lambda: self.rows(
+        return (await self.directory())[1]
+
+    async def makers(self) -> list[dict]:
+        return (await self.directory())[2]
+
+    async def directory(self):
+        async def load():
+            statements = (
+                select(suppliers.c.id, suppliers.c.name)
+                .where(suppliers.c.archived_at.is_(None))
+                .order_by(suppliers.c.name)
+                .limit(200),
                 select(
                     sources.c.id,
                     sources.c.name,
@@ -538,46 +535,35 @@ class Catalog:
                     (sources.c.url.is_not(None) & sources.c.enabled).label("online"),
                 )
                 .order_by(sources.c.name)
-                .limit(300)
-            ),
-        )
-
-    async def _counts(self):
-        async def load():
-            # Внутри UUID первое предложение отмечает карточку, смена юрлица — общего
-            # продавца. Несколько тарифов одного продавца не создают новую карточку.
-            ordered = (
-                select(
-                    offers.c.product_id,
-                    offers.c.supplier_id,
-                    func.lag(offers.c.supplier_id)
-                    .over(partition_by=offers.c.product_id, order_by=offers.c.supplier_id)
-                    .label("prev"),
-                )
-                .where(active_offer(joined=False))
-                .subquery()
+                .limit(300),
+                select(manufacturers.c.id, manufacturers.c.name)
+                .order_by(manufacturers.c.name)
+                .limit(300),
             )
-            stmt = select(
-                ordered.c.supplier_id,
-                func.count(),
-                func.count().filter(ordered.c.prev.is_(None)),
-                array_agg(ordered.c.product_id).filter(ordered.c.prev != ordered.c.supplier_id),
-            ).group_by(ordered.c.supplier_id)
-            async with self.engine.connect() as conn:
-                rows = (await conn.execute(stmt)).all()
-            counts = {seller: n for seller, n, _, _ in rows}
-            total = sum(n for _, _, n, _ in rows)
-            shared = {pid for _, _, _, ids in rows for pid in ids or []}
-            totals = dict(products=total, suppliers=len(counts), offers=sum(counts.values()))
-            return counts, totals, list(shared)
+            async with self.reader.connect() as conn:
+                return [
+                    [dict(row) for row in (await conn.execute(query)).mappings()]
+                    for query in statements
+                ]
 
-        return await self.cache.get("active_counts", self.counts_ttl, load)
+        return await self.cache.get("directory", self.choices_ttl, load)
+
+    async def header(self) -> dict:
+        async with self.engine.connect() as conn:
+            return await stats.snapshot(conn, self.stats_interval)
 
     async def offer_counts(self):
-        return (await self._counts())[0]
+        async with self.engine.connect() as conn:
+            return stats.sellers(await stats.exact(conn))
 
     async def supplier_list(self, query: str = "") -> list[dict]:
-        counts = await self.offer_counts()
+        async with self.engine.connect() as conn:
+            snapshot = await stats.snapshot(conn, self.stats_interval, include_sellers=True)
+            counts = (
+                stats.sellers(snapshot)
+                if snapshot["per_supplier"] is not None
+                else await stats.live_sellers(conn)
+            )
         terms = (
             select(func.count())
             .where(
@@ -1081,18 +1067,9 @@ class Catalog:
             return [dict(row) for row in (await conn.execute(statement)).mappings()]
 
     async def totals(self) -> dict:
-        return (await self._counts())[1]
-
-    async def makers(self) -> list[dict]:
-        return await self.cache.get(
-            "makers",
-            self.choices_ttl,
-            lambda: self.rows(
-                select(manufacturers.c.id, manufacturers.c.name)
-                .order_by(manufacturers.c.name)
-                .limit(300)
-            ),
-        )
+        async with self.engine.connect() as conn:
+            row = await stats.exact(conn)
+            return {k: row[k] for k in ("products", "offers", "suppliers")}
 
     @staticmethod
     def text_matches(q):
@@ -1165,14 +1142,6 @@ class Catalog:
             )
         return union_all(*branches)
 
-    @staticmethod
-    def multi_page(filters, offset: int, size: int):
-        """Считаем разные юрлица до отбора по источнику или продавцу."""
-        ordered = array_agg(aggregate_order_by(products.c.id, products.c.name, products.c.id))
-        return select(func.count(), ordered[offset + 1 : offset + size]).where(
-            *filters, products.c.id == any_(bindparam("shared", type_=ARRAY(Uuid)))
-        )
-
     async def search(
         self,
         q: str,
@@ -1184,45 +1153,20 @@ class Catalog:
         *,
         multi_supplier: bool = False,
         selected_product: UUID | None = None,
-        unfiltered_total: int | None = None,
+        clamp: bool = False,
     ) -> dict:
-        filters = [products.c.archived_at.is_(None)]
-        membership = []
-        if supplier:
-            membership.append(offers.c.supplier_id == supplier)
-        if source:
-            membership.append(offers.c.source_id == source)
-        if maker:
-            filters.append(products.c.manufacturer_id == maker)
-        if membership or not multi_supplier:
-            filters.append(has_active_offer(products.c.id, *membership))
-        if q:
-            filters.append(products.c.id.in_(self.text_matches(q)))
-        unfiltered = not (q or supplier or source or maker or multi_supplier)
-        total = unfiltered_total if unfiltered else None
-        if unfiltered and total is None:
-            total = (await self.totals())["products"]
-        shared = (await self._counts())[2] if multi_supplier else []
-        offset = (page - 1) * size
         async with self.reader.connect() as conn:
-            if multi_supplier:
-                total, page_ids = (
-                    await conn.execute(self.multi_page(filters, offset, size), {"shared": shared})
-                ).one()
-                filters = [products.c.id.in_(page_ids or [])]
-                offset = 0
-            ids = (
-                select(products.c.id, products.c.name)
-                .where(*filters)
-                .order_by(products.c.name, products.c.id)
-                .offset(offset)
-                .limit(size)
-                .subquery()
+            ids, total, page = await self.pages.select_ids(
+                conn,
+                self.text_matches(q) if q else None,
+                supplier,
+                maker,
+                source,
+                multi_supplier,
+                page,
+                size,
+                clamp,
             )
-            if total is None:
-                total = await conn.scalar(
-                    select(func.count()).select_from(products).where(*filters)
-                )
             rows = (
                 (
                     await conn.execute(
@@ -1235,11 +1179,12 @@ class Catalog:
                             manufacturers.c.name.label("manufacturer"),
                         )
                         .select_from(
-                            ids.join(products, products.c.id == ids.c.id).outerjoin(
+                            products.outerjoin(
                                 manufacturers, products.c.manufacturer_id == manufacturers.c.id
                             )
                         )
-                        .order_by(ids.c.name, ids.c.id)
+                        .where(products.c.id.in_(ids))
+                        .order_by(products.c.name, products.c.id)
                     )
                 )
                 .mappings()

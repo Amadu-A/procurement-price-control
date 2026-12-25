@@ -5,11 +5,12 @@
 {% block action %}<a class="button button--primary" href="/prices" title="Открыть раздел импорта и выбрать поставщика для загрузки">＋ Загрузить прайс</a>{% endblock %}
 {% block content %}
 {% if not standalone %}
-<dl class="stats">
+<dl class="stats" data-counts-period="{{ stats_interval }}" data-checked="{{ totals.checked_at.isoformat() if totals.checked_at else '' }}" data-published="{{ totals.published_at.isoformat() if totals.published_at else '' }}" data-zone="{{ supplier_timezone }}">
   {% for field, label in [('products', 'Товары'), ('offers', 'Предложения'), ('suppliers', 'Поставщики')] %}
-  <div class="panel stats__item"><dt>{{ label }}</dt><dd>{{ totals[field]|number }}</dd></div>
+  <div class="panel stats__item"><dt>{{ label }}</dt><dd data-counter="{{ field }}">{{ totals[field]|number if totals[field] is not none else "—" }}</dd></div>
   {% endfor %}
 </dl>
+<small data-stats-stale role="status"{% if not totals.stale %} hidden{% endif %}>{% if totals.stale %}Счётчики на {{ totals.published_at|local_moment(supplier_timezone) }}{% endif %}</small>
 <form class="filter" method="get" action="/">
   <label class="sr-only" for="q">Поиск товара</label>
   <input class="filter__search" id="q" name="q" type="search" maxlength="240" value="{{ query }}" placeholder="Наименование, артикул, код 1С">

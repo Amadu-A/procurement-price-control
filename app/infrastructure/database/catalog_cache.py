@@ -20,7 +20,7 @@ class CatalogCache:
             try:
                 async with self.engine.connect() as conn:
                     revision = await conn.scalar(
-                        text("SELECT revision FROM catalog_cache_revision WHERE singleton")
+                        text("SELECT revision FROM catalog_directory WHERE singleton")
                     )
             except SQLAlchemyError:
                 return await load()

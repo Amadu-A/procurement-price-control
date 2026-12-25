@@ -1,7 +1,61 @@
 // app/presentation/static/catalog.js
 import {api} from "./api.js";
 
+// Список и карточка остаются в текущем состоянии даже при недоступности worker.
+function watchCounters() {
+    const header = document.querySelector("[data-counts-period]");
+    if (!header) return;
+    const note = document.querySelector("[data-stats-stale]");
+    const interval = Number(header.dataset.countsPeriod) * 1000;
+    let due = Date.now() + interval;
+    let pending = false;
+    let timer;
+    function age() {
+        const {checked, published, zone} = header.dataset;
+        note.hidden = !published || Date.now() - Date.parse(checked) < 2 * interval;
+        if (!note.hidden) {
+            const stamp = new Date(published).toLocaleString("ru-RU", {
+                timeZone: zone, dateStyle: "short", timeStyle: "short"
+            });
+            note.textContent = "Счётчики на " + stamp;
+        }
+    }
+    function schedule() {
+        clearTimeout(timer);
+        if (!document.hidden && !pending) timer = setTimeout(refresh, Math.max(0, due - Date.now()));
+    }
+    async function refresh() {
+        if (document.hidden || pending) return;
+        pending = true;
+        try {
+            const response = await fetch("/catalog/stats", {
+                credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10000)
+            });
+            if (!response.ok) return;
+            const data = await response.json();
+            for (const field of header.querySelectorAll("[data-counter]")) {
+                const value = data[field.dataset.counter];
+                field.textContent = value == null ? "—" : value.toLocaleString("ru-RU");
+            }
+            header.dataset.checked = data.checked_at || "";
+            header.dataset.published = data.published_at || "";
+        } catch {
+            // До следующего планового чтения оставляем последний успешный результат.
+        } finally {
+            pending = false;
+            due = Date.now() + interval;
+            age();
+            schedule();
+        }
+    }
+    document.addEventListener("visibilitychange", schedule);
+    window.addEventListener("pageshow", schedule);
+    window.addEventListener("pagehide", () => clearTimeout(timer));
+    schedule();
+}
+
 export function initializeCatalog() {
+    watchCounters();
     const multi = document.querySelector('.filter input[name="multi_supplier"]');
     const table = document.querySelector("[data-catalog]");
     const host = document.querySelector("[data-catalog-drawer]");

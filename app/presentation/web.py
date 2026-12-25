@@ -217,7 +217,7 @@ async def home(
             detail_filters=urlencode({**filters, "p": p} if p != 1 else filters),
             **drawer_context(await catalog.product_detail(product, multi_supplier=multi_supplier)),
         )
-    totals = await catalog.totals()
+    totals = await catalog.header()
     result = await catalog.search(
         q.strip(),
         supplier,
@@ -226,8 +226,10 @@ async def home(
         p,
         50,
         multi_supplier=multi_supplier,
-        unfiltered_total=totals["products"],
+        clamp=True,
     )
+    p = result["page"]
+    suppliers, sources, makers = await catalog.directory()
     return page(
         request,
         "catalog",
@@ -235,9 +237,10 @@ async def home(
         data=result,
         favicon=CATALOG_ICON,
         totals=totals,
-        suppliers=await catalog.supplier_choices(),
-        sources=await catalog.source_choices(),
-        makers=await catalog.makers(),
+        suppliers=suppliers,
+        sources=sources,
+        makers=makers,
+        stats_interval=catalog.stats_interval,
         query=q,
         supplier=supplier,
         maker=maker,
@@ -247,6 +250,12 @@ async def home(
         filters=urlencode(filters),
         detail_filters=urlencode({**filters, "p": p}),
     )
+
+
+@router.get("/catalog/stats")
+async def catalog_header(request: Request, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return await c(request).catalog.header()
 
 
 def drawer_context(selection: dict) -> dict:

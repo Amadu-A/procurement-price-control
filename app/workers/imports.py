@@ -9,7 +9,7 @@ from uuid import UUID
 from app.application.source_ports import SourceAccessError, SourceFormatError
 from app.application.specification_name_matching import SearchUnavailable
 from app.composition.container import Container
-from app.infrastructure.database import currencies
+from app.infrastructure.database import catalog_stats, currencies
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.term_refresh import advance
 from app.infrastructure.messaging import PRICING_QUEUE, QUEUE_NAME, connect, publish
@@ -226,6 +226,7 @@ async def run() -> None:
                         tasks.create_task(public_prices(container))
                         tasks.create_task(supplement_vi(container))
                         tasks.create_task(currency_sync(container))
+                        tasks.create_task(update_catalog_stats(container))
                     raise ConnectionError("Канал обработчика закрылся")
             except Exception as error:
                 logger.warning("Обработчик переподключается, тип ошибки %s", type(error).__name__)
@@ -246,6 +247,25 @@ async def supplement_vi(container: Container):
             worked = False
         if not worked:
             await asyncio.sleep(3)
+
+
+async def update_catalog_stats(container: Container) -> None:
+    """Срок отсчитываем от начала работы. После рестарта учитываем уже начатый интервал."""
+    period = container.settings.catalog_stats_interval_seconds
+    clock = asyncio.get_running_loop().time
+    while True:
+        started = clock()
+        delay = period
+        try:
+            status = await catalog_stats.publish(container.engine, period)
+            if status == "early":
+                delay = await catalog_stats.remaining(container.engine, period)
+            else:
+                elapsed = clock() - started
+                delay = period - elapsed % period + 0.02
+        except Exception as exc:
+            logger.warning("Не удалось проверить счётчики каталога (%s)", type(exc).__name__)
+        await asyncio.sleep(max(0.1, delay))
 
 
 async def currency_sync(container: Container):
