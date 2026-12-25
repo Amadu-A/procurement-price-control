@@ -5,7 +5,7 @@ import re
 from datetime import date
 from urllib.parse import urlsplit
 
-VERSION = "valtec-public-xlsx-v1"
+VERSION = "valtec-public-xlsx-v2"
 LIMITATION = (
     "Публичный прайс VALTEC. Закупочная цена, валюта, НДС и единица продажи не подтверждены."
 )
@@ -77,8 +77,13 @@ def title(name: str, variant: str, article: str) -> str:
     return name
 
 
+_AXIS = rf"(?:{_INCH}|{_RANGE}(?:\s*\(\d+(?:,\d+)?\))?(?:\s*(?:мм|см|м))?)"
+_SIZES = re.compile(rf"{_AXIS}(?:\s*[xх×]\s*{_AXIS})+", re.I)
+
+
 def parameters(name: str, variant: str) -> list[dict]:
     result = []
+    rest = []
 
     def add(label, value, unit=None):
         result.append(dict(name=label, value=value, unit=unit))
@@ -98,12 +103,39 @@ def parameters(name: str, variant: str) -> list[dict]:
             add("Импульсная трубка", "есть")
             if m[1]:
                 add("Длина импульсной трубки", m[1], m[2])
-        elif m := re.fullmatch(r"(\d+(?:[.,]\d+)?)\s*(мм|см|м)", part):
+        elif m := re.fullmatch(r"(?:Ду|DN)\s*(\d+)(?:\s*мм)?", part, re.I):
+            add("Условный проход", m[1])
+        elif m := re.fullmatch(r"(\d+)\s*вых\.(?:\s*\((\d+) контур(?:а|ов)?\))?", part, re.I):
+            add("Количество выходов", m[1])
+            if m[2]:
+                add("Количество контуров", m[2])
+        elif m := re.fullmatch(r"ввод (слева|справа)", part, re.I):
+            add("Сторона ввода", m[1])
+        elif m := re.fullmatch(r"(\d+) канал(?:а|ов)?", part, re.I):
+            add("Количество каналов", m[1])
+        elif m := re.fullmatch(r"(\d+)-секционный", part, re.I):
+            add("Количество секций", m[1])
+        elif re.fullmatch(r"IP\d\d", part, re.I):
+            add("Степень защиты", part)
+        elif m := re.fullmatch(rf"({_RANGE})\s*л", part):
+            add("Объем", m[1], "л")
+        elif m := re.fullmatch(rf"({_RANGE})\s*м\s*(?:куб\.|³)/ч", part):
+            add("Расход", m[1], "м³/ч")
+        elif m := re.fullmatch(r"(\d+)\s*°", part):
+            add("Угол", m[1], "°")
+        elif _SIZES.fullmatch(part) and re.search(r"мм|см|″", part):
+            # Состав записи и порядок осей заданы. Назначение каждой оси не угадываем.
+            add("Размеры", part)
+        elif m := re.fullmatch(rf"({_RANGE})\s*(мм|см|м)", part):
             add("Размер", m[1], m[2])
         elif m := re.fullmatch(r"(\d+)\s*В", part):
             add("Напряжение питания", m[1], "В")
         elif part not in {"0", "-", "—"}:
-            add("Уточнение исполнения по прайсу", part)
+            rest.append(part)
+    # Отдельные одноимённые значения общий модуль считает конфликтующими.
+    # Оставляем неподписанные части одной цитатой в исходной последовательности.
+    if rest:
+        add("Уточнение исполнения по прайсу", ", ".join(rest))
     return result
 
 

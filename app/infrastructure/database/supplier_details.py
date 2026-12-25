@@ -304,7 +304,13 @@ async def apply(conn, app, plan, *, undo=False):
     journal = (
         await conn.scalar(
             select(operations.c.details)
-            .where(operations.c.action == action, operations.c.source_id == sid)
+            # У предыдущего шага свой журнал. Вернуть его можно только после
+            # точного восстановления его конечного снимка, включая чужие привязки.
+            .where(
+                operations.c.action == action,
+                operations.c.source_id == sid,
+                operations.c.details["proof"].astext == proof,
+            )
             .order_by(operations.c.id.desc())
             .limit(1)
         )

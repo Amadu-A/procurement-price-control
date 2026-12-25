@@ -8,6 +8,8 @@ import pytest
 from sqlalchemy import text
 
 from app.application.source_ports import SourceDownload
+from app.domain import valtec
+from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.supplier_details import apply, preview
 from tests.test_postgres import consume, create_supplier, flow, ok  # noqa:F401
 from tests.test_supplier_details import CODE, EXPECTED, VARIANT, example
@@ -59,13 +61,21 @@ async def test_public_replay(flow, monkeypatch):  # noqa:F811
             source_details=NULL,is_available_in_source=true WHERE source_id=:sid"""),
             dict(sid=sid),
         )
-        plan = await preview(conn, app, sid, "valtec")
-        assert plan["summary"]["disabled"] == 1
-        await apply(conn, app, plan)
+        with monkeypatch.context() as first:
+            first.setattr(valtec, "parameters", lambda name, variant: [])
+            plan = await preview(conn, app, sid, "valtec")
+            assert plan["summary"]["disabled"] == 1
+            await apply(conn, app, plan)
+        facts = await preview(conn, app, sid, "valtec")
+        assert facts["changes"] and not facts["cards"]
+        await apply(conn, app, facts)
         assert not (await preview(conn, app, sid, "valtec"))["changes"]
+        with pytest.raises(Conflict, match="устарел"):
+            await apply(conn, app, plan, undo=True)
+        await apply(conn, app, facts, undo=True)
         await apply(conn, app, plan, undo=True)
         assert plan["before"] == (await preview(conn, app, sid, "valtec"))["before"]
-        await apply(conn, app, plan)
+        await apply(conn, app, await preview(conn, app, sid, "valtec"))
     await publish("24", VARIANT)
     async with app.engine.connect() as conn:
         result = await preview(conn, app, sid, "valtec")

@@ -103,6 +103,46 @@ def test_public_grid(tmp_path, settings):
     assert missing["values"]["name"] == NAME + " · " + CODE
 
 
+def test_explicit_and_unclassified_parts_are_not_competing_values():
+    params = valtec.parameters("Узел этажный", '3/4", 2 вых., ввод слева, специальный, по заявке')
+    assert [(p["name"], p["value"]) for p in params] == [
+        ("Размер", "3/4″"),
+        ("Количество выходов", "2"),
+        ("Сторона ввода", "слева"),
+        ("Уточнение исполнения по прайсу", "специальный, по заявке"),
+    ]
+    attrs = compose(
+        [
+            dict(
+                raw=dict(valtec=True, param=params),
+                origin="file",
+                title="Узел этажный",
+                offer_id="o",
+                source_id="s",
+            )
+        ],
+        {},
+    )
+    assert len(attrs["characteristics"]) == 4
+    assert not attrs["characteristic_provenance"]["current_conflicts"]
+    mixed = valtec.parameters("Отвод", '40 мм х 3/4", 30°')
+    assert mixed == [
+        dict(name="Размеры", value="40 мм х 3/4″", unit=None),
+        dict(name="Угол", value="30", unit="°"),
+    ]
+    assert valtec.parameters("Датчик", "IP54, Ду 15 мм, 5-10 мм") == [
+        dict(name="Степень защиты", value="IP54", unit=None),
+        dict(name="Условный проход", value="15", unit=None),
+        dict(name="Размер", value="5–10", unit="мм"),
+    ]
+    assert valtec.parameters("Узел", "4 вых. (3 контура), 2 канала, 1,5 м куб./ч") == [
+        dict(name="Количество выходов", value="4", unit=None),
+        dict(name="Количество контуров", value="3", unit=None),
+        dict(name="Количество каналов", value="2", unit=None),
+        dict(name="Расход", value="1,5", unit="м³/ч"),
+    ]
+
+
 def test_public_is_not_agreed():
     assert not valtec.public_source(
         dict(
