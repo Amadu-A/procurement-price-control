@@ -10,6 +10,7 @@ from uuid import uuid4
 from app.domain.specification_offers import safe_url
 
 WEB_OFFERS_LIMIT = 5
+ONEC_WEB_MODE = "no_local_offers"
 SEARCH_RULES = "seller-menu-5"
 _DOCUMENT = re.compile(
     r"\.(?:pdf|docx?|xlsx?|xlsm|pptx?|od[stp]|rtf|djvu|epub|zip|rar|7z|csv|xml|jpe?g|png|webp|svg)(?:$|[/;])",
@@ -155,6 +156,27 @@ def schedule(rows, state, mode, region, key=None):
             "Ошибка локального подбора. Проверьте строки перед продолжением платного поиска."
         )
     state.setdefault("online", {})
+
+
+def first_web_run(job: dict, state: dict) -> bool:
+    """У старых заданий и у сайта остаётся локальный automatic."""
+    return bool(
+        job.get("actor") == "1c"
+        and job["parameters"].get("web_snapshot")
+        and not state.get("automatic_publication")
+        and not state.get("partial_web")
+    )
+
+
+def web_completed(state: dict) -> bool:
+    """Пустая очередь сама по себе не подтверждает завершение обработки."""
+    web = state.get("web", {})
+    return (
+        web.get("status") == "completed"
+        and not web.get("todo")
+        and not web.get("inflight")
+        and web.get("processed") == web.get("total")
+    )
 
 
 def cancel(state):

@@ -23,7 +23,10 @@ def compatible_request(
     if bool(saved.get("web")) != bool(parameters.get("web")):
         return False
     obsolete = {"articles", "names", "budget", "refresh", "web", "web_provider", "web_mode"}
-    if parameters.get("web") and (saved.get("web_mode") == "no_local_offers") != (
+    # У 1С политика первого запуска меняется на сервере, входной флаг остался прежним.
+    if parameters.get("web_snapshot"):
+        obsolete.add("web_snapshot")
+    elif parameters.get("web") and (saved.get("web_mode") == "no_local_offers") != (
         parameters.get("web_mode") == "no_local_offers"
     ):
         return False
@@ -182,6 +185,19 @@ class SpecificationJobs:
             if row:
                 await log(conn, "spec_pricing", owner, "cancelled", job_id=ident)
         return await self.get(ident, owner)
+
+    async def cancel_web_job(self, conn, job):
+        """Отмена под той же блокировкой, что и публикация последнего ответа."""
+        await conn.execute(
+            update(jobs)
+            .where(jobs.c.id == job["id"])
+            .values(
+                status="cancelled",
+                progress={**job["progress"], "web_pending": False, "stage": "Расчёт отменён"},
+                finished_at=func.now(),
+            )
+        )
+        await log(conn, "spec_pricing", job["actor"], "cancelled", job_id=job["id"])
 
     async def pulse(self, job, **values):
         async with self.engine.begin() as conn:

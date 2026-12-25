@@ -139,6 +139,8 @@ def demonstration(origin: str) -> dict:
         "03-ready": dict(
             job_id=job,
             ready=True,
+            web_complete=True,
+            web=None,
             status="succeeded",
             approval_status="automatic",
             revision=0,
@@ -152,6 +154,32 @@ def demonstration(origin: str) -> dict:
         "04-review": view(),
         "05-automatic": document(),
     }
+
+    # Отдельная ветвь с теми же позициями и флагом web=true.
+    pending = dict(
+        files["03-ready"],
+        ready=False,
+        status="running",
+        web_complete=False,
+        available_versions=[],
+        approval_status=None,
+        progress=dict(processed=5, total=5, stage="Поиск в интернете"),
+        web=dict(status="running", processed=0, total=2, skipped=3, errors=0),
+    )
+    files["web-running"] = pending
+    files["web-paused"] = dict(
+        pending,
+        web=dict(
+            pending["web"],
+            status="paused",
+            paused="Ограничение частоты запросов",
+            retry_at="2030-01-01T00:02:00Z",
+        ),
+    )
+    files["web-ready"] = dict(
+        files["03-ready"],
+        web=dict(pending["web"], status="completed", processed=2),
+    )
 
     def action(prefix, key, offer=None, operation="select"):
         payload = dict(row_id=key, revision=state["revision"], action=operation)

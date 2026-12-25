@@ -171,7 +171,20 @@ def test_package_replays_real_contract(settings):
         assert {k for k in archive.namelist() if k.startswith("bsl/")} == {
             f"bsl/{name}.bsl" for name in ("pricing", "links", "form", "demo")
         }
-        assert b"Idempotency-Key" in archive.read("bsl/pricing.bsl")
+        module = archive.read("bsl/pricing.bsl").decode()
+        assert "Idempotency-Key" in module and "web_mode" not in module
+        assert module.index('Поле(О.Интернет,"status") = "paused" И Не') < module.index(
+            'Статус = "succeeded"'
+        )
+        assert 'О.Ожидание = "Опрос"' in module and "О.Попытки >= 4" in module
+        for stage in ("running", "paused", "ready"):
+            status = Job.model_validate_json(archive.read("examples/web-" + stage + ".json"))
+            assert status.ready == status.web_complete == (stage == "ready")
+            assert status.web["processed"] <= status.web["total"] == 2
+            assert status.web["skipped"] == 3
+            if stage == "paused":
+                assert status.web["paused"] and status.web["retry_at"]
+                assert not status.available_versions and status.revision == 0
         assert "ЗначениеЦены(" not in archive.read("bsl/demo.bsl").decode()
         files = {
             k: json.loads(archive.read("examples/" + k + ".json"))

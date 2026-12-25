@@ -258,6 +258,7 @@ def make_registry(doc: dict, indices: list[int]) -> list[dict]:
         if near and not any(v.get("offer_id") == near.get("offer_id") for v in variants):
             variants = [*variants, near]
         menu = local_menu(variants, price["offer_id"])
+        extraction = item.get("characteristic_extraction", {})
         if near is None:
             near = next(
                 (
@@ -293,7 +294,11 @@ def make_registry(doc: dict, indices: list[int]) -> list[dict]:
                 brand=str(src.get("Brand") or ""),
                 article=str(src["Article"]) if src.get("Article") is not None else "",
                 nearest=hint(near, menu),
-                local_error=item.get("characteristic_extraction", {}).get("status") == "error",
+                local_error=(
+                    extraction.get("status") == "error"
+                    or bool(extraction.get("catalog_error"))
+                    or (extraction.get("article_decision") or {}).get("kind") == "unavailable"
+                ),
                 article_note=(
                     item.get("characteristic_extraction", {}).get("article_decision") or {}
                 ).get("summary"),
@@ -555,7 +560,11 @@ def present(row: dict, state: dict) -> dict:
         selected_offer_version_id=p["offer_version_id"],
         selected_product_id=p["product_id"],
         selection_source=item["source"],
-        reason=p["reason"],
+        reason=(
+            " · ".join(filter(None, (p["reason"], online["web_reason"])))
+            if online["web_status"] == "error" and not p["total"]
+            else p["reason"]
+        ),
         warnings=p["warnings"],
         nearest=nearest,
         **display,
@@ -601,6 +610,7 @@ def merge_document(doc: dict, rows: list[dict], state: dict) -> dict:
         view = present(row, state)
         item["pricing"] = dict(
             {k: v for k, v in p.items() if k != "_kimi"},
+            reason=view["reason"],
             display_offer=view["display_offer"],
             unconfirmed=view["unconfirmed"],
             offers=view["choices"],

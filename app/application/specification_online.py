@@ -17,9 +17,11 @@ from app.domain.specification_online import (
     SEARCH_RULES,
     cancel,
     document_link,
+    first_web_run,
     now,
     pinned_choices,
     record,
+    web_completed,
 )
 from app.domain.specification_quantities import PriceUnavailable, display, number
 from app.domain.specification_review import InvalidSelection
@@ -262,10 +264,9 @@ class OnlinePricing:
                 if report["errors"]:
                     report["metrics"]["errors"] += 1
                 reason = " · ".join(dict.fromkeys(report["errors"]))[:360]
-                if not choices:
+                if not choices and not reason:
                     reason = "Подходящих предложений нет. " + (
-                        reason
-                        or next((p["reason"] for p in report["pages"] if p.get("reason")), None)
+                        next((p["reason"] for p in report["pages"] if p.get("reason")), None)
                         or "Поиск не вернул ссылок"
                     )
                 elif not reason:
@@ -285,9 +286,37 @@ class OnlinePricing:
         metrics["seconds"] = round(time.monotonic() - started, 3)
         return reports, metrics, failure
 
+    async def finish_web(self, conn, job, state):
+        """Повтор после сбоя собирает только файлы из уже сохранённых наблюдений."""
+        if first_web_run(job, state) and web_completed(state):
+            web = state["web"]
+            if web["total"] and all(
+                state["online"].get(k, {}).get("status") == "error" for k in web["row_ids"]
+            ):
+                web["status"] = "failed"
+                state["publication_error"] = "Интернет-поиск завершился ошибкой по всем позициям"
+            else:
+                try:
+                    await self.documents.publish_automatic(job, state)
+                except Exception:
+                    # Ограничиваем сбои сериализации и записи конкретным документом.
+                    # Отмена задачи (CancelledError) остаётся штатным прерыванием worker.
+                    attempts = state.get("publication_attempts", 0) + 1
+                    state["publication_attempts"] = attempts
+                    if attempts < 3:
+                        await self.documents.save_review(job, state)
+                        return
+                    web["status"] = "failed"
+                    state["publication_error"] = "Не удалось сохранить итоговые файлы расчёта"
+            if web["status"] == "failed":
+                await self.documents.save_review(job, state)
+        await self.jobs.mark_web(conn, job, False)
+
     async def publish(self, pair, group, results):
         reports, metrics, failure = results
         async with self.jobs.locked(*pair) as (job, conn):
+            if job["status"] != "succeeded":
+                return
             state = await self.documents.review_state(job)
             web = state.get("web", {})
             todo = web.get("todo", {})
@@ -345,7 +374,9 @@ class OnlinePricing:
                     filename = await self.documents.observation(job, key, task, report)
                     record(state, key, task, report, filename)
             await self.documents.save_review(job, state)
-            if not todo or (web["status"] == "paused" and not web.get("inflight")):
+            if not todo and not web.get("inflight"):
+                await self.finish_web(conn, job, state)
+            elif web["status"] == "paused" and not web.get("inflight"):
                 await self.jobs.mark_web(conn, job, False)
 
     async def step(self):
@@ -357,15 +388,16 @@ class OnlinePricing:
                 expired = job["finished_at"] + timedelta(
                     hours=self.s.spec_retention_hours
                 ) <= datetime.now(UTC)
-                if expired or job["parameters"].get("expired"):
+                if job["status"] != "succeeded" or expired or job["parameters"].get("expired"):
                     await self.jobs.mark_web(conn, job, False)
                     return True
                 state = await self.documents.review_state(job)
                 web = state.get("web", {})
-                if (
-                    not web.get("todo")
-                    or state["status"] == "approved"
-                    or (web.get("status") == "paused" and not web.get("inflight"))
+                if not web.get("todo"):
+                    await self.finish_web(conn, job, state)
+                    return True
+                if state["status"] == "approved" or (
+                    web.get("status") == "paused" and not web.get("inflight")
                 ):
                     await self.jobs.mark_web(conn, job, False)
                     return True

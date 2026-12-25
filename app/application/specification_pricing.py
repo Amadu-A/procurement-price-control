@@ -405,6 +405,8 @@ class SpecificationPricing:
                 except (SearchUnavailable, TimeoutError):
                     warning = "Поиск по наименованию недоступен. Сохранены результаты по артикулу"
                     choices = {}
+                    for found in inputs.values():
+                        found["catalog_error"] = True
                 for r in part:
                     k = str(r["row_id"])
                     props, found = cache[k], inputs[k]

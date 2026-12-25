@@ -61,8 +61,11 @@ def test_visible_cards_only_and_single_exception():
 def test_form_and_machine_modes(settings):
     a = Options(web=True, web_mode="no_local_offers")
     filtered = a.effective(settings, machine=False)
-    default = a.effective(settings, machine=True)
-    assert filtered["web_mode"] == "no_local_offers" and default["web_mode"] == "all"
+    default = Options(web=True).effective(settings, machine=False)
+    machine = Options(web=True).effective(settings, machine=True)
+    assert machine["web_mode"] == filtered["web_mode"] == "no_local_offers"
+    assert default["web_mode"] == "all" and "web_snapshot" not in filtered
+    assert compatible_request(default, machine, "f", "d", fingerprint(["f", "d", default]))
     assert not compatible_request(default, filtered, "f", "d", fingerprint(["f", "d", default]))
     assert Options(web_mode="no_local_offers").effective(
         settings, machine=False

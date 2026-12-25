@@ -23,7 +23,7 @@ from app.application.supplier_enrichment import product_url
 from app.domain.specification_article_codes import source_article
 from app.domain.specification_facts import FACTS_VERSION, caption_facts
 from app.domain.specification_onec import compact, enrich
-from app.domain.specification_online import WEB_OFFERS_LIMIT, schedule
+from app.domain.specification_online import WEB_OFFERS_LIMIT, first_web_run, schedule, web_completed
 from app.domain.specification_review import (
     MANUAL_REFERENCE,
     initial,
@@ -503,6 +503,23 @@ class SpecificationDocuments:
         await asyncio.to_thread(write_json, self.auto_folder(job) / name, public)
         return name
 
+    async def publish_automatic(self, job: dict, state: dict) -> dict:
+        """Храним локальный исходник для правок. Пару файлов открываем одним указателем."""
+        entries = await self.registry(job)
+        final = dict(state, status="automatic")
+        doc = await self.snapshot(job, entries, final)
+        publication = Path(job["progress"]["result_path"]) / "automatic"
+        await self._write_version(
+            job, self.folder(job["id"]) / publication, doc, [row["excel_row"] for row in entries]
+        )
+        final.update(
+            automatic_publication=str(publication),
+            automatic_revision=final["revision"],
+            automatic_summary=doc["pricing_summary"],
+        )
+        await self.save_review(job, final)
+        return final
+
     async def results(
         self, job: dict, doc: dict, indices: list[int], *, approved: bool = False
     ) -> bool:
@@ -510,7 +527,7 @@ class SpecificationDocuments:
         folder = self.folder(job["id"])
         target = folder / str(job["lease_token"])
         target.mkdir(exist_ok=True)
-        path = folder / ("input" + Path(job["filename"]).suffix.lower())
+        build_excel = True
         if not approved:
             entries = await asyncio.to_thread(make_registry, doc, indices)
             await asyncio.to_thread(write_json, target / "choices.json", entries)
@@ -526,8 +543,20 @@ class SpecificationDocuments:
                     opts.get("web_mode", "all"),
                     opts.get("web_region") or self.s.spec_web_region,
                 )
+            if first_web_run(job, state):
+                # Без подходящих строк готов сам локальный расчёт. В остальных случаях
+                # промежуточный JSON нужен только для сборки итоговой ревизии.
+                build_excel = web_completed(state)
+                if build_excel:
+                    state.update(automatic_publication=target.name, automatic_revision=0)
             await asyncio.to_thread(write_json, target / "review.json", state)
             await asyncio.to_thread(merge_document, doc, entries, state)
+        await self._write_version(job, target, doc, indices, build_excel=build_excel)
+        return not approved and state.get("web", {}).get("status") == "running"
+
+    async def _write_version(self, job, target, doc, indices, *, build_excel=True):
+        target.mkdir(exist_ok=True)
+        path = self.folder(job["id"]) / ("input" + Path(job["filename"]).suffix.lower())
         if all("characteristic_extraction" in item for item in doc["items"]):
             summary = {
                 "facts_version": FACTS_VERSION,
@@ -550,8 +579,8 @@ class SpecificationDocuments:
         doc["review"]["export_version"] = EXPORT_VERSION
         await asyncio.to_thread(enrich, doc)
         await asyncio.to_thread(write_json, target / "result.json", doc)
-        await asyncio.to_thread(export, path, doc, indices, target / "result.xlsx")
-        return not approved and state.get("web", {}).get("status") == "running"
+        if build_excel:
+            await asyncio.to_thread(export, path, doc, indices, target / "result.xlsx")
 
 
 def literal(cell, value):

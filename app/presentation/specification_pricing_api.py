@@ -12,9 +12,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from app.application.specification_review import ReviewError, validate_job
+from app.application.specification_review import ReviewError, require_publication, validate_job
 from app.domain.catalog import fingerprint
-from app.domain.specification_online import display_job
+from app.domain.specification_online import ONEC_WEB_MODE, display_job, first_web_run, web_completed
 from app.domain.specification_review import InvalidSelection, initial
 from app.infrastructure.storage import safe_name
 from app.presentation.catalog_api import c
@@ -46,8 +46,10 @@ class Options(Commercial):
         data = self.model_dump(mode="json", exclude={"web_mode", "web_region"})
         data.update(articles=True, names=True, budget=True, refresh=False)
         if self.web:
+            if machine:
+                data["web_snapshot"] = True
             data.update(
-                web_mode="all" if machine else self.web_mode,
+                web_mode=ONEC_WEB_MODE if machine else self.web_mode,
                 web_provider="kimi",
                 web_region=settings.spec_web_region
                 if machine
@@ -121,36 +123,62 @@ async def job_view(container, job):
     hours = container.settings.spec_retention_hours
     versions = []
     state = {}
+    status = job["status"]
+    error = job.get("error")
+    if error and job.get("actor") == "1c":
+        error = "Не удалось выполнить расчёт"
+    progress = {k: v for k, v in job["progress"].items() if k not in {"result_path", "caption_key"}}
     if job["status"] == "succeeded":
         try:
             validate_job(job, hours)
         except ReviewError as error:
             return problem(error)
         state = await container.spec_documents.review_state(job)
-        versions.append("automatic")
+        web = state.get("web", {})
+        if first_web_run(job, state):
+            failed = web.get("status") == "failed"
+            status = "failed" if failed else "running"
+            error = state.get("publication_error") if failed else None
+            progress = {
+                "stage": error
+                or web.get("paused")
+                or ("Формирование результата" if web_completed(state) else "Поиск в интернете"),
+                "total": progress.get("total", 0),
+                "processed": progress.get("processed", 0),
+            }
+        elif state.get("partial_web"):
+            if state["status"] != "approved":
+                status = "cancelled"
+        else:
+            versions.append("automatic")
+            summary = state.get("automatic_summary", {})
+            progress.update({k: summary[k] for k in progress.keys() & summary.keys()})
+            if summary:
+                progress["web_pending"] = bool(web.get("todo"))
         if state["status"] == "approved":
             versions.append("approved")
     return {
         "job_id": job["id"],
-        "status": job["status"],
+        "status": status,
         "filename": job["filename"],
-        "error": "Не удалось выполнить расчёт"
-        if job.get("error") and job.get("actor") == "1c"
-        else job["error"],
-        "error_code": job["status"] if job["status"] in ("failed", "cancelled") else None,
+        "error": error,
+        "error_code": status if status in ("failed", "cancelled") else None,
         "ready": bool(versions),
         "web": display_job(state),
-        "web_complete": not bool(state.get("web", {}).get("todo"))
-        and (bool(versions) or not job["parameters"].get("web")),
-        "approval_status": state.get("status"),
+        "web_complete": (
+            bool(versions) and web_completed(state) and not state.get("partial_web")
+            if job["parameters"].get("web_snapshot")
+            or (job.get("actor") == "1c" and state.get("web"))
+            else not bool(state.get("web", {}).get("todo"))
+            and (bool(versions) or not job["parameters"].get("web"))
+        ),
+        "approval_status": state.get("status") if versions else None,
         "revision": state.get("revision"),
         "available_versions": versions,
         "retention_hours": hours,
         "expires_at": done + timedelta(hours=hours) if done else None,
         "links": links(job["id"]),
-        "progress": {
-            k: v for k, v in job["progress"].items() if k not in {"result_path", "caption_key"}
-        },
+        "progress": progress,
     }
 
 
@@ -223,7 +251,7 @@ async def import_json(
     params: Annotated[Options, Depends(mapper_options)],
     key: Key = None,
 ):
-    """Принимает исходный документ Mapper. Для дополнительного поиска в интернете укажите web=true."""
+    """Принимает JSON Mapper. У 1С web=true ищет только строки без местных предложений. Первый ready=true открывает общий automatic."""
     limit = c(request).settings.spec_max_bytes
     data = bytearray()
     async for chunk in request.stream():
@@ -264,6 +292,7 @@ async def index_start(
     "/{job_id}", tags=[TAG], responses={200: {"model": Job}}, summary="Проверить состояние расчёта"
 )
 async def status(request: Request, job_id: UUID, who: Owner):
+    """У 1С проверяйте web.status до ready. При paused остановите опрос до решения оператора."""
     return await job_view(c(request), await c(request).spec_jobs.get(job_id, who))
 
 
@@ -271,7 +300,11 @@ async def status(request: Request, job_id: UUID, who: Owner):
     "/{job_id}/cancel", tags=[TAG], responses={200: {"model": Job}}, summary="Отменить расчёт"
 )
 async def cancel(request: Request, job_id: UUID, who: Owner):
-    return await job_view(c(request), await c(request).spec_jobs.cancel(job_id, who))
+    try:
+        job = await c(request).spec_review.cancel_job(job_id, who)
+    except ReviewError as error:
+        return problem(error)
+    return await job_view(c(request), job)
 
 
 class Approval(BaseModel):
@@ -382,12 +415,20 @@ async def result(
     docs = container.spec_documents
     try:
         validate_job(job, container.settings.spec_retention_hours)
+        state = await docs.review_state(job)
+        require_publication(job, state, automatic=version == "automatic")
     except ReviewError as error:
         return problem(error)
-    state = await docs.review_state(job)
     folder = docs.auto_folder(job)
     preview = None
     automatic = docs.original_export(state)
+    frozen = state.get("automatic_publication") and (
+        version == "automatic"
+        or version == "current"
+        and state["revision"] == state["automatic_revision"]
+    )
+    if frozen:
+        folder = docs.folder(job_id) / state["automatic_publication"]
     if version == "approved":
         if state["status"] != "approved":
             return problem(ReviewError("Документ ещё не утверждён", "not_approved"))
@@ -398,7 +439,8 @@ async def result(
         if state["status"] == "approved":
             folder = docs.folder(job_id) / state["publication"]
         elif (
-            ext == "json"
+            not frozen
+            and ext == "json"
             and stem == "result"
             and (not automatic or state["status"] == "draft" or state.get("web"))
         ):
@@ -419,6 +461,7 @@ async def result(
             )
     if (
         ext == "xlsx"
+        and not frozen
         and state["status"] != "approved"
         and not (
             automatic

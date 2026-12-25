@@ -81,7 +81,8 @@ async def test_kimi_worker_mapper_approval_and_excel(flow, monkeypatch):
     job, _ = await c.jobs.claim(UUID(ident))
     await c.spec_pricing.execute(job)
     pending = await get()
-    assert pending["ready"] and not pending["web_complete"]
+    assert not pending["ready"] and not pending["web_complete"] and pending["status"] == "running"
+    assert not pending["available_versions"]
     assert pending["web"]["status"] == "running"
     search.assert_not_awaited()
     assert await c.online.step()
@@ -97,10 +98,12 @@ async def test_kimi_worker_mapper_approval_and_excel(flow, monkeypatch):
     }
     assert query["quantity"] == "10 или 7"
     status = await get()
-    assert status["web_complete"] and status["web"]["processed"] == 2
+    assert status["ready"] and status["web_complete"] and status["web"]["processed"] == 2
+    automatic = await get("/result.json?version=automatic&view=onec")
     review = await get("/review")
     rev = review["revision"]
     current = await get("/result.json?version=current&view=onec")
+    assert current == automatic
     PricedDocument.model_validate(current)
     ids = []
     for row, item, total in zip(
@@ -156,4 +159,13 @@ async def test_kimi_worker_mapper_approval_and_excel(flow, monkeypatch):
         book.close()
     assert (await select("0", ids[0], approved["revision"])).status_code == 422
     assert await get("/result.json?version=approved&view=onec") == frozen
+    assert await get("/result.json?version=automatic&view=onec") == automatic
+    xlsx = await client.get(path + "/result.xlsx?version=automatic", headers=headers)
+    book = load_workbook(BytesIO(xlsx.content))
+    try:
+        # Страница не подтвердила регион и продавца. До ручного выбора это ориентир.
+        assert automatic["items"][0]["pricing"]["total"] is None
+        assert book.active["I2"].value == 223 and book.active["L2"].value is None
+    finally:
+        book.close()
     search.assert_awaited_once()

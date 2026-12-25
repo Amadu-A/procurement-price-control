@@ -9,7 +9,13 @@ from app.application.specification_refresh import annotate
 from app.application.timing import timed
 from app.domain import currency
 from app.domain.catalog import fingerprint
-from app.domain.specification_online import cancel, display_job, schedule
+from app.domain.specification_online import (
+    ONEC_WEB_MODE,
+    cancel,
+    display_job,
+    first_web_run,
+    schedule,
+)
 from app.domain.specification_recalculation import differences, propose, recalculate, targets
 from app.domain.specification_review import InvalidSelection, current, present, totals
 
@@ -31,6 +37,12 @@ def validate_job(job: dict, hours: int) -> None:
         hours=hours
     ) <= datetime.now(UTC):
         raise ReviewError("Срок хранения результата истёк", "expired")
+
+
+def require_publication(job: dict, state: dict, *, automatic: bool = False) -> None:
+    """Единый допуск к результатам, включая прямые ссылки и запись решений."""
+    if first_web_run(job, state) or (automatic and state.get("partial_web")):
+        raise ReviewError("Итоговый расчёт ещё не опубликован", "pending")
 
 
 def response(job: dict, rows: list[dict], state: dict, changed: set | None = None) -> dict:
@@ -57,11 +69,14 @@ class SpecificationReview:
         self.online = online
         self.jobs, self.documents, self.catalog, self.settings = jobs, documents, catalog, settings
 
-    async def load(self, job: dict) -> tuple[list[dict], dict]:
+    async def load(self, job: dict, *, control: bool = False) -> tuple[list[dict], dict]:
         """Старые задания сохраняют автоматические файлы, но не имеют проверенных версий меню."""
         validate_job(job, self.settings.spec_retention_hours)
         try:
-            return await self.documents.registry(job), await self.documents.review_state(job)
+            state = await self.documents.review_state(job)
+            if not control:
+                require_publication(job, state)
+            return await self.documents.registry(job), state
         except FileNotFoundError:
             if not self.documents.auto_folder(job).is_dir():
                 raise ReviewError("Срок хранения результата истёк", "expired") from None
@@ -77,15 +92,36 @@ class SpecificationReview:
         rows, state = await self.load(job)
         return response(job, rows, state)
 
+    async def cancel_job(self, ident: UUID, owner: str) -> dict:
+        """Локальный worker мог уже завершиться между POST /cancel и захватом блокировки."""
+        job = await self.jobs.cancel(ident, owner)
+        if job["status"] == "succeeded" and job["parameters"].get("web_snapshot"):
+            async with self.jobs.locked(ident, owner) as (job, conn):
+                validate_job(job, self.settings.spec_retention_hours)
+                state = await self.documents.review_state(job)
+                if first_web_run(job, state) and state.get("web", {}).get("status") != "failed":
+                    await self.jobs.cancel_web_job(conn, job)
+            job = await self.jobs.get(ident, owner)
+        return job
+
     async def internet(self, ident, owner, payload):
         async with self.jobs.locked(ident, owner) as (job, conn):
-            rows, state = await self.load(job)
+            rows, state = await self.load(job, control=payload["action"] != "start")
+            pending = first_web_run(job, state)
+            if pending and (
+                not state.get("web", {}).get("todo") or payload["revision"] != state["revision"]
+            ):
+                # Не прикладываем промежуточный обзор даже к конфликту ревизий.
+                require_publication(job, state)
             if payload["revision"] != state["revision"]:
                 raise ReviewError("Обновите документ", "stale", review=response(job, rows, state))
             if state["status"] == "approved":
                 raise InvalidSelection("Утверждённая версия зафиксирована")
             if payload["action"] == "cancel":
                 cancel(state)
+                if pending:
+                    state["partial_web"] = True
+                    state["status"] = "draft"
             elif payload["action"] == "resume":
                 web = state.get("web", {})
                 if (
@@ -113,8 +149,8 @@ class SpecificationReview:
                 schedule(
                     rows,
                     state,
-                    "all"
-                    if job.get("actor") == "1c"
+                    ONEC_WEB_MODE
+                    if job.get("actor") == "1c" and key is None
                     else payload.get("mode")
                     or state.get("web", {}).get("mode")
                     or job["parameters"].get("web_mode", "all"),
@@ -124,6 +160,9 @@ class SpecificationReview:
             state["revision"] += 1
             await self.jobs.mark_web(conn, job, state.get("web", {}).get("status") == "running")
             await self.documents.save_review(job, state)
+            if first_web_run(job, state):
+                # Возобновление подтверждает команду, но не открывает локальный черновик.
+                return response(job, [], state)
             return response(job, rows, state)
 
     async def check_pages(self, job, rows, state, draft):
@@ -169,6 +208,13 @@ class SpecificationReview:
     @timed
     async def change(self, ident: UUID, owner: str, request: dict) -> dict:
         """Сериализует проверку, пересчёт и публикацию для параллельных вкладок."""
+        # Не ждём длительной записи Excel под блокировкой, чтобы не принять преждевременное
+        # утверждение на той же ревизии. После захвата по-прежнему проверяем всё заново.
+        if owner == "1c":
+            job = await self.jobs.get(ident, owner)
+            validate_job(job, self.settings.spec_retention_hours)
+            if job["parameters"].get("web_snapshot"):
+                require_publication(job, await self.documents.review_state(job))
         async with self.jobs.locked(ident, owner) as (job, connection):
             rows, state = await self.load(job)
             approval = request["action"] == "approve"
@@ -187,7 +233,9 @@ class SpecificationReview:
             if state["status"] == "approved":
                 raise InvalidSelection("Утверждённая версия зафиксирована")
             if approval and state.get("web"):
-                if state["web"]["todo"] and not request.get("finish_web"):
+                if (state["web"]["todo"] or state.get("partial_web")) and not request.get(
+                    "finish_web"
+                ):
                     raise ReviewError(
                         "Дождитесь поиска или завершите с текущими результатами", "running"
                     )
