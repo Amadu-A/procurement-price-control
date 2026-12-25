@@ -81,6 +81,7 @@ def test_order_units_on_screen(chromium):  # noqa: F811
         expect(view).to_contain_text(
             "Требуется 53 м · Заказать 2 коробки по 52 м · Получим 104 м · Излишек 51 м · Товар 4 587,20 ₽"
         )
+        expect(view).to_contain_text("Тариф 2 293,60 ₽ за 1 коробку")
         expect(view).to_contain_text("Подтвердите излишек упаковки")
         page.get_by_label("Подтверждаю излишек").check()
         calculate_button.click()

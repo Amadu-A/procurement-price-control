@@ -16,9 +16,13 @@ def test_auth_and_openapi(settings):
         assert client.get("/health/live").json() == {"status": "ok"}
         assert client.get("/login").status_code == 200
         assert client.get("/static/favicon.svg").headers["content-type"].startswith("image/svg+xml")
-        assert client.get("/openapi.json").json()["paths"]["/api/v1/price-lists/upload"]["post"][
-            "responses"
-        ]["202"]
+        paths = client.get("/openapi.json").json()["paths"]
+        assert paths["/api/v1/price-lists/upload"]["post"]["responses"]["202"]
+        need = "/api/v1/procurements/{ident}"
+        description = paths[need + "/preview"]["post"]["description"]
+        assert "supplier_quantity" in description and "supplier_unit" in description
+        assert "409" in paths[need + "/confirm"]["post"]["description"]
+        assert "preview" in paths[need + "/order-plans"]["get"]["description"]
         assert (
             client.post("/api/v1/suppliers", json={"slug": "test", "name": "Тест"}).status_code
             == 401

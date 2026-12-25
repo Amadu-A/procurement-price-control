@@ -19,22 +19,24 @@ function amount(value, code) {
     return [money.format(value), currency].filter(Boolean).join(" ");
 }
 
-function quantity(value, unit) {
+function quantity(value, unit, accusative = false) {
     if (value == null) return "—";
     const kind = plurals.select(value);
-    const label = cases[unit]?.[kind === "one" ? 0 : kind === "few" ? 1 : 2] ?? unit;
+    const forms = Object.hasOwn(cases, unit) ? cases[unit] : null;
+    let label = forms?.[kind === "one" ? 0 : kind === "few" || kind === "other" ? 1 : 2] ?? unit;
+    if (accusative && forms && kind === "one") label = label.replace(/а$/, "у");
     return [decimal.format(value), label].filter(Boolean).join(" ");
 }
 
 function tariff(price, priceQuantity, priceUnit, currency) {
     if (price == null) return "Цена не указана";
-    const basis = Number(priceQuantity) > 0 && priceUnit ? " за " + quantity(priceQuantity, priceUnit) : "";
+    const basis = Number(priceQuantity) > 0 && priceUnit ? " за " + quantity(priceQuantity, priceUnit, true) : "";
     return amount(price, currency) + basis;
 }
 
 export function previewLine(line, comparisonCurrency) {
     const required = quantity(line.allocated_quantity, line.unit_code);
-    const ordered = quantity(line.supplier_quantity, line.supplier_unit);
+    const ordered = quantity(line.supplier_quantity, line.supplier_unit, true);
     const parts = ["Требуется " + required];
     if (line.purchase_quantity == null) {
         parts.push("Количество заказа не определено");

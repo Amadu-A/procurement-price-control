@@ -162,7 +162,6 @@ async def set_allocations(request: Request, ident: UUID, body: AllocationInput) 
 
 @router.post("/procurements/{ident}/preview", response_model=PreviewResult)
 async def preview_need(request: Request, ident: UUID, body: Comparison) -> dict:
-    user = actor(request, onec=True)
     """Возвращает подтверждаемый расчёт партии без создания заказа.
 
     В каждой строке plans[].lines[] поля allocated_quantity, purchase_quantity и
@@ -173,6 +172,7 @@ async def preview_need(request: Request, ident: UUID, body: Comparison) -> dict:
     unit_price — стоимость единицы покрытия. goods_total не включает доставку.
     При недоказанном пересчёте суммы равны null. Причины перечислены в missing.
     """
+    user = actor(request, onec=True)
     return await c(request).procurement.preview(
         ident, body.revision, body.model_dump(mode="json", exclude={"revision"}), user
     )
@@ -180,15 +180,15 @@ async def preview_need(request: Request, ident: UUID, body: Comparison) -> dict:
 
 @router.post("/procurements/{ident}/confirm", response_model=PlansResult)
 async def confirm_need(request: Request, ident: UUID, body: Confirm) -> dict:
-    user = actor(request, onec=True)
     """Проверяет хеш, партии, подтверждение излишка и условия заново. При расхождении возвращает 409."""
+    user = actor(request, onec=True)
     return await c(request).procurement.confirm(ident, body.revision, body.preview_hash, user)
 
 
 @router.get("/procurements/{ident}/order-plans", response_model=PlansResult)
 async def procurements(request: Request, ident: UUID) -> dict:
-    actor(request, onec=True)
     """Строки плана сохраняют единицы и суммы из подтверждённого preview. Старые снимки не дополняются."""
+    actor(request, onec=True)
     return await c(request).procurement.plans_for(ident)
 
 
