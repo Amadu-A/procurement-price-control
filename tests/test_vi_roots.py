@@ -89,7 +89,8 @@ async def test_visible_end_never_limits_full_page(flow, monkeypatch, size):  # n
     c, sid, base, root = await trial(flow, monkeypatch)
     calls = []
 
-    def search(s, term, limit, pos):
+    def search(s, term, limit, pos, sort):
+        assert sort == "asc"
         calls.append((term, pos))
         items = (
             []
@@ -133,7 +134,8 @@ async def test_visible_end_never_limits_full_page(flow, monkeypatch, size):  # n
 async def test_union_prior_offer_in_another_root_and_next_week(flow, monkeypatch):  # noqa: F811
     c, sid, base, root = await trial(flow, monkeypatch)
 
-    def search(s, term, limit, pos):
+    def search(s, term, limit, pos, sort):
+        assert sort == "asc"
         assert term in {"Tools", "Other"} and not pos
         return dict(
             products=[product(11001), quoted()]
@@ -167,7 +169,8 @@ async def test_root_failure_and_recovery(flow, monkeypatch, issue):  # noqa: F81
     sync = c.vi_sync
     calls = []
 
-    def search(s, t, n, p):
+    def search(s, t, n, p, sort):
+        assert sort == "asc"
         calls.append((t, p))
         if issue == "auth":
             raise SourceAccessError("Отказ", 403)

@@ -87,6 +87,7 @@ async def execute(args) -> int:
                     first=args.first,
                     boundary=args.stop_after,
                     cycle_id=args.cycle,
+                    matrix=args.matrix,
                 )
             )
             return 0
@@ -238,9 +239,11 @@ def main() -> int:
             "restore-plan",
             "roots",
             "return-leaves",
+            "adaptive",
         ),
     )
     products.add_argument("source_id", type=UUID)
+    products.add_argument("--matrix", type=UUID, help="Сохранённые парные пробы для adaptive")
     products.add_argument("--cycle", type=UUID, help="UUID цикла для адресного отката")
     products.add_argument("--sku", action="append", default=[])
     products.add_argument("--first", help="Приоритет точного имени листа при переводе плана")

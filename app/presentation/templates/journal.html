@@ -32,8 +32,14 @@
             {% if row.action=='vi_products' %}
               <a href="#vi-{{ data.cycle }}">{{ data.cycle }}</a>
               <div>XML · {{ data.xml_rows|default('—') }} товаров · {{ data.xml_seconds|default('—') }} с</div>
-              {% if data.mode == 'roots' or data.leaves %}
-              {% if data.mode == 'roots' %}
+              {% if data.mode in ('roots', 'adaptive') or data.leaves %}
+              {% if data.mode == 'adaptive' %}
+              <div>Ветвей · {{ data.nodes }} · Дробятся · {{ data.branches.get('split', 0) }} · Подтверждено · {{ data.branches.get('verified', 0) + data.branches.get('covered', 0) + data.branches.get('resolved', 0) }}</div>
+              <div>Сверка уровня {{ data.round }} · Уникальных SKU с архивом · {{ data.seen }} · Вне XML · {{ data.outside }} · Чужие попадания · {{ data.foreign_pct if data.foreign_pct is not none else '—' }}{% if data.foreign_pct is not none %}%{% endif %}</div>
+              <div>Прирост desc по фразам · {{ data.gain }} · Не найдены · {{ data.absent }} · Без подтверждения · {{ data.unknown }} · Недоступны · {{ data.unavailable }}</div>
+              <div>Проверено повторно · {{ data.rechecked }} · Сеть · {{ data.network_ms }} мс · Запись в БД · {{ data.write_ms }} мс</div>
+              {% if data.decision %}<div>Следующий четверг · {{ 'адаптивный обход' if data.decision == 'adaptive' else 'конечные категории' }}</div>{% endif %}
+              {% elif data.mode == 'roots' %}
               <div>Главных категорий · {{ data.roots }} · Фраз · {{ data.planned.category }}</div>
               {% if data.coverage %}
               {% set totals = data.coverage.totals %}
@@ -50,12 +56,12 @@
               <div>Конечных ID · {{ data.leaves }} · Пустых в XML · {{ data.empty_leaves }} · Фраз · {{ data.planned.category }}</div>
               {% endif %}
               <div>Завершено · {{ data.done.category }} · Неполных · {{ data.incomplete }} · Ожидают · {{ data.remaining }}</div>
-              {% if data.last %}<div>{{ data.last.term }} · offset {{ data.last.position }}</div>{% endif %}
+              {% if data.last %}<div>{{ data.last.term }} {{ data.last.direction|default("") }} · offset {{ data.last.position }}</div>{% endif %}
               <div>HTTP цикла · {{ data.requests|default(0) }} · После перевода · {{ data.leaf_http|default(0) }} · За 15 / 60 мин · {{ data.rpm_15|default('—') }} / {{ data.rpm_60|default('—') }} в минуту</div>
               <div>Страниц · {{ data.pages }} · Зачтено · {{ data.carried_pages }} · Из кеша · {{ data.cached_pages|default(0) }}</div>
               <div>Уникальных SKU цикла · {{ data.unique_skus }} · Из XML · {{ data.xml }} · Повторов · {{ data.duplicates|default(0) }}</div>
               <div>Новых предложений · {{ data.created + data.attached }} · Восстановлено · {{ data.reactivated }} · Расхождений · {{ data.disputed|default(0) }}</div>
-              <div>Обход {{ 'главных категорий' if data.mode == 'roots' else 'листьев' }} · {{ data.sweep_seconds|default(0) }} с · В том числе простой · {{ data.idle_seconds|default(0) }} с · Завершение индексации · {{ data.index_seconds|default(0) }} с</div>
+              <div>Обход {{ 'главных категорий' if data.mode == 'roots' else 'по ветвям' if data.mode == 'adaptive' else 'листьев' }} · {{ data.sweep_seconds|default(0) }} с · В том числе простой · {{ data.idle_seconds|default(0) }} с · Завершение индексации · {{ data.index_seconds|default(0) }} с</div>
               {% if data.remaining %}<div>Прогноз остатка · {% if data.eta_hours is defined %}{{ data.eta_hours }} ч по глубине завершённых фраз{% else %}недостаточно измерений{% endif %}</div>{% endif %}
               {% if data.last_incomplete %}<div>Последняя неполная фраза · {{ data.last_incomplete.term }} · offset {{ data.last_incomplete.position }} · {{ data.last_incomplete.reason }}</div>{% endif %}
               {% else %}

@@ -96,27 +96,12 @@ async def start_roots(conn, leaf, storage, size, *, ident=None, weekly=False):
         dict(ctx, data=json.dumps(nodes, ensure_ascii=False)),
     )
     await conn.execute(
-        text("""INSERT INTO vi_queries(source_id,key,term,origin,priority,plan_id,bucket)
+        text("""INSERT INTO vi_queries(source_id,key,term,origin,priority,plan_id,bucket,direction,signature)
        SELECT DISTINCT CAST(:sid AS uuid),'root:'||CAST(CAST(:cid AS uuid) AS text)||':'||term,
-       term,'root',0,CAST(:cid AS uuid),0 FROM vi_root_nodes WHERE cycle_id=:cid"""),
-        ctx,
+       term,'root',0,CAST(:cid AS uuid),0,'asc',:sign FROM vi_root_nodes WHERE cycle_id=:cid"""),
+        dict(ctx, sign=stats["signature"]),
     )
-    # Фиксируем до первой публикации, иначе восстановленные и созданные строки
-    # искусственно улучшат измеряемое покрытие.
-    await conn.execute(
-        text("""INSERT INTO vi_root_baseline
-       SELECT :cid,o.source_item_key,o.id,o.is_available_in_source,
-        coalesce(o.is_available_in_source AND o.vi_state->>'source'='products'
-        AND o.vi_state->>'region'=:region AND o.vi_state->>'status' IN ('order','stock')
-        AND o.vi_state->>'unconfirmed' IS DISTINCT FROM 'true'
-        AND o.vi_state->>'checked_at' IS NOT NULL,false),
-        (o.vi_state->>'checked_at')::timestamptz,
-        v.sku IS NOT NULL
-       FROM supplier_offers o LEFT JOIN vi_results v ON v.cycle_id=:base
-        AND v.sku=o.source_item_key AND v.outcome IN ('created','attached','reactivated','rechecked')
-       WHERE o.source_id=:sid AND o.vi_state IS NOT NULL"""),
-        ctx,
-    )
+    await baseline(conn, ctx)
     await log(
         conn,
         "vi_products",
@@ -155,3 +140,22 @@ async def return_leaves(conn, cycle, stats, *, pause=False):
     )
     await announce(conn, row, row["status"], row["stats"])
     return dict(cycle=target, status=row["status"])
+
+
+async def baseline(conn, ctx):
+    # Фиксируем до первой публикации, иначе восстановленные и созданные строки
+    # искусственно улучшат измеряемое покрытие.
+    await conn.execute(
+        text("""INSERT INTO vi_root_baseline
+       SELECT :cid,o.source_item_key,o.id,o.is_available_in_source,
+        coalesce(o.is_available_in_source AND o.vi_state->>'source'='products'
+        AND o.vi_state->>'region'=:region AND o.vi_state->>'status' IN ('order','stock')
+        AND o.vi_state->>'unconfirmed' IS DISTINCT FROM 'true'
+        AND o.vi_state->>'checked_at' IS NOT NULL,false),
+        (o.vi_state->>'checked_at')::timestamptz,
+        v.sku IS NOT NULL
+       FROM supplier_offers o LEFT JOIN vi_results v ON v.cycle_id=:base
+        AND v.sku=o.source_item_key AND v.outcome IN ('created','attached','reactivated','rechecked')
+       WHERE o.source_id=:sid AND o.vi_state IS NOT NULL"""),
+        ctx,
+    )

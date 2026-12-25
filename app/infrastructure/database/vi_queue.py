@@ -101,7 +101,7 @@ async def announce(conn, cycle, status, stats, error=None):
         "queued": "XML принят, дополнение в очереди",
         "succeeded": "Каталог ВИ обновлён",
         "partial": "Обновление ВИ завершено с неполным покрытием",
-        "standby": "Смещения сохранены на время проверки главных категорий",
+        "standby": "Смещения сохранены на время проверки другого плана",
         "paused": "Обновление ВИ приостановлено",
         "cancelled": "Дополнение ВИ остановлено",
         "superseded": "Очередь передана следующему циклу ВИ",
@@ -147,7 +147,7 @@ async def announce(conn, cycle, status, stats, error=None):
 
 
 async def close_standby(conn, stats):
-    if stats.get("mode") == "roots":
+    if stats.get("mode") in ("roots", "adaptive"):
         await conn.execute(
             text("""UPDATE vi_cycles SET status='superseded',
            finished_at=clock_timestamp() WHERE id=:id AND status='standby'"""),

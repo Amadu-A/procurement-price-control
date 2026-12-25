@@ -105,7 +105,7 @@ async def test_return_preserves_store_and_time(flow, monkeypatch, legacy):  # no
     monkeypatch.setattr(
         c.vi,
         "search",
-        lambda s, term, limit, offset: {"products": [item] if term == "Parts" else []},
+        lambda s, term, limit, offset, sort: {"products": [item] if term == "Parts" else []},
     )
 
     async def accept():
@@ -209,7 +209,7 @@ async def test_products_cycle(flow, monkeypatch):  # noqa: F811
     c.vi.transport = lambda: httpx.MockTransport(serve)
     stock = 5
 
-    def search(source, term, limit, offset=0):
+    def search(source, term, limit, offset=0, sort="asc"):
         assert term == "Parts" or term == extra
         products = [extra, "0002"] if term == "Parts" else [term]
         return {
@@ -413,7 +413,7 @@ async def test_real_responses_offline(flow, monkeypatch):  # noqa: F811
     monkeypatch.setattr(
         c.vi,
         "search",
-        lambda s, term, limit, offset: {
+        lambda s, term, limit, offset, sort: {
             "products": list(data.values())[offset : offset + limit] if term == "Parts" else []
         },
     )

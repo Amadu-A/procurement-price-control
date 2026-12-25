@@ -47,7 +47,17 @@ def commercial_key(product):
 
 
 async def publish_page(
-    conn, publisher, source, cycle, term, found, observed, *, manual=False, conflicts=None
+    conn,
+    publisher,
+    source,
+    cycle,
+    term,
+    found,
+    observed,
+    *,
+    manual=False,
+    conflicts=None,
+    adaptive=False,
 ):
     sid = source["id"]
     existing = {
@@ -68,7 +78,7 @@ async def publish_page(
             await conn.execute(
                 text("""SELECT sku,outcome IN
               ('created','attached','reactivated','rechecked','xml','unavailable','newer') confirmed,
-              signature,disputed,outcome FROM vi_results WHERE cycle_id=:cycle
+              signature,disputed,outcome,observed_at FROM vi_results WHERE cycle_id=:cycle
               AND sku=ANY(CAST(:keys AS text[])) AND outcome NOT IN ('no_exact','truncated','repeated')"""),
                 dict(cycle=cycle, keys=list(found)),
             )
@@ -86,7 +96,18 @@ async def publish_page(
             stats["duplicates"] += 1
         else:
             stats["unique_skus"] += 1
-        if prior and prior.confirmed:
+        update_prior = bool(
+            adaptive
+            and prior
+            and prior.confirmed
+            and prior.outcome not in ("xml", "newer")
+            and observed > prior.observed_at
+            and raw
+            and prior.signature != commercial_key(raw)
+        )
+        if prior and prior.confirmed and not update_prior:
+            if adaptive and observed < prior.observed_at:
+                continue
             if conflicts is not None and prior.outcome != "xml":
                 code = commercial_key(raw)
                 if prior.signature and prior.signature != code:
@@ -124,6 +145,7 @@ async def publish_page(
             signature=None,
             supply=None,
             outcome="ambiguous",
+            adaptive=adaptive,
         )
         if old and old["vi_state"] is None and old["is_available_in_source"]:
             result["outcome"] = "xml"
@@ -147,6 +169,9 @@ async def publish_page(
             continue
         supply = state["status"]
         result["supply"] = supply
+        if update_prior and supply == "unknown":
+            result["outcome"] = "unconfirmed"
+            continue
         if supply in ("zero", "unknown"):
             result["outcome"] = "unavailable" if supply == "zero" else "unconfirmed"
             if old:
@@ -223,7 +248,9 @@ async def publish_page(
                     offer_id=oid,
                     offer_version_id=vid,
                     source_item_key=sku,
-                    external_id=f"{cycle}:{sku}",
+                    external_id=f"{cycle}:{sku}:{observed.isoformat()}"
+                    if adaptive
+                    else f"{cycle}:{sku}",
                     is_primary=True,
                     price_list_id=None,
                     observed_at=observed,
@@ -241,8 +268,10 @@ async def publish_page(
             VALUES(:cycle,:sku,:term,:outcome,:supply,:offer,:product,:observed,CAST(:previous AS jsonb),:signature)
             ON CONFLICT(cycle_id,sku) DO UPDATE SET term=excluded.term,observed_at=excluded.observed_at,
             outcome=excluded.outcome,supply=excluded.supply,offer_id=excluded.offer_id,
-            product_id=excluded.product_id,previous=coalesce(vi_results.previous,excluded.previous),signature=excluded.signature
-            WHERE vi_results.outcome IN ('no_exact','truncated','repeated','unconfirmed','invalid','ambiguous')
+            product_id=excluded.product_id,previous=CASE WHEN vi_results.outcome IN ('created','attached') THEN NULL ELSE coalesce(vi_results.previous,excluded.previous) END,signature=excluded.signature,disputed=false
+            WHERE (vi_results.outcome IN ('no_exact','truncated','repeated','unconfirmed','invalid','ambiguous')
+                 OR (:adaptive AND excluded.observed_at>vi_results.observed_at AND excluded.outcome IN ('rechecked','reactivated','unavailable')
+                   AND vi_results.outcome NOT IN ('xml','newer')))
               AND excluded.observed_at >= vi_results.observed_at"""),
             list(records.values()),
         )

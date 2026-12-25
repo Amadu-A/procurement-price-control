@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import text
 
+from app.infrastructure.database.vi_adaptive_report import checkpoint
 from app.infrastructure.database.vi_coverage import compare_roots
 
 
@@ -21,7 +22,14 @@ def phase(stats, name):
 def progress(stats, task, outcome, interval, observed=None):
     now = datetime.now(UTC).timestamp()
     roots = stats.get("mode") == "roots"
-    phase(stats, "Главные категории" if roots else "Конечные категории")
+    phase(
+        stats,
+        "Адаптивный обход"
+        if stats.get("mode") == "adaptive"
+        else "Главные категории"
+        if roots
+        else "Конечные категории",
+    )
     stats.setdefault("sweep_started", now)
     last = stats.get("last_finished", now)
     if now - last > 10:
@@ -126,14 +134,17 @@ async def flag_disputes(conn, cycle):
     return r.rowcount
 
 
-async def finish_index(conn, cycle, stats):
+async def finish_index(conn, cycle, stats, storage=None):
+    adaptive = stats.get("mode") == "adaptive"
     roots = stats.get("mode") == "roots"
     if stats.get("phase") != "Индексация":
         phase(stats, "Индексация")
         stats.update(remaining=0, eta_hours=0, index_started=datetime.now(UTC).timestamp())
-        stats["needs_confirmation"] = await (flag_disputes if roots else mark_unconfirmed)(
-            conn, cycle
-        )
+        stats["needs_confirmation"] = await (
+            flag_disputes
+            if roots or adaptive or stats.get("incomplete") or stats.get("root_trial")
+            else mark_unconfirmed
+        )(conn, cycle)
     stats["index_seconds"] = round(datetime.now(UTC).timestamp() - stats["index_started"])
     waiting = await conn.scalar(
         text("""SELECT count(*) FROM product_index_changes x
@@ -157,6 +168,9 @@ async def finish_index(conn, cycle, stats):
     )
     stats["unique_outcomes"] = outcomes
     incomplete = stats["incomplete"] or stats.get("invalid")
+    if adaptive:
+        await checkpoint(conn, cycle, stats, storage, finished=True)
+        incomplete = not stats["complete"]
     if roots:
         incomplete = not await compare_roots(conn, cycle, stats)
     phase(stats, "Неполное покрытие" if incomplete else "Обновление завершено")

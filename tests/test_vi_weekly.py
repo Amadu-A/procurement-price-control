@@ -30,7 +30,7 @@ def test_stale_offer_is_not_an_automatic_estimate():
         price_offer({}, {"vi_unconfirmed": True}, [], {})
 
 
-async def prepare(client, c, xml=XML):
+async def prepare(client, c, xml=XML, *, etag=None):
     _, saved = await create_supplier(client, "ВИ " + uuid4().hex)
     sid = UUID(saved["id"])
     async with c.engine.begin() as conn:
@@ -49,7 +49,7 @@ async def prepare(client, c, xml=XML):
     c.vi.window = None
     c.vi.throttle = lambda: None
     c.vi.transport = lambda: httpx.MockTransport(
-        lambda r: httpx.Response(200, content=archive(xml))
+        lambda r: httpx.Response(200, content=archive(xml), headers={"etag": etag} if etag else {})
     )
     reply = ok(await client.post(f"/api/v1/sources/{sid}/refresh"), 202)
     assert (await consume(c, reply["id"]))["status"] == "succeeded"
@@ -77,7 +77,8 @@ async def test_leaf_repeat_and_stale(flow, monkeypatch):  # noqa: F811
     )
     calls = []
 
-    def search(s, term, limit, pos):
+    def search(s, term, limit, pos, sort):
+        assert sort == "asc"
         calls.append((term, pos))
         return {"products": [row, quoted()] if term == "Parts" else []}
 
@@ -112,7 +113,9 @@ async def test_leaf_repeat_and_stale(flow, monkeypatch):  # noqa: F811
 
     before = await current()
     calls.clear()
-    monkeypatch.setattr(c.vi, "search", lambda s, t, n, p: calls.append((t, p)) or {"products": []})
+    monkeypatch.setattr(
+        c.vi, "search", lambda s, t, n, p, sort: calls.append((t, p)) or {"products": []}
+    )
     await sync.command(sid, "start")
     await run(c, sid)
     assert calls == [("Parts", 0)]
@@ -163,7 +166,8 @@ async def test_pages_by_raw_count(flow, monkeypatch, size):  # noqa: F811
     sid = await prepare(client, c)
     calls = []
 
-    def search(s, term, limit, pos):
+    def search(s, term, limit, pos, sort):
+        assert sort == "asc"
         calls.append((term, limit, pos))
         # Частичное пересечение, одинаковые цены и дубли внутри страницы.
         return {
@@ -213,7 +217,9 @@ async def test_bad_offset_keeps_pages_and_continues(flow, monkeypatch):  # noqa:
     result = await run(c, sid, pipeline=True)
     assert result["status"] == "partial"
     assert result["stats"]["rejected"] == 1
-    assert result["stats"]["last_rejected"] == dict(term="Parts", position=600, http=400)
+    assert result["stats"]["last_rejected"] == dict(
+        term="Parts", position=600, http=400, direction="asc"
+    )
     assert calls.count(("Parts", 600)) == 1 and ("zz", 0) in calls
     # Одинаковый HTTP при отказе в авторизации останавливает цикл.
     await sync.command(sid, "start")
@@ -265,7 +271,8 @@ async def test_numeric_mpn_is_not_a_seller_sku(flow, monkeypatch):  # noqa: F811
         )
     calls = []
 
-    def search(s, t, n, p):
+    def search(s, t, n, p, sort):
+        assert sort == "asc"
         calls.append(t)
         if t == "Parts":
             return {
@@ -331,7 +338,9 @@ async def test_cutover_and_old_limit(flow, monkeypatch, restore):  # noqa: F811
         await sync.command(sid, "cancel")
         return
     calls = []
-    monkeypatch.setattr(c.vi, "search", lambda s, t, n, p: calls.append((t, p)) or {"products": []})
+    monkeypatch.setattr(
+        c.vi, "search", lambda s, t, n, p, sort: calls.append((t, p)) or {"products": []}
+    )
     await sync.command(sid, "resume")
     assert (await run(c, sid))["status"] == "succeeded"
     assert calls == [("Parts", 10000)]
@@ -344,7 +353,8 @@ async def test_crash_before_commit_and_reparent(flow, monkeypatch):  # noqa: F81
     calls = []
     sync = c.vi_sync
 
-    def search(s, t, n, p):
+    def search(s, t, n, p, sort):
+        assert sort == "asc"
         calls.append((t, p))
         return {"products": [quoted()] * 40 if p == 0 else []}
 
@@ -385,7 +395,8 @@ async def test_buffer_keeps_offset_on_failure(flow, monkeypatch, fail_next):  # 
     sync = c.vi_sync
     c.settings.vi_products_page_size = 2
 
-    def search(s, t, n, p):
+    def search(s, t, n, p, sort):
+        assert sort == "asc"
         calls.append(p)
         if p == 2 and fail_next and len(calls) == 2:
             raise SourceAccessError("Отказ", 403)
@@ -424,7 +435,8 @@ async def test_conflicting_prices_retain_first_and_require_review(flow, monkeypa
     sku = "9918800"
     c.settings.vi_products_page_size = 2
 
-    def search(s, t, n, p):
+    def search(s, t, n, p, sort):
+        assert sort == "asc"
         return {
             "products": [quoted(35) | dict(sku=sku)]
             if p

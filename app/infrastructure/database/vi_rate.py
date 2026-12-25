@@ -65,13 +65,15 @@ class RequestWindow:
                     sleep(delay)
                 ident = loop.run(
                     conn.fetchval(
-                        """INSERT INTO vi_requests(method,cycle_id,term,position,wait_ms)
-                        VALUES($1,$2,$3,$4,$5) RETURNING id""",
+                        """INSERT INTO vi_requests(method,cycle_id,term,position,wait_ms,direction,signature)
+                        VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id""",
                         method,
                         cycle,
                         trace.get("term"),
                         trace.get("position"),
                         round((monotonic() - entered) * 1000),
+                        trace.get("direction", "unknown"),
+                        trace.get("signature"),
                     )
                 )
 

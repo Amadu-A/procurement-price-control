@@ -216,3 +216,92 @@ async def compare_roots(conn, cycle, stats):
         duplicates=totals["duplicates"],
     )
     return not reasons
+
+
+async def adaptive_coverage(conn, cycle, stats):
+    """Транзакционные таблицы живут одну сверку, их объём пропорционален выдаче."""
+    ctx = dict(
+        cid=cycle["id"],
+        sid=cycle["source_id"],
+        ids=[cycle["id"], *(UUID(i) for i in stats["archives"])],
+    )
+    await conn.execute(
+        text("""CREATE TEMP TABLE vi_hits ON COMMIT DROP AS
+      SELECT DISTINCT term,direction,unnest(skus) sku FROM vi_pages
+      WHERE cycle_id=:cid AND skus IS NOT NULL"""),
+        ctx,
+    )
+    await conn.execute(text("ANALYZE vi_hits"))
+    await conn.execute(text("ANALYZE vi_scope"))
+    # Для предложения без XML путь должен однозначно соответствовать целой цепочке ID.
+    await conn.execute(
+        text("""WITH paths AS (
+      SELECT array_to_string(path,' / ') full_path,min(node) node FROM vi_branches
+      WHERE cycle_id=:cid GROUP BY 1 HAVING count(*)=1
+    ), extra AS (
+      SELECT DISTINCT sku FROM vi_hits h WHERE NOT EXISTS(
+        SELECT FROM vi_scope s WHERE s.cycle_id=:cid AND s.sku=h.sku)
+    ) INSERT INTO vi_scope SELECT :cid,e.sku,p.node,false,false FROM extra e
+      LEFT JOIN supplier_offers o ON o.source_id=:sid AND o.source_item_key=e.sku
+      LEFT JOIN paths p ON p.full_path=o.source_group_path ON CONFLICT DO NOTHING"""),
+        ctx,
+    )
+    # При отсутствии карточки (например, явный ноль) можно использовать
+    # только уникальный полный путь, подтверждённый всеми ответами для SKU.
+    await conn.execute(
+        text("""WITH names AS (
+       SELECT path,min(node) node FROM vi_branches WHERE cycle_id=:cid GROUP BY path HAVING count(*)=1
+    ), paths AS (
+       SELECT p.skus[i] sku,ARRAY(SELECT jsonb_array_elements_text(p.branches->(i-1))) path
+       FROM vi_pages p CROSS JOIN LATERAL generate_subscripts(p.skus,1) i
+       JOIN vi_scope s ON s.cycle_id=:cid AND s.sku=p.skus[i] AND NOT s.xml AND s.node IS NULL
+       WHERE p.cycle_id=:cid AND jsonb_typeof(p.branches->(i-1))='array'
+    ), mapped AS (
+       SELECT sku,min(node) node FROM paths LEFT JOIN names USING(path) WHERE cardinality(path)>0
+       GROUP BY sku HAVING count(node)=count(*) AND count(DISTINCT node)=1
+    ) UPDATE vi_scope s SET node=m.node FROM mapped m WHERE s.cycle_id=:cid AND s.sku=m.sku AND s.node IS NULL"""),
+        ctx,
+    )
+    await conn.execute(
+        text("""CREATE TEMP TABLE vi_union ON COMMIT DROP AS
+      WITH latest AS (
+       SELECT DISTINCT ON (sku) sku,outcome,disputed FROM vi_results
+       WHERE cycle_id=ANY(CAST(:ids AS uuid[])) ORDER BY sku,observed_at DESC
+      ), seen AS (SELECT DISTINCT sku FROM vi_hits)
+      SELECT s.sku,s.xml,s.active,s.node,h.sku IS NOT NULL seen,l.outcome,
+       coalesce(h.sku IS NOT NULL AND NOT l.disputed AND l.outcome IN
+         ('created','attached','reactivated','rechecked','unavailable'),false) confirmed
+      FROM vi_scope s LEFT JOIN seen h USING(sku) LEFT JOIN latest l ON l.sku=s.sku
+      WHERE s.cycle_id=:cid"""),
+        ctx,
+    )
+    await conn.execute(text("ANALYZE vi_union"))
+    direct = {}
+    for row in (
+        await conn.execute(
+            text("""SELECT node,
+        count(*) FILTER(WHERE xml) xml,count(*) FILTER(WHERE xml AND NOT seen) missing,
+        count(*) FILTER(WHERE active) active,count(*) FILTER(WHERE active AND NOT confirmed) lost,
+        count(*) FILTER(WHERE active AND NOT seen) absent,
+        count(*) FILTER(WHERE active AND seen AND NOT confirmed) unknown,
+        count(*) FILTER(WHERE active AND confirmed AND outcome='unavailable') unavailable,
+        count(*) FILTER(WHERE seen) seen,count(*) FILTER(WHERE seen AND NOT xml) outside
+        FROM vi_union GROUP BY node""")
+        )
+    ).mappings():
+        direct[row["node"]] = {k: v for k, v in row.items() if k != "node"}
+    for k in ("active", "lost", "unavailable", "absent", "unknown", "outside", "seen", "missing"):
+        stats[k] = sum(r[k] for r in direct.values())
+    stats["unlinked"] = direct.get(None, {})
+    hits = (
+        await conn.execute(
+            text("""SELECT term,u.node,count(DISTINCT h.sku) FROM vi_hits h
+         JOIN vi_union u USING(sku) GROUP BY term,u.node""")
+        )
+    ).all()
+    stats["coverage_xml_pct"] = percent(
+        sum(r["xml"] - r["missing"] for r in direct.values()),
+        sum(r["xml"] for r in direct.values()),
+    )
+    stats["coverage_extra_pct"] = percent(stats["active"] - stats["lost"], stats["active"])
+    return direct, hits

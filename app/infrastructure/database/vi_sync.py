@@ -12,10 +12,18 @@ from uuid import uuid4
 from sqlalchemy import select, text
 
 from app.application.source_ports import SourceAccessError, SourceFormatError
+from app.application.vi_branches import page_end
 from app.application.vi_products import RejectedSearch, distinct
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.schema import price_lists
+from app.infrastructure.database.vi_adaptive import (
+    ADAPTIVE,
+    adaptive_signature,
+    expand,
+    last_plan,
+    start_adaptive,
+)
 from app.infrastructure.database.vi_plan import VERSION, restore_plan, seed, signature
 from app.infrastructure.database.vi_progress import (
     finish_index,
@@ -65,7 +73,9 @@ class ProductSync:
         self.client = client
         self.settings = settings
 
-    async def command(self, sid, action, *, skus=(), first=None, boundary=None, cycle_id=None):
+    async def command(
+        self, sid, action, *, skus=(), first=None, boundary=None, cycle_id=None, matrix=None
+    ):
         async with self.engine.begin() as conn:
             if action == "status":
                 return await self.report(conn, sid, cycle_id)
@@ -88,6 +98,7 @@ class ProductSync:
                 "replan": "paused",
                 "restore-plan": "paused",
                 "roots": "paused",
+                "adaptive": "paused",
                 "return-leaves": "paused",
             }[action]
             row = (
@@ -101,12 +112,29 @@ class ProductSync:
                 .mappings()
                 .one_or_none()
             )
+            if not row and action == "return-leaves" and cycle_id:
+                previous = (
+                    (
+                        await conn.execute(
+                            text("""SELECT * FROM vi_cycles c WHERE c.id=:cid AND c.source_id=:sid
+                    AND c.status='partial' AND c.stats->>'mode'='adaptive' AND c.revision=:rev
+                    AND EXISTS(SELECT FROM price_lists p WHERE p.id=c.snapshot AND p.is_current)
+                    AND NOT EXISTS(SELECT FROM vi_cycles WHERE source_id=:sid AND created_at>c.created_at)
+                    FOR UPDATE"""),
+                            dict(cid=cycle_id, sid=sid, rev=source["revision"]),
+                        )
+                    )
+                    .mappings()
+                    .first()
+                )
+                if previous:
+                    return await return_leaves(conn, previous, previous["stats"], pause=True)
             if not row:
                 raise Conflict("Нет незаконченного дополнения")
             if cycle_id and row["id"] != cycle_id:
                 raise Conflict("Указанный цикл ВИ уже не является активным")
-            roots = row["stats"].get("mode") == "roots"
-            if action in ("replan", "restore-plan", "roots", "return-leaves"):
+            roots = row["stats"].get("mode") in ("roots", "adaptive")
+            if action in ("replan", "restore-plan", "roots", "adaptive", "return-leaves"):
                 if (
                     row["status"] != "paused"
                     or row["token"]
@@ -114,6 +142,10 @@ class ProductSync:
                     or row["revision"] != source["revision"]
                 ):
                     raise Conflict("Укажите приостановленный цикл текущего источника")
+                if action == "adaptive" and not roots:
+                    return await start_adaptive(
+                        conn, row, self.storage, self.settings.vi_products_page_size, matrix
+                    )
                 if action == "roots" and not roots:
                     return await start_roots(
                         conn, row, self.storage, self.settings.vi_products_page_size
@@ -142,7 +174,11 @@ class ProductSync:
                 return dict(cycle=row["id"], status=row["status"])
             if action == "resume" and row["stats"].get("consecutive_rejections"):
                 row["stats"]["consecutive_rejections"] = 0
-            if action == "resume" and row["stats"].get("version") in (VERSION, ROOT_VERSION):
+            if action == "resume" and row["stats"].get("version") in (
+                VERSION,
+                ROOT_VERSION,
+                ADAPTIVE,
+            ):
                 await conn.execute(
                     text("""UPDATE vi_queries SET attempts=0 WHERE plan_id=:cid
                      AND cycle_id IS DISTINCT FROM plan_id AND attempts>0"""),
@@ -183,7 +219,9 @@ class ProductSync:
         )
         stats["rejected"] += 1
         stats["consecutive_rejections"] = stats.get("consecutive_rejections", 0) + 1
-        stats["last_rejected"] = dict(term=task["term"], position=task["position"], http=status)
+        stats["last_rejected"] = dict(
+            term=task["term"], direction=task["direction"], position=task["position"], http=status
+        )
         progress(stats, task, reason, self.settings.vi_openapi_interval_seconds)
 
     async def report(self, conn, sid, cycle_id=None):
@@ -208,9 +246,9 @@ class ProductSync:
             for r in (
                 await conn.execute(
                     text("""
-          SELECT origin,count(*) total,count(*) FILTER(WHERE cycle_id=:cid) processed,
+          SELECT origin,direction,signature,count(*) total,count(*) FILTER(WHERE cycle_id=:cid) processed,
           count(*) FILTER(WHERE cycle_id IS DISTINCT FROM plan_id) pending,sum(requests) pages
-          FROM vi_queries WHERE plan_id=:cid GROUP BY origin ORDER BY min(priority)
+          FROM vi_queries WHERE plan_id=:cid GROUP BY origin,direction,signature ORDER BY min(priority)
           """),
                     dict(sid=sid, cid=row["id"]),
                 )
@@ -273,7 +311,24 @@ class ProductSync:
                         )
                         phase(stats, "План подготовлен")
                         size = self.settings.vi_products_page_size
-                        if await approved(conn, cycle, size):
+                        recent = await last_plan(conn, cycle, size)
+                        if (
+                            recent
+                            and recent["status"] == "succeeded"
+                            and recent["stats"].get("decision") == "adaptive"
+                        ):
+                            try:
+                                async with conn.begin_nested():
+                                    await self.release(conn, cycle, "paused", stats)
+                                    standby = dict(cycle, status="paused", token=None, stats=stats)
+                                    await start_adaptive(
+                                        conn, standby, self.storage, size, previous=recent
+                                    )
+                            except Exception as exc:
+                                stats["adaptive_error"] = type(exc).__name__
+                                await self.release(conn, cycle, "running", stats)
+                            return None
+                        if not recent and await approved(conn, cycle, size):
                             await self.release(conn, cycle, "paused", stats)
                             standby = dict(cycle, status="paused", token=None, stats=stats)
                             await start_roots(conn, standby, self.storage, size, weekly=True)
@@ -290,7 +345,8 @@ class ProductSync:
                 await self.release(conn, cycle, "running", stats)
                 return None
             root = stats.get("mode") == "roots"
-            sign = root_signature if root else signature
+            adaptive = stats.get("mode") == "adaptive"
+            sign = adaptive_signature if adaptive else root_signature if root else signature
             if stats.get("signature") != sign(self.settings.vi_products_page_size):
                 await self.release(
                     conn,
@@ -315,47 +371,82 @@ class ProductSync:
                 try:
                     async with conn.begin_nested():
                         stats = json.loads(json.dumps(stats))
-                        status = await finish_index(conn, cycle, stats)
+                        if (
+                            adaptive
+                            and not stats["expanded"]
+                            and await expand(conn, cycle, stats, self.storage)
+                        ):
+                            await self.release(conn, cycle, "running", stats)
+                            return None
+                        status = await finish_index(conn, cycle, stats, self.storage)
                         await self.release(
                             conn, cycle, status, stats, delay=10 if status == "running" else 0
                         )
                         if root and status == "partial":
                             await return_leaves(conn, cycle, stats)
-                        elif root and status == "succeeded":
+                        elif (root or adaptive) and status == "succeeded":
                             await close_standby(conn, stats)
                 except Exception as exc:
                     await self.release(
                         conn,
                         cycle,
-                        "failed",
+                        "partial" if adaptive else "failed",
                         cycle["stats"],
                         "Сверка плана ВИ · " + type(exc).__name__,
                     )
-                    raise
+                    if adaptive:
+                        await return_leaves(conn, cycle, cycle["stats"])
                 return None
-            if (task["origin"] == "root") != root:
+            if (
+                (task["origin"] == "root") != root
+                or (task["origin"] == "adaptive") != adaptive
+                or task["signature"] != stats["signature"]
+                or task["direction"] not in ("asc", "desc")
+            ):
                 await self.release(conn, cycle, "failed", stats, "Неверный режим плана ВИ")
                 return None
-            if root and (
+            if (adaptive or root) and (
                 task["position"] != task["requests"] * stats["page_size"]
                 or len(task["pages"]) != task["requests"]
             ):
                 await self.reject(conn, cycle, task, None, stats, reason="gap")
                 await self.release(conn, cycle, "running", stats)
                 return None
+            params = dict(
+                cid=cycle["id"],
+                term=task["term"],
+                pos=task["position"],
+                side=task["direction"],
+                sig=stats["signature"],
+            )
+            if adaptive:
+                refusal = await conn.scalar(
+                    text("""SELECT http FROM vi_probes WHERE cycle_id=:cid
+                  AND term=:term AND direction=:side AND signature=:sig AND position=:pos AND http<>200"""),
+                    params,
+                )
+                if refusal:
+                    await self.reject(conn, cycle, task, refusal, stats)
+                    await self.release(
+                        conn,
+                        cycle,
+                        "failed" if stats["consecutive_rejections"] >= 3 else "running",
+                        stats,
+                    )
+                    return None
             cached = (
                 await conn.execute(
                     text("""SELECT payload,observed FROM vi_page_cache
-                 WHERE cycle_id=:cid AND term=:term AND position=:pos AND signature=:sig"""),
-                    dict(
-                        cid=cycle["id"],
-                        term=task["term"],
-                        pos=task["position"],
-                        sig=stats["signature"],
-                    ),
+                 WHERE cycle_id=:cid AND term=:term AND position=:pos AND direction=:side AND signature=:sig"""),
+                    params,
                 )
             ).first()
-            trace = dict(term=task["term"], position=task["position"])
+            trace = dict(
+                term=task["term"],
+                position=task["position"],
+                direction=task["direction"],
+                signature=stats["signature"],
+            )
             return (
                 dict(cycle),
                 dict(source, _vi_cycle=cycle["id"], _vi_trace=trace),
@@ -384,7 +475,7 @@ class ProductSync:
     async def fetch(self, cycle, source, task, limit):
         now = datetime.now(UTC)
         response = await asyncio.to_thread(
-            self.client.search, source, task["term"], limit, task["position"]
+            self.client.search, source, task["term"], limit, task["position"], task["direction"]
         )
         page = response["products"]
         async with self.engine.begin() as conn:
@@ -392,14 +483,15 @@ class ProductSync:
                 return None
             await conn.execute(
                 text("""INSERT INTO vi_page_cache(cycle_id,term,position,
-                 observed,payload,signature) VALUES(:cid,:term,:pos,:ts,CAST(:payload AS jsonb),:sig)
-                 ON CONFLICT(cycle_id,term,position) DO UPDATE SET payload=excluded.payload,
-                 observed=excluded.observed,signature=excluded.signature"""),
+                 observed,payload,signature,direction) VALUES(:cid,:term,:pos,:ts,CAST(:payload AS jsonb),:sig,:side)
+                 ON CONFLICT(cycle_id,term,direction,signature,position) DO UPDATE SET payload=excluded.payload,
+                 observed=excluded.observed WHERE excluded.observed>=vi_page_cache.observed"""),
                 dict(
                     cid=cycle["id"],
                     term=task["term"],
                     pos=task["position"],
                     ts=now,
+                    side=task["direction"],
                     sig=cycle["stats"]["signature"],
                     payload=json.dumps(page, ensure_ascii=False),
                 ),
@@ -428,9 +520,17 @@ class ProductSync:
                 AND c.lease_until>clock_timestamp()+interval '100 seconds'
                 AND NOT EXISTS(SELECT FROM processing_jobs WHERE source_id=c.source_id
                     AND status IN ('queued','running') AND kind IN ('refresh','offer_quote'))
-                AND NOT EXISTS(SELECT FROM vi_page_cache WHERE cycle_id=c.id AND term=:term AND position=:pos)
+                AND NOT EXISTS(SELECT FROM vi_page_cache WHERE cycle_id=c.id AND term=:term AND position=:pos AND direction=:side AND signature=:sig)
+                AND NOT EXISTS(SELECT FROM vi_probes WHERE cycle_id=c.id AND term=:term AND position=:pos AND direction=:side AND signature=:sig)
                 """),
-                dict(cid=cycle["id"], token=cycle["token"], term=task["term"], pos=pos),
+                dict(
+                    cid=cycle["id"],
+                    token=cycle["token"],
+                    term=task["term"],
+                    pos=pos,
+                    side=task["direction"],
+                    sig=task["signature"],
+                ),
             )
         if not ready:
             return None
@@ -460,7 +560,13 @@ class ProductSync:
                     await self.finish_page(cycle, source, task, page, limit, now)
                     break
                 next_source = dict(
-                    source, _vi_trace=dict(term=task["term"], position=following["position"])
+                    source,
+                    _vi_trace=dict(
+                        term=task["term"],
+                        position=following["position"],
+                        direction=task["direction"],
+                        signature=task["signature"],
+                    ),
                 )
                 # Аренда остаётся за этим worker. Полученный ответ сохраняется
                 # отдельно, смещение меняет только транзакция публикации.
@@ -488,16 +594,26 @@ class ProductSync:
                     if boundary and state["pages"] >= boundary:
                         await self.release(conn, cycle, "paused", state)
                         break
+                    if await conn.scalar(
+                        text("""SELECT true FROM processing_jobs WHERE source_id=:sid
+                            AND status IN ('queued','running') AND kind IN ('refresh','offer_quote') LIMIT 1"""),
+                        dict(sid=cycle["source_id"]),
+                    ):
+                        await self.release(conn, cycle, "running", state)
+                        break
         except (SourceAccessError, SourceFormatError) as exc:
             await self.fail(cycle, task, exc)
         except Exception as exc:
             await self.fail(
-                cycle, task, SourceFormatError("Сбой публикации ВИ · " + type(exc).__name__)
+                cycle,
+                task,
+                SourceFormatError("Сбой публикации ВИ · " + type(exc).__name__),
+                technical=True,
             )
             raise
         return True
 
-    async def fail(self, cycle, task, exc):
+    async def fail(self, cycle, task, exc, *, technical=False):
         async with self.engine.begin() as conn:
             if not await self.owns(conn, cycle):
                 return
@@ -505,8 +621,21 @@ class ProductSync:
             n = task["attempts"] + 1
             stats = cycle["stats"].copy()
             stats["errors"] = stats.get("errors", 0) + 1
-            stats["last"] = dict(term=task["term"], position=task["position"], result="error")
+            stats["last"] = dict(
+                term=task["term"],
+                position=task["position"],
+                direction=task["direction"],
+                result="error",
+            )
             stats.update(await footprint(conn, cycle["id"]))
+            if technical and stats.get("mode") == "adaptive":
+                # Повтор из сохранённого буфера при локальном сбое. Отказ поставщика сюда не попадает.
+                if n >= 3:
+                    stats["decision"] = "leaves"
+                    await self.release(conn, cycle, "partial", stats, str(exc))
+                    await return_leaves(conn, cycle, stats)
+                    return
+                delay = _BACKOFF[n - 1]
             if isinstance(exc, RejectedSearch) or (
                 isinstance(exc, SourceFormatError) and exc.http_status == 200
             ):
@@ -520,8 +649,22 @@ class ProductSync:
                     )
                     await self.release(conn, cycle, "running", stats)
                     return
-                # Серия отказов может означать изменение контракта для всех запросов.
-                exc = SourceAccessError(f"Три отказа products подряд · HTTP {exc.http_status}")
+                # И третий отклонённый параметр фиксируется, его нельзя посылать при resume.
+                await self.reject(
+                    conn,
+                    cycle,
+                    task,
+                    exc.http_status if isinstance(exc, RejectedSearch) else None,
+                    stats,
+                )
+                await self.release(
+                    conn,
+                    cycle,
+                    "failed",
+                    stats,
+                    f"Три отказа products подряд · HTTP {exc.http_status}",
+                )
+                return
             await conn.execute(
                 text("""UPDATE vi_queries SET attempts=:n,outcome='error'
                     WHERE source_id=:sid AND key=:key"""),
@@ -556,13 +699,9 @@ class ProductSync:
         repeated = digest in task["pages"] and len(page) == limit
         term = task["term"]
         offset = task["position"] + len(page)
-        outcome = (
-            "repeated"
-            if repeated
-            else ("checked" if offset else "empty")
-            if len(page) < limit
-            else None
-        )
+        info = cycle["stats"]
+        gap = info.get("probes", {}).get(term, {}).get("gaps", {}).get(task["direction"])
+        outcome = page_end(task["position"], len(page), limit, repeated, info.get("edge"), gap)
         if task["origin"] == "root" and not page and offset and offset % 1000 == 0:
             # Видимая выдача закончилась ровно на круглой границе. Это не
             # доказательство полноты ветви и не повод прекращать полную страницу.
@@ -597,6 +736,7 @@ class ProductSync:
                     unique,
                     observed,
                     conflicts=conflicts,
+                    adaptive=task["origin"] == "adaptive",
                 )
                 stats["duplicates"] = stats.get("duplicates", 0) + len(page) - len(unique)
             else:
@@ -606,6 +746,7 @@ class ProductSync:
             stats["pages"] += 1
             stats["last"] = dict(
                 group=task["origin"],
+                direction=task["direction"],
                 term=term,
                 position=task["position"],
                 result=outcome or "next",
@@ -644,17 +785,23 @@ class ProductSync:
                 - trace.get("wait_ms", 0)
                 - trace.get("network_ms", 0),
             )
-            ctx = dict(cid=cycle["id"], term=term, pos=task["position"])
+            ctx = dict(
+                cid=cycle["id"],
+                term=term,
+                pos=task["position"],
+                side=task["direction"],
+                sig=task["signature"],
+            )
             await conn.execute(
                 text("""DELETE FROM vi_page_cache WHERE cycle_id=:cid
-                  AND term=:term AND position=:pos"""),
+                  AND term=:term AND position=:pos AND direction=:side AND signature=:sig"""),
                 ctx,
             )
             await conn.execute(
                 text("""INSERT INTO vi_pages(cycle_id,term,position,raw_count,origin,
-                observed,digest,skus,branches,conflicts,parse_ms,write_ms,service_ms)
+                observed,digest,skus,branches,conflicts,parse_ms,write_ms,service_ms,direction,signature)
                 VALUES(:cid,:term,:pos,:n,:origin,:ts,:digest,:skus,CAST(:paths AS jsonb),
-                CAST(:disputes AS jsonb),:parse,:write,:service)"""),
+                CAST(:disputes AS jsonb),:parse,:write,:service,:side,:sig)"""),
                 dict(
                     ctx,
                     n=len(page),
@@ -671,6 +818,10 @@ class ProductSync:
                     service=service,
                 ),
             )
+            if task["origin"] == "adaptive":
+                stats["write_ms"] = stats.get("write_ms", 0) + round((monotonic() - started) * 1000)
+                if page and task["position"] == stats.get("edge"):
+                    stats.update(edge=None, behavior_changed=True)
             if task.get("ahead"):
                 await conn.execute(
                     text("""UPDATE vi_cycles SET stats=CAST(:data AS jsonb),
