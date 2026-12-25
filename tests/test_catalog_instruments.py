@@ -178,6 +178,18 @@ def test_vacuum_scale_does_not_retain_unsigned_duplicate():
     assert "Диапазон измерения давления" not in values
 
 
+def test_liquid_thermometer_requires_its_own_model_and_matching_length():
+    title = 'Термометр жидкостной виброустойчивый прямой 160С L=100мм G1/2" ТТ-В-110 110/100'
+    facts, _ = validate_supplier_row({"name": title}, [])
+    own = {f["name"]: (f["value"], f["unit"], f["evidence"]) for f in facts}
+    assert own["Тип изделия"] == ("Жидкостной термометр", None, "Термометр жидкостной")
+    assert own["Длина погружной части"] == ("0.1", "м", "L=100мм")
+    assert own["Модель"] == ("ТТ-В-110", None, "ТТ-В-110")
+    for other in ("Гильза для " + title, title[:-3] + "150", title.replace("ТТ-В", "для ТТ-В")):
+        rejected, _ = validate_supplier_row({"name": other}, [])
+        assert "Длина погружной части" not in {f["name"] for f in rejected}
+
+
 def test_model_is_not_a_manufacturer_code_or_fragment():
     proposals = [
         *PROPOSALS,

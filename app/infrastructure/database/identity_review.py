@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 import json
+from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
 from uuid import UUID
@@ -12,9 +13,13 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.composition.container import Container
+from app.domain import catalog_characteristics_extractor as catalog
 from app.domain.catalog import fingerprint
 from app.domain.product_identity import Evidence, conflict
+from app.domain.rosma_identity import rosma_code, rosma_conflict
+from app.infrastructure.database.catalog_review import identity, write_batch
 from app.infrastructure.database.characteristics import skip_retag
+from app.infrastructure.database.enrichment_inputs import inputs
 from app.infrastructure.database.jobs import Conflict, log
 from app.infrastructure.database.product_identity import (
     _LOAD,
@@ -22,11 +27,12 @@ from app.infrastructure.database.product_identity import (
     catalog_lock,
 )
 from app.infrastructure.database.rosma_rollback import _snapshot, restore_rows, save_plan
-from app.infrastructure.database.rosma_run import _build, _exclusive, _guard, _load
+from app.infrastructure.database.rosma_run import _build, _check_revision, _exclusive, _guard, _load
 from app.infrastructure.database.schema import operations
 from app.settings import Settings
 
 _ACTOR = "identity-review"
+_MEASURES = {"pn", "dn", "width", "depth", "length", "power"}
 
 
 def _scope(selected: dict) -> set[UUID]:
@@ -58,6 +64,47 @@ def _facts(row: dict) -> dict:
     return own
 
 
+def _difference(a: Evidence, b: Evidence) -> str | None:
+    if reason := conflict(a, b):
+        return reason
+    code = rosma_code(a.values.get("article"))
+    if code and code == rosma_code(b.values.get("article")):
+        return rosma_conflict(a.values, b.values, code)
+    return None
+
+
+def _partition(group, item, records, plan, ids, before):
+    """Сверяет именно предложенное распределение. Идентификаторы новых карточек выбирает план."""
+    parts = [[UUID(x) for x in part] for part in item["partition"]]
+    flat = [x for part in parts for x in part]
+    if (
+        item["action"] != "split"
+        or len(parts) < 2
+        or not all(parts)
+        or len(flat) != len(ids)
+        or set(flat) != ids
+        or item["members"] != item["ids"]
+        or len(item["ids"]) != len(ids)
+    ):
+        raise Conflict(f"{group} — неполный или повторяющийся состав")
+    actual = {}
+    for i, part in enumerate(parts):
+        targets = {plan.moves.get(k, records[k]["product_id"]) for k in part}
+        if len(targets) != 1 or (i == 0 and targets != before):
+            raise Conflict(f"{group} — расходятся состав или исходная карточка")
+        target = targets.pop()
+        if target in actual or i and target not in plan.cards:
+            raise Conflict(f"{group} — план не выделяет согласованные исполнения")
+        actual[target] = part
+    facts = {k: Evidence.from_values(_facts(records[k])) for k in ids}
+    for x, y in combinations(ids, 2):
+        same = any(x in part and y in part for part in parts)
+        reason = _difference(facts[x], facts[y])
+        allowed = _MEASURES | {"rosma_conflict:Длина погружной части", "rosma_conflict:Модель"}
+        if (same and reason) or (not same and reason not in allowed):
+            raise Conflict(f"{group} — нет подтверждения распределения пары {x}, {y}")
+
+
 def _validate(selected, records, plan):
     """Требует полного состава групп и независимых свидетельств для обеих сторон."""
     seen = set()
@@ -73,6 +120,11 @@ def _validate(selected, records, plan):
         ):
             raise Conflict(f"{group} — изменились связи предложений")
         seen.update(ids)
+        if "partition" in item:
+            _partition(group, item, records, plan, ids, before)
+            continue
+        if item.get("aliases") or item.get("refresh"):
+            raise Conflict("Уточнение требует полного состава исполнений")
         if (
             len(item["ids"]) != 2
             or len(set(item["ids"])) != 2
@@ -101,11 +153,7 @@ def _validate(selected, records, plan):
                     f"{group} — нет подтверждения полного артикула, продавцов и исполнения"
                 )
         else:
-            if (
-                len(after) != 2
-                or not before < after
-                or conflict(a, b) not in {"pn", "dn", "width", "depth", "length", "power"}
-            ):
+            if len(after) != 2 or not before < after or conflict(a, b) not in _MEASURES:
                 raise Conflict(f"{group} — разделение не подтверждено")
             for x, y in combinations(ids, 2):
                 first, second = records[x], records[y]
@@ -117,6 +165,75 @@ def _validate(selected, records, plan):
                     raise Conflict(f"{group} — конфликт оставшихся соседей")
     if seen != records.keys():
         raise Conflict("Обнаружены неучтённые соседи")
+
+
+async def _observations(conn, ids):
+    """Привязывает адресное решение к ценам и исходным наблюдениям каждого соседа."""
+    rows = await conn.execute(
+        text("""SELECT o.id,
+            (SELECT md5(string_agg(md5(to_jsonb(i)::text), '' ORDER BY i.id))
+               FROM price_list_items i WHERE i.offer_id=o.id),
+            (SELECT md5(string_agg(md5(to_jsonb(v)::text), '' ORDER BY v.id))
+               FROM offer_versions v WHERE v.offer_id=o.id)
+            FROM supplier_offers o WHERE o.id=ANY(CAST(:ids AS uuid[])) ORDER BY o.id"""),
+        dict(ids=list(ids)),
+    )
+    return fingerprint([tuple(row) for row in rows])
+
+
+async def _amendments(conn, selected, before, plan, records):
+    """Заново разбирает только явно выбранные исходники, без запроса модели и ручного ввода фактов."""
+    cards = {r["id"]: r for r in json.loads(before["products"])}
+    offers = {r["id"]: r for r in json.loads(before["supplier_offers"])}
+    aliases = {}
+    changes = []
+    for key, item in selected.items():
+        if "partition" not in item:
+            continue
+        for alias, ident in item.get("aliases", {}).items():
+            saved = cards.get(alias)
+            origin = item["cards"][0]
+            if (
+                not saved
+                or not saved["archived_at"]
+                or saved["attributes"].get("merged_into") != origin
+                or ident not in item["members"]
+                or UUID(ident) not in plan.moves
+                or saved["name"] != records[UUID(ident)]["original_name"]
+                or saved["created_at"] != offers[ident]["created_at"]
+                or alias in aliases
+                or not await conn.scalar(
+                    select(operations.c.id)
+                    .where(
+                        operations.c.action == "product_merge",
+                        operations.c.result == "succeeded",
+                        operations.c.details["redirects"][alias].astext == origin,
+                    )
+                    .limit(1)
+                )
+            ):
+                raise Conflict(f"{key} — не подтверждён архивный адрес")
+            aliases[alias] = ident
+        refresh = item.get("refresh", [])
+        if not refresh:
+            continue
+        if not set(refresh) <= set(item["members"]) or len(set(refresh)) != len(refresh):
+            raise Conflict(f"{key} — неверный состав уточнений")
+        ids = [UUID(i) for i in refresh]
+        found = await inputs(conn, [UUID(item["cards"][0])], offer_ids=ids)
+        for ident in ids:
+            current = found.get(ident)
+            if not current or not current["previous"]:
+                raise Conflict(f"{key} — нет исходного извлечения")
+            old = current["previous"]
+            row = catalog.catalog_row(0, current["fields"])
+            model = old.get("model")
+            result = catalog.prepare(row, current, model)
+            if not result or not result["facts"] or result["mode"] not in {"cached", "revalidated"}:
+                raise Conflict(f"{key} — нет подтверждённого разбора прежних данных")
+            value = catalog.source_record(current, result, model, None)
+            changes.append(dict(**identity(current), before=old, after=value))
+    return aliases, changes
 
 
 async def _calculate(conn: AsyncConnection, selected: dict, lock: bool):
@@ -138,14 +255,17 @@ async def _calculate(conn: AsyncConnection, selected: dict, lock: bool):
         conn, product_ids=scope, preview_identity=values
     )
     _validate(selected, records, plan)
+    aliases, changes = await _amendments(conn, selected, before, plan, records)
     proof = dict(
+        observations=await _observations(conn, records),
+        amendments=fingerprint(changes),
         rows=fingerprint(sorted(values.items())),
         source=fingerprint(before),
         groups=fingerprint(selected),
         moves=sorted([str(k), str(v) if v in scope else "split"] for k, v in plan.moves.items()),
         redirects={str(k): str(v) for k, v in plan.redirects.items()},
     )
-    return scope, before, records, plan, cards, proof
+    return scope, before, records, plan, cards, proof, aliases, changes
 
 
 async def review(conn: AsyncConnection, folder: Path, *, apply: bool = False) -> dict:
@@ -154,13 +274,16 @@ async def review(conn: AsyncConnection, folder: Path, *, apply: bool = False) ->
     selected = _load(folder / "approved.json")
     if apply:
         await catalog_lock(conn)
+        await _check_revision(conn)
         if await conn.scalar(
             text(
                 "SELECT EXISTS(SELECT 1 FROM processing_jobs WHERE status IN ('queued','running'))"
             )
         ):
             raise Conflict("Идёт обработка каталога")
-    scope, before, records, plan, cards, proof = await _calculate(conn, selected, apply)
+    scope, before, records, plan, cards, proof, aliases, changes = await _calculate(
+        conn, selected, apply
+    )
     stamp = dict(build=_build(), proof=proof)
     path = folder / "review.json"
     if not apply:
@@ -172,44 +295,64 @@ async def review(conn: AsyncConnection, folder: Path, *, apply: bool = False) ->
             groups=len(selected),
             moves=len(plan.moves),
             redirects=len(plan.redirects),
+            aliases=aliases,
+            facts={row["offer_id"]: row["after"]["facts"] for row in changes},
             stamp=fingerprint(stamp),
         )
     if not path.exists() or _load(path) != stamp:
         raise Conflict("Сначала выполните preview. Данные и версия должны совпадать")
     created = plan.cards.keys() - scope
     scope_all = scope | created
-    prices = await _guard(conn, scope, [])
     result = dict(
         stamp=fingerprint(stamp),
         groups=len(selected),
         moves=len(plan.moves),
         redirects=len(plan.redirects),
         created=len(created),
+        refreshed=len(changes),
+        aliases=len(aliases),
     )
     payload = dict(
         schema=1,
         stamp=stamp,
         before=before,
+        aliases=aliases,
+        changes=changes,
         scope=sorted(map(str, scope)),
         created=sorted(map(str, created)),
         moves={str(k): [str(records[k]["product_id"]), str(v)] for k, v in plan.moves.items()},
     )
+    for row in changes:
+        row["after"]["extracted_at"] = datetime.now(UTC).isoformat()
     journal = folder / f"return-{fingerprint(payload)}.json"
     save_plan(journal, payload)
+    if changes:
+        await write_batch(conn, changes)
+    prices = await _guard(conn, scope, [])
     repo = ProductIdentityRepository(conn.engine, 500)
     with skip_retag():
         await repo.apply(conn, plan, cards, _ACTOR)
+    for alias, ident in aliases.items():
+        await conn.execute(
+            text("""UPDATE products SET attributes=attributes ||
+                 jsonb_build_object('merged_into',CAST(:target AS text)),updated_at=now()
+                 WHERE id=:alias AND archived_at IS NOT NULL"""),
+            dict(target=str(plan.moves[UUID(ident)]), alias=UUID(alias)),
+        )
     after = await _snapshot(conn, sorted(map(str, scope_all)), True)
-    if prices != await _guard(conn, scope_all, []):
+    if prices != await _guard(conn, scope_all, []) or proof["observations"] != await _observations(
+        conn, records
+    ):
         raise Conflict("Изменились версии цен или извлечения")
-    for r in json.loads(after["supplier_offers"]):
-        k = UUID(r["id"])
-        if str(plan.moves.get(k, records[k]["product_id"])) != r["product_id"]:
-            raise Conflict("Итоговые связи не соответствуют плану")
+    expected = {str(k): str(plan.moves.get(k, v["product_id"])) for k, v in records.items()}
+    if {r["id"]: r["product_id"] for r in json.loads(after["supplier_offers"])} != expected:
+        raise Conflict("Итоговые связи не соответствуют плану")
+    saved = {r["id"]: r["attributes"].get("merged_into") for r in json.loads(after["products"])}
+    if any(saved.get(alias) != expected[ident] for alias, ident in aliases.items()):
+        raise Conflict("Не подтверждён архивный адрес")
     repeated, _ = await repo.plan(
         conn,
         product_ids=scope_all - plan.redirects.keys(),
-        preview_identity={k: _facts(r) for k, r in records.items()},
     )
     if repeated.moves or repeated.redirects or repeated.replaced:
         raise Conflict("Повторный расчёт изменяет связи")
@@ -246,6 +389,10 @@ async def undo(conn: AsyncConnection, path: Path) -> dict:
     current = await _snapshot(conn, ids, True)
     if fingerprint(current) != row["after"]:
         raise Conflict("После записи изменились затронутые данные")
+    observations = data["stamp"]["proof"].get("observations")
+    members = [UUID(r["id"]) for r in json.loads(current["supplier_offers"])]
+    if observations and observations != await _observations(conn, members):
+        raise Conflict("После записи изменились наблюдения или история цен")
     await restore_rows(conn, data["before"], current)
     for pid in data["created"]:
         anchors = {src for src, target in data["moves"].values() if target == pid}

@@ -2,6 +2,7 @@
 """Адресная правка двух групп, отказ при изменении версии и восстановление PostgreSQL."""
 
 import os
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import select, text, update
@@ -9,15 +10,18 @@ from sqlalchemy import select, text, update
 from app.infrastructure.database import identity_review as review
 from app.infrastructure.database import rosma_run
 from app.infrastructure.database.jobs import Conflict
+from app.infrastructure.database.product_identity import Item, make_plan
 from app.infrastructure.database.rosma_rollback import save_plan
-from app.infrastructure.database.schema import offers
+from app.infrastructure.database.schema import offers, products
 from tests.test_fiztech_postgres import db as db
 from tests.test_rosma_matching_postgres import _make, _prices, _supplier
 
 
 @pytest.mark.skipif(not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Изолированная БД")
 async def test_two_reviewed_groups_and_recovery(db, tmp_path, monkeypatch):
-    _, conn = db
+    c, conn = db
+    await c.terms.initialize()
+    await c.terms.pin()
     build = tmp_path / "BUILD_SHA"
     build.write_text("a" * 40)
     monkeypatch.setattr(rosma_run, "_BUILD", build)
@@ -81,6 +85,93 @@ async def test_two_reviewed_groups_and_recovery(db, tmp_path, monkeypatch):
         assert (await review.undo(conn, tmp_path / result["journal"]))["restored"]
     assert await links() == before
     assert await _prices(conn, ids) == prices
+
+
+@pytest.mark.skipif(not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Изолированная БД")
+@pytest.mark.parametrize("pressures", [(16, 16, 25), (16, 25, 40)])
+async def test_exact_membership_and_reversal(db, tmp_path, monkeypatch, pressures):
+    """Два или три исполнения, в том числе два кода одного поставщика."""
+    c, conn = db
+    await c.terms.initialize()
+    await c.terms.pin()
+    build = tmp_path / "BUILD_SHA"
+    build.write_text("b" * 40)
+    monkeypatch.setattr(rosma_run, "_BUILD", build)
+    monkeypatch.setenv("PPC_RUN_SHA", "b" * 40)
+    first, second = await _supplier(conn), await _supplier(conn)
+    pid = None
+    ids = []
+    for series, pn in zip((first, second, first), pressures, strict=True):
+        spec = dict(article="U-0912", brand="Fixture", name=f"Клапан PN{pn} DN50")
+        pid, oid = await _make(conn, series, spec, product=pid)
+        ids.append(oid)
+    key = await conn.scalar(select(offers.c.source_item_key).where(offers.c.id == ids[0]))
+    await conn.execute(
+        update(products)
+        .where(products.c.id == pid)
+        .values(attributes={"identity_anchor": [str(first[1]), key]})
+    )
+    await conn.execute(
+        text("UPDATE processing_jobs SET status='succeeded' WHERE status IN ('queued','running')")
+    )
+    prices = await _prices(conn, ids)
+    members = list(map(str, ids))
+    parts = [
+        [k for k, p in zip(members, pressures, strict=True) if p == pn]
+        for pn in sorted(set(pressures))
+    ]
+    entry = dict(
+        cards=[str(pid)],
+        action="split",
+        reason="Различное давление PN при одном Ду",
+        ids=members,
+        members=members,
+        partition=parts,
+        versions=[str(next(r[1] for r in prices if r[0] == k)) for k in ids],
+    )
+    bad = tmp_path / "other"
+    save_plan(bad / "approved.json", dict(a=dict(entry, partition=parts[::-1])))
+    with pytest.raises(Conflict):
+        await review.review(conn, bad)
+    save_plan(tmp_path / "approved.json", dict(a=entry))
+    await review.review(conn, tmp_path)
+    result = await review.review(conn, tmp_path, apply=True)
+    links = dict(
+        (
+            await conn.execute(select(offers.c.id, offers.c.product_id).where(offers.c.id.in_(ids)))
+        ).all()
+    )
+    assert links[ids[0]] == pid
+    assert len(set(links.values())) == len(parts)
+    assert (links[ids[1]] == pid) == (pressures[0] == pressures[1])
+    assert result["created"] == len(parts) - 1
+    assert await _prices(conn, ids) == prices
+    assert (await review.undo(conn, tmp_path / result["journal"]))["restored"]
+    assert set(
+        (await conn.scalars(select(offers.c.product_id).where(offers.c.id.in_(ids)))).all()
+    ) == {pid}
+
+
+@pytest.mark.parametrize("guard", ["onec", "discount", "document"])
+def test_review_does_not_override_protected_product(guard):
+    pid, a, b = uuid4(), uuid4(), uuid4()
+    entries = {
+        (source, str(pn)): Item(pid, uuid4(), source, dict(name=f"Клапан PN{pn}", article="U-8110"))
+        for source, pn in ((a, 16), (b, 25))
+    }
+    plan = make_plan(
+        {pid: dict(attributes={})},
+        entries,
+        [],
+        {},
+        {pid: {uuid4()}} if guard == "onec" else {},
+        {pid: {(a, uuid4())}} if guard == "discount" else {},
+        {pid} if guard == "document" else set(),
+        set(),
+        [],
+    )
+    assert plan.reasons["linked_split"] == 1
+    assert not plan.moves and not plan.cards
 
 
 @pytest.mark.skipif(not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Изолированная БД")

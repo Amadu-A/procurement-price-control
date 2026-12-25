@@ -30,6 +30,16 @@ def _groups(a, b):
     return group_products({i: Evidence.from_values(x, i) for i, x in enumerate((a, b))})
 
 
+def test_liquid_and_bimetallic_instruments_cannot_merge_via_partial_description():
+    liquid = dict(SELLER, name=f"Термометр жидкостной прямой L=100мм ТТ-В-110 110/100 Росма {CODE}")
+    incomplete = dict(SELLER, name=f"Термометр Росма {CODE}")
+    assert len(_groups(liquid, FACTORY).members) == 2
+    assert len(_groups(liquid, dict(liquid)).members) == 1
+    for rows in permutations((liquid, FACTORY, incomplete)):
+        grouped = group_products({i: Evidence.from_values(row, i) for i, row in enumerate(rows)})
+        assert all(len(part) == 1 for part in grouped.members)
+
+
 def test_identity_fix_requires_both_article_and_compatible_description():
     before = _groups(dict(brand="РОСМА", model="БТ-31.211", mpn=MARK, name=MARK), SELLER)
     assert before.comparisons == 0 and before.reasons["no_common_code"] == 2

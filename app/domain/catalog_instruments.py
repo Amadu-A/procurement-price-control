@@ -18,12 +18,14 @@ SCALE = re.compile(
     re.I,
 )
 DEVICE = re.compile(
-    r"^\s*(?:(?:биметаллический|технический|показывающий|цифровой|радиальный|осевой)\s+)?"
+    r"^\s*(?:(?:жидкостной|биметаллический|технический|показывающий|цифровой|радиальный|осевой)\s+)?"
     r"(?P<kind>термометр|термоманометр|манометр|вакуумметр|мановакуумметр|"
     r"(?:датчик|преобразователь)\s+давления)\b",
     re.I,
 )
 BT = re.compile(r"(?<!\w)БТ[-‐‑–]\d{2}\.\d{3}(?![\w.‐‑–-])", re.I)
+LIQUID = re.compile(r"^\s*(термометр\s+жидкостной|жидкостной\s+термометр)\b", re.I)
+TT = re.compile(r"(?<![\w-])ТТ[-‐‑–]В[-‐‑–](\d{2,3})(?![\w./‐‑–-])", re.I)
 GAUGE = re.compile(r"(?<!\w)(Т(?:МВ?|В)[-‐‑–]\d{3}[РТ][А-Я]*)(?:\.[\w]+)*(?![\w.‐‑–-])", re.I)
 FRACTION = r"(?:\d{1,2}\s+)?\d{1,2}\s*/\s*[1-9]\d?"
 THREAD = re.compile(
@@ -137,10 +139,13 @@ def _thread(text: str) -> list[dict]:
 
 
 def _body(text: str, kind: str) -> list[dict]:
-    """Дк на шкальном приборе означает миллиметры корпуса. L уточняется по семейству БТ."""
+    """Дк обозначает диаметр корпуса. Назначение L проверяем по серии прибора."""
     result = []
     thermal = kind == "термометр"
     model = (BT if thermal else GAUGE).search(text)
+    liquid = None
+    if thermal and LIQUID.match(text) and not model and len(models := list(TT.finditer(text))) == 1:
+        liquid = model = models[0]
     if model:
         value = model[0] if thermal else model[1]
         result.append(
@@ -152,8 +157,15 @@ def _body(text: str, kind: str) -> list[dict]:
             result.append(
                 dict(name="Диаметр корпуса", value=m[1], unit="мм", evidence=m[0].strip())
             )
-    if thermal and (m := IMMERSION.search(text)):
-        if key(m[1]) != "l" or model and re.search(r"\.(?:211|220)$", model[0]):
+    if thermal and len(lengths := list(IMMERSION.finditer(text))) == 1:
+        m = lengths[0]
+        # У ТТ-В требуем второе указание погружения в собственном обозначении прибора.
+        paired = (
+            liquid
+            and key(m[3]) == "мм"
+            and re.match(rf"\s+{liquid[1]}/{re.escape(m[2])}(?![\w./-])", text[liquid.end() :])
+        )
+        if key(m[1]) != "l" or paired or model and re.search(r"\.(?:211|220)$", model[0]):
             result.append(
                 dict(name="Длина погружной части", value=m[2], unit=key(m[3]), evidence=m[0])
             )
@@ -174,7 +186,11 @@ def instrument_facts(name: str) -> list[dict]:
     kind = key(match["kind"])
     text = re.split(r"[;]|\s+(?:для|под|без|в комплекте|с|со)\s+", name, maxsplit=1, flags=re.I)[0]
     proposals = _scales(text, kind) + _body(text, kind) + _thread(text)
-    if m := re.match(r"\s*(термометр\s+биметаллический|биметаллический\s+термометр)\b", text, re.I):
+    if m := LIQUID.match(text):
+        proposals.append(dict(name="Тип изделия", value="Жидкостной термометр", evidence=m[1]))
+    elif m := re.match(
+        r"\s*(термометр\s+биметаллический|биметаллический\s+термометр)\b", text, re.I
+    ):
         proposals.append(dict(name="Тип изделия", value="Биметаллический термометр", evidence=m[1]))
     else:
         proposals.append(dict(name="Тип изделия", value=kind.capitalize(), evidence=match["kind"]))
