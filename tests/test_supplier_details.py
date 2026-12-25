@@ -143,6 +143,18 @@ def test_explicit_and_unclassified_parts_are_not_competing_values():
     ]
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('3/4", 15–25 мм', "3/4″, 15–25 мм"),
+        ("10 мм, 20 х 30 х 40 мм, 5 см", "10 мм, 20 х 30 х 40 мм, 5 см"),
+        ('1/2", 1/2", 1"', "1/2″, 1/2″, 1″"),
+    ],
+)
+def test_unlabelled_sizes_keep_units_and_axis_order(text, expected):
+    assert valtec.parameters("Узел", text) == [dict(name="Размеры", value=expected, unit=None)]
+
+
 def test_public_is_not_agreed():
     assert not valtec.public_source(
         dict(

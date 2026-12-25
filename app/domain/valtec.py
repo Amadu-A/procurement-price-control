@@ -5,7 +5,7 @@ import re
 from datetime import date
 from urllib.parse import urlsplit
 
-VERSION = "valtec-public-xlsx-v2"
+VERSION = "valtec-public-xlsx-v3"
 LIMITATION = (
     "Публичный прайс VALTEC. Закупочная цена, валюта, НДС и единица продажи не подтверждены."
 )
@@ -132,6 +132,15 @@ def parameters(name: str, variant: str) -> list[dict]:
             add("Напряжение питания", m[1], "В")
         elif part not in {"0", "-", "—"}:
             rest.append(part)
+    if sum(f["name"] == "Размер" for f in result) > 1:
+        # В одной ячейке могут быть дюймы, миллиметры и габариты без указания
+        # их назначения. Это упорядоченная запись, не взаимоисключающие размеры.
+        labels = {"Размер", "Размеры"}
+        sizes = [
+            " ".join(filter(None, (f["value"], f["unit"]))) for f in result if f["name"] in labels
+        ]
+        result = [f for f in result if f["name"] not in labels]
+        add("Размеры", ", ".join(sizes))
     # Отдельные одноимённые значения общий модуль считает конфликтующими.
     # Оставляем неподписанные части одной цитатой в исходной последовательности.
     if rest:
