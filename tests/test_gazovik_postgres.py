@@ -29,7 +29,6 @@ async def test_gazovik_replay(flow):  # noqa: F811
         assert job["status"] == "succeeded", job.get("error")
 
     await publish(0)
-    await app.terms.pin()
     async with app.engine.begin() as conn:
         initial = await preview(conn, app, sid, "gazovik")
         assert not initial["changes"] and not initial["cards"]
