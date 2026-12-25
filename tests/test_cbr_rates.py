@@ -11,6 +11,7 @@ import httpx
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from lxml import html
 from sqlalchemy import text, update
 
 from app.application.source_ports import SourceFormatError
@@ -23,6 +24,7 @@ from app.infrastructure.database.connection import database
 from app.infrastructure.database.schema import currency_sync as sync
 from app.infrastructure.sources import cbr_rates as cbr
 from app.infrastructure.sources import http
+from app.presentation import web
 from tests.test_adl_pricing import _BASE, _OFFER
 from tests.test_gazovik_payment import madas
 from tests.test_specification_pricing import offer, priced, query
@@ -69,6 +71,35 @@ def pump(**changes):
             **changes,
         )
     )
+
+
+@pytest.mark.parametrize("published,expected", [(None, "Не указана"), (DAY, "25.12.2026")])
+def test_drawer_keeps_publication_separate_from_observation(published, expected):
+    row = currency.evaluate(
+        pump(price_date=published, catalog_seen=DAY - timedelta(days=1)), DAY, snap()
+    )
+    [quote] = price_options(row)
+    item = dict(
+        row,
+        id="item",
+        source_kind="xlsx",
+        terms_source_terms=row["source_terms"],
+        terms_available_quantity=None,
+        terms_vat_rate=None,
+        terms_lead_time_days=None,
+        terms_pack_quantity=None,
+        quote=quote,
+        prices=[quote],
+    )
+    body = web.templates.get_template("product_drawer.html").render(
+        detail=dict(id="id", name="Контрольный товар", attributes={}),
+        supplier_groups=[dict(name="Контроль", offers=[item], history=[])],
+        articles=[],
+        operator=False,
+    )
+    drawer = html.fromstring(body)
+    assert drawer.xpath("//dt[.='Дата прайса']/following-sibling::dd/text()") == [expected]
+    assert drawer.xpath("//dt[.='Дата оценки']/following-sibling::dd/text()") == ["25.12.2026"]
 
 
 def test_xml_and_independent_codes():

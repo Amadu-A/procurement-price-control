@@ -86,7 +86,6 @@
           {% set fx = offer.terms_source_terms.valuation %}
           {% if fx and fx.original %}
             {{ entry('Цена в прайсе', fx.original|replace('.', ',') ~ ' ' ~ fx.currency ~ (' / ' ~ fx.unit if fx.unit else '') ~ ' с НДС') }}
-            {{ entry('Дата прайса', offer.price_date.strftime('%d.%m.%Y') if offer.price_date else 'Не указана') }}
             {% if fx.rate %}
             <div><dt>Курс ЦБ РФ</dt><dd>{{ evidence_link(fx.rate|replace('.', ',') ~ ' ₽/' ~ fx.currency ~ ' от ' ~ (fx.effective|publication_stamp), fx.url|adl_evidence(rate=true)) }}</dd></div>
             {{ entry('Дата оценки', fx.day|publication_stamp) }}
@@ -140,7 +139,7 @@
           {% endif %}
           {% if terms.confirmation %}{{ entry('Цена подтверждена',terms.confirmation.basis) }}{% endif %}
         {% elif offer.source_kind != 'openapi' %}
-          {% set file_date = offer.price_date or (none if offer.undated_price else offer.catalog_seen) %}
+          {% set file_date = offer.price_date or (none if offer.undated_price or terms.valuation else offer.catalog_seen) %}
           {{ entry('Дата прайса', offer.published_on.split('-')|reverse|join('.') if offer.published_on else file_date.strftime('%d.%m.%Y') if file_date else 'Не указана') }}
         {% endif %}
       </dl>
