@@ -5,7 +5,7 @@ import argparse
 import asyncio
 import json
 import shutil
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from time import monotonic
 from urllib.request import urlopen
@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 from app import term_cli
 from app.application.vi_openapi import BASE, profile
 from app.composition.container import Container
-from app.infrastructure.database import adl_registration, catalog_review, fiztech
+from app.infrastructure.database import adl_registration, catalog_review, currencies, fiztech
 from app.infrastructure.database.characteristics import backfill, inventory
 from app.infrastructure.database.conflict_review import apply_source_updates
 from app.infrastructure.messaging import check
@@ -70,6 +70,15 @@ async def execute(args) -> int:
     try:
         if args.command == "characteristics":
             output(await term_cli.execute(container, args))
+            return 0
+        if args.command == "cbr":
+            output(
+                await currencies.status(
+                    container.engine,
+                    args.day or currencies.today(),
+                    request=args.action == "request",
+                )
+            )
             return 0
         await container.terms.pin()
         if args.command == "catalog-review":
@@ -250,6 +259,9 @@ def main() -> int:
     products.add_argument(
         "--stop-after", type=int, help="Пауза после указанного числа страниц цикла"
     )
+    cbr = modes.add_parser("cbr", help="Курсы ЦБ на московскую дату")
+    cbr.add_argument("action", choices=("status", "request"))
+    cbr.add_argument("--day", type=date.fromisoformat)
     adl = modes.add_parser("adl")
     adl.add_argument(
         "action",

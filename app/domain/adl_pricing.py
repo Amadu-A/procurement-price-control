@@ -2,10 +2,10 @@
 """Выбор действующей розницы АДЛ на дату оценки и на весь объём партии."""
 
 import re
-from datetime import date, datetime
-from decimal import ROUND_HALF_UP, Decimal, localcontext
-from zoneinfo import ZoneInfo
+from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
 
+from app.domain.currency import convert, today
 from app.domain.specification_quantities import display, number, unit
 
 _FORMULA = re.compile(r"(?:1\s*)?у\.?\s*е\.?\s*=\s*курс\s*евро\s*цб\s*\+\s*5\s*%", re.I)
@@ -22,7 +22,9 @@ def _rubles(value: Decimal) -> Decimal:
     return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
-def _basis(row: dict | None, rate: dict, day: date) -> tuple[Decimal | None, str, str]:
+def _basis(
+    row: dict | None, rate: dict, day: date, evidence: dict
+) -> tuple[Decimal | None, str, str]:
     if not row:
         return None, "missing", "Нет обычного предложения АДЛ"
     stamp = _date(row.get("stamp"))
@@ -42,23 +44,24 @@ def _basis(row: dict | None, rate: dict, day: date) -> tuple[Decimal | None, str
     original = f"{display(net)} у. е."
     if not _FORMULA.fullmatch((row.get("formula") or "").strip()):
         return None, "invalid", f"{original} · Не подтверждена формула АДЛ"
-    eur = number(rate.get("eur"))
-    effective = _date(rate.get("effective"))
-    if (
-        not eur
-        or _date(rate.get("day")) != day
-        or not effective
-        or effective > day
-        or not rate.get("url")
-    ):
+    quote = convert(net, "EUR", rate, day, Decimal("1.05"), gross=False)
+    if quote.get("error") or not quote.get("url"):
         return (
             None,
             "invalid",
             f"{original} · Нет подтверждённого курса EUR ЦБ РФ на {day:%d.%m.%Y}",
         )
-    with localcontext() as ctx:
-        ctx.prec = 64
-        total = _rubles(net * eur * Decimal("1.05"))
+    evidence.update(
+        quote,
+        rule="adl",
+        currency="ADL_UE",
+        rate_currency="EUR",
+        unit=row.get("unit"),
+        price_date=str(row.get("stamp") or "")[:10],
+    )
+    effective = _date(quote["effective"])
+    eur = Decimal(quote["rate"])
+    total = Decimal(quote["rub"])
     return (
         total,
         "numeric",
@@ -129,9 +132,10 @@ def _active(
 
 def evaluate(terms: dict, quantity: Decimal | None = Decimal(1), day: date | None = None) -> dict:
     """Суммы остаются Decimal. Дата публикации и курс всегда имеют разное происхождение."""
-    day = day or datetime.now(ZoneInfo("Europe/Moscow")).date()
+    day = day or today()
     base = terms.get("base")
-    amount, status, reason = _basis(base, terms.get("rate") or {}, day)
+    evidence = {}
+    amount, status, reason = _basis(base, terms.get("rate") or {}, day, evidence)
     chosen = base
     offers, warnings = _active(terms.get("promos") or [], base, number(quantity), day)
     if offers:
@@ -166,6 +170,7 @@ def evaluate(terms: dict, quantity: Decimal | None = Decimal(1), day: date | Non
         status=status,
         stamp=(chosen or {}).get("stamp") or "",
         chosen=chosen,
+        valuation=evidence if chosen is base and evidence else None,
         reason=reason,
         warning=" ".join(dict.fromkeys(warnings)),
     )

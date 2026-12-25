@@ -2,7 +2,6 @@
 """Транзакции проработки потребности и неизменяемые снимки заказов."""
 
 from collections import defaultdict
-from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -12,12 +11,17 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.application.procurement import calculate
 from app.application.vi_openapi import MOSCOW
-from app.domain import gazovik
+from app.domain import currency
 from app.domain.catalog import fingerprint, json_value, normalized
+from app.domain.pricing import commercial_quantity
 from app.infrastructure.database.active_offers import active_offer
-from app.infrastructure.database.adl_rates import rate_for
 from app.infrastructure.database.agreements import AgreementRepository
-from app.infrastructure.database.catalog import like, price_observations
+from app.infrastructure.database.catalog import (
+    CurrentPrices,
+    currency_columns,
+    like,
+    price_observations,
+)
 from app.infrastructure.database.jobs import Conflict, NotFound, log
 from app.infrastructure.database.product_identity import canonical_id, catalog_lock
 from app.infrastructure.database.schema import (
@@ -191,14 +195,17 @@ class ProcurementRepository:
                 delete(candidates).where(candidates.c.item_id.in_([r["id"] for r in all_lines]))
             )
             results = []
+            prices = CurrentPrices(conn, target=session["comparison_currency"])
             for line in all_lines:
-                found = await self.local_candidates(conn, dict(line))
+                found = await self.local_candidates(conn, dict(line), prices)
                 results.append({"line": dict(line), "candidates": found})
             revision = await self.revise(conn, ident)
             await log(conn, "need_match", actor, "succeeded", object_id=ident)
             return {"id": ident, "revision": revision, "items": results}
 
-    async def local_candidates(self, conn: AsyncConnection, line: dict) -> list[dict]:
+    async def local_candidates(
+        self, conn: AsyncConnection, line: dict, prices: CurrentPrices | None = None
+    ) -> list[dict]:
         mapped = select(mappings.c.product_id).where(
             mappings.c.onec_guid == line["onec_guid"],
             mappings.c.revoked_at.is_(None),
@@ -241,6 +248,15 @@ class ProcurementRepository:
                         offers.c.current_version_id,
                         offers.c.supplier_id,
                         suppliers.c.name.label("supplier_name"),
+                        *currency_columns(),
+                        offers.c.source_details,
+                        versions.c.price_status,
+                        versions.c.source_terms,
+                        versions.c.vat_mode,
+                        versions.c.listed_price,
+                        versions.c.retail_price,
+                        versions.c.wholesale_price,
+                        versions.c.price_without_vat,
                         versions.c.price_with_vat,
                         versions.c.currency,
                         versions.c.price_unit,
@@ -274,7 +290,27 @@ class ProcurementRepository:
             .all()
         )
         values, response = [], []
-        for row in rows:
+        prices = prices or CurrentPrices(conn)
+        for record in rows:
+            row = await prices.current(dict(record))
+            terms = row.get("source_terms") or {}
+            for key in (
+                "supplier_inn",
+                "series",
+                "parser_profile",
+                "price_status",
+                "source_terms",
+                "vat_mode",
+                "listed_price",
+                "retail_price",
+                "wholesale_price",
+                "price_without_vat",
+                "source_details",
+                "price_date",
+            ):
+                row.pop(key, None)
+            if terms.get("valuation"):
+                row["valuation"] = terms["valuation"]
             method = (
                 "onec_mapping"
                 if row["mapped"]
@@ -414,6 +450,9 @@ class ProcurementRepository:
                         sources.c.config["region_id"].astext.label("region_id"),
                         offers.c.vi_state["unconfirmed"].as_boolean().label("vi_unconfirmed"),
                         listed.c.purchase_price_field,
+                        listed.c.adl_terms,
+                        listed.c.price_date,
+                        *currency_columns(),
                         api.c.quote_region,
                         and_(api.c.quote_region == MOSCOW, versions.c.currency == "RUB").label(
                             "quote_currency_confirmed"
@@ -465,17 +504,17 @@ class ProcurementRepository:
                     "comparison_currency",
                 )
             },
-            "date": datetime.now(UTC).date(),
+            "date": currency.today(),
         }
         if runtime.get("contract_guid"):
             runtime["contract_guid"] = UUID(str(runtime["contract_guid"]))
         effective = await self.agreements.effective_rules(conn, {r["supplier_id"] for r in rows})
-        if any(
-            gazovik.confirmed(r.get("source_details") or {}, r.get("source_terms") or {})
+        prices = CurrentPrices(conn, target=runtime["comparison_currency"])
+        prices.day = runtime["date"]
+        rows = [
+            await prices.current(r, quantity=commercial_quantity(r["allocated_quantity"], r))
             for r in rows
-        ):
-            rate = await rate_for(conn, runtime["date"])
-            rows = [gazovik.evaluate(r, runtime["date"], rate) for r in rows]
+        ]
         return calculate(rows, effective, runtime)
 
     async def preview(self, ident: UUID, revision: int, options: dict, actor: str) -> dict:

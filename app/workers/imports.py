@@ -9,6 +9,7 @@ from uuid import UUID
 from app.application.source_ports import SourceAccessError, SourceFormatError
 from app.application.specification_name_matching import SearchUnavailable
 from app.composition.container import Container
+from app.infrastructure.database import currencies
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.term_refresh import advance
 from app.infrastructure.messaging import PRICING_QUEUE, QUEUE_NAME, connect, publish
@@ -224,7 +225,7 @@ async def run() -> None:
                         tasks.create_task(enrich_catalog(container))
                         tasks.create_task(public_prices(container))
                         tasks.create_task(supplement_vi(container))
-                        tasks.create_task(adl_currency(container))
+                        tasks.create_task(currency_sync(container))
                     raise ConnectionError("Канал обработчика закрылся")
             except Exception as error:
                 logger.warning("Обработчик переподключается, тип ошибки %s", type(error).__name__)
@@ -247,14 +248,18 @@ async def supplement_vi(container: Container):
             await asyncio.sleep(3)
 
 
-async def adl_currency(container: Container):
+async def currency_sync(container: Container):
     """Отдельное обновление локального курса не задерживает очередь и расписание."""
     while True:
         try:
-            await container.adl.rate()
+            absent = await currencies.synchronize(
+                container.engine, container.settings.http_timeout_seconds
+            )
+            if absent:
+                logger.warning("Ожидается курс ЦБ РФ %s. Статус в cbr status", ", ".join(absent))
         except Exception as exc:
-            logger.warning("Отложена проверка курса ЦБ для АДЛ (%s)", type(exc).__name__)
-        await asyncio.sleep(300)
+            logger.warning("Отложена проверка курсов ЦБ (%s)", type(exc).__name__)
+        await asyncio.sleep(currencies.interval())
 
 
 async def public_prices(container: Container):

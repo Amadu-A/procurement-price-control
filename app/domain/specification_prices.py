@@ -8,7 +8,8 @@ from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from zoneinfo import ZoneInfo
 
-from app.domain import gazovik, valtec
+from app.domain import currency as fx_rates
+from app.domain import valtec
 from app.domain.adl_pricing import evaluate as evaluate_adl
 from app.domain.fiztech_pricing import evaluate, requested_row
 from app.domain.pricing import (
@@ -366,6 +367,7 @@ def _adl_offer(row: dict, offer: dict, day: date) -> tuple[dict, str, OrderUnits
             vat_by_field={},
             discount_included=False,
             source_terms={**terms, "retail_only": True},
+            adl_valuation=verdict["valuation"],
         ),
         note,
         units,
@@ -382,8 +384,7 @@ def price_offer(
     if (offer.get("source_details") or {}).get("profile") == "valtec_public":
         raise PriceUnavailable(valtec.LIMITATION)
     formula = ""
-    if (offer.get("source_details") or {}).get("profile") == "gazovik":
-        offer = gazovik.evaluate(offer, context["date"], offer.get("cbr_rate"))
+    offer = fx_rates.for_calculation(offer, context)
     terms = offer.get("source_terms") or {}
     valuation = terms.get("valuation")
     if valuation:
@@ -498,7 +499,9 @@ def price_offer(
     if not isinstance(seen, date):
         raise PriceUnavailable("Дата источника выбранной цены неизвестна")
     day = seen.date() if isinstance(seen, datetime) else seen
-    undated = offer.get("undated_price") and not (applied.agreement_date or from_quote)
+    undated = (
+        offer.get("undated_price") or (fx_rates.kipa(offer) and not offer.get("price_date"))
+    ) and not (applied.agreement_date or from_quote)
     err = context.get("quote_errors", {}).get(str(offer["offer_id"]))
     if offer.get("vi_unconfirmed"):
         err = "Не подтверждено при последнем обновлении"
@@ -561,6 +564,8 @@ def price_offer(
     )
     if valuation:
         result.update(valuation=valuation, order_allowed=False)
+    if offer.get("adl_valuation"):
+        result["valuation"] = offer["adl_valuation"]
     if err:
         result["quote_warning"] = err
     assessment = offer.get("technical_match") or {}
@@ -592,7 +597,8 @@ def price_offer(
         for name, applies_here in (
             ("split_delivery", split),
             ("unknown_vat", not base.comparable),
-            ("payment_rate", bool(valuation)),
+            ("payment_rate", bool(valuation and valuation.get("rule") != "kipa")),
+            ("cbr_estimate", bool(valuation and valuation.get("rule") == "kipa")),
             ("retail_only", retail_estimate),
             ("unknown_discount", applied.discount_unknown),
             ("catalog_tariff", kind in ("catalog", "wholesale")),

@@ -18,7 +18,7 @@ from app.application.source_ports import SourceAccessError, SourceFormatError, S
 from app.domain.adl_matching import candidate_index, candidates, reconcile
 from app.domain.adl_offers import offer
 from app.domain.catalog import fingerprint
-from app.infrastructure.database.adl_rates import ensure_rate, today
+from app.infrastructure.database.currencies import rate_for, today
 from app.infrastructure.database.imports import latest
 from app.infrastructure.database.jobs import Conflict, log
 from app.infrastructure.database.product_identity import catalog_lock
@@ -177,7 +177,8 @@ class AdlImport:
         self.settings = settings
 
     async def rate(self):
-        return await ensure_rate(self.engine, self.settings.http_timeout_seconds)
+        async with self.engine.connect() as conn:
+            return await rate_for(conn, today())
 
     async def _current(self, source_id, *, records=False):
         stmt = (

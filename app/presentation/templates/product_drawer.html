@@ -83,6 +83,15 @@
         {% if offer.source_kind == 'openapi' and offer.terms_wholesale_price is none %}{{ entry('Оптовая цена','Не обновлена') }}{% endif %}
         {{ entry('Код для заказа',offer.raw_item_code or offer.sku) }}
         {% if offer.terms_source_terms %}
+          {% set fx = offer.terms_source_terms.valuation %}
+          {% if fx and fx.original %}
+            {{ entry('Цена в прайсе', fx.original|replace('.', ',') ~ ' ' ~ fx.currency ~ (' / ' ~ fx.unit if fx.unit else '') ~ ' с НДС') }}
+            {{ entry('Дата прайса', offer.price_date.strftime('%d.%m.%Y') if offer.price_date else 'Не указана') }}
+            {% if fx.rate %}
+            <div><dt>Курс ЦБ РФ</dt><dd>{{ evidence_link(fx.rate|replace('.', ',') ~ ' ₽/' ~ fx.currency ~ ' от ' ~ (fx.effective|publication_stamp), fx.url|adl_evidence(rate=true)) }}</dd></div>
+            {{ entry('Дата оценки', fx.day|publication_stamp) }}
+            {% endif %}
+          {% endif %}
           {% if offer.terms_source_terms.requires_recipient_match %}{{ entry('Цена для покупателя',offer.terms_source_terms.personal_recipient) }}{% endif %}
           {% if offer.terms_source_terms.unconfirmed_price_unit %}{{ entry('Единица цены','Не подтверждена. Сравнение и пересчёт недоступны') }}{% endif %}
           {% if offer.terms_source_terms.branch %}{{ entry('Филиал',offer.terms_source_terms.branch) }}{% endif %}

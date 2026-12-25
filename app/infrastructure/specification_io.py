@@ -355,7 +355,16 @@ class SpecificationDocuments:
     async def review_state(self, job: dict) -> dict:
         """Читает единый атомарный указатель ревизии и её ручные решения."""
         path = self.auto_folder(job) / "review.json"
-        return await asyncio.to_thread(read_json, path) if path.exists() else initial()
+        if path.exists():
+            return await asyncio.to_thread(read_json, path)
+        state = initial()
+        # При восстановлении старого меню не заменяем снимок новым курсом.
+        original = path.with_name("result.json")
+        if original.exists():
+            doc = await asyncio.to_thread(read_json, original)
+            if snapshot := doc.get("pricing_summary", {}).get("currency_snapshot"):
+                state["currency_snapshot"] = snapshot
+        return state
 
     async def registry(self, job: dict) -> list[dict]:
         """Открывает только компактный список допущенных вариантов, без исходной книги и VLM."""
@@ -506,6 +515,8 @@ class SpecificationDocuments:
             entries = await asyncio.to_thread(make_registry, doc, indices)
             await asyncio.to_thread(write_json, target / "choices.json", entries)
             state = initial() | dict(export_version=EXPORT_VERSION)
+            if snapshot := doc["pricing_summary"].get("currency_snapshot"):
+                state["currency_snapshot"] = snapshot
             opts = job.get("parameters", {})
             if opts.get("web") and opts.get("web_provider") == "kimi":
                 state["budget"] = bool(opts.get("budget"))

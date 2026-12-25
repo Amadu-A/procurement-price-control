@@ -2,7 +2,7 @@
 """Единый сценарий оценки спецификации для оператора и интеграций."""
 
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import date
 from decimal import Decimal
 from uuid import UUID
 
@@ -14,6 +14,7 @@ from app.application.specification_name_matching import (
 from app.application.specification_prompts import CHECKPOINT_VERSION, PROMPT_VERSION
 from app.application.specification_refresh import annotate
 from app.application.timing import timed
+from app.domain import currency
 from app.domain.catalog import fingerprint
 from app.domain.characteristics import dictionary
 from app.domain.fiztech_pricing import requested_row, selection
@@ -215,9 +216,18 @@ class SpecificationPricing:
 
     @timed
     async def execute(self, job):
+        day = currency.today()
         doc, indices, rows = await self.documents.load(job)
         rows = [clean_row(r) for r in rows]
         state = await self.documents.checkpoint(job)
+        if "currency_snapshot" not in state:
+            state["currency_snapshot"] = (
+                await self.catalog.currency_snapshot(day)
+                if hasattr(type(self.catalog), "currency_snapshot")
+                else dict(day=day.isoformat(), rates={})
+            )
+            await self.documents.save_checkpoint(job, state)
+        snapshot = state["currency_snapshot"]
         signature = [
             CHECKPOINT_VERSION,
             PROMPT_VERSION,
@@ -439,7 +449,9 @@ class SpecificationPricing:
         variants = {key: shortlist(v) for key, v in state.get("features", {}).items()}
         ids.update(pid for pairs in variants.values() for pid, _ in pairs)
         await stage("Расчёт по сохранённым ценам", total)
-        offers, rules = await self.catalog.commercial(ids)
+        offers, rules = await self.catalog.commercial(
+            ids, snapshot=snapshot, target=options["comparison_currency"]
+        )
         assessments = {
             k: {
                 o["id"]: o
@@ -451,7 +463,7 @@ class SpecificationPricing:
         }
         context = {
             **options,
-            "date": datetime.now(UTC).date(),
+            "date": date.fromisoformat(snapshot["day"]),
             "contract_guid": UUID(options["contract_guid"])
             if options.get("contract_guid")
             else None,
@@ -496,6 +508,7 @@ class SpecificationPricing:
             budget_total=str(main_total + (reference_total if options.get("budget") else 0)),
         )
         summary.update(doc["pricing_summary"])
+        doc["pricing_summary"]["currency_snapshot"] = snapshot
         summary.update(unpriced=total - summary["priced"], processed=total, stage="Завершено")
         pending = await self.documents.results(job, doc, indices)
         if options.get("web") and options.get("web_provider") == "kimi":

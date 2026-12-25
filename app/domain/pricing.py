@@ -6,7 +6,8 @@ from decimal import ROUND_CEILING, Decimal
 from math import lcm
 from typing import Any
 
-from app.domain import gazovik, valtec
+from app.domain import currency as fx_rates
+from app.domain import valtec
 from app.domain.xlsx_profile import normalize_unit
 
 ZERO = Decimal(0)
@@ -158,8 +159,7 @@ def estimate(
     *,
     supplier_subtotal: Decimal | None = None,
 ) -> dict[str, Any]:
-    if (offer.get("source_details") or {}).get("profile") == "gazovik":
-        offer = gazovik.evaluate(offer, context["date"], offer.get("cbr_rate"))
+    offer = fx_rates.for_calculation(offer, context)
     if amount := conditional_amount(offer, context):
         offer = {**offer, "listed_price": amount, "discount_included": True}
     purchase = commercial_quantity(quantity, offer)
@@ -284,7 +284,11 @@ def estimate(
         goods = price = known_price = None
     if not currency:
         missing.append("Валюта предложения неизвестна")
-    rate_record = context.get("rates", {}).get(currency)
+    rate_record = (
+        context.get("rates", {}).get(currency)
+        if currency != context["comparison_currency"]
+        else None
+    )
     fx = (
         Decimal(1)
         if currency == context["comparison_currency"]
@@ -292,7 +296,11 @@ def estimate(
     )
     if valuation:
         rate_record = None
-        if valuation.get("error") or valuation["day"] != context["date"].isoformat():
+        if (
+            currency != context["comparison_currency"]
+            or valuation.get("error")
+            or valuation["day"] != context["date"].isoformat()
+        ):
             fx = None
     if currency and fx is None:
         missing.append("Не указан курс валюты")

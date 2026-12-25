@@ -2,11 +2,12 @@
 """Проверка ревизии и коммерческих условий для подтверждения расчёта без оформления заказа."""
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
 
 from app.application.specification_refresh import annotate
 from app.application.timing import timed
+from app.domain import currency
 from app.domain.catalog import fingerprint
 from app.domain.specification_online import cancel, display_job, schedule
 from app.domain.specification_recalculation import differences, propose, recalculate, targets
@@ -209,12 +210,21 @@ class SpecificationReview:
                     await self.catalog.supplier_rules(connection, suppliers) if suppliers else {}
                 )
             ids = targets(rows, draft, suppliers, request, rules)
+            snapshot = state.get("currency_snapshot")
+            fixed = (
+                dict(snapshot=snapshot, target=job["parameters"]["comparison_currency"])
+                if snapshot
+                else {}
+            )
             offers, rules = (
-                await self.catalog.commercial(ids, connection=connection, rules=rules)
+                await self.catalog.commercial(ids, connection=connection, rules=rules, **fixed)
                 if ids
                 else ({}, rules or {})
             )
-            context = {**job["parameters"], "date": datetime.now(UTC).date()}
+            context = {
+                **job["parameters"],
+                "date": date.fromisoformat(snapshot["day"]) if snapshot else currency.today(),
+            }
             for field in ("organization_guid", "contract_guid"):
                 if context.get(field):
                     context[field] = UUID(context[field])

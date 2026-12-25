@@ -8,7 +8,8 @@ from io import BytesIO
 import pytest
 from openpyxl import Workbook
 
-from app.domain.gazovik import evaluate, title
+from app.domain.currency import evaluate
+from app.domain.gazovik import title
 from app.domain.pricing import estimate
 from app.domain.specification_prices import PriceUnavailable, price_offer
 from app.infrastructure.database.source_conflicts import incoming_row

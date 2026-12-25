@@ -13,6 +13,7 @@ from sqlalchemy import (
     Identity,
     Index,
     Integer,
+    LargeBinary,
     MetaData,
     Numeric,
     String,
@@ -173,12 +174,30 @@ Index(
     postgresql_where=adl_files.c.is_current,
 )
 Index("ix_adl_by_date", adl_files.c.source_id, adl_files.c.series, adl_files.c.accepted_at)
-adl_rates = Table(
-    "adl_eur_rates",
+currency_rates = Table(
+    "currency_rates",
+    metadata,
+    Column("source", Text, primary_key=True),
+    Column("day", Date, primary_key=True),
+    Column("code", Text, primary_key=True),
+    Column("effective", Date, nullable=False),
+    Column("nominal", Integer),
+    Column("raw_value", Numeric),
+    Column("unit_rate", Numeric, nullable=False),
+    Column("received_at", DateTime(timezone=True), nullable=False),
+    Column("url", Text, nullable=False),
+    Column("legacy", JSONB),
+)
+currency_sync = Table(
+    "currency_sync",
     metadata,
     Column("day", Date, primary_key=True),
-    Column("rate", JSONB, nullable=False),
-    created(),
+    Column("attempts", Integer, nullable=False, server_default=text("0")),
+    Column("retry_at", DateTime(timezone=True), server_default=func.now()),
+    Column("last_error", Text),
+    Column("checked_at", DateTime(timezone=True)),
+    Column("digest", Text),
+    Column("bulletin", LargeBinary),
 )
 
 listing_pages = Table(

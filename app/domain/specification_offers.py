@@ -87,6 +87,8 @@ def quantities(price, src):
 def candidate(v, src, *, frozen=False):
     """Единственная проекция цены и возможности выбора для review и документа."""
     item = {k: v.get(k) for k in OFFER_FIELDS}
+    if v.get("valuation"):
+        item["valuation"] = v["valuation"]
     for key in ("warnings", "differences"):
         item[key] = v.get(key) or []
     for key in ("manual_only", "requires_confirmation", "order_allowed", "is_estimated"):

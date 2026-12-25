@@ -31,12 +31,14 @@ def full_title(section: str | None, title: str) -> str:
     return title
 
 
-def evaluated(terms: dict, rate: dict | None, day: date) -> tuple[dict, Decimal | None, str]:
+def evaluated(
+    terms: dict, rate: dict | None, day: date, quantity: Decimal = Decimal(1)
+) -> tuple[dict, Decimal | None, str]:
     terms = {
         **terms,
         "rate": rate if (terms.get("base") or {}).get("currency") == "ADL_UE" else None,
     }
-    result = evaluate(terms, day=day)
+    result = evaluate(terms, quantity=quantity, day=day)
     chosen = result["chosen"]
     promo = bool(chosen and chosen.get("page"))
     label = "Спецпредложение без НДС" if promo else "Розничная цена без НДС"

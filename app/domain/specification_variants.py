@@ -102,8 +102,14 @@ def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
     """Показываем доступный тариф без суммы при неподтверждённом пересчёте."""
     if (offer.get("source_details") or {}).get("profile") == "valtec_public":
         return {}
-    if (offer.get("source_terms") or {}).get("valuation"):
-        return calculated or {}
+    if fx := (offer.get("source_terms") or {}).get("valuation"):
+        return calculated or dict(
+            valuation=fx,
+            purchase_price=fx.get("original"),
+            supplier_unit=fx.get("unit"),
+            currency=fx.get("currency"),
+            warnings=[offer["source_terms"]["assessment"]],
+        )
     if (offer.get("source_terms") or {}).get("adl"):
         # У АДЛ цена одной штуки может быть недействительна для этой партии.
         return calculated or {}

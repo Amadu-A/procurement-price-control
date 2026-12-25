@@ -445,7 +445,9 @@ def totals(rows: list[dict], state: dict, baseline: dict) -> dict:
             extra += Decimal(p["total"])
         else:
             main += Decimal(p["total"])
+    snapshot = state.get("currency_snapshot") or baseline.get("currency_snapshot")
     return dict(
+        **({"currency_snapshot": snapshot} if snapshot else {}),
         budget=baseline["budget"],
         currency=baseline["currency"],
         total=len(rows),

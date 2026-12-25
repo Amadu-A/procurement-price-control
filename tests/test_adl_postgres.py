@@ -83,11 +83,13 @@ def site(monkeypatch):
         AdlClient, "download", lambda client, item, path: site.download(client, item, path)
     )
     monkeypatch.setattr("app.infrastructure.database.adl.today", lambda *_: _DAY)
-    monkeypatch.setattr("app.infrastructure.database.adl_rates.today", lambda *_: _DAY)
-    monkeypatch.setattr(
-        "app.infrastructure.database.adl_rates.fetch_eur",
-        lambda day, timeout: (Decimal(100), day, "https://www.cbr.ru/scripts/XML_daily.asp"),
-    )
+
+    async def fixed_rate(conn, day):
+        return dict(
+            day=day.isoformat(), eur="100", effective=day.isoformat(), url="https://www.cbr.ru/"
+        )
+
+    monkeypatch.setattr("app.infrastructure.database.adl.rate_for", fixed_rate)
     return site
 
 

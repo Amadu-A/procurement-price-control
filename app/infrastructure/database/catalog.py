@@ -37,7 +37,8 @@ from app.application.supplier_connections import (
 from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
-from app.domain import gazovik, valtec
+from app.domain import currency as fx_rates
+from app.domain import valtec
 from app.domain.adl_offers import evaluated
 from app.domain.catalog import normalized
 from app.domain.catalog_characteristics import visible_attributes
@@ -49,7 +50,7 @@ from app.domain.ld_fittings import ld_source_key
 from app.domain.source_schedule import PETROVICH, next_check
 from app.domain.specification_quantities import number
 from app.domain.xlsx_profile import GRANDFAR_PROFILE, KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
-from app.infrastructure.database import adl_rates
+from app.infrastructure.database import currencies
 from app.infrastructure.database.active_offers import active_offer, has_active_offer, offer_tables
 from app.infrastructure.database.adl_registration import INN as ADL_INN
 from app.infrastructure.database.catalog_cache import CatalogCache
@@ -208,16 +209,27 @@ def price_observations(owner, at=None, *, specification=False):
     return listed, api
 
 
-class AdlPrices:
+def currency_columns():
+    return (
+        suppliers.c.inn.label("supplier_inn"),
+        sources.c.code.label("series"),
+        sources.c.config["parser"].astext.label("parser_profile"),
+    )
+
+
+class CurrentPrices:
     """Единственный снимок курса на выдачу, включая открытую карточку и партии подбора."""
 
-    def __init__(self, conn: AsyncConnection) -> None:
+    def __init__(
+        self, conn: AsyncConnection, snapshot: dict | None = None, target: str = "RUB"
+    ) -> None:
         self.conn = conn
-        self.day: date | None = None
-        self.valuation_day: date | None = None
-        self.rate: dict | None = None
+        self.day = date.fromisoformat(snapshot["day"]) if snapshot else currencies.today()
+        self.target = target
+        self.rate = snapshot
+        self.loaded = snapshot is not None
 
-    async def current(self, row: dict, prefix: str = "") -> dict:
+    async def current(self, row: dict, prefix: str = "", *, quantity: Decimal = Decimal(1)) -> dict:
         terms = row.pop("adl_terms", None) or row.get(prefix + "source_terms")
         details = row.get("source_details") or {}
         if details.get("profile") == "valtec_public":
@@ -227,15 +239,15 @@ class AdlPrices:
             if "published_on" in row:
                 row["published_on"] = details.get("edition")
             return row
-        madas = gazovik.confirmed(details, terms or {})
-        if not madas and (not terms or not terms.get("adl")):
+        rule = fx_rates.rule(row, prefix)
+        if not rule or (rule != "adl" and self.target != "RUB"):
             return row
-        if self.day is None:
-            self.day = self.valuation_day or adl_rates.today()
-            self.rate = await adl_rates.rate_for(self.conn, self.day)
-        if madas:
-            return gazovik.evaluate(row, self.day, self.rate, prefix)
-        terms, amount, status = evaluated(terms, self.rate, self.day)
+        if not self.loaded:
+            self.rate = await currencies.rate_for(self.conn, self.day)
+            self.loaded = True
+        if rule != "adl":
+            return fx_rates.evaluate(row, self.day, self.rate, prefix)
+        terms, amount, status = evaluated(terms, self.rate, self.day, quantity)
         row[prefix + "source_terms"] = terms
         row[prefix + "price_status"] = status
         row[prefix + "retail_price"] = row[prefix + "price_without_vat"] = amount
@@ -244,6 +256,10 @@ class AdlPrices:
         if "published_on" in row:
             row["published_on"] = stamp
         return row
+
+
+# Совместимость с проверками прежних изданий АДЛ.
+AdlPrices = CurrentPrices
 
 
 def valve_products(q):
@@ -340,7 +356,11 @@ def price_options(row, prefix="") -> list[dict]:
         )
         note = []
         if assessment := source_terms.get("assessment"):
-            label = "Оценка по курсу ЦБ" if currency == "RUB" else "Цена в прайсе"
+            label = (
+                "Оценка по курсу ЦБ · с НДС"
+                if currency == "RUB"
+                else "Цена в прайсе с НДС · нет курса ЦБ"
+            )
             note.append(assessment)
         if not currency:
             note.append("Валюта не указана")
@@ -1204,6 +1224,7 @@ class Catalog:
                         listed.c.price_region,
                         listed.c.purchase_price_field,
                         listed.c.adl_terms,
+                        *currency_columns(),
                         offers.c.source_details,
                         api.c.quote_seen,
                         api.c.quote_region,
@@ -1217,7 +1238,7 @@ class Catalog:
                     .order_by(suppliers.c.name, offers.c.id)
                 )
             ).mappings()
-            prices = AdlPrices(conn)
+            prices = CurrentPrices(conn)
             for result in matches:
                 grouped.setdefault(result["product_id"], []).append(
                     await prices.current(dict(result))
@@ -1371,7 +1392,7 @@ class Catalog:
         conn: AsyncConnection,
         ident: UUID,
         multi_supplier: bool = False,
-        prices: AdlPrices | None = None,
+        prices: CurrentPrices | None = None,
     ) -> dict:
         canonical = await canonical_id(conn, ident)
         detail = await self._product(conn, canonical)
@@ -1402,9 +1423,9 @@ class Catalog:
 
     @staticmethod
     async def _offers(
-        conn: AsyncConnection, ident: UUID, prices: AdlPrices | None = None
+        conn: AsyncConnection, ident: UUID, prices: CurrentPrices | None = None
     ) -> list[dict]:
-        prices = prices or AdlPrices(conn)
+        prices = prices or CurrentPrices(conn)
         terms = versions.alias("terms")
         last_list, api = price_observations(offers)
         past = versions.alias("observed_terms")
@@ -1483,6 +1504,7 @@ class Catalog:
                     last_list.c.catalog_seen,
                     last_list.c.purchase_price_field,
                     last_list.c.adl_terms,
+                    *currency_columns(),
                     api.c.quote_region,
                     api.c.quote_seen,
                     api.c.delivery_dates,

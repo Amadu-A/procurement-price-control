@@ -11,7 +11,7 @@ from sqlalchemy.dialects import postgresql
 
 from app.application.supplier_connections import SourceChange
 from app.domain.specification_prices import price_offer
-from app.infrastructure.database import adl_rates
+from app.infrastructure.database import currencies as adl_rates
 from app.infrastructure.database.catalog import AdlPrices, Catalog
 from app.infrastructure.database.jobs import Conflict
 from app.infrastructure.database.specification import SpecificationCatalog
@@ -53,15 +53,16 @@ async def test_catalog_page_and_card_read_one_rate_and_latest_observation(
 ):
     monkeypatch.setattr(adl_rates, "today", lambda: _DAY)
     conn = AsyncMock()
-    conn.scalar.return_value = rate
+    reader = AsyncMock(return_value=rate)
+    monkeypatch.setattr(adl_rates, "rate_for", reader)
     conn.execute.return_value = _result(_record("terms_"))
     prices = AdlPrices(conn)
     foreign = dict(source_terms={"retail_only": True}, retail_price=Decimal("70"))
     assert await prices.current(dict(foreign, adl_terms=None)) == foreign
-    conn.scalar.assert_not_awaited()
+    reader.assert_not_awaited()
     listing = await prices.current(_record())
     [card] = await Catalog._offers(conn, uuid4(), prices)
-    conn.scalar.assert_awaited_once()
+    reader.assert_awaited_once()
     assert listing["price_without_vat"] == card["terms_price_without_vat"] == amount
     assert (
         listing["retail_price"] == card["terms_retail_price"] == card["quote"]["amount"] == amount
@@ -93,11 +94,12 @@ async def test_commercial_uses_one_rate_per_document_across_sql_batches(monkeypa
     monkeypatch.setattr(adl_rates, "today", lambda: _DAY)
     catalog = SpecificationCatalog(None, None)
     conn = AsyncMock()
-    conn.scalar.return_value = {**_RATE, "eur": "120"}
+    reader = AsyncMock(return_value={**_RATE, "eur": "120"})
+    monkeypatch.setattr(adl_rates, "rate_for", reader)
     table = [{**_OFFER, **_record()} for _ in range(2)]
     conn.execute.side_effect = [_result(row) for row in table]
     grouped, _ = await catalog.commercial([uuid4() for _ in range(513)], connection=conn, rules={})
-    conn.scalar.assert_awaited_once()
+    reader.assert_awaited_once()
     assert conn.execute.await_count == 2
     assert "adl_terms" in str(conn.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
     for row in table:

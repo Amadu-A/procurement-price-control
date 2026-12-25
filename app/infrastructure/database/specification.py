@@ -4,7 +4,7 @@
 import re
 from collections import defaultdict
 from contextlib import nullcontext
-from datetime import UTC, datetime
+from datetime import date, datetime
 from functools import wraps
 from uuid import UUID
 
@@ -21,9 +21,11 @@ from app.domain.ld_fittings import ld_source_key
 from app.domain.specification_article_codes import DASHES, article, spellings, title_key
 from app.domain.specification_candidates import index_spellings, token_pattern
 from app.domain.xlsx_profile import ZENON_SKU
+from app.infrastructure.database import currencies
 from app.infrastructure.database.active_offers import active_offer, has_active_offer, offer_tables
 from app.infrastructure.database.catalog import (
-    AdlPrices,
+    CurrentPrices,
+    currency_columns,
     ld_fitting_products,
     like,
     price_observations,
@@ -534,7 +536,18 @@ class SpecificationCatalog:
         """Определяет зависимые группы до загрузки коммерческих данных большого документа."""
         return await self.agreements.effective_rules(conn, {UUID(s) for s in suppliers})
 
-    async def commercial(self, ids, *, connection=None, rules=None) -> tuple[dict, dict]:
+    async def currency_snapshot(self, day: date) -> dict:
+        """Для старой даты регистрируем только пробел, без сетевого вызова на пути расчёта."""
+        historical = day < currencies.today()
+        async with self.engine.begin() if historical else self.engine.connect() as conn:
+            snapshot = await currencies.rate_for(conn, day)
+            if historical and currencies.missing(snapshot):
+                await currencies.request_day(conn, day)
+            return snapshot or dict(day=day.isoformat(), rates={})
+
+    async def commercial(
+        self, ids, *, connection=None, rules=None, snapshot=None, target="RUB"
+    ) -> tuple[dict, dict]:
         """Возвращает тарифы и правила пакетом, в том числе внутри транзакции подтверждения."""
         grouped = defaultdict(list)
         supplier_ids = set()
@@ -543,9 +556,7 @@ class SpecificationCatalog:
         async with (
             nullcontext(connection) if connection is not None else self.engine.connect()
         ) as conn:
-            prices = AdlPrices(conn)
-            document_prices = AdlPrices(conn)
-            document_prices.valuation_day = datetime.now(UTC).date()
+            prices = CurrentPrices(conn, snapshot, target)
             for offset in range(0, len(keys), 512):
                 stmt = (
                     select(
@@ -573,6 +584,7 @@ class SpecificationCatalog:
                         undated_price(listed),
                         listed.c.purchase_price_field,
                         listed.c.adl_terms,
+                        *currency_columns(),
                         offers.c.source_details,
                         listed.c.vat_by_field,
                         listed.c.catalog_parameters,
@@ -606,12 +618,7 @@ class SpecificationCatalog:
                     # При фиксации решения версия и доступность не меняются до конца транзакции.
                     stmt = stmt.with_for_update(of=offers, read=True)
                 for mapping in (await conn.execute(stmt)).mappings():
-                    snapshot = (
-                        document_prices
-                        if (mapping.get("source_details") or {}).get("profile") == "gazovik"
-                        else prices
-                    )
-                    row = await snapshot.current(dict(mapping))
+                    row = await prices.current(dict(mapping))
                     if (row.get("source_terms") or {}).get("adl"):
                         row["adl_day"] = prices.day
                     row["quote_currency_confirmed"] = (
