@@ -29,7 +29,7 @@ async def test_mixed_approval_after_midnight(flow, monkeypatch):
     client, c = flow
     merchant = [
         await create_supplier(client, "Контроль " + name)
-        for name in ("КИПА", "Рубли", "АДЛ", "MADAS")
+        for name in ("оптовой цены USD", "рублей", "условной единицы", "оплаты в евро")
     ]
     keys = [uuid4() for _ in range(3)]
     articles = ["FX-" + uuid4().hex[:10] for _ in keys]
