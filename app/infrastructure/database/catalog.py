@@ -47,7 +47,7 @@ from app.domain.specification_quantities import number
 from app.domain.xlsx_profile import GRANDFAR_PROFILE, KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
 from app.infrastructure.database import catalog_stats as stats
 from app.infrastructure.database import currencies
-from app.infrastructure.database.active_offers import active_offer, offer_tables
+from app.infrastructure.database.active_offers import active_offer, current_source, offer_tables
 from app.infrastructure.database.adl_registration import INN as ADL_INN
 from app.infrastructure.database.catalog_cache import CatalogCache
 from app.infrastructure.database.catalog_page import CatalogPages
@@ -1073,7 +1073,16 @@ class Catalog:
 
     @staticmethod
     def text_matches(q):
+        """Кандидаты для пересечения с действующими карточками в CatalogPages."""
         term = like(q)
+        # Архив самой карточки уже исключён в catalog_live. Применяем ограничения
+        # конкретного продавца по малому набору серий, без повторного чтения
+        # products для каждого совпадения. Пару серии и продавца гарантирует FK.
+        excluded = (
+            select(sources.c.id)
+            .join_from(sources, suppliers, suppliers.c.id == sources.c.supplier_id)
+            .where(~and_(suppliers.c.archived_at.is_(None), current_source()))
+        )
         cols = [
             offers.c[k]
             for k in (
@@ -1096,10 +1105,10 @@ class Catalog:
                 products.c.mpn.is_not(None),
                 products.c.mpn.ilike(term),
             ),
-            select(offers.c.product_id)
-            .select_from(offer_tables())
-            .where(
-                active_offer(),
+            select(offers.c.product_id).where(
+                offers.c.is_available_in_source.is_(True),
+                offers.c.current_version_id.is_not(None),
+                offers.c.source_id.not_in(excluded),
                 func.catalog_offer_text(*cols).ilike(term),
                 # Технический отпечаток позиции КПСР может содержать, например,
                 # последовательность 1F. Это не код запорности и не артикул.

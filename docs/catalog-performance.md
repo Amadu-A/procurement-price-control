@@ -82,12 +82,25 @@ PYTHONPATH=. python -B scripts/benchmark_catalog_writes.py --source "$SOURCE_ID"
 Во время заполнения новые изменения накапливаются в `catalog_dirty`.
 Индексы строятся только на новой таблице. В конце применяются накопленные
 ключи и устанавливается ready. Если заполнение прервано, повторить upgrade
-для завершения. При необходимости выполнить адресный VACUUM (ANALYZE)
-таблицы catalog_live. Дальше штатный `bash scripts/up.sh`.
+для завершения. Миграция 0028 снижает пороги автоматического обслуживания
+только новой таблицы. После начального заполнения дождаться завершения транзакций,
+начавшихся до заполнения, и проверить видимость страниц для Index Only Scan.
+
+```bash
+bash scripts/compose.sh exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+SELECT pid,backend_xmin,xact_start FROM pg_stat_activity WHERE backend_xmin IS NOT NULL;
+VACUUM (ANALYZE, PARALLEL 0) catalog_live;
+SELECT relpages,relallvisible FROM pg_class WHERE relname='catalog_live'::regclass;
+SQL
+```
+
+При нулевом relallvisible после массовой вставки проверить старые снимки
+и повторить адресное обслуживание после их завершения. Чужие сеансы не прерывать.
+Дальше штатный `bash scripts/up.sh`.
 
 Для возврата на 0026 согласовать окно переключения с учётом активных импортов,
 дождаться сохранения контрольных точек. Остановить API и worker только проекта.
-Выполнить из образа с миграцией 0027
+Выполнить из образа с миграциями 0027 и 0028
 `bash scripts/compose.sh run --rm --no-deps -T procurement-api alembic downgrade 0026`,
 переключить код на предыдущую версию и запустить `bash scripts/up.sh`.
 Откат удаляет производные таблицы, их триггеры, представление и функции.

@@ -195,6 +195,24 @@ async def test_revision_during_calculation_and_error(db, monkeypatch):
     assert 0 < await stats.remaining(c.engine, 60) < 61
 
 
+async def test_text_visibility_by_source_and_card(db):
+    c, conn = db
+    a, b = await _book(conn), await _book(conn)
+    x, y = await _item(conn), await _item(conn)
+    tag = uuid4().hex
+    await _offer(conn, a, x, 40, article=tag)
+    await _offer(conn, b, x, 45)
+    await _offer(conn, b, y, 55, article=tag)
+    await conn.execute(
+        update(suppliers).where(suppliers.c.id == a[0]).values(archived_at=func.now())
+    )
+    await conn.execute(update(products).where(products.c.id == y).values(archived_at=func.now()))
+    assert not (await c.catalog.search(tag, None, None, None, 1, 50))["items"]
+    await conn.execute(update(products).where(products.c.id == y).values(archived_at=None))
+    result = await c.catalog.search(tag, None, None, None, 1, 50)
+    assert [r["id"] for r in result["items"]] == [y]
+
+
 async def test_two_workers_and_reader_during_long_calculation(db, monkeypatch):
     """Два реальных соединения с тестовой БД. Долгий расчёт не закрывает чтение."""
     _, conn = db
