@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping, Set
 from decimal import Decimal
 
 from app.domain.catalog import normalized
-from app.domain.catalog_instruments import instrument_facts
+from app.domain.catalog_instruments import TT, instrument_facts
 from app.domain.characteristics import decimal_text
 from app.domain.specification_characteristic_matching import canonical, organization
 
@@ -19,6 +19,7 @@ _CONTEXT = re.compile(
     r"(?:\b(?:росма|rosma)[»\"']?|\bарт(?:икул)?\.?|\bmpn|\bкод изделия)\s*[:№#]?\s*$", re.I
 )
 _REFERENCE = re.compile(r"\b(для|под|к|аналог|совместим\w*|кроме|подходит|взамен)\b([^;·]*)")
+_TT_SERIES = re.compile(r"(?<![\w./-])тт-в\b")
 _KIND = re.compile(
     r"\b(термоманометр|термометр|мановакуумметр|вакуумметр|манометр|датчик|преобразовател"
     r"|реле|клапан|переходник|блок|кран|гильз|фланец|фланц|кожух|комплект|прокладк"
@@ -94,6 +95,7 @@ def _own_title(title: str) -> str:
             _KIND.search(target)
             or _BRAND.match(target)
             or _MODELS.match(target)
+            or TT.match(target)
             or _TOKEN.match(target)
         ):
             return match[0]
@@ -138,6 +140,13 @@ def _properties(values: Mapping, facts: Iterable[dict]) -> dict[str, set[str]]:
     fields = defaultdict(set)
     declared = instrument_facts(title)
     if kind := _KIND.search(title):
+        # Неполное или неоднозначное обозначение серии не подтверждает ни одну модель.
+        if (
+            kind[1] == "термометр"
+            and _TT_SERIES.search(title)
+            and not any(f["name"] == "Модель" and TT.fullmatch(f["value"]) for f in declared)
+        ):
+            return {}
         fields["Тип изделия"].add(kind[1].replace("фланц", "фланец"))
     for model in _MODELS.finditer(title):
         fields["Модель"].add(model[1])

@@ -30,8 +30,16 @@ def _groups(a, b):
     return group_products({i: Evidence.from_values(x, i) for i, x in enumerate((a, b))})
 
 
-def test_liquid_and_bimetallic_instruments_cannot_merge_via_partial_description():
-    liquid = dict(SELLER, name=f"Термометр жидкостной прямой L=100мм ТТ-В-110 110/100 Росма {CODE}")
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Термометр жидкостной прямой L=100мм ТТ-В-110 110/100",
+        "Термометр виброустойчивый жидкостной ТТ-В-110 110/100 L=100мм",
+        "Термометр ТТ-В-110",
+    ],
+)
+def test_liquid_and_bimetallic_instruments_cannot_merge_via_partial_description(label):
+    liquid = dict(SELLER, name=f"{label} Росма {CODE}")
     incomplete = dict(SELLER, name=f"Термометр Росма {CODE}")
     assert len(_groups(liquid, FACTORY).members) == 2
     assert len(_groups(liquid, dict(liquid)).members) == 1
@@ -91,6 +99,8 @@ def test_checked_dimensions_and_secondary_article_must_be_consistent():
         "Термометр аналог БТ-31.211",
         "Термометр, совместимый с БТ-31.211",
         "Запчасть для БТ-31.211",
+        "Термометр для ТТ-В-110",
+        "Термометр к ТТ-В-110",
     ],
 )
 def test_reference_does_not_prove_same_product_even_with_explicit_article(label):
@@ -109,6 +119,15 @@ def test_own_use_and_separate_accessory_model_are_not_references_to_the_same_pro
     accessory = dict(SELLER, name=f"Штуцер для термометра БТ-31.211 · РОСМА {CODE}")
     assert _groups(FACTORY, accessory).members == [(0,), (1,)]
     assert _groups(accessory, dict(SELLER, name=f"Штуцер Росма {CODE}")).members == [(0, 1)]
+
+
+@pytest.mark.parametrize(
+    "label", ["ТТ-В-11", "ТТ-В-110/150", "ТТ-В-110 или ТТ-В-160", "для отопления ТТ-В-110"]
+)
+def test_unconfirmed_tt_model_cannot_merge_on_generic_type_and_code(label):
+    other = dict(SELLER, name=f"Термометр {label} Росма {CODE}")
+    assert rosma_conflict(FACTORY, other, CODE) == "rosma_unconfirmed_kind"
+    assert _groups(FACTORY, other).members == [(0,), (1,)]
 
 
 @pytest.mark.parametrize("accuracy,expected", [("кл.1,5", False), ("класс точности 2.50", True)])

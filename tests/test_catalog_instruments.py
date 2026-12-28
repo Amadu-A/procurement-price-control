@@ -190,6 +190,39 @@ def test_liquid_thermometer_requires_its_own_model_and_matching_length():
         assert "Длина погружной части" not in {f["name"] for f in rejected}
 
 
+def test_thermometer_marking_does_not_depend_on_the_order_of_adjectives():
+    title = "Термометр виброустойчивый жидкостной ТТ-В-110 110/100 L=100мм"
+    facts, _ = validate_supplier_row({"name": title}, [])
+    own = {f["name"]: (f["value"], f["evidence"]) for f in facts}
+    assert own["Тип изделия"] == ("Жидкостной термометр", "Термометр виброустойчивый жидкостной")
+    assert own["Модель"] == ("ТТ-В-110", "ТТ-В-110")
+    assert own["Длина погружной части"] == ("0.1", "L=100мм")
+    facts, _ = validate_supplier_row({"name": "Термометр ТТ‑В‑160 L=100мм"}, [])
+    own = {f["name"]: (f["value"], f["evidence"]) for f in facts}
+    assert own["Модель"] == ("ТТ‑В‑160", "ТТ‑В‑160")
+    assert own["Тип изделия"] == ("Термометр", "Термометр")
+    assert "Длина погружной части" not in own
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Гильза для термометра ТТ-В-110",
+        "Термометр жидкостной для ТТ-В-110",
+        "Термометр к ТТ-В-110",
+        "Термометр жидкостной, аналог ТТ-В-110",
+        "Термометр жидкостной ТТ-В-11",
+        "Термометр ТТ-В-110/150",
+        "Термометр ТТ-В-110-01",
+        "Термометр X.ТТ-В-110",
+        "Термометр ТТ-В-110 или ТТ-В-160",
+    ],
+)
+def test_tt_reference_or_fragment_is_not_a_device_model(title):
+    facts, _ = validate_supplier_row({"name": title + " 110/100 L=100мм"}, [])
+    assert not {"Модель", "Длина погружной части"}.intersection(f["name"] for f in facts)
+
+
 def test_model_is_not_a_manufacturer_code_or_fragment():
     proposals = [
         *PROPOSALS,

@@ -24,8 +24,16 @@ DEVICE = re.compile(
     re.I,
 )
 BT = re.compile(r"(?<!\w)БТ[-‐‑–]\d{2}\.\d{3}(?![\w.‐‑–-])", re.I)
-LIQUID = re.compile(r"^\s*(термометр\s+жидкостной|жидкостной\s+термометр)\b", re.I)
-TT = re.compile(r"(?<![\w-])ТТ[-‐‑–]В[-‐‑–](\d{2,3})(?![\w./‐‑–-])", re.I)
+LIQUID = re.compile(
+    r"^\s*(термометр\s+(?:(?:виброустойчивый|прямой|угловой)\s+){0,2}жидкостной"
+    r"|жидкостной\s+термометр)\b",
+    re.I,
+)
+TT = re.compile(r"(?<![\w./‐‑–-])ТТ[-‐‑–]В[-‐‑–](\d{3})(?![\w./‐‑–-])", re.I)
+TT_REFERENCE = re.compile(
+    r"\b(?:к|аналог\w*|совместим\w*|взамен|вместо|кроме|подходит|гильз\w*|оправ\w*|чехл\w*)\b",
+    re.I,
+)
 GAUGE = re.compile(r"(?<!\w)(Т(?:МВ?|В)[-‐‑–]\d{3}[РТ][А-Я]*)(?:\.[\w]+)*(?![\w.‐‑–-])", re.I)
 FRACTION = r"(?:\d{1,2}\s+)?\d{1,2}\s*/\s*[1-9]\d?"
 THREAD = re.compile(
@@ -144,13 +152,20 @@ def _body(text: str, kind: str) -> list[dict]:
     thermal = kind == "термометр"
     model = (BT if thermal else GAUGE).search(text)
     liquid = None
-    if thermal and LIQUID.match(text) and not model and len(models := list(TT.finditer(text))) == 1:
+    # Полная собственная маркировка не зависит от порядка прилагательных в заголовке.
+    if (
+        thermal
+        and not model
+        and len(models := list(TT.finditer(text))) == 1
+        and not TT_REFERENCE.search(text, 0, models[0].start())
+    ):
         liquid = model = models[0]
     if model:
-        value = model[0] if thermal else model[1]
-        result.append(
-            dict(name="Модель", value=re.sub("[‐‑–]", "-", value.upper()), evidence=model[0])
-        )
+        value = (model[0] if thermal else model[1]).upper()
+        # У ТТ-В сохраняем дефисы цитаты. Для сравнения написание нормализует rosma_identity.
+        if not liquid:
+            value = re.sub("[‐‑–]", "-", value)
+        result.append(dict(name="Модель", value=value, evidence=model[0]))
     if len(matches := list(BODY.finditer(text))) == 1:
         m = matches[0]
         if m[2] or re.match("[дd][кk]", m[0], re.I):

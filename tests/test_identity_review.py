@@ -5,14 +5,15 @@ import os
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import func, select, text, update
 
 from app.infrastructure.database import identity_review as review
 from app.infrastructure.database import rosma_run
-from app.infrastructure.database.jobs import Conflict
-from app.infrastructure.database.product_identity import Item, make_plan
+from app.infrastructure.database.jobs import Conflict, log
+from app.infrastructure.database.product_identity import Item, canonical_id, make_plan
 from app.infrastructure.database.rosma_rollback import save_plan
 from app.infrastructure.database.schema import offers, products
+from tests.test_active_catalog import _add
 from tests.test_fiztech_postgres import db as db
 from tests.test_rosma_matching_postgres import _make, _prices, _supplier
 
@@ -87,8 +88,19 @@ async def test_two_reviewed_groups_and_recovery(db, tmp_path, monkeypatch):
     assert await _prices(conn, ids) == prices
 
 
+async def _archive(conn, pid, pn):
+    return await _add(
+        conn,
+        products,
+        name=f"Клапан PN{pn} DN50",
+        identity_key=uuid4().hex,
+        attributes={"merged_into": str(pid)},
+        archived_at=func.now(),
+    )
+
+
 @pytest.mark.skipif(not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Изолированная БД")
-@pytest.mark.parametrize("pressures", [(16, 16, 25), (16, 25, 40)])
+@pytest.mark.parametrize("pressures", [(16, 16, 25), (16, 25, 40), (16, 25, 25)])
 async def test_exact_membership_and_reversal(db, tmp_path, monkeypatch, pressures):
     """Два или три исполнения, в том числе два кода одного поставщика."""
     c, conn = db
@@ -133,8 +145,36 @@ async def test_exact_membership_and_reversal(db, tmp_path, monkeypatch, pressure
     save_plan(bad / "approved.json", dict(a=dict(entry, partition=parts[::-1])))
     with pytest.raises(Conflict):
         await review.review(conn, bad)
+    old = await _archive(conn, pid, pressures[0])
+    alias = await _archive(conn, pid, pressures[-1])
+    entry["aliases"] = {str(alias): members[-1]}
     save_plan(tmp_path / "approved.json", dict(a=entry))
-    await review.review(conn, tmp_path)
+    with pytest.raises(Conflict, match="архивный адрес"):
+        await review.review(conn, tmp_path)
+    await log(
+        conn, "product_merge", "test", "succeeded", details={"redirects": {str(alias): str(pid)}}
+    )
+    saved = update(products).where(products.c.id == alias)
+    for fields in (
+        dict(mpn="U-0912-A"),
+        dict(attributes={"merged_into": str(pid), "identity_anchor": [str(first[1]), key]}),
+    ):
+        async with conn.begin_nested() as sp:
+            await conn.execute(saved.values(**fields))
+            with pytest.raises(Conflict, match="архивный адрес"):
+                await review.review(conn, tmp_path)
+            await sp.rollback()
+    if pressures[-1] == pressures[1]:
+        # При двух одинаковых именах и времени записи нужна точная ссылка на строку источника.
+        with pytest.raises(Conflict, match="архивный адрес"):
+            await review.review(conn, tmp_path)
+        key = await conn.scalar(select(offers.c.source_item_key).where(offers.c.id == ids[-1]))
+        await conn.execute(
+            saved.values(
+                attributes={"merged_into": str(pid), "identity_anchor": [str(first[1]), key]}
+            )
+        )
+    assert (await review.review(conn, tmp_path))["aliases"] == entry["aliases"]
     result = await review.review(conn, tmp_path, apply=True)
     links = dict(
         (
@@ -145,11 +185,52 @@ async def test_exact_membership_and_reversal(db, tmp_path, monkeypatch, pressure
     assert len(set(links.values())) == len(parts)
     assert (links[ids[1]] == pid) == (pressures[0] == pressures[1])
     assert result["created"] == len(parts) - 1
+    assert await canonical_id(conn, alias) == links[ids[-1]]
+    assert await canonical_id(conn, old) == pid
     assert await _prices(conn, ids) == prices
     assert (await review.undo(conn, tmp_path / result["journal"]))["restored"]
+    assert await canonical_id(conn, alias) == await canonical_id(conn, old) == pid
     assert set(
         (await conn.scalars(select(offers.c.product_id).where(offers.c.id.in_(ids)))).all()
     ) == {pid}
+
+
+def test_independent_splits_cannot_share_a_new_product():
+    """Два разрешённых разделения не означают разрешение объединить выделенные части."""
+    catalog, entries, records, selected = {}, {}, {}, {}
+    for initial in (16, 40):
+        pid = uuid4()
+        members = []
+        for pn in (initial, 25):
+            source, oid = uuid4(), uuid4()
+            members.append(str(oid))
+            values = dict(name=f"Клапан PN{pn} DN50", article="U-0912", brand="Fixture")
+            entries[source, str(pn)] = Item(pid, oid, uuid4(), values)
+            records[oid] = dict(
+                product_id=pid,
+                original_name=values["name"],
+                original_brand=values["brand"],
+                supplier_article=values["article"],
+                mpn_raw=None,
+                original_manufacturer=None,
+                facts={},
+            )
+            if pn == initial:
+                catalog[pid] = dict(
+                    created_at=1, attributes={"identity_anchor": [str(source), str(pn)]}
+                )
+        selected[str(pid)] = dict(
+            action="split",
+            cards=[str(pid)],
+            reason="Различное давление PN",
+            members=members,
+            ids=members,
+            partition=[[i] for i in members],
+        )
+    plan = make_plan(catalog, entries, [], {}, {}, {}, set(), set(), [])
+    assert len(plan.moves) == 2 and len(set(plan.moves.values())) == 1
+    with pytest.raises(Conflict, match="независимых групп"):
+        review._validate(selected, records, plan, review._scope(selected))
 
 
 @pytest.mark.parametrize("guard", ["onec", "discount", "document"])
