@@ -15,8 +15,9 @@ from lxml import etree
 
 from app.application.source_ports import SourceFormatError, SourcePriceList
 from app.application.vi_openapi import catalog_price
+from app.domain.rotorica import tool_model, xml_correction
 
-VERSION = "vi-openapi-yml/3"
+VERSION = "vi-openapi-yml/4"
 MAX_ZIP = 1024**3
 MAX_XML = 6 * 1024**3
 MEMBER = "new_msk.xml"
@@ -175,6 +176,9 @@ def offer_row(node, sku: str, n: int, groups: list[str]) -> dict:
         **catalog_price(raw),
         "vat_mode": "unknown",
     }
+    if article := xml_correction(raw):
+        values["article"] = article
+        values["model"] = tool_model(values)
     if params := [
         {"name": el.get("name"), "value": el.text, "unit": el.get("unit")}
         for el in node.iterchildren("param")

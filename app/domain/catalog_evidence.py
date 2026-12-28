@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from app.domain.catalog_instruments import NUMBER
 from app.domain.characteristics import dictionary, key
 from app.domain.ld_fittings import valve_medium
+from app.domain.rotorica import tool_model
 
 
 def _model_text(row: dict) -> str:
@@ -69,6 +70,8 @@ _BAD = re.compile(
 
 
 def designation(row: dict) -> str | None:
+    if model := tool_model(row):
+        return model
     title = _model_text(row)
     if _INSTRUMENT.match(title):
         if m := re.search(

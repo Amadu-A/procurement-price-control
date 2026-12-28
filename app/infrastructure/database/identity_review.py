@@ -10,14 +10,16 @@ from itertools import combinations
 from pathlib import Path
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection
 
+from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.composition.container import Container
 from app.domain import catalog_characteristics_extractor as catalog
 from app.domain.catalog import fingerprint, normalized
 from app.domain.product_identity import Evidence, conflict
 from app.domain.rosma_identity import rosma_code, rosma_conflict
+from app.domain.rotorica import tool_model, xml_correction
 from app.infrastructure.database.catalog_review import identity, write_batch
 from app.infrastructure.database.characteristics import skip_retag
 from app.infrastructure.database.enrichment_inputs import inputs
@@ -29,7 +31,7 @@ from app.infrastructure.database.product_identity import (
 )
 from app.infrastructure.database.rosma_rollback import _snapshot, restore_rows, save_plan
 from app.infrastructure.database.rosma_run import _build, _check_revision, _exclusive, _guard, _load
-from app.infrastructure.database.schema import operations
+from app.infrastructure.database.schema import offers, operations
 from app.settings import Settings
 
 _ACTOR = "identity-review"
@@ -67,6 +69,8 @@ def _facts(row: dict) -> dict:
 
 def _difference(a: Evidence, b: Evidence) -> str | None:
     if reason := conflict(a, b):
+        if reason == "model" and tool_model(a.values) and tool_model(b.values):
+            return "rotorica_tool"
         return reason
     code = rosma_code(a.values.get("article"))
     if code and code == rosma_code(b.values.get("article")):
@@ -106,6 +110,7 @@ def _partition(group, item, records, plan, ids, before):
             "rosma_conflict:Длина погружной части",
             "rosma_conflict:Модель",
             "ld_medium",
+            "rotorica_tool",
         }
         if (same and reason) or (not same and reason not in allowed):
             raise Conflict(f"{group} — нет подтверждения распределения пары {x}, {y}")
@@ -271,6 +276,48 @@ async def _amendments(conn, selected, before, plan):
     return aliases, changes
 
 
+async def _xml_articles(conn, selected, records, saved):
+    """Проверяет собственное наблюдение ВИ. Входной план не задаёт новый артикул."""
+    articles = {}
+    for item in selected.values():
+        for member in item.get("correct_xml", []):
+            ident = UUID(member)
+            if (
+                "partition" not in item
+                or member not in item["members"]
+                or ident not in records
+                or member in articles
+                or saved[member]["characteristic_extraction"]
+            ):
+                raise Conflict("Не подтверждён состав адресного уточнения XML")
+            row = records[ident]
+            xml = await conn.scalar(
+                text("""SELECT i.original_payload FROM price_list_items i
+                    JOIN supplier_offers o ON o.id=i.offer_id AND i.source_id=o.source_id
+                    JOIN supplier_sources ss ON ss.id=o.source_id AND ss.supplier_id=o.supplier_id
+                    JOIN suppliers s ON s.id=ss.supplier_id
+                    WHERE i.offer_id=:offer AND i.is_primary AND i.id>=o.identity_from_item
+                      AND i.price_list_id IS NOT NULL AND ss.adapter=:adapter
+                      AND s.inn=:inn AND s.kpp=:kpp ORDER BY i.id DESC LIMIT 1"""),
+                dict(offer=ident, adapter=ADAPTER, inn=INN, kpp=KPP),
+            )
+            article = xml_correction(xml or {})
+            if (
+                not article
+                or xml["sku"] != row["source_item_key"]
+                or xml["sku"] != saved[member]["sku"]
+                or xml["name"] != row["original_name"]
+                or xml["vendorCode"] != row["supplier_article"]
+                or xml["vendor"] != row["original_brand"]
+                or row["mpn_raw"]
+                or not tool_model(dict(_facts(row), article=article))
+            ):
+                raise Conflict("Нет согласованного доказательства артикула ВИ")
+            articles[member] = article
+            row["supplier_article"] = article
+    return articles
+
+
 async def _calculate(conn: AsyncConnection, selected: dict, lock: bool):
     scope = _scope(selected)
     before = await _snapshot(conn, sorted(map(str, scope)), lock)
@@ -285,13 +332,17 @@ async def _calculate(conn: AsyncConnection, selected: dict, lock: bool):
         )
     ).mappings()
     records = {r["id"]: dict(r) for r in rows}
+    articles = await _xml_articles(conn, selected, records, offers)
     values = {k: _facts(r) for k, r in records.items()}
     plan, cards = await ProductIdentityRepository(conn.engine, 500).plan(
         conn, product_ids=scope, preview_identity=values
     )
     _validate(selected, records, plan, scope)
+    if any(UUID(member) not in plan.moves for member in articles):
+        raise Conflict("Уточнение разрешено только для отделяемого предложения")
     aliases, changes = await _amendments(conn, selected, before, plan)
     proof = dict(
+        articles=articles,
         observations=await _observations(conn, records),
         amendments=fingerprint(changes),
         rows=fingerprint(sorted(values.items())),
@@ -363,6 +414,10 @@ async def review(conn: AsyncConnection, folder: Path, *, apply: bool = False) ->
     save_plan(journal, payload)
     if changes:
         await write_batch(conn, changes)
+    for member, article in proof["articles"].items():
+        await conn.execute(
+            update(offers).where(offers.c.id == UUID(member)).values(supplier_article=article)
+        )
     prices = await _guard(conn, scope, [])
     repo = ProductIdentityRepository(conn.engine, 500)
     with skip_retag():
@@ -375,6 +430,10 @@ async def review(conn: AsyncConnection, folder: Path, *, apply: bool = False) ->
             dict(target=str(plan.moves[UUID(ident)]), alias=UUID(alias)),
         )
     after = await _snapshot(conn, sorted(map(str, scope_all)), True)
+    for row in json.loads(after["supplier_offers"]):
+        article = proof["articles"].get(row["id"])
+        if article and article != row["supplier_article"]:
+            raise Conflict("Не подтверждён итоговый артикул поставщика")
     if prices != await _guard(conn, scope_all, []) or proof["observations"] != await _observations(
         conn, records
     ):
@@ -439,6 +498,13 @@ async def undo(conn: AsyncConnection, path: Path) -> dict:
     if observations and observations != await _observations(conn, members):
         raise Conflict("После записи изменились наблюдения или история цен")
     await restore_rows(conn, data["before"], current)
+    for offered in json.loads(data["before"]["supplier_offers"]):
+        if offered["id"] in data["stamp"]["proof"].get("articles", {}):
+            await conn.execute(
+                update(offers)
+                .where(offers.c.id == UUID(offered["id"]))
+                .values(supplier_article=offered["supplier_article"])
+            )
     for pid in data["created"]:
         anchors = {src for src, target in data["moves"].values() if target == pid}
         if len(anchors) != 1:

@@ -12,6 +12,7 @@ from itertools import combinations, product
 from app.domain.catalog import normalized
 from app.domain.ld_fittings import fitting_conflict, ld_marking, normalize_ld, valve_medium
 from app.domain.rosma_identity import rosma_brand, rosma_code, rosma_conflict
+from app.domain.rotorica import tool_model
 from app.domain.source_conflicts import distinct_size, identity_measures, measure_conflict
 from app.domain.vzlet_ter import supplied_signature
 from app.domain.xlsx_profile import normalize_unit
@@ -152,6 +153,8 @@ def known(values: Mapping) -> dict[str, str]:
     if "model" not in result and normalized(result.get("brand")) == "veda":
         if drive := _VEDA_DRIVE.match(result.get("name", "")):
             result["model"] = drive[1]
+    if normalized(result.get("brand")) == "rotorica" and (model := tool_model(result)):
+        result["model"] = model
     labels = {normalized(result[k]) for k in ("brand", "manufacturer") if k in result}
     for code_field in ("article", "mpn"):
         if code_field in result and normalized(result[code_field]) in labels:

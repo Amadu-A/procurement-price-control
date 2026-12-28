@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 
 from app.application.source_ports import SourceAccessError, SourceFormatError
 from app.application.vi_openapi import MOSCOW, amount
+from app.domain.catalog import normalized
+from app.domain.rotorica import xml_correction
 
 
 class RejectedSearch(SourceAccessError):
@@ -124,6 +126,10 @@ def same_listing(xml: dict, product: dict, sku: str) -> bool:
     page = str(xml.get("offer_id") or "")
     brand = str(xml.get("vendor") or "").strip().casefold()
     code = str(xml.get("vendorCode") or "").strip().casefold()
+    if corrected := xml_correction(xml):
+        if normalized(xml["name"]) != normalized(product.get("name")):
+            return False
+        code = corrected.casefold()
     other_code = str(product.get("productCode") or "").strip().casefold()
     return bool(
         sku
