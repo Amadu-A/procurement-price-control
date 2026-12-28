@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 import json
+import re
 from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
@@ -97,12 +98,27 @@ def _partition(group, item, records, plan, ids, before):
             raise Conflict(f"{group} — план не выделяет согласованные исполнения")
         actual[target] = part
     facts = {k: Evidence.from_values(_facts(records[k])) for k in ids}
+    separate_media = False
     for x, y in combinations(ids, 2):
         same = any(x in part and y in part for part in parts)
         reason = _difference(facts[x], facts[y])
-        allowed = _MEASURES | {"rosma_conflict:Длина погружной части", "rosma_conflict:Модель"}
+        allowed = _MEASURES | {
+            "rosma_conflict:Длина погружной части",
+            "rosma_conflict:Модель",
+            "ld_medium",
+        }
         if (same and reason) or (not same and reason not in allowed):
             raise Conflict(f"{group} — нет подтверждения распределения пары {x}, {y}")
+        if reason == "ld_medium":
+            separate_media = True
+    if separate_media:
+        for target, part in actual.items():
+            if target in plan.cards and {facts[k].values.get("ld_medium") for k in part} == {"нет"}:
+                # В коде изготовителя среда однозначна, но её нет в тексте заголовка.
+                title = re.sub(
+                    r"\bpride\s+(pride)\b", r"\1", plan.cards[target]["name"], flags=re.I
+                )
+                plan.cards[target]["name"] = f"{title} · для жидкости"
 
 
 def _validate(selected, records, plan, scope):

@@ -8,6 +8,12 @@ from html import unescape
 _CODE = re.compile(r"(?<![\w./+-])ld\.\d+(?:\.[\w×-]+)+", re.I)
 _ALIASES = {"ld", "ld pride", "лд прайд", "лд", "ld прайд"}
 _DN = re.compile(r"(?:\bdn|\bду)\s*(\d+(?:\s*[xх×]\s*\d+)*)", re.I)
+_VALVE = re.compile(r"^(?:кран\s+шаровой|шаровой\s+кран)\b", re.I)
+_PRIDE = re.compile(r"\bpride\b", re.I)
+_GAS = re.compile(r"\bгаз\s+pride\b", re.I)
+_SHORT = re.compile(r"\bLD\s+47\.\d{2}\.[ВН]-[ВН]\.[РБ]\s*$", re.I)
+_TAG = re.compile(r"\bLD\s+47\.1[12]2\.2\.(?:32|40|50)\.M02(?:\s+(GAS))?\s*$", re.I)
+_OTHER = re.compile(r"\b(?:аналог|взамен|вместо|совместим\w*|для|под|кроме|не)\b", re.I)
 _TYPES = {
     "угольник": "угол",
     "угол": "угол",
@@ -22,6 +28,29 @@ _TYPES = {
     "футорка": "футорка",
     "штуцер": "штуцер",
 }
+
+
+def valve_medium(row: Mapping) -> tuple[str, str] | None:
+    """Исполнение крана LD Pride и собственная цитата. Короткий индекс общий для двух сред."""
+    title = row.get("name") or ""
+    if "47." not in title or (row.get("brand") or "").casefold() not in _ALIASES:
+        return None
+    if not _VALVE.match(title) or not _PRIDE.search(title):
+        return None
+    # В прайсе после исполнения самого крана стоит ссылка на аналог 11б27п1.
+    gas = _GAS.search(title)
+    if gas and _SHORT.search(title) and not _OTHER.search(title[: gas.start()]):
+        return "да", gas[0]
+    # В заводской серии с биркой самостоятельные артикулы заканчиваются на
+    # M02 (жидкость) и M02 GAS (газ). Не достраиваем сокращённые коды.
+    tag = _TAG.search(title)
+    if not tag or _OTHER.search(title) or re.search(r"\bLD\s+47\.", title[: tag.start()], re.I):
+        return None
+    if tag[1]:
+        return "да", tag[0].strip()
+    if not re.search(r"\b(?:газ\w*|gas)\b", title, re.I):
+        return "нет", tag[0].strip()
+    return None
 
 
 def ld_code(value: str) -> str:

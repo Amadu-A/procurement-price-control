@@ -10,7 +10,7 @@ from functools import lru_cache
 from itertools import combinations, product
 
 from app.domain.catalog import normalized
-from app.domain.ld_fittings import fitting_conflict, ld_marking, normalize_ld
+from app.domain.ld_fittings import fitting_conflict, ld_marking, normalize_ld, valve_medium
 from app.domain.rosma_identity import rosma_brand, rosma_code, rosma_conflict
 from app.domain.source_conflicts import distinct_size, identity_measures, measure_conflict
 from app.domain.vzlet_ter import supplied_signature
@@ -35,6 +35,7 @@ FIELDS = (
     "kit",
 )
 CONSTRAINTS = FIELDS[2:]
+_COMPARISONS = (*CONSTRAINTS, "ld_medium")
 _LIMIT = 96
 _TOKEN = re.compile(r"\w+|[^\w\s]|\s+")
 _PART = re.compile(r"[\w./+‐‑–-]")
@@ -169,6 +170,8 @@ class Evidence:
         """Нормализует фактические признаки одного предложения, сохраняя границы полей."""
         facts = {k: normalized(v) for k, v in known(values).items()}
         normalize_ld(facts)
+        if medium := valve_medium(facts):
+            facts["ld_medium"] = medium[0]
         if facts.get("brand") and rosma_brand(facts["brand"]):
             facts["brand"] = "росма"
             for key in ("article", "mpn"):
@@ -206,7 +209,7 @@ def differences(left: Evidence, right: Evidence) -> dict[str, tuple[str, str]]:
     """Все известные расхождения по одному коду источника, без потери суффиксов."""
     return {
         k: (left.values[k], right.values[k])
-        for k in (*CONSTRAINTS, "article")
+        for k in (*_COMPARISONS, "article")
         if left.values.get(k) and right.values.get(k) and left.values[k] != right.values[k]
     }
 
@@ -220,7 +223,7 @@ def conflict(left: Evidence, right: Evidence) -> str | None:
     return next(
         (
             k
-            for k in CONSTRAINTS
+            for k in _COMPARISONS
             if left.values.get(k) and right.values.get(k) and left.values[k] != right.values[k]
         ),
         None,

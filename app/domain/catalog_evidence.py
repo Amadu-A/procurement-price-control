@@ -6,6 +6,7 @@ from collections.abc import Iterator
 
 from app.domain.catalog_instruments import NUMBER
 from app.domain.characteristics import dictionary, key
+from app.domain.ld_fittings import valve_medium
 
 
 def _model_text(row: dict) -> str:
@@ -199,6 +200,8 @@ def explicit(row: dict) -> list[dict]:
     values = list(_measures(row))
     if model := designation(row):
         values.append(("Модель", model, None, model))
+    if medium := valve_medium(row):
+        values.append(("Газовый", medium[0], None, medium[1]))
     for label, value, unit, quote in values:
         fact, issue = dictionary().fact(label, value, unit)
         if not issue and quote in row["name"]:
