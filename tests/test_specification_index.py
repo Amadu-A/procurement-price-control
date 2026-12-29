@@ -117,3 +117,20 @@ async def test_qdrant_contract_and_unavailable(settings):
     )
     state = await ProductIndexing(catalog, jobs, None, index, settings).status()
     assert not state["complete"] and "недоступен" in state["state"]
+
+
+@pytest.mark.parametrize("switched", [False, True])
+async def test_sync_keeps_queue_on_incompatibility_or_alias_switch(settings, switched):
+    models, catalog, jobs, vectors = AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock()
+    models.identity.return_value = {"size": 128}
+    vectors.alias = "active"
+    vectors.alias_target.side_effect = ["current", "changed"]
+    catalog.totals.return_value = (5500, 100)
+    if not switched:
+        vectors.verify.side_effect = SearchUnavailable("Несовместимый индекс")
+    service = ProductIndexing(catalog, jobs, models, vectors, settings)
+    with pytest.raises(SearchUnavailable):
+        await service.execute(dict(id=uuid4(), parameters={"mode": "sync"}, progress={}))
+    vectors.verify.assert_awaited_once_with("current", {"size": 128})
+    for action in (vectors.ensure, vectors.upsert, vectors.remove, catalog.acknowledge):
+        action.assert_not_awaited()

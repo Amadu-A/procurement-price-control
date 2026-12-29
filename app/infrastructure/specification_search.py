@@ -1,14 +1,17 @@
 # app/infrastructure/specification_search.py
 """Ограниченные HTTP-клиенты shared inference и частного Qdrant проекта."""
 
+import asyncio
 import json
 import math
+from time import monotonic
 
 import httpx
 
 from app.application.specification_name_matching import SearchUnavailable
 from app.application.specification_prompts import SCHEMA, inputs, prompt
 from app.domain import catalog_characteristics_extractor as catalog
+from app.infrastructure.embedding_compatibility import cosine, verify_catalog
 
 
 async def request(method, url, *, payload=None, timeout=90, limit=32_000_000):
@@ -160,6 +163,9 @@ class SharedModels:
 
 class ProductVectors:
     def __init__(self, settings):
+        self.settings = settings
+        self._verification = asyncio.Lock()
+        self._checked = None
         self.url = settings.spec_qdrant_url
         self.alias = settings.spec_index_alias
 
@@ -178,18 +184,48 @@ class ProductVectors:
 
     async def verify(self, name, identity):
         info = await self.call("GET", "/collections/" + name)
-        previous = info["config"].get("metadata") or {}
-        if (
-            info["config"]["params"]["vectors"]["size"] != identity["size"]
-            or previous.get("model") != identity["model"]
-            or previous.get("preparation") != identity["preparation"]
-            or len(previous.get("probe", [])) != len(identity["probe"])
-            or any(
-                abs(a - b) > 0.0001
-                for a, b in zip(previous.get("probe", []), identity["probe"], strict=True)
-            )
-        ):
-            raise SearchUnavailable("Индекс несовместим с текущей моделью Embedding")
+        message = "Индекс несовместим с текущей моделью Embedding"
+        try:
+            previous = info["config"]["metadata"]
+            vectors = info["config"]["params"]["vectors"]
+            size = identity["size"]
+            if (
+                vectors["size"] != size
+                or vectors.get("distance", "Cosine") != "Cosine"
+                or any(previous[k] != identity[k] for k in ("model", "preparation", "size"))
+            ):
+                raise SearchUnavailable(message)
+            a, b = previous["probe"], identity["probe"]
+            direction = cosine(a, b, min(64, size))
+            if all(abs(x - y) <= 0.0001 for x, y in zip(a, b, strict=True)):
+                return
+            if (
+                size < 64
+                or direction < 0.9995
+                or self.alias != self.settings.spec_index_alias
+                or vectors.get("distance") != "Cosine"
+                or identity["preparation"] != 1
+                or identity["model"] != self.settings.spec_embedding_model
+            ):
+                raise SearchUnavailable(message)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise SearchUnavailable(message) from exc
+        key = (name, identity["model"], identity["preparation"], size, tuple(a), tuple(b))
+        async with self._verification:
+            if name != await self.alias_target(self.alias):
+                raise SearchUnavailable(message)
+            if self._checked and self._checked[0] == key and monotonic() < self._checked[1]:
+                return self._checked[2]
+            self._checked = None
+            try:
+                async with asyncio.timeout(120):
+                    stats = await verify_catalog(self, SharedModels(self.settings), name, size)
+                    if name != await self.alias_target(self.alias):
+                        raise SearchUnavailable("Во время проверки изменился активный индекс")
+            except TimeoutError as exc:
+                raise SearchUnavailable("Истекло время проверки товарного индекса") from exc
+            self._checked = (key, monotonic() + 3600, stats)
+            return stats
 
     async def ensure(self, name, identity):
         path = "/collections/" + name

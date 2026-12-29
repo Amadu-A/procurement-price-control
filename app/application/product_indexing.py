@@ -79,7 +79,10 @@ class ProductIndexing:
                 raise ValueError("Полный индекс ещё не построен")
         identity = await self.models.identity()
         dimension = identity["size"]
-        await self.vectors.ensure(target, identity)
+        if mode == "sync":
+            await self.vectors.verify(target, identity)
+        else:
+            await self.vectors.ensure(target, identity)
         active, pending = await self.catalog.totals()
         limit = job["parameters"].get("limit")
         p.update(
@@ -133,6 +136,8 @@ class ProductIndexing:
             await self.vectors.switch(alias + "_sample", target)
         else:
             old = await self.vectors.alias_target(alias)
+            if mode == "sync" and old != target:
+                raise SearchUnavailable("Перед синхронизацией изменился активный индекс")
             while True:
                 changes = await self.catalog.changes(self.s.spec_index_batch)
                 if not changes:
