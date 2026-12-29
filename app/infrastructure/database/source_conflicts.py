@@ -67,6 +67,13 @@ def choose_rows(rows: Iterable[dict], check: set[str]) -> dict[str, int]:
 
 def incoming_row(source, key, row):
     values = row["values"]
+    if source.get("adapter") == "ldrf":
+        values = dict(
+            values,
+            ldrf=True,
+            param=row["raw"].get("param"),
+            ldrf_ambiguous_sku=row["raw"].get("ldrf_ambiguous_sku"),
+        )
     if source.get("adapter") == "adl" and row["raw"].get("adl"):
         # Полное название предназначено для выдачи, диапазон блока не описывает исполнение.
         values = dict(values, name=row["raw"]["name"])

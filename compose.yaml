@@ -3,7 +3,7 @@ name: procurement-price-control
 
 x-runtime: &runtime
   image: procurement-price-control:local
-  environment:
+  environment: &runtime_environment
     MOONSHOT_API_KEY: ${MOONSHOT_API_KEY:-}
     KIMI_SEARCH_MODE: ${KIMI_SEARCH_MODE}
     KIMI_RESERVE_INPUT_TOKENS: ${KIMI_RESERVE_INPUT_TOKENS}
@@ -187,6 +187,11 @@ services:
 
   procurement-worker:
     <<: *runtime
+    environment:
+      <<: *runtime_environment
+      LDRF_OPENAPI_TOKEN: ${LDRF_OPENAPI_TOKEN:-}
+      LDRF_MAX_BYTES: ${LDRF_MAX_BYTES:-34359738368}
+      LDRF_READ_TIMEOUT_SECONDS: ${LDRF_READ_TIMEOUT_SECONDS:-330}
     volumes:
       - catalog_files:${DATA_DIR}
       - ./.runtime/petrovich:/run/ppc-petrovich:ro

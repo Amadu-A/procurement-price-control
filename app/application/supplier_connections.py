@@ -23,6 +23,7 @@ from app.application.supplier_enrichment import supplier_origin, supplier_url
 from app.application.supplier_profiles import source_profile
 from app.application.vi_openapi import ADAPTER, profile
 from app.domain.catalog import fingerprint
+from app.domain.ldrf import URL as LDRF_URL
 
 PRIMARY_SOURCE_NAME = "Основной прайс"
 _CONNECTION_FIELDS = (
@@ -39,6 +40,12 @@ _CONNECTION_CONFIG_FIELDS = ("allowed_hosts", "link_text", "auth_form", "page_fi
 
 class ConnectionSettingsError(ValueError):
     """Настройки подключения неполны или противоречат друг другу."""
+
+
+def managed_ldrf_host(url: str) -> bool:
+    """Адрес ЛД зарезервирован для одного серверного экспорта, включая IDN и www."""
+    host = (urlsplit(url).hostname or "").rstrip(".").removeprefix("www.")
+    return host in {urlsplit(LDRF_URL).hostname, "лд.рф"}
 
 
 class ConnectionRepository(Protocol):
@@ -138,6 +145,9 @@ class SupplierConnections:
                 "Для серии ФИЗТЕХ доступно управление подключением и расписанием"
             )
         updated = self.settings(current, changes)
+        if current and current["adapter"] == "ldrf":
+            # Даже verify_connection не должен инициировать отдельный экспорт.
+            return SourceChange(dict(changes), current["id"], current["revision"])
         reset = not current or not same_connection(current, updated)
         if reset:
             updated.update(connection_columns(None))
@@ -165,6 +175,10 @@ class SupplierConnections:
         return result
 
     def settings(self, current: dict | None, changes: dict) -> dict:
+        if current and current.get("adapter") == "ldrf":
+            if changes.keys() - {"refresh_interval_hours", "refresh_time", "refresh_weekday"}:
+                raise ConnectionSettingsError("Для ТД ЛД можно изменить только расписание")
+            return {**current, **changes}
         if (
             current
             and current.get("adapter") == "adl"
@@ -235,6 +249,8 @@ class SupplierConnections:
             return values
         if url and not supplier_url(url):
             raise ConnectionSettingsError("Укажите корректный адрес прайс-листа")
+        if url and managed_ldrf_host(url):
+            raise ConnectionSettingsError("Для API ТД ЛД используйте управляемый источник")
         if values["enabled"] and not url:
             raise ConnectionSettingsError("Для интернет-обновления укажите адрес прайс-листа")
         if not url or not values["enabled"]:
@@ -311,6 +327,8 @@ class SupplierConnections:
 
     async def probe(self, source: dict, *, reuse: bool = False) -> SourceConnectionResult:
         """Совмещает одновременные проверки большого архива одной серии OpenAPI."""
+        if source.get("adapter") == "ldrf" or managed_ldrf_host(source.get("url") or ""):
+            raise ConnectionSettingsError("Подключение ТД ЛД проверяется при обновлении прайса")
         if source.get("adapter") == "adl":
             if self.adl_probe is None:
                 raise ConnectionSettingsError("Проверка реестра АДЛ не настроена")

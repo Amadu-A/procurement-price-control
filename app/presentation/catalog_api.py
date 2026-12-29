@@ -235,8 +235,12 @@ async def upload(
     container = c(request)
     target = container.storage.staging(ident)
     try:
-        sha256 = await save_upload(container, file, target)
         source = await container.catalog.get_source(source_id)
+        if source["adapter"] == "ldrf":
+            raise HTTPException(
+                422, "Прайс и остатки ТД ЛД обновляются только через API поставщика"
+            )
+        sha256 = await save_upload(container, file, target)
         if source["adapter"] == "adl" and not file.filename.lower().endswith((".xlsx", ".pdf")):
             raise HTTPException(422, "Для АДЛ выберите оригинальный прайс XLSX или PDF")
         if source["adapter"] == "fiztech":

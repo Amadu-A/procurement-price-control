@@ -23,7 +23,7 @@
 {% set listings = sources | selectattr('config.listing') | list %}
 {% set main_source = sources | selectattr('code', 'equalto', 'main') | first | default(none) %}
 <article class="panel card">
-  <details data-supplier-details>
+  <details data-supplier-details{% if row.ldrf %} id="ldrf-{{ row.ldrf.id }}"{% endif %}>
     <summary class="card__summary">
       <div>
         <h2>{{ row.name }}</h2>
@@ -31,8 +31,10 @@
         <span class="muted">Прайсы · {{ row.files|length }} &nbsp; Соглашения · {{ row.agreement_count }}</span>
       </div>
       <div>
-        <span class="badge {% if row.online and (not row.fiztech or row.fiztech.online == row.fiztech.series|length and not row.fiztech.failed) %}badge--succeeded{% endif %}" data-supplier-connection-badge>
-          {%- if row.fiztech -%}
+        <span class="badge {% if row.online and (not row.fiztech or row.fiztech.online == row.fiztech.series|length and not row.fiztech.failed) and (not row.ldrf or row.ldrf.result.status == 'succeeded') %}badge--succeeded{% endif %}" data-supplier-connection-badge>
+          {%- if row.ldrf -%}
+            {{- row.ldrf.result.message -}}
+          {%- elif row.fiztech -%}
             Подключено серий · {{ row.fiztech.online }} из {{ row.fiztech.series|length }}
           {%- elif listings -%}
             {%- set managed = listings[0] -%}
@@ -130,7 +132,8 @@
       {% endif %}
       {% endif %}
       {% if operator %}
-      {% if (not row.fiztech and not row.adl) or main_source %}
+      {% if row.ldrf %}{{ managed_supplier(row) }}{% endif %}
+      {% if (not row.fiztech and not row.adl and not row.ldrf) or main_source %}
       {% if listings and not main_source %}<details class="supplier-form__advanced"><summary>Реквизиты и отдельный прайс</summary>{% endif %}
       {{ supplier_editor(row, main_source) }}
       {% if listings and not main_source %}</details>{% endif %}
@@ -138,13 +141,13 @@
       {% for source in sources if source.code not in ('main', 'vi-xlsx') and not source.config.listing and source.adapter != 'fiztech' %}
       {{ extra_source(row, source) }}
       {% endfor %}
-      {% if not row.fiztech and not row.adl %}
+      {% if not row.fiztech and not row.adl and not row.ldrf %}
       <details class="supplier-form__advanced">
         <summary>Добавить источник прайса</summary>
         {{ extra_source(row) }}
       </details>
       {% endif %}
-      {% for source in sources if source.code != 'vi-xlsx' and not source.config.listing and source.adapter not in ('fiztech', 'adl') %}
+      {% for source in sources if source.code != 'vi-xlsx' and not source.config.listing and source.adapter not in ('fiztech', 'adl', 'ldrf') %}
       {{ advanced_source(source) }}
       {% endfor %}
       {% else %}

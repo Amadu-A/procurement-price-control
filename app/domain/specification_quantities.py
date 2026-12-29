@@ -427,13 +427,15 @@ def _order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> Order
     xml_unit = next(iter(xml_units)) if len(xml_units) == 1 else ""
     quoted = unit(offer.get("price_unit"))
     basis = number(offer.get("price_quantity"))
+    terms = offer.get("source_terms") or {}
+    if terms.get("ldrf") and (terms.get("unconfirmed_price_unit") or not quoted or not basis):
+        raise PriceUnavailable("ЛД не подтвердил единицу и базу цены. Пересчёт недоступен")
     if not quoted and xml_unit and catalog_unit:
         quoted, basis = xml_unit, ONE
     if not quoted or not basis or basis.normalize().as_tuple().exponent < -8:
         raise PriceUnavailable(
             "Не подтверждена единица цены или количество, за которое указана цена"
         )
-    terms = offer.get("source_terms") or {}
     block = re.search(
         r"\b(?:блок|лист|набор)\s+по\s+([1-9]\d*)\s*шт\b",
         str(offer.get("original_name") or ""),
@@ -586,6 +588,13 @@ def _order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> Order
 
 def check_stock(offer: dict, count: Decimal) -> None:
     terms = offer.get("source_terms") or {}
+    if terms.get("ldrf"):
+        if not any(
+            (available := number(stock["availableQuantity"])) and available >= count
+            for stock in terms["warehouseStocks"]
+        ):
+            raise PriceUnavailable("Ни один склад ЛД не подтверждает наличие всей партии")
+        return
     if (
         offer.get("available_quantity") is not None
         and count > offer["available_quantity"]

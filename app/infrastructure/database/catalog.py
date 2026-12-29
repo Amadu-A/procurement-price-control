@@ -33,7 +33,7 @@ from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
 from app.domain import currency as fx_rates
-from app.domain import valtec
+from app.domain import ldrf_pricing, valtec
 from app.domain.adl_offers import evaluated
 from app.domain.catalog import normalized
 from app.domain.catalog_characteristics import visible_attributes
@@ -46,7 +46,7 @@ from app.domain.source_schedule import PETROVICH, next_check
 from app.domain.specification_quantities import number
 from app.domain.xlsx_profile import GRANDFAR_PROFILE, KPSR_PROFILE, LD_PRIDE_PROFILE, normalize_unit
 from app.infrastructure.database import catalog_stats as stats
-from app.infrastructure.database import currencies
+from app.infrastructure.database import currencies, ldrf_registration
 from app.infrastructure.database.active_offers import active_offer, current_source, offer_tables
 from app.infrastructure.database.adl_registration import INN as ADL_INN
 from app.infrastructure.database.catalog_cache import CatalogCache
@@ -118,9 +118,9 @@ def ld_fitting_products(keys):
 
 
 def undated_price(listed):
-    """Для GRANDFAR момент приёма книги не подтверждает дату публикации прайса."""
+    """Момент получения GRANDFAR и ЛД не подтверждает дату действия цены."""
     return and_(
-        sources.c.config["parser"].astext == GRANDFAR_PROFILE,
+        or_(sources.c.config["parser"].astext == GRANDFAR_PROFILE, sources.c.adapter == "ldrf"),
         listed.c.price_date.is_(None),
     ).label("undated_price")
 
@@ -150,6 +150,7 @@ def price_observations(owner, at=None, *, specification=False, current_version=F
             raw["pdf_pages"].label("pdf_pages"),
             price_lists.c.summary["price_region"].astext.label("price_region"),
             observations.c.observed_at.label("catalog_seen"),
+            price_lists.c.received_at.label("catalog_received_at"),
             *[
                 raw[k].astext.label("raw_" + k)
                 for k in ("item_code", "available_quantity", "lead_time_days")
@@ -428,6 +429,13 @@ def price_options(row, prefix="") -> list[dict]:
                 "quantity": value("price_quantity") if unit else None,
             }
         )
+
+    if source_terms.get("ldrf"):
+        confirmed = not source_terms.get("unconfirmed_price_unit")
+        for key, amount in ldrf_pricing.tariffs(source_terms).items():
+            add(key, ldrf_pricing.LABELS[key], row.get("price_date"), amount=amount, unit=confirmed)
+            choices[-1]["unconfirmed_price_unit"] = not confirmed
+        return choices
 
     region_ok = not vi or bool(api_date and row.get("quote_region") == row.get("region_id"))
     if region_ok:
@@ -730,6 +738,19 @@ class Catalog:
                 )
             ):
                 raise Conflict("У поставщика с подключёнными прайсами АДЛ нельзя изменить ИНН")
+            if (
+                ident is not None
+                and {"inn", "kpp"} & values.keys()
+                and (row["inn"], row["kpp"]) != (ldrf_registration.INN, ldrf_registration.KPP)
+                and await conn.scalar(
+                    select(sources.c.id).where(
+                        sources.c.supplier_id == ident, sources.c.adapter == "ldrf"
+                    )
+                )
+            ):
+                raise Conflict(
+                    "У поставщика с подключённым прайсом ТД ЛД нельзя изменить ИНН и КПП"
+                )
             if primary:
                 active = await self.main_source(conn, row["id"])
                 if active is not None and active["id"] != primary.source_id:
@@ -869,7 +890,8 @@ class Catalog:
             managed = await conn.scalar(
                 select(sources.c.adapter)
                 .where(
-                    sources.c.supplier_id == supplier_id, sources.c.adapter.in_(("fiztech", "adl"))
+                    sources.c.supplier_id == supplier_id,
+                    sources.c.adapter.in_(("fiztech", "adl", "ldrf")),
                 )
                 .limit(1)
             )
@@ -877,6 +899,8 @@ class Catalog:
                 raise Conflict("Все прайсы АДЛ обновляются через один существующий источник")
             if managed == "fiztech":
                 raise Conflict("У ФИЗТЕХ выберите одну из четырёх существующих серий")
+            if managed == "ldrf" or code == ldrf_registration.CODE:
+                raise Conflict("У ТД ЛД один управляемый источник прайса и остатков")
             ident = uuid4()
             if values.get("refresh_interval_hours"):
                 values["next_refresh_at"] = next_check(values, datetime.now(UTC), self.timezone)
@@ -907,6 +931,15 @@ class Catalog:
                 raise Conflict("Настройки источника изменились. Откройте карточку заново")
             previous_policy = robots_policy(row["config"])
             values = {key: value for key, value in values.items() if row[key] != value}
+            if row["adapter"] == "ldrf" and values:
+                if values.keys() - {"refresh_interval_hours", "refresh_time", "refresh_weekday"}:
+                    raise Conflict("Для ТД ЛД можно изменить только расписание")
+                if await conn.scalar(
+                    select(jobs.c.id).where(
+                        jobs.c.source_id == row["id"], jobs.c.status.in_(("queued", "running"))
+                    )
+                ):
+                    raise Conflict("Дождитесь завершения обновления ТД ЛД перед сменой расписания")
             schedule = {**row, **values}
             hours = schedule["refresh_interval_hours"]
             if (
@@ -1343,7 +1376,9 @@ class Catalog:
                 ):
                     continue
                 if any(
-                    (r.get("source_terms") or {}).get("unconfirmed_client_prices") for r in current
+                    (r.get("source_terms") or {}).get("unconfirmed_client_prices")
+                    or (r.get("source_terms") or {}).get("ldrf")
+                    for r in current
                 ):
                     continue
                 if all(
@@ -1522,11 +1557,13 @@ class Catalog:
                         if column.name not in {"characteristic_extraction", "identity_from_item"}
                     ),
                     suppliers.c.name.label("supplier_name"),
+                    suppliers.c.website_url.label("supplier_website"),
                     sources.c.name.label("source_name"),
                     sources.c.kind.label("source_kind"),
                     sources.c.enabled.label("source_enabled"),
                     sources.c.config["region_id"].astext.label("region_id"),
                     last_list.c.catalog_seen,
+                    last_list.c.catalog_received_at,
                     last_list.c.purchase_price_field,
                     last_list.c.adl_terms,
                     *currency_columns(),
@@ -1566,6 +1603,11 @@ class Catalog:
         result = []
         for record in rows:
             row = await prices.current(dict(record), "terms_")
+            website = row.pop("supplier_website", None)
+            if (row.get("terms_source_terms") or {}).get("ldrf"):
+                row["supplier_website"] = (
+                    product_url(website) or ldrf_registration.DETAILS["website_url"]
+                )
             row.update(
                 product_url=product_url(row["product_url"]),
                 supplier_article=row["supplier_article"] or row["quote_article"],
@@ -1727,7 +1769,7 @@ class Catalog:
             raise NotFound("Файл прайса не хранится")
         return rows[0]
 
-    async def job_list(self, limit: int = 25) -> list[dict]:
+    async def job_list(self, limit: int = 25, *, source_id: UUID | None = None) -> list[dict]:
         return await self.rows(
             select(
                 jobs.c.id,
@@ -1767,6 +1809,7 @@ class Catalog:
             .join(suppliers, suppliers.c.id == sources.c.supplier_id)
             # Отказ до первой страницы прежней версии остаётся в журнале операций.
             .where(
+                jobs.c.source_id == source_id if source_id is not None else True,
                 ~and_(
                     sources.c.adapter == PETROVICH,
                     jobs.c.status == "failed",
@@ -1774,7 +1817,7 @@ class Catalog:
                     jobs.c.parameters["parser_version"].astext.is_distinct_from(
                         sources.c.config["parser_version"].astext
                     ),
-                )
+                ),
             )
             .order_by(
                 func.coalesce(

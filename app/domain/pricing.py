@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from app.domain import currency as fx_rates
-from app.domain import valtec
+from app.domain import ldrf_pricing, valtec
 from app.domain.specification_quantities import (
     OrderUnits,
     PriceUnavailable,
@@ -253,15 +253,19 @@ def estimate(
     order = plan_units(quantity, unit, offer) if order is None else order
     batch = order if isinstance(order, OrderUnits) else None
     purchase = batch.actual if batch else None
+    terms = offer.get("source_terms") or {}
     missing = []
     if isinstance(order, str):
         missing.append(order)
     else:
         try:
             check_stock(offer, order.tariff_quantity)
-        except PriceUnavailable:
-            missing.append("Недостаточно доступного количества")
-    terms = offer.get("source_terms") or {}
+        except PriceUnavailable as error:
+            if terms.get("ldrf"):
+                missing.append(str(error))
+                batch = purchase = None
+            else:
+                missing.append("Недостаточно доступного количества")
     if offer.get("vi_unconfirmed"):
         missing.append("Не подтверждено при последнем обновлении")
     if not (offer.get("pack_quantity") or offer.get("order_increment")):
@@ -362,6 +366,18 @@ def estimate(
         (field, None),
     )
     valuation = fx_rates.selected(terms, basis_field)
+    if terms.get("ldrf"):
+        rules = []
+        basis_field, known_price = "listed_price", ldrf_pricing.selected(offer)
+        if known_price is None:
+            missing.append("ЛД — цена по запросу")
+            price = None
+        elif terms["selected"] != "personal":
+            missing.append(ldrf_pricing.LABELS[terms["selected"]] + ". Условия не подтверждены")
+            batch = purchase = None
+        if batch and terms.get("unconfirmed_price_unit"):
+            missing.append("ЛД не подтвердил единицу и базу цены")
+            batch = purchase = None
     if (
         terms.get("unconfirmed_client_prices")
         or terms.get("unconfirmed_price")
@@ -450,7 +466,7 @@ def estimate(
         "price_basis": field if price is not None else None,
         "source_price": known_price,
         "commercial_price_type": basis_field
-        if valuation
+        if valuation or terms.get("ldrf")
         else "retail_price"
         if public_retail
         else "wholesale_price"

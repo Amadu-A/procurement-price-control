@@ -59,7 +59,22 @@ _UNIT = re.compile(
 _COMMERCIAL = re.compile(
     r"(?i)^(?:цена(?!\s+деления)|стоимость|ндс|остаток(?: на складе)?$|наличие(?: на складе)?$|скидка|код (?:поставщика|продавца)|номер строки|артикул поставщика|№\s*(?:п/п)?$|price|stock|sku|vat|row_number)\b"
 )
+_LDRF_COMMERCIAL = re.compile(
+    r"(?i)\b(?:МОЦ|РРЦ|склад(?:ы|ах)?|остат(?:ки|ок)|тарифы?|персональная цена|warehouseStocks|priceType|availableQuantity|"
+    r"кратность заказа|минимальн\w* (?:партия|заказ)|ссылк\w*|url|сайт)\b"
+)
+_LINK = re.compile(r"(?i)(?:https?://|www\.|href\s*=|^//\w)")
 _NOMINAL = re.compile(r"(?i)(?:DN|Ду)?\s*(\d+(?:[.,]\d+)?)\s*(?:мм)?[ ,;]+([ФВНМР]/[ФВНМР])")
+
+
+def ldrf_technical(name: str, value: str) -> bool:
+    """«Среда» — перечень совместимых веществ. Он остаётся в исходных properties."""
+    return (
+        name.casefold() != "среда"
+        and not _COMMERCIAL.search(name)
+        and not _LDRF_COMMERCIAL.search(name)
+        and not _LINK.search(value)
+    )
 
 
 def columns(raw):
@@ -68,6 +83,11 @@ def columns(raw):
         name, value, unit = (s.strip() for s in original)
         if not value or value in {"—", "-", "–"} or _COMMERCIAL.search(name):
             continue
+        if raw.get("ldrf"):
+            if not ldrf_technical(name, value):
+                continue
+            if name.casefold() == "номинальный диаметр, dn":
+                name = "Номинальный диаметр"
         if not unit and (m := _UNIT.fullmatch(name)):
             name, unit = m.groups()
         if name.lower() in {
@@ -168,6 +188,8 @@ def compose(observations: list, previous: dict):
         if not params:
             continue
         digest = hashlib.sha256(json.dumps(params, ensure_ascii=False).encode()).hexdigest()
+        if first := row["raw"].get("ldrf_first_dn"):
+            digest = hashlib.sha256(f"{digest}:DN:{first}".encode()).hexdigest()
         if origin := row["raw"].get("variant_source"):
             digest = hashlib.sha256(
                 json.dumps([digest, origin], sort_keys=True).encode()
@@ -208,8 +230,12 @@ def compose(observations: list, previous: dict):
         for _, (name, value, unit) in cells:
             n, v, u, issue = d.normalized(name, value, unit, area)
             link = d.describe(name, unit, area)
+            if n == "Условный проход" and row["raw"].get("ldrf_first_dn") == v and not issue:
+                # Отдельный DN150 подтверждает только первую часть «Ду150/125».
+                n = "Первый условный проход"
+                link = d.describe(n, unit, area)
             if issue:
-                if any(row["raw"].get(k) is True for k in ("fiztech", "adl", "valtec")):
+                if any(row["raw"].get(k) is True for k in ("fiztech", "adl", "valtec", "ldrf")):
                     # Ячейка и привязка к исполнению проверены профильным парсером.
                     # Сохраняем исходную подпись, не создавая строгий алиас в словаре.
                     values.add((name, value, unit))

@@ -60,6 +60,8 @@ function initializeEditor(form) {
     const sourceId = section.dataset.sourceId;
     const enabled = section.dataset.sourceEnabled === "yes";
     const adl = section.hasAttribute("data-adl");
+    const ldrf = section.hasAttribute("data-ldrf");
+    if (ldrf && card && location.hash === "#" + card.id) card.open = true;
     const initial = JSON.stringify(connectionData(form));
     const initialOrigin = origin(fields.price_url.value);
     let scheduled;
@@ -83,6 +85,7 @@ function initializeEditor(form) {
     function readiness() {
         fields.refresh_interval_hours.disabled = !fields.price_url.value.trim();
         scheduleFields(form);
+        if (ldrf) return false;
         if (!flag) {
             indicator.disabled = !enabled;
             if (refresh) refresh.disabled = !enabled;
@@ -143,11 +146,13 @@ function initializeEditor(form) {
         eye.title = eye.getAttribute("aria-label");
     }
 
-    section.addEventListener("input", invalidate);
-    indicator.addEventListener("click", check);
+    if (!ldrf) {
+        section.addEventListener("input", invalidate);
+        indicator.addEventListener("click", check);
+    }
     eye?.addEventListener("click", () => showPassword(fields.auth_password.type === "password"));
     flag?.addEventListener("change", () => { if (!flag.checked) showPassword(false); });
-    if (card && sourceId && !adl && section.dataset.openapi !== "yes" && section.dataset.connectionState === "idle") {
+    if (card && sourceId && !adl && !ldrf && section.dataset.openapi !== "yes" && section.dataset.connectionState === "idle") {
         card.addEventListener("toggle", () => {
             if (card.open && section.dataset.connectionState === "idle" && readiness()) {
                 clearTimeout(scheduled);
@@ -157,14 +162,17 @@ function initializeEditor(form) {
     }
     refresh?.addEventListener("click", () => withFeedback(refresh, form, async () => {
         await api("/api/v1/sources/" + sourceId + "/refresh", "POST");
-        location.assign("/prices");
+        location.assign(ldrf ? "/prices?source_id=" + sourceId : "/prices");
     }));
 
     form.addEventListener("submit", event => {
         event.preventDefault();
         withFeedback(event.submitter, form, async () => {
-            if (adl) {
+            if (adl || ldrf) {
                 await api(form.dataset.supplierEndpoint, form.dataset.method, scheduleData(fields));
+                if (ldrf && card && location.hash !== "#" + card.id) {
+                    history.replaceState(null, "", "#" + card.id);
+                }
                 location.reload();
                 return;
             }

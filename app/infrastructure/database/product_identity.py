@@ -20,7 +20,7 @@ from app.application.timing import timed
 from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.domain.catalog import normalized
 from app.domain.dreno import inlet
-from app.domain.ld_fittings import ld_marking
+from app.domain.ld_fittings import ld_marking, ld_source_key
 from app.domain.product_identity import (
     FIELDS,
     CodeIndex,
@@ -184,8 +184,20 @@ async def candidate_products(conn, source, incoming):
         )
     if profile in RASHWORK_PROFILES:
         brands.update(("рашворк", "rushwork", "плеск", "plesk", "valtec"))
+    if profile == "ldrf":
+        brands.update(("лд", "ld", "лд прайд", "ld pride"))
+        # Код фитинга может отличаться разделителями. Длинные коды кранов остаются целиком.
+        dotted = [code for code in codes if ld_source_key(code)]
+        codes = sorted(
+            set(codes).union(
+                re.sub(r"(?<=\d)[xх×](?=\d)", separator, code)
+                for code in dotted
+                for separator in ("x", "х", "×")
+            )
+        )
     if profile in {
         *RASHWORK_PROFILES,
+        "ldrf",
         KFLEX_PROFILE,
         EKOMERA_PROFILE,
         GRANDFAR_PROFILE,
@@ -372,7 +384,7 @@ class Plan:
     affected: set[UUID] = field(default_factory=set)
 
 
-_LOAD = """
+_LOAD_SQL = """
 SELECT o.id, o.product_id, o.supplier_id, o.source_id, o.source_item_key,
        o.original_name, o.supplier_article, o.mpn_raw, o.original_brand, o.original_manufacturer,
        i.facts, coalesce(i.adl_name, o.source_details->>'name') AS adl_name
@@ -381,7 +393,7 @@ LEFT JOIN LATERAL (
     SELECT CASE WHEN original_payload->>'adl'='true' THEN original_payload->>'name' END AS adl_name,
            jsonb_strip_nulls(jsonb_build_object('unit',original_payload->'unit',
               'model',original_payload->'model','series',original_payload->'series',
-              'param',CASE WHEN o.original_name ILIKE '%ТЭР%' THEN original_payload->'param'
+              'param',CASE WHEN :ldrf OR o.original_name ILIKE '%ТЭР%' THEN original_payload->'param'
                   WHEN jsonb_typeof(original_payload->'param')='array'
                   THEN jsonb_path_query_array(original_payload->'param',
                     '$[*] ? (@.name like_regex "^(Номинальный диаметр|Номинальное давление|Условный проход|Мощность|Ширина|Глубина|Длина)( |$)" flag "i")')
@@ -394,6 +406,7 @@ LEFT JOIN LATERAL (
     ORDER BY id DESC LIMIT 1
 ) i ON true
 """
+_LOAD = _LOAD_SQL.replace(":ldrf", "false")
 
 
 def vi_order_pairs(
@@ -450,7 +463,20 @@ def make_plan(
         previous = entries.get(key)
         facts = known(values)
         if previous:
-            if previous.values != facts:
+            if previous.values.get("_ldrf_ambiguous_sku"):
+                # Исчезновение второго id из выгрузки не доказывает уникальность артикула.
+                facts["_ldrf_ambiguous_sku"] = "yes"
+            if source.get("adapter") == "ldrf" and previous.values.get("article") != facts.get(
+                "article"
+            ):
+                raise Conflict(
+                    "ЛД изменил артикул существующего товара. Требуется сверка исполнения"
+                )
+            marker_only = (
+                facts.get("_ldrf_ambiguous_sku")
+                and dict(previous.values, _ldrf_ambiguous_sku="yes") == facts
+            )
+            if not marker_only and previous.values != facts:
                 changed[key] = previous.product
                 a, b = Evidence.from_values(previous.values), Evidence.from_values(facts)
                 if replacement(a.values, b.values, differences(a, b)):
@@ -548,7 +574,10 @@ def make_plan(
             pending.extend(related)
 
     profile = (source.get("config") or {}).get("parser")
+    if source.get("adapter") == "ldrf":
+        profile = "ldrf"
     preserve_existing = source.get("recovery", False) or profile in {
+        "ldrf",
         *RASHWORK_PROFILES,
         *EFI_PROFILES,
         LD_PRIDE_PROFILE,
@@ -587,6 +616,7 @@ def make_plan(
             n not in rejected
             and len(ids) > 1
             and preserve_existing
+            and profile != "ldrf"
             and not separate_series
             and all(len(memberships[pid]) == 1 for pid in ids)
         ):
@@ -616,6 +646,10 @@ def make_plan(
                 if entries[k].product:
                     plan.targets[k] = entries[k].product
                 else:
+                    if profile == "ldrf":
+                        entries[k].values["_ldrf_reason"] = (
+                            "ambiguous_existing" if changes_existing else "protected_existing"
+                        )
                     assign((k,), (), entries, catalog, plan)
             continue
         incumbents = sorted(
@@ -631,6 +665,19 @@ def make_plan(
         )
     if changed:
         rebuild_changed(plan, entries, catalog, replacements)
+    if profile == "ldrf":
+        if plan.moves or plan.redirects or plan.replaced or plan.previous:
+            raise Conflict("Загрузка ЛД требует проверки изменения прежних связей")
+        for key, _, row in incoming:
+            if row["_identity"].get("_ldrf_ambiguous_sku"):
+                row["_identity"]["_ldrf_reason"] = "duplicate_product_sku"
+            elif not entries[key].offer and plan.targets[key] not in catalog:
+                reason = (
+                    row["_identity"].get("_ldrf_conflict")
+                    or row["_identity"].get("_ldrf_pending")
+                    or "no_unique_match"
+                )
+                row["_identity"].setdefault("_ldrf_reason", reason)
     if profile == "rosma_xls":
         # Если первым был дистрибьютор, сохраняем его UUID, но показываем полное
         # название изготовителя. Существующие разногласия не исправляем вслепую.
@@ -881,14 +928,11 @@ class ProductIdentityRepository:
                 )
             ).mappings()
         }
-        query = (
-            _LOAD if scope is None else _LOAD + " WHERE o.product_id=ANY(CAST(:scope AS uuid[]))"
-        )
-        raw = (
-            (await conn.execute(text(query), {"scope": scope} if scope is not None else {}))
-            .mappings()
-            .all()
-        )
+        ldrf = bool(source and source.get("adapter") == "ldrf")
+        query = _LOAD_SQL
+        if scope is not None:
+            query += " WHERE o.product_id=ANY(CAST(:scope AS uuid[]))"
+        raw = (await conn.execute(text(query), {"scope": scope, "ldrf": ldrf})).mappings().all()
         mappings_by_product = defaultdict(set)
         for pid, guid, characteristic in await conn.execute(
             select(
@@ -984,6 +1028,8 @@ class ProductIdentityRepository:
                 # Для адресной сверки проецируем свою исходную строку без сводных полей карточки.
                 if preview_identity is not None and r["id"] in preview_identity:
                     vals = preview_identity[r["id"]]
+                if ldrf:
+                    vals["ldrf_peer"] = True
                 entries[(r["source_id"], r["source_item_key"])] = Item(
                     pid, r["id"], r["supplier_id"], known(vals)
                 )

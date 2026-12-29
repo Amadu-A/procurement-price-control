@@ -58,9 +58,11 @@ class ImportPrice:
         vi_timeout: int | None = None,
         listings: dict | None = None,
         adl=None,
+        ldrf=None,
     ) -> None:
         self.store = store
         self.adl = adl
+        self.ldrf = ldrf
         self.listings = listings or {}
         self.downloader = downloader
         self.parse = parse
@@ -87,6 +89,11 @@ class ImportPrice:
 
     @timed
     async def execute(self, job: dict, source: dict, progress: Callable) -> None:
+        if source["adapter"] == "ldrf" or "ldrf_revision" in (job.get("parameters") or {}):
+            if self.ldrf is None or source["adapter"] != "ldrf" or job["kind"] != "refresh":
+                raise SourceFormatError("Для ТД ЛД требуется задание выгрузки прайса и остатков")
+            await self.ldrf.execute(job, source, progress)
+            return
         if source["adapter"] == "adl":
             await self.adl.execute(job, source, progress)
             return

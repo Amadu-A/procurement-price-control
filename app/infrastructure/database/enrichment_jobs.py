@@ -80,6 +80,7 @@ async def enqueue_selective(conn, price_id, previous_id=None):
         LEFT JOIN price_list_items prior ON prior.price_list_id=:previous AND prior.offer_id=i.offer_id AND prior.is_primary
         WHERE i.price_list_id=:price AND i.is_primary AND {active_offer_sql()}
           AND (prior.id IS NULL OR o.characteristic_extraction IS NOT NULL OR
+              (src.adapter='ldrf' AND prior.original_payload->>'_available'='false') OR
               (SELECT jsonb_object_agg(k,v) FROM jsonb_each(i.original_payload) f(k,v) WHERE k=ANY(CAST(:fields AS text[])))
               IS DISTINCT FROM
               (SELECT jsonb_object_agg(k,v) FROM jsonb_each(prior.original_payload) f(k,v) WHERE k=ANY(CAST(:fields AS text[]))))

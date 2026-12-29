@@ -38,16 +38,23 @@ async def next_products(conn, after, size, supplier, sample=False):
 
 def technical_fields(row):
     raw = row.get("raw") or {}
+    if row.get("ldrf"):
+        # В экспорт ЛД попадают также тарифы и остатки. Из этого объекта нужны лишь свойства.
+        raw = {"ldrf": True, "param": raw.get("param")}
     fields = {k: row[k] for k in ("name", "article", "mpn", "brand", "manufacturer", "category")}
     fields["catalog_name"] = fields["name"]
     if row.get("own_model"):
         fields["own_model"] = row["own_model"]
     fields["description"] = (
-        row.get("technical") or raw.get("technical_characteristics") or raw.get("description")
+        None
+        if row.get("ldrf")
+        else (
+            row.get("technical") or raw.get("technical_characteristics") or raw.get("description")
+        )
     )
     fields["structured"] = sorted(
         [n, v, u]
-        for data in (raw, row.get("api") or {})
+        for data in ((raw,) if row.get("ldrf") else (raw, row.get("api") or {}))
         for n, v, u in raw_parameters(data)
         if n != "unit"
     )
@@ -70,6 +77,8 @@ def build_item(row):
     }
     if row.get("own_model"):
         result["own_model"] = row["own_model"]
+    if row.get("ldrf"):
+        result["ldrf"] = True
     return dict(
         result,
         fields=fields,
@@ -80,6 +89,7 @@ def build_item(row):
 
 # Заголовок раздела, добавленный адаптером к витринному названию, не цитата.
 PROJECTION = """o.product_id,o.id offer_id,o.source_id,o.supplier_id,o.current_version_id version_id,
+    src.adapter='ldrf' AS ldrf,
     CASE WHEN src.adapter='adl' THEN coalesce(nullif(obs.own,''),o.original_name) ELSE coalesce(o.source_details->>'name',o.original_name) END name,
     CASE WHEN src.adapter='adl' THEN obs.own_model END own_model,
     o.supplier_article article,o.mpn_raw mpn,o.original_brand brand,o.original_manufacturer manufacturer,
@@ -93,8 +103,9 @@ OBSERVATIONS = """
     LEFT JOIN LATERAL (
         SELECT i.id observation_id,i.original_payload->>'name' own,i.original_payload#>>'{_identity,model}' own_model,
             i.original_payload#>>'{_identity,technical_characteristics}' technical,
-            (SELECT jsonb_object_agg(k,v) FROM jsonb_each(i.original_payload) f(k,v)
-             WHERE k=ANY(CAST(:fields AS text[]))) raw
+            CASE WHEN src.adapter='ldrf' THEN jsonb_build_object('param',i.original_payload->'param')
+            ELSE (SELECT jsonb_object_agg(k,v) FROM jsonb_each(i.original_payload) f(k,v)
+             WHERE k=ANY(CAST(:fields AS text[]))) END raw
         FROM price_list_items i WHERE i.offer_id=o.id AND i.source_id=o.source_id AND i.id>=o.identity_from_item
         AND i.is_primary AND i.price_list_id IS NOT NULL ORDER BY i.id DESC LIMIT 1) obs ON true
     LEFT JOIN LATERAL (

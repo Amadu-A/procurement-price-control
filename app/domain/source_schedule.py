@@ -74,6 +74,17 @@ def expired_checkpoint(entry: dict, now: datetime) -> bool:
     return observed.tzinfo is None or observed <= now - timedelta(days=7)
 
 
+def schedule_timezone(source, timezone: str) -> str:
+    """Календарь ЛД хранит свою зону, чтобы смена зоны сервиса не двигала слот."""
+    if source.get("adapter") == PETROVICH:
+        return MOSCOW_TIMEZONE
+    if source.get("adapter") == "ldrf":
+        return (source.get("config") or {}).get("schedule_timezone") or (
+            MOSCOW_TIMEZONE if timezone == MOSCOW_TIMEZONE else "UTC"
+        )
+    return timezone
+
+
 def next_check(source, now: datetime, timezone: str) -> datetime | None:
     """Пропускает уже прошедшие слоты, включая второй час при переводе часов назад."""
     hours = source["refresh_interval_hours"]
@@ -81,7 +92,7 @@ def next_check(source, now: datetime, timezone: str) -> datetime | None:
         return None
     if hours not in (24, 168):
         return now + timedelta(hours=hours)
-    zone = ZoneInfo(MOSCOW_TIMEZONE if source.get("adapter") == PETROVICH else timezone)
+    zone = ZoneInfo(schedule_timezone(source, timezone))
     day = now.astimezone(zone).date()
     if hours == 168:
         day += timedelta(days=(source["refresh_weekday"] - day.weekday()) % 7)

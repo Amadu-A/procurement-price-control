@@ -33,7 +33,7 @@ from app.application.source_ports import (
     SourceDownload,
     SourceFormatError,
 )
-from app.application.supplier_connections import robots_policy
+from app.application.supplier_connections import managed_ldrf_host, robots_policy
 from app.application.supplier_enrichment import supplier_origin, supplier_url
 from app.application.supplier_profiles import VI_EXPORT, VI_HOST, vi_cabinet
 from app.infrastructure.sources.fiztech.publication import select_file, series_code
@@ -211,6 +211,8 @@ class DownloadSession:
     def permitted(self, url: str) -> bool:
         if not supplier_url(url) or urlsplit(url).hostname not in self.hosts:
             raise SourceAccessError("Хост источника или перенаправления не разрешён")
+        if managed_ldrf_host(url):
+            raise SourceAccessError("Для ТД ЛД разрешён только управляемый экспорт")
         if self.https_only and urlsplit(url).scheme != "https":
             raise SourceAccessError("Для публикаций ФИЗТЕХ требуется HTTPS")
         return self.credentials is not None and supplier_origin(url) == self.origin
@@ -356,6 +358,8 @@ class SupplierHTTP:
         self.settings = settings
 
     def download(self, source: dict, path: Path, previous: SourceDownload | None) -> SourceDownload:
+        if source.get("adapter") == "ldrf" or (source.get("config") or {}).get("parser") == "ldrf":
+            raise SourceAccessError("Для ТД ЛД разрешён только управляемый экспорт")
         url = source["url"]
         credentials = None
         if source.get("auth_required"):

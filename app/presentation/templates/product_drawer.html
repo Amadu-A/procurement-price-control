@@ -1,11 +1,11 @@
 <!-- app/presentation/templates/product_drawer.html -->
 {% from "catalog_row.html" import amount,catalog_row %}
-{% macro display_quote(item) %}
+{% macro display_quote(item,show_update) %}
   {% if item.amount is not none %}
     <div class="catalog-price-label">{{ item.label }}</div>
     <div class="catalog-amount">{{ amount(item.amount,item.currency) }}</div>
     {% if item.secondary is not none %}<div class="muted">Без НДС {{ amount(item.secondary,item.currency) }}</div>{% endif %}
-    <div class="muted">{% if item.date %}Обновлено {{ item.date.strftime('%d.%m.%Y') }}{% if item.note %} · {% endif %}{% endif %}{{ item.note }}</div>
+    <div class="muted">{% if item.date and show_update %}Обновлено {{ item.date.strftime('%d.%m.%Y') }}{% if item.note %} · {% endif %}{% endif %}{{ item.note }}</div>
     {% if item.unit %}<div class="muted">За {% if item.quantity is not none %}{{ '%g'|format(item.quantity) }} {% endif %}{{ item.unit }}</div>{% endif %}
   {% else %}<span class="muted">{{ item.label }}</span>{% endif %}
 {% endmacro %}
@@ -75,7 +75,8 @@
     {% for offer in group.offers %}
     <section class="supplier-offer-line" data-offer-id="{{ offer.id }}" data-version-id="{{ offer.current_version_id }}">
       {% if group.offers|length > 1 %}<h5>{{ offer.source_name }} · {{ offer.sku or offer.supplier_article or offer.source_item_key }}</h5>{% endif %}
-      <div class="catalog-quote">{{ display_quote(offer.quote) }}</div>
+      {% set terms = offer.terms_source_terms or {} %}
+      <div class="catalog-quote">{{ display_quote(offer.quote,not terms.ldrf) }}</div>
       <dl class="catalog-facts">
         {% for item in offer.prices[1:] if not (item.field == 'price_without_vat' and offer.quote.secondary is not none) %}
           <div><dt>{{ item.label }}</dt><dd>{{ amount(item.amount,item.currency) }}{% if item.date %} · {{ item.date.strftime('%d.%m.%Y') }}{% endif %}{% if item.note %} · {{ item.note }}{% endif %}</dd></div>
@@ -119,14 +120,17 @@
           {% endif %}
           {% if offer.quote_region and offer.quote_region != '0c5b2444-70a0-4932-980c-b4dc0d3f02b5' %}{{ entry('Регион оптовой цены',offer.quote_region) }}{% endif %}
         {% else %}{{ entry('Регион цены',offer.price_region) }}{% endif %}
-        {% if not (offer.terms_source_terms and offer.terms_source_terms.adl) %}
+        {% if terms.ldrf %}
+          {% for stock in terms.warehouseStocks %}
+            {{ entry('Склад · ' ~ stock.warehouseName,stock.availableQuantity|string|replace('.',',')) }}
+          {% endfor %}
+        {% elif not terms.adl %}
         {% if offer.terms_available_quantity is not none %}{{ entry('В наличии','%g'|format(offer.terms_available_quantity) ~ (' ' ~ offer.terms_price_unit if offer.terms_price_unit else '')) }}{% elif offer.raw_available_quantity and not offer.vi_state %}{{ entry('В наличии',('Более ' ~ offer.raw_available_quantity[1:]|trim) if offer.raw_available_quantity.startswith('>') else offer.raw_available_quantity) }}{% endif %}
         {% endif %}
         {% if offer.terms_lead_time_days is not none %}{{ entry('Срок поставки',offer.terms_lead_time_days|days) }}{% else %}{{ entry('Срок поставки',offer.raw_lead_time_days) }}{% endif %}
         {% if offer.delivery_dates %}{% for key,label in [('pickup','Самовывоз'),('courier','Курьерская доставка')] %}{% if offer.delivery_dates.get(key) and not offer.delivery_dates[key].startswith('0001-') %}{{ entry(label,offer.delivery_dates[key][:10].split('-')|reverse|join('.')) }}{% endif %}{% endfor %}{% endif %}
         {% if group.offers|length > 1 %}{{ entry('Артикул',offer.supplier_article) }}{% endif %}
         {{ entry('ЕНС',offer.ens_number) }}{{ entry('JDE',offer.jde_number) }}
-        {% set terms = offer.terms_source_terms or {} %}
         {% if terms.package_conversion %}
           {{ entry('В упаковке',terms.package_conversion.quantity|replace('.',',') ~ ' ' ~ terms.package_conversion.content_unit) }}
           {% if terms.pack_price %}{{ entry('Цена упаковки',amount(terms.pack_price,offer.terms_currency)) }}{% endif %}
@@ -142,6 +146,10 @@
         {% endif %}
         {% if terms.adl %}
           {{ adl_basis(terms, offer.quote.note) }}
+        {% elif terms.ldrf %}
+          {{ entry('Источник',offer.source_name) }}
+          {% if offer.catalog_received_at %}{{ entry('Получено',offer.catalog_received_at|local_moment('Europe/Moscow') ~ ' МСК') }}{% endif %}
+          {{ entry('Действует с',offer.price_date.strftime('%d.%m.%Y') if offer.price_date else 'Дата не указана') }}
         {% elif terms.fiztech and offer.document_edition %}
           {{ entry('Редакция прайса',offer.document_edition.split('-')|reverse|join('.')) }}
           {{ entry('Страницы PDF',offer.pdf_pages|join(', ')) }}
@@ -158,7 +166,9 @@
         {% if operator %}<button class="button offer-refresh" type="button" data-refresh-offer="/api/v1/sources/{{ offer.source_id }}/offers/{{ offer.id }}/refresh-price" title="Получить у поставщика цены и остаток для SKU {{ offer.sku }}">Уточнить цену</button><div role="status" class="muted" data-quote-status></div>
         {% else %}<a href="/login" class="button offer-refresh" title="Войти как оператор для обновления цены">Войти для обновления цены</a>{% endif %}
       {% endif %}
-      {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech or terms.adl %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>{% elif not terms.adl %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
+      {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech or terms.adl %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>
+      {% elif terms.ldrf and offer.supplier_website %}<a href="{{ offer.supplier_website }}" target="_blank" rel="noopener noreferrer">Сайт поставщика ↗</a>
+      {% elif not terms.adl %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
     </section>
     {% endfor %}
     <details data-history><summary title="Посмотреть историю действующих предложений поставщика">История цен</summary>

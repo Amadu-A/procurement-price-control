@@ -9,7 +9,7 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 from zoneinfo import ZoneInfo
 
 from app.domain import currency as fx_rates
-from app.domain import valtec
+from app.domain import ldrf_pricing, valtec
 from app.domain.adl_pricing import evaluate as evaluate_adl
 from app.domain.fiztech_pricing import evaluate, requested_row
 from app.domain.pricing import (
@@ -60,6 +60,13 @@ def source_tariffs(offer: dict, context: dict):
     if (offer.get("source_terms") or {}).get("unconfirmed_client_prices"):
         raise PriceUnavailable("Розница и акция для клиента не подтверждены как закупочная цена")
     desired = context["tax_comparison_mode"]
+    terms = offer.get("source_terms") or {}
+    if terms.get("ldrf"):
+        amount = ldrf_pricing.selected(offer)
+        if amount is None:
+            raise PriceUnavailable("ЛД — цена по запросу")
+        kind = "base" if terms["selected"] == "personal" else "catalog"
+        return tax(offer, "listed_price", amount, desired), None, kind, False
     api = offer.get("source_kind") == "openapi"
     observed = offer.get("quote_seen")
     regional = bool(
@@ -114,7 +121,6 @@ def source_tariffs(offer: dict, context: dict):
                 return tax(offer, field, amount, desired), r, "contract", False
     if wholesale and contract:
         return tax(offer, "wholesale_price", wholesale, desired), r, "contract", api
-    terms = offer.get("source_terms") or {}
     if not api and offer.get("discount_included") and terms.get("discount_percent") is not None:
         field = "price_without_vat" if desired == "without_vat" else "price_with_vat"
         if desired == "without_vat" and (net := number(terms.get("retail_without_vat_rub"))):
@@ -181,7 +187,7 @@ def apply_agreement(base, kind, units, offer, rules, context, supplier_extra):
         and terms.get("discount_percent") is not None
     ):
         regular.percent = Decimal(terms["discount_percent"])
-    if kind == "contract":
+    if kind == "contract" or terms.get("ldrf"):
         return regular
     eligible = discount_candidates(
         rules,
@@ -349,6 +355,10 @@ def price_offer(
             f"Валюта {offer['currency']} отличается от валюты расчёта {context['comparison_currency']}"
         )
     check = offer.get("technical_match") or {}
+    if terms.get("ldrf"):
+        # Не заменяем снятый тариф договорной ценой или дополнительной скидкой.
+        rules = []
+        formula = ldrf_pricing.LABELS.get(terms.get("selected"), "")
     if (offer.get("source_terms") or {}).get("fiztech"):
         rules = []
     if "thermo_query" in check and not (offer.get("source_terms") or {}).get("thermo"):
@@ -386,16 +396,29 @@ def price_offer(
         units, applied = standalone_contract(row, offer, rules, context, supplier_extra, str(exc))
         retail, from_quote, discount_base_total = None, False, applied.total
     else:
-        terms = offer
+        quantity_offer = offer
         if offer.get("source_kind") == "openapi" and not from_quote:
             # Для XML берём единицу из собственного предложения. Единица сторонней котировки может отличаться.
-            terms = {
+            quantity_offer = {
                 **offer,
                 "price_unit": None,
                 "price_quantity": None,
                 "available_quantity": None,
             }
-        units = adl_units or order_units(row, terms, catalog_unit=terms is not offer)
+        try:
+            units = adl_units or order_units(
+                row, quantity_offer, catalog_unit=quantity_offer is not offer
+            )
+        except PriceUnavailable as error:
+            if terms.get("ldrf"):
+                raise PriceUnavailable(f"{formula}. {error}") from error
+            raise
+        if (
+            terms.get("ldrf")
+            and kind == "catalog"
+            and check.get("pricing_eligibility") != "reference_only"
+        ):
+            raise PriceUnavailable(f"{formula}. Закупочные условия ЛД не подтверждены")
         discount_base_total = units.cost(base.amount)
         applied = apply_agreement(base, kind, units, offer, rules, context, supplier_extra)
     base, kind, total = applied.tariff, applied.kind, applied.total
@@ -501,6 +524,12 @@ def price_offer(
         + " — "
         + offer["supplier_name"],
     )
+    if terms.get("ldrf"):
+        result.update(
+            discount_percent=None,
+            source_description=f"{formula} — {offer['supplier_name']}",
+            price_date=offer["price_date"].isoformat() if offer.get("price_date") else None,
+        )
     if valuation:
         result.update(valuation=valuation, order_allowed=False)
     if offer.get("adl_valuation"):

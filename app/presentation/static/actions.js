@@ -60,6 +60,14 @@ document.addEventListener("toggle", async event => {
             }
             if (quote.secondary != null) parts.push("Без НДС " + historyMoney.format(quote.secondary) + (currency ? " " + currency : ""));
             if (quote.note) parts.push(quote.note);
+            if (row.source_terms?.ldrf) {
+                if (row.source_terms.unconfirmed_price_unit) parts.push("Единица цены не подтверждена");
+                const stocks = row.source_terms.warehouseStocks;
+                if (!stocks.length) parts.push("Нет в наличии");
+                for (const stock of stocks) {
+                    parts.push(stock.warehouseName + " — " + String(stock.availableQuantity).replace(".", ","));
+                }
+            }
             if (row.source_type === "purchase_history") parts.push("История закупок 1С");
             list.append(element("li", parts.join(" · ")));
         }

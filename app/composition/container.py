@@ -8,11 +8,12 @@ from app.application.import_price import ImportPrice
 from app.application.mapper_matching import MapperMatching
 from app.application.offer_quote import RefreshOfferQuote
 from app.application.product_indexing import ProductIndexing
+from app.application.source_ports import SourceAccessError
 from app.application.specification_name_matching import SpecificationNames
 from app.application.specification_online import OnlinePricing
 from app.application.specification_pricing import SpecificationPricing
 from app.application.specification_review import SpecificationReview
-from app.application.supplier_connections import SupplierConnections
+from app.application.supplier_connections import SupplierConnections, managed_ldrf_host
 from app.application.term_resolution import Resolution
 from app.domain import valtec
 from app.domain.xlsx_profile import (
@@ -41,6 +42,7 @@ from app.infrastructure.database.enrichment_jobs import EnrichmentJobs
 from app.infrastructure.database.import_store import ImportStore
 from app.infrastructure.database.imports import Publisher
 from app.infrastructure.database.jobs import JobRepository
+from app.infrastructure.database.ldrf_import import LdrfImport
 from app.infrastructure.database.listings import Listings
 from app.infrastructure.database.offer_prices import OfferPrices
 from app.infrastructure.database.onec import OneCRepository
@@ -129,6 +131,8 @@ class SourceDownloader:
         self.vi = vi
 
     def download(self, source, path, previous):
+        if source.get("adapter") == "ldrf" or managed_ldrf_host(source.get("url") or ""):
+            raise SourceAccessError("Для ТД ЛД разрешён только управляемый экспорт")
         client = self.vi if source["kind"] == "openapi" else self.websites
         return client.download(source, path, previous)
 
@@ -234,6 +238,7 @@ class Container:
         )
         self.downloader = SourceDownloader(websites, self.vi)
         self.adl = AdlImport(self.import_store, websites, settings)
+        self.ldrf = LdrfImport(self.import_store, settings, self.catalog.record_connection)
         self.connections = SupplierConnections(
             self.catalog,
             self.downloader,
@@ -395,4 +400,5 @@ class Container:
             settings.vi_catalog_timeout_seconds,
             self.listing_adapters,
             adl=self.adl,
+            ldrf=self.ldrf,
         )

@@ -24,6 +24,7 @@ from app.infrastructure.database.rashwork_offers import CATALOG
 from app.infrastructure.database.term_observations import record
 
 _skip_retag = ContextVar("skip_retag", default=False)
+_SUPPLEMENT_PROFILES = [CATALOG, KPSR_PROFILE, KFLEX_PROFILE, *EQUIPMENT_PROFILES, "ldrf"]
 
 
 @contextmanager
@@ -68,6 +69,10 @@ _LOAD = """
                     'variant_source',coalesce(o.source_details->'evidence',
                       jsonb_build_object('edition',o.source_details->'edition','sheet',o.source_details->'sheet',
                       'variant_cell',o.source_details->'variant_cell','variant',o.source_details->'variant')))
+               WHEN src.adapter='ldrf' THEN
+                 jsonb_build_object('ldrf',true,'param',i.original_payload->'param','unit',i.original_payload->'unit',
+                    'ldrf_first_dn',CASE WHEN i.original_payload->'_identity'->>'_ldrf_dn2' IS NOT NULL
+                      THEN i.original_payload->'_identity'->>'_ldrf_dn' END)
                WHEN src.adapter IN ('fiztech','adl') THEN
                  jsonb_build_object(src.adapter,true,'param',i.original_payload->'param','unit',i.original_payload->'unit')
                ELSE {file} END AS raw,
@@ -106,7 +111,7 @@ async def read_sources(conn, args):
             ),
             {
                 **args,
-                "supplement_profiles": [CATALOG, KPSR_PROFILE, KFLEX_PROFILE, *EQUIPMENT_PROFILES],
+                "supplement_profiles": _SUPPLEMENT_PROFILES,
             },
         )
     ).mappings():
@@ -315,7 +320,7 @@ async def refresh_file_changes(conn, price_id, previous_id):
             "current": price_id,
             "previous": previous_id,
             "fields": file_fields(),
-            "supplement_profiles": [CATALOG, KPSR_PROFILE, KFLEX_PROFILE, *EQUIPMENT_PROFILES],
+            "supplement_profiles": _SUPPLEMENT_PROFILES,
         },
     ) as cursor:
         async for batch in cursor.partitions(500):

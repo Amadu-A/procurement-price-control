@@ -1,12 +1,14 @@
 # app/infrastructure/database/jobs.py
 """Транзакционные задания, восстановление аренды и журнал."""
 
+import re
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, insert, select, text, update
+from sqlalchemy import DateTime, delete, func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from app.domain import ldrf
 from app.domain.catalog import fingerprint
 from app.domain.source_schedule import (
     PETROVICH,
@@ -32,6 +34,8 @@ from app.infrastructure.database.schema import (
 )
 
 LISTING_LEASE = timedelta(seconds=120)
+LDRF_COOLDOWN = timedelta(seconds=13)
+LDRF_LEASE = timedelta(hours=1)
 
 
 class Conflict(ValueError):
@@ -44,6 +48,86 @@ class NotFound(LookupError):
 
 def now() -> datetime:
     return datetime.now(UTC)
+
+
+def _ldrf_source(source) -> bool:
+    return bool(
+        source
+        and (
+            source.get("adapter") == "ldrf"
+            or source.get("code") == ldrf.CODE
+            or source.get("url") == ldrf.URL
+            or (source.get("config") or {}).get("parser") == "ldrf"
+        )
+    )
+
+
+def _ldrf_local(parameters: dict) -> bool:
+    return "ldrf_snapshot" in parameters or "ldrf_rollback" in parameters
+
+
+def _snapshot_time(snapshot: dict) -> datetime:
+    """В задание передаётся только описание полного ответа без заголовков и путей."""
+    try:
+        end = datetime.fromisoformat(snapshot["end"])
+        if (
+            set(snapshot) == {"sha256", "size", "seconds", "http", "end"}
+            and snapshot["http"] == 200
+            and snapshot["size"] > 0
+            and snapshot["seconds"] >= 0
+            and re.fullmatch("[0-9a-f]{64}", snapshot["sha256"])
+            and end.tzinfo is not None
+        ):
+            return end.astimezone(UTC)
+    except (ValueError, KeyError, TypeError):
+        pass
+    raise Conflict("Не подтверждены реквизиты полного ответа ТД ЛД")
+
+
+def _ldrf_replay(job) -> bool:
+    """Решение оператора не является новым обращением к поставщику."""
+    params = job.get("parameters") or {}
+    return bool(params.get("ldrf_approved") or params.get("ldrf_rollback"))
+
+
+async def _check_ldrf(conn: AsyncConnection, source, job) -> None:
+    """Запрещает смену владельца, адаптера и параметров после постановки задания."""
+    if not (
+        source["adapter"] == "ldrf"
+        and source["code"] == ldrf.CODE
+        and source["kind"] == "xlsx"
+        and source["url"] == ldrf.URL
+        and source["full_catalog"]
+        and source["enabled"]
+        and source["config"].get("parser") == "ldrf"
+        and not source["config"].get("listing")
+        and not source["auth_required"]
+        and not source["auth_credentials_encrypted"]
+        and source["id"] == job["source_id"]
+        and source["revision"] == job["parameters"].get("ldrf_revision")
+        and job["kind"] == "refresh"
+        and not job["filename"]
+        and not job["offer_id"]
+        and not job["parameters"].get("listing")
+        and await conn.scalar(
+            select(suppliers.c.id).where(
+                suppliers.c.id == source["supplier_id"],
+                suppliers.c.inn == ldrf.INN,
+                suppliers.c.kpp == ldrf.KPP,
+                suppliers.c.archived_at.is_(None),
+            )
+        )
+    ):
+        raise Conflict("Задание ТД ЛД не соответствует действующей ревизии источника")
+
+
+async def _ldrf_deadline(conn: AsyncConnection, source_id: UUID) -> datetime | None:
+    """Пауза относится к поставщику и сохраняется после завершения предыдущих заданий."""
+    return await conn.scalar(
+        select(
+            func.max(jobs.c.progress["ldrf_not_before"].astext.cast(DateTime(timezone=True)))
+        ).where(jobs.c.source_id == source_id)
+    )
 
 
 async def log(connection: AsyncConnection, action: str, actor: str, result: str, **data) -> None:
@@ -109,6 +193,14 @@ class JobRepository:
             )
             if not source:
                 raise NotFound("Источник не найден")
+            if _ldrf_source(source) and (
+                actor != "operator"
+                or bootstrap
+                or filename is not None
+                or offer_id is not None
+                or (idempotency_key or "").startswith("spec-")
+            ):
+                raise Conflict("У ТД ЛД доступно только обновление прайса целиком из карточки")
             if source["adapter"] == PETROVICH:
                 if bootstrap or actor != "operator" or (idempotency_key or "").startswith("spec-"):
                     raise Conflict("Обход каталога запускается оператором на странице поставщика")
@@ -191,9 +283,13 @@ class JobRepository:
                 return active
             if source["adapter"] == PETROVICH:
                 await petrovich_ready(conn, source_id)
+            if _ldrf_source(source):
+                pause = await _ldrf_deadline(conn, source_id)
+                if pause and pause > now():
+                    raise Conflict(f"Повторный экспорт ТД ЛД доступен с {pause.isoformat()}")
             ident = job_id or uuid4()
             if (
-                source["config"].get("listing")
+                (source["config"].get("listing") or _ldrf_source(source))
                 and source["next_refresh_at"]
                 and source["next_refresh_at"] <= now()
             ):
@@ -242,10 +338,31 @@ class JobRepository:
         request_sha256=None,
         offer_id=None,
         source=None,
+        *,
+        ldrf_snapshot: dict | None = None,
     ):
         params = {}
         retry = None
-        if source and source["config"].get("listing"):
+        if source is None:
+            source = (
+                (
+                    await conn.execute(
+                        select(sources).where(sources.c.id == source_id).with_for_update()
+                    )
+                )
+                .mappings()
+                .one()
+            )
+        if _ldrf_source(source):
+            if filename is not None or offer_id is not None or source["id"] != source_id:
+                raise Conflict("У ТД ЛД доступно только обновление прайса целиком")
+            params["ldrf_revision"] = source["revision"]
+            if ldrf_snapshot is not None:
+                _snapshot_time(ldrf_snapshot)
+                params["ldrf_snapshot"] = ldrf_snapshot
+        elif ldrf_snapshot is not None:
+            raise Conflict("Сохранённый снимок ТД ЛД не относится к этому источнику")
+        elif source["config"].get("listing"):
             params = listing_parameters(source)
             if source["adapter"] == PETROVICH and not current_listing(
                 source, {"parameters": params, "actor": actor}
@@ -261,6 +378,9 @@ class JobRepository:
             if retry
             else {"stage": "Ожидает обработки"}
         )
+        if actor == "bootstrap" and ldrf_snapshot is not None:
+            end = _snapshot_time(ldrf_snapshot)
+            progress["ldrf_not_before"] = (end + LDRF_COOLDOWN).isoformat()
         if source and source["adapter"] == PETROVICH:
             if params.get("coverage") == "registry":
                 progress.update(coverage="registry", city_code="msk", completed=0, pages=0)
@@ -429,6 +549,10 @@ class JobRepository:
                     conn, ident, scheduled=True
                 ):
                     continue
+                if _ldrf_source(source):
+                    pause = await _ldrf_deadline(conn, ident)
+                    if pause and pause > moment:
+                        continue
                 slot = moment
                 if source["config"].get("listing"):
                     slot = await self._schedule_listing(conn, source, moment)
@@ -478,7 +602,16 @@ class JobRepository:
     async def claim(self, job_id: UUID) -> tuple[dict, dict] | None:
         token = uuid4()
         async with self.engine.begin() as conn:
-            source_id = await conn.scalar(select(jobs.c.source_id).where(jobs.c.id == job_id))
+            queued = (
+                await conn.execute(
+                    select(jobs.c.source_id, jobs.c.parameters["ldrf_revision"].astext).where(
+                        jobs.c.id == job_id, jobs.c.status == "queued"
+                    )
+                )
+            ).one_or_none()
+            if queued is None:
+                return None
+            source_id, ldrf_revision = queued
             source = None
             if source_id is not None:
                 source = (
@@ -491,10 +624,15 @@ class JobRepository:
                     .one()
                 )
             kind = source["kind"] if source else None
-            if kind == "openapi" and await conn.scalar(
-                text("""SELECT true FROM vi_cycles WHERE source_id=:sid
+            protected = ldrf_revision is not None or _ldrf_source(source)
+            if (
+                not protected
+                and kind == "openapi"
+                and await conn.scalar(
+                    text("""SELECT true FROM vi_cycles WHERE source_id=:sid
                      AND status='running' AND token IS NOT NULL AND lease_until>now()"""),
-                dict(sid=source_id),
+                    dict(sid=source_id),
+                )
             ):
                 # Выданная страница завершается с тем же XML. Новую аренду
                 # блокирует поставленное в очередь обновление.
@@ -508,7 +646,7 @@ class JobRepository:
                 )
                 return None
             listing = False
-            if kind == "web":
+            if not protected and kind == "web":
                 pending = (
                     (
                         await conn.execute(
@@ -524,6 +662,9 @@ class JobRepository:
                     return None
                 listing = pending["parameters"].get("listing")
             timeout = self.vi_timeout if kind == "openapi" else self.timeout
+            lease = timedelta(seconds=timeout + 60)
+            if protected:
+                lease = max(lease, LDRF_LEASE)
             job = (
                 (
                     await conn.execute(
@@ -542,7 +683,7 @@ class JobRepository:
                             updated_at=func.clock_timestamp(),
                             lease_until=func.clock_timestamp() + LISTING_LEASE
                             if listing
-                            else now() + timedelta(seconds=timeout + 60),
+                            else now() + lease,
                             lease_token=token,
                         )
                         .returning(jobs)
@@ -555,7 +696,17 @@ class JobRepository:
                 return None
             if source_id is None:
                 return dict(job), {}
-            if job["kind"] != "offer_quote":
+            if protected:
+                try:
+                    await _check_ldrf(conn, source, job)
+                except Conflict as exc:
+                    await self.finish(conn, dict(job), error=str(exc))
+                    return None
+            if (
+                job["kind"] != "offer_quote"
+                and not _ldrf_replay(job)
+                and (not protected or job["attempts"] == 1)
+            ):
                 await conn.execute(
                     update(sources)
                     .where(sources.c.id == source_id)
@@ -573,21 +724,31 @@ class JobRepository:
             return dict(job), dict(source)
 
     async def progress(self, job: dict, **values) -> None:
+        protected = "ldrf_revision" in job.get("parameters", {})
+        if protected:
+            values.pop("ldrf_attempted_at", None)
+            values.pop("ldrf_not_before", None)
+        renewal = timedelta(seconds=self.timeout + 60)
+        if protected:
+            renewal = max(renewal, LDRF_LEASE)
         async with self.engine.begin() as conn:
-            await conn.execute(
+            result = await conn.execute(
                 update(jobs)
                 .where(
                     jobs.c.id == job["id"],
                     jobs.c.lease_token == job["lease_token"],
+                    jobs.c.lease_until > func.clock_timestamp() if protected else True,
                 )
                 .values(
-                    progress=values,
+                    progress=jobs.c.progress.concat(values) if protected else values,
                     updated_at=func.now(),
-                    lease_until=now() + timedelta(seconds=self.timeout + 60)
-                    if not job["source_id"]
+                    lease_until=now() + renewal
+                    if protected or not job["source_id"]
                     else jobs.c.lease_until,
                 )
             )
+            if protected and result.rowcount != 1:
+                raise Conflict("Аренда задания ТД ЛД истекла")
 
     async def get(self, job_id: UUID) -> dict:
         async with self.engine.connect() as conn:
@@ -625,7 +786,7 @@ class JobRepository:
             )
             .with_for_update()
         )
-        if job.get("parameters", {}).get("listing"):
+        if job.get("parameters", {}).get("listing") or "ldrf_revision" in job.get("parameters", {}):
             query = query.where(jobs.c.lease_until > func.clock_timestamp())
         active = await conn.scalar(query)
         if active is None:
@@ -641,8 +802,99 @@ class JobRepository:
             .with_for_update()
         )
 
+    async def _lock_ldrf(self, conn: AsyncConnection, job: dict, source: dict) -> dict:
+        """Порядок блокировок во всех путях один и тот же — источник, затем задание."""
+        current = (
+            (
+                await conn.execute(
+                    select(sources).where(sources.c.id == job["source_id"]).with_for_update()
+                )
+            )
+            .mappings()
+            .one()
+        )
+        await self.lock_active(conn, job)
+        row = (await conn.execute(select(jobs).where(jobs.c.id == job["id"]))).mappings().one()
+        if (
+            source["id"] != current["id"]
+            or source["revision"] != current["revision"]
+            or source["url"] != ldrf.URL
+            or source["adapter"] != "ldrf"
+            or source["supplier_id"] != current["supplier_id"]
+            or row["parameters"].get("ldrf_revision") != job["parameters"].get("ldrf_revision")
+        ):
+            raise Conflict("Задание ТД ЛД относится к другой ревизии источника")
+        await _check_ldrf(conn, current, row)
+        return dict(row)
+
+    async def begin_ldrf(self, job: dict, source: dict) -> None:
+        """Фиксирует единственную попытку до выхода в сеть. Сбой после фиксации не даёт повтор."""
+        async with self.engine.begin() as conn:
+            row = await self._lock_ldrf(conn, job, source)
+            if _ldrf_local(row["parameters"]) or "ldrf_attempted_at" in row["progress"]:
+                raise Conflict("Повторный запрос по этому заданию ТД ЛД запрещён")
+            pause = await _ldrf_deadline(conn, source["id"])
+            moment = now()
+            if pause and pause > moment:
+                raise Conflict(f"Повторный экспорт ТД ЛД доступен с {pause.isoformat()}")
+            await conn.execute(
+                update(jobs)
+                .where(jobs.c.id == job["id"])
+                .values(
+                    progress=jobs.c.progress.concat(
+                        {
+                            "ldrf_attempted_at": moment.isoformat(),
+                            "ldrf_not_before": (moment + LDRF_COOLDOWN).isoformat(),
+                        }
+                    ),
+                    updated_at=func.clock_timestamp(),
+                )
+            )
+
+    async def fail_ldrf(self, job: dict, source: dict, retry_after: float) -> None:
+        """Пауза 429 действует и для нового задания, повтор этого запроса не назначается."""
+        async with self.engine.begin() as conn:
+            row = await self._lock_ldrf(conn, job, source)
+            if "ldrf_attempted_at" not in row["progress"]:
+                raise Conflict("Попытка запроса ТД ЛД не зарегистрирована")
+            try:
+                pause = now() + timedelta(seconds=max(0.0, retry_after))
+            except OverflowError:
+                pause = datetime.max.replace(tzinfo=UTC)
+            pause = max(pause, datetime.fromisoformat(row["progress"]["ldrf_not_before"]))
+            await conn.execute(
+                update(jobs)
+                .where(jobs.c.id == job["id"])
+                .values(
+                    progress=jobs.c.progress.concat({"ldrf_not_before": pause.isoformat()}),
+                    updated_at=func.clock_timestamp(),
+                )
+            )
+
+    async def save_ldrf_snapshot(self, job: dict, source: dict, snapshot: dict) -> None:
+        """После получения целого файла повторная аренда позволяет только его локальный разбор."""
+        _snapshot_time(snapshot)
+        async with self.engine.begin() as conn:
+            row = await self._lock_ldrf(conn, job, source)
+            if (
+                not snapshot
+                or _ldrf_local(row["parameters"])
+                or "ldrf_attempted_at" not in row["progress"]
+            ):
+                raise Conflict("Нельзя подменить снимок ТД ЛД")
+            await conn.execute(
+                update(jobs)
+                .where(jobs.c.id == job["id"])
+                .values(
+                    parameters=jobs.c.parameters.concat({"ldrf_snapshot": snapshot}),
+                    updated_at=func.clock_timestamp(),
+                )
+            )
+
     async def defer_refresh(self, job: dict, revision: int, error: str, retry_after: float) -> bool:
         """Сохраняет то же задание и блокировку источника, освобождая worker до повтора."""
+        if "ldrf_revision" in job.get("parameters", {}):
+            return False
         deadline = retry_time(job["attempts"], now(), retry_after)
         if deadline is None:
             return False
@@ -736,7 +988,42 @@ class JobRepository:
         error: str | None = None,
     ) -> None:
         if job["source_id"]:
-            await self.lock_source(conn, job["source_id"])
+            revision = await self.lock_source(conn, job["source_id"])
+            if "ldrf_revision" in job.get("parameters", {}):
+                if not error:
+                    if revision != job["parameters"]["ldrf_revision"]:
+                        raise Conflict("Ревизия источника ТД ЛД изменилась во время импорта")
+                    await self.lock_active(conn, job)
+                    progress = await conn.scalar(
+                        select(jobs.c.progress).where(jobs.c.id == job["id"])
+                    )
+                    summary = {
+                        **(summary or {}),
+                        **{
+                            key: progress[key]
+                            for key in ("ldrf_attempted_at", "ldrf_not_before")
+                            if key in progress
+                        },
+                    }
+                # Ручная обработка могла начаться до календарного слота и закончиться после.
+                source = (
+                    (await conn.execute(select(sources).where(sources.c.id == job["source_id"])))
+                    .mappings()
+                    .one()
+                )
+                moment = now()
+                if (
+                    revision == job["parameters"]["ldrf_revision"]
+                    and source["adapter"] == "ldrf"
+                    and not _ldrf_replay(job)
+                    and source["next_refresh_at"]
+                    and source["next_refresh_at"] <= moment
+                ):
+                    await conn.execute(
+                        update(sources)
+                        .where(sources.c.id == source["id"])
+                        .values(next_refresh_at=next_check(source, moment, self.timezone))
+                    )
         listing = (job.get("parameters") or {}).get("listing")
         if listing:
             summary = await self._listing_report(conn, job, summary, error)
@@ -773,11 +1060,19 @@ class JobRepository:
                 connection_error=changes["last_error"],
             )
         if not error and not (listing and summary.get("incomplete")):
-            changes["last_checked_at"] = func.clock_timestamp()
+            params = job.get("parameters") or {}
+            if params.get("ldrf_snapshot"):
+                changes["last_checked_at"] = _snapshot_time(params["ldrf_snapshot"])
+            elif not _ldrf_replay(job):
+                changes["last_checked_at"] = func.clock_timestamp()
         if job["source_id"] and job["kind"] != "offer_quote":
-            await conn.execute(
-                update(sources).where(sources.c.id == job["source_id"]).values(**changes)
-            )
+            target = update(sources).where(sources.c.id == job["source_id"])
+            if "ldrf_revision" in job.get("parameters", {}):
+                target = target.where(
+                    sources.c.revision == job["parameters"]["ldrf_revision"],
+                    sources.c.adapter == "ldrf",
+                )
+            await conn.execute(target.values(**changes))
         await log(
             conn,
             "price_import" if job["kind"] in {"refresh", "upload"} else job["kind"],
@@ -847,6 +1142,15 @@ class JobRepository:
                     )
                     if await self.discard_obsolete_listing(conn, source, job):
                         continue
+                if (
+                    _ldrf_source(source) or "ldrf_revision" in job["parameters"]
+                ) and not _ldrf_local(job["parameters"]):
+                    await self.finish(
+                        conn,
+                        job,
+                        error="Обработка ТД ЛД прервана до сохранения полного снимка. Нужен ручной запуск.",
+                    )
+                    continue
                 if job["attempts"] >= 3 and (
                     not job["parameters"].get("listing")
                     or source

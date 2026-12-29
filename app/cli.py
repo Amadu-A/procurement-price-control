@@ -14,7 +14,13 @@ from uuid import UUID, uuid4
 from app import term_cli
 from app.application.vi_openapi import BASE, profile
 from app.composition.container import Container
-from app.infrastructure.database import adl_registration, catalog_review, currencies, fiztech
+from app.infrastructure.database import (
+    adl_registration,
+    catalog_review,
+    currencies,
+    fiztech,
+    ldrf_registration,
+)
 from app.infrastructure.database.characteristics import backfill, inventory
 from app.infrastructure.database.conflict_review import apply_source_updates
 from app.infrastructure.messaging import check
@@ -47,7 +53,7 @@ async def configure_supplier_profiles(container: Container) -> None:
     for ident in await container.catalog.online_source_ids():
         source = await container.catalog.get_source(ident)
         if (
-            source["adapter"] in {"fiztech", "adl"}
+            source["adapter"] in {"fiztech", "adl", "ldrf"}
             or source["adapter"] in container.listing_adapters
         ):
             continue
@@ -79,6 +85,20 @@ async def execute(args) -> int:
                     request=args.action == "request",
                 )
             )
+            return 0
+        if args.command == "ldrf":
+            if args.action == "register":
+                output(
+                    await ldrf_registration.register(
+                        container.jobs, settings.supplier_timezone, start=not args.no_start
+                    )
+                )
+            elif args.action in {"accept", "rollback"}:
+                output(
+                    {"job_id": await ldrf_registration.replay(container, args.action, args.ident)}
+                )
+            else:
+                output(await ldrf_registration.status(container.jobs))
             return 0
         await container.terms.pin()
         if args.command == "catalog-review":
@@ -262,6 +282,13 @@ def main() -> int:
     cbr = modes.add_parser("cbr", help="Курсы ЦБ на московскую дату")
     cbr.add_argument("action", choices=("status", "request"))
     cbr.add_argument("--day", type=date.fromisoformat)
+    ldrf = modes.add_parser("ldrf").add_subparsers(dest="action", required=True)
+    ldrf.add_parser("status")
+    ldrf.add_parser("register").add_argument(
+        "--no-start", action="store_true", help="Зарегистрировать ЛД без немедленного экспорта"
+    )
+    ldrf.add_parser("accept").add_argument("ident", type=UUID, metavar="job_id")
+    ldrf.add_parser("rollback").add_argument("ident", type=UUID, metavar="price_list_id")
     adl = modes.add_parser("adl")
     adl.add_argument(
         "action",

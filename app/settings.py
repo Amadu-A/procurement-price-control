@@ -100,6 +100,9 @@ class Settings(BaseSettings):
     operator_password: SecretStr
     session_secret: SecretStr
     supplier_credentials_key: SecretStr = SecretStr("")
+    ldrf_openapi_token: SecretStr = Field(default=SecretStr(""), repr=False, exclude=True)
+    ldrf_max_bytes: int = Field(default=32 * 1024**3, gt=0, le=32 * 1024**3)
+    ldrf_read_timeout_seconds: int = Field(default=330, ge=300, le=330)
     vi_openapi_token: SecretStr = SecretStr("")
     vi_catalog_timeout_seconds: int = Field(default=7200, ge=900, le=21600)
     vi_openapi_rpm: int = Field(default=75, ge=1, le=75)

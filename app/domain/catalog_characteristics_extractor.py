@@ -9,6 +9,7 @@ from app.domain.catalog_dimensions import combine
 from app.domain.catalog_enrichment import input_hash, model_row, read_answer, tag
 from app.domain.catalog_validation import reconcile
 from app.domain.characteristics import dictionary
+from app.domain.ldrf_identity import needs_review, supplied_fact, supplied_values, title_facts
 from app.domain.specification_grounding import valid_shape
 from app.domain.terms import area_for
 
@@ -262,6 +263,24 @@ def extract(row: dict, proposals: list, item: dict) -> tuple[list, list]:
                     search_reason="Назначение диаметра не указано",
                 )
                 selected[triplet(f)] = f
+    if item.get("ldrf"):
+        # Не оставляем общий разбор «Ду150» и «Ру2» рядом с полной цитатой.
+        explicit = list(title_facts(own["name"]))
+        selected = {
+            key: f
+            for key, f in selected.items()
+            if not any(
+                f["name"] == full["name"] and (f.get("evidence") or "") in full["evidence"]
+                for full in explicit
+            )
+        }
+        area = area_for(own["name"])
+        supplied = supplied_values(own.get("supplied", []), area) if explicit else set()
+        for field in explicit:
+            fact = tag(field, area)
+            if supplied_fact(field, supplied, area):
+                fact.update(usage=["search"], search_reason="Подтверждено свойствами ЛД")
+            selected[triplet(field)] = fact
     return [
         dict(f, original_name=f.get("original_name") or f["name"]) for f in selected.values()
     ], issues
@@ -508,6 +527,10 @@ def prepare(row, item, model):
     fields = item["fields"]
     old = item.get("previous") or {}
     missing = gaps(fields)
+    if item.get("ldrf"):
+        missing.update(f["name"].lower() for f in title_facts(fields["name"]))
+        if needs_review(fields["name"]):
+            missing.add("text")
     if _same_input(item) and not old.get("incomplete") and old.get("facts"):
         facts, issues = extract(row, [], item)
         if facts:

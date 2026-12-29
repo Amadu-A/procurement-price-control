@@ -400,6 +400,12 @@ class Publisher:
         else:
             plan, old = await self.identity.plan(conn, incoming, source)
         facts = {key[1]: context["_identity"] for key, _, context in incoming}
+        if source.get("adapter") == "ldrf":
+            totals["ldrf_reasons"] = dict(
+                Counter(f["_ldrf_reason"] for f in facts.values() if f.get("_ldrf_reason"))
+            )
+            if plan.previous or plan.redirects:
+                raise SourceFormatError("ЛД · запрещено перемещение прежних предложений")
         total = len(facts) + len(historical)
         totals.update(
             unique_codes=total,
@@ -516,6 +522,22 @@ class Publisher:
                 totals["disabled_items"] = await self.disable_missing(
                     conn, source["id"], links, vi=source["kind"] == "openapi"
                 )
+                if source.get("adapter") == "ldrf":
+                    missing = await conn.execute(
+                        update(offers)
+                        .where(
+                            offers.c.source_id == source["id"],
+                            offers.c.source_item_key.not_in(
+                                select(observations.c.source_item_key).where(
+                                    observations.c.price_list_id == price_id
+                                )
+                            ),
+                        )
+                        .values(
+                            source_details={"ldrf": True, "absence_reason": "absent_from_snapshot"}
+                        )
+                    )
+                    totals["absent_from_snapshot"] = missing.rowcount
             if public:
                 affected.update(await successors(conn, source["id"], price_id, previous_id))
             await supersede(conn, source, links)
@@ -654,6 +676,17 @@ class Publisher:
             }
             if row.get("source_details") or source["config"].get("parser") == "gazovik_xlsx":
                 offer_values["source_details"] = row.get("source_details")
+            if source.get("adapter") == "ldrf":
+                available = val["is_available_in_source"]
+                offer_values["is_available_in_source"] = available
+                offer_values["source_details"] = {
+                    "ldrf": True,
+                    "absence_reason": None
+                    if available
+                    else "empty_stocks"
+                    if not row["raw"]["warehouseStocks"]
+                    else "zero_stocks",
+                }
             supplement = row.get("vi_state")
             if source["kind"] == "openapi":
                 offer_values.update(vi_state=supplement)

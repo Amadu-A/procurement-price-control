@@ -15,6 +15,7 @@
             <div class="catalog-list-quote">
               {% if item.amount is not none %}<strong class="catalog-amount">{{ amount(item.amount,item.currency) }}</strong>{% endif %}
               <span class="catalog-price-label">{% if row.display_prices|length > 1 %}{{ item.supplier_name }} · {% endif %}{{ item.label }}</span>
+              {% if item.unconfirmed_price_unit %}<span class="muted">Единица цены не подтверждена</span>{% endif %}
             </div>
           {% endfor %}
         {% else %}<span class="muted">Цена не указана</span>{% endif %}

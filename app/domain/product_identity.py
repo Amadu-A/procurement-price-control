@@ -12,6 +12,7 @@ from itertools import combinations, product
 from app.domain.catalog import normalized
 from app.domain.dreno import inlet
 from app.domain.ld_fittings import fitting_conflict, ld_marking, normalize_ld, valve_medium
+from app.domain.ldrf_identity import ldrf_conflict, technical_identity
 from app.domain.rosma_identity import rosma_brand, rosma_code, rosma_conflict
 from app.domain.rotorica import tool_model
 from app.domain.source_conflicts import distinct_size, identity_measures, measure_conflict
@@ -144,6 +145,12 @@ def known(values: Mapping) -> dict[str, str]:
         if signature := supplied_signature(values["param"]):
             result["configuration_key"] = signature
     result.update(identity_measures(values))
+    if values.get("_ldrf"):
+        result.update(
+            (k, v) for k, v in values.items() if k.startswith("_ldrf") and k != "_ldrf_reason"
+        )
+    elif values.get("ldrf") or values.get("ldrf_peer"):
+        result.update(technical_identity(values))
     if "brand" not in result:
         for section in reversed(values.get("category_path") or []):
             match = _BRAND_SECTION.fullmatch(section) if isinstance(section, str) else None
@@ -222,6 +229,10 @@ def differences(left: Evidence, right: Evidence) -> dict[str, tuple[str, str]]:
 
 def conflict(left: Evidence, right: Evidence) -> str | None:
     """Возвращает первый известный конфликт, пропуская отсутствующие признаки."""
+    if reason := ldrf_conflict(left.values, right.values):
+        return reason
+    if left.values.get("_ldrf") == right.values.get("_ldrf") == "source":
+        return "ldrf_distinct_ids"
     if ("dreno_inlet" in left.values) != ("dreno_inlet" in right.values):
         # Неполное обозначение B4 не позволяет выбрать вход даже при одном кандидате.
         return "insufficient_evidence"

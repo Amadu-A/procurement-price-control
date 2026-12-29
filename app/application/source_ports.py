@@ -15,6 +15,10 @@ class SourceFormatError(ValueError):
         self.http_status = http_status
 
 
+class LdrfReview(SourceFormatError):
+    """Формат корректен, но изменение покрытия ЛД требует решения оператора."""
+
+
 class SourceAccessError(ValueError):
     """Получение данных источника не завершилось."""
 

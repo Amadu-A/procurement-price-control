@@ -4,6 +4,7 @@
 from decimal import Decimal
 from html import unescape
 
+from app.domain import ldrf_pricing
 from app.domain.catalog import fingerprint
 from app.domain.pricing import applies
 from app.domain.specification_decisions import mapper_issues
@@ -142,7 +143,7 @@ def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
         if quote
         else offer.get("price_date") or offer.get("catalog_seen") or offer.get("created_at")
     )
-    return dict(
+    result = dict(
         price_date=seen.isoformat()[:10]
         if seen and (quote or not offer.get("undated_price"))
         else None,
@@ -151,6 +152,15 @@ def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
         supplier_unit=mass_pack(offer) or label,
         source_type="openapi_products" if quote else "price_list",
     )
+    if terms.get("ldrf"):
+        title = ldrf_pricing.LABELS[terms["selected"]]
+        result.update(
+            price_date=offer["price_date"].isoformat() if offer.get("price_date") else None,
+            supplier_unit=None if terms.get("unconfirmed_price_unit") else label,
+            source_description=f"{title} — {offer['supplier_name']}",
+            warnings=[title],
+        )
+    return result
 
 
 def technical_key(offer: dict) -> str:
@@ -233,6 +243,14 @@ def menu_order(variants: list[dict], selected: str | None) -> list[dict]:
 
 def _variant(row, pid, check, offer, rules, context, origin, chosen):
     reasons = []
+    terms = offer.get("source_terms") or {}
+    if (
+        terms.get("ldrf")
+        and terms.get("selected") in {"moc", "retail"}
+        and check.get("pricing_eligibility", "automatic") == "automatic"
+        and check.get("accepted")
+    ):
+        check = dict(check, pricing_eligibility="reference_only")
     if offer.get("vi_unconfirmed"):
         check = dict(
             check,

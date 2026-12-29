@@ -1,13 +1,11 @@
 # app/infrastructure/sources/vseinstrumenti/catalog_parser.py
 """Потоковый разбор московской YML-выгрузки ВсеИнструменты.ру."""
 
-import json
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
-from tempfile import TemporaryFile
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
 from zlib import error as ZlibError
 
@@ -16,6 +14,7 @@ from lxml import etree
 from app.application.source_ports import SourceFormatError, SourcePriceList
 from app.application.vi_openapi import catalog_price
 from app.domain.rotorica import tool_model, xml_correction
+from app.infrastructure.sources.disk_rows import DiskRows
 
 VERSION = "vi-openapi-yml/4"
 MAX_ZIP = 1024**3
@@ -25,26 +24,6 @@ _PROLOG = re.compile(
     rb'^\s*(?:<\?xml\s+[^?<>]{1,200}\?>\s*)?(?:<!DOCTYPE\s+yml_catalog\s+SYSTEM\s+"shops\.dtd"\s*>\s*)?<yml_catalog[\s>]'
 )
 _SKU = re.compile(r"[0-9]{1,18}")
-
-
-class DiskRows:
-    """Повторное последовательное чтение строк без удержания исходного каталога в памяти."""
-
-    def __init__(self, directory: Path) -> None:
-        self.file = TemporaryFile(dir=directory, mode="w+b")
-
-    def append(self, row: dict) -> None:
-        self.file.write(
-            json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
-            + b"\n"
-        )
-
-    def __iter__(self) -> Iterator[dict]:
-        self.file.seek(0)
-        return (json.loads(line) for line in self.file)
-
-    def close(self) -> None:
-        self.file.close()
 
 
 @contextmanager

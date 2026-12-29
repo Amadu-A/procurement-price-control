@@ -18,7 +18,7 @@ from pydantic import BeforeValidator
 from app.application.supplier_enrichment import supplier_url
 from app.domain.catalog import normalized
 from app.domain.characteristics import NUM, RANGE
-from app.domain.source_schedule import PETROVICH
+from app.domain.source_schedule import PETROVICH, schedule_timezone
 from app.domain.specification_prices import money as rounded_money
 from app.presentation.catalog_api import c
 from app.presentation.onec_kit import build_sha, package
@@ -325,6 +325,9 @@ def _series_result(source: dict, job: dict | None) -> dict:
     elif status in ("failed", "cancelled") or source.get("last_error"):
         message = "Ошибка обновления" if status != "cancelled" else "Остановлено"
         status = "failed"
+    elif source.get("adapter") == "ldrf" and not source.get("accepted_at"):
+        message = "Прайс не принят" if source.get("connection_checked_at") else "Не проверено"
+        status = None
     elif status == "succeeded" or source.get("accepted_at"):
         status = "succeeded"
         if progress.get("unchanged_file") or progress.get("not_modified"):
@@ -355,18 +358,23 @@ async def suppliers(request: Request, q: str = Query("", max_length=240)):
     connections = {}
     if rows:
         sources = await catalog.source_list(supplier_ids=[row["id"] for row in rows])
-        managed = [s for s in sources if s.get("adapter") in {"fiztech", "adl"}]
+        managed = [s for s in sources if s.get("adapter") in {"fiztech", "adl", "ldrf"}]
         if managed:
             latest = await catalog.latest_source_jobs([s["id"] for s in managed])
             jobs = {job["source_id"]: job for job in latest}
             for source in managed:
                 source["result"] = _series_result(source, jobs.get(source["id"]))
+                if source["adapter"] == "ldrf":
+                    source["clock_zone"] = schedule_timezone(
+                        source, c(request).settings.supplier_timezone
+                    )
                 if source["adapter"] == "adl":
                     progress = (jobs.get(source["id"]) or {}).get("progress") or {}
                     source["result"]["series"] = progress.get("series") or []
             for row in rows:
                 owned = [s for s in managed if s["supplier_id"] == row["id"]]
                 row["adl"] = next((s for s in owned if s["adapter"] == "adl"), None)
+                row["ldrf"] = next((s for s in owned if s["adapter"] == "ldrf"), None)
                 series = [s for s in owned if s["adapter"] == "fiztech"]
                 if series:
                     row["fiztech"] = {
@@ -393,14 +401,14 @@ async def suppliers(request: Request, q: str = Query("", max_length=240)):
 
 
 @router.get("/prices")
-async def prices(request: Request):
+async def prices(request: Request, source_id: UUID | None = None):
     catalog = c(request).catalog
     operator = request.session.get("operator")
     owners = await catalog.supplier_choices() if operator else []
     sources = await catalog.source_choices() if operator else []
     # Запуск обхода доступен в карточке. Отдельные прайсы того же поставщика остаются здесь.
-    managed = {r["supplier_id"] for r in sources if r.get("parser") == PETROVICH}
-    choices = [r for r in sources if r.get("parser") != PETROVICH]
+    managed = {r["supplier_id"] for r in sources if r.get("parser") in {PETROVICH, "ldrf"}}
+    choices = [r for r in sources if r.get("parser") not in {PETROVICH, "ldrf"}]
     managed.difference_update(r["supplier_id"] for r in choices)
     return page(
         request,
@@ -408,7 +416,8 @@ async def prices(request: Request):
         "Прайсы",
         suppliers=[r for r in owners if r["id"] not in managed],
         sources=choices,
-        jobs=await catalog.job_list(),
+        source_id=source_id,
+        jobs=await catalog.job_list(source_id=source_id) if source_id else await catalog.job_list(),
     )
 
 

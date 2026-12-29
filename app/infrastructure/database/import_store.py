@@ -5,7 +5,7 @@ import asyncio
 import shutil
 from pathlib import Path
 from time import monotonic
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from sqlalchemy import delete, func, insert, select, update
 
@@ -19,6 +19,7 @@ from app.infrastructure.database.characteristics import (
 from app.infrastructure.database.fiztech import saved
 from app.infrastructure.database.imports import Publisher, item_key, latest, verify_snapshot
 from app.infrastructure.database.jobs import Conflict, JobRepository
+from app.infrastructure.database.ldrf_snapshot import previous_ldrf, verify_ldrf
 from app.infrastructure.database.product_identity import catalog_lock
 from app.infrastructure.database.rashwork_offers import CATALOG
 from app.infrastructure.database.schema import (
@@ -263,6 +264,21 @@ class ImportStore:
             if same_file and not report.get("published_on"):
                 report["published_on"] = previous["summary"].get("published_on")
             rollback = False
+            ldrf = source.get("adapter") == "ldrf"
+            if ldrf:
+                # Тот же ассортимент может вернуться после одного или нескольких изменений.
+                prior_sha = None
+                rollback = job["actor"] == "ldrf-rollback"
+                if rollback:
+                    target = await previous_ldrf(
+                        conn, source["id"], UUID(job["parameters"]["ldrf_rollback"]), file.sha256
+                    )
+                elif (
+                    previous
+                    and previous["summary"].get("semantic_sha256")
+                    == parsed.counts["semantic_sha256"]
+                ):
+                    same_file = True
             if source["adapter"] == "fiztech" and previous:
                 rollback = job["actor"] == "fiztech-rollback"
                 if rollback or job["actor"] == "fiztech-reparse":
@@ -303,7 +319,15 @@ class ImportStore:
                     listing_counts=parsed.counts if listing else None,
                 )
                 return
-            retained = {} if listing else await self.retained_identity(conn, previous, parsed)
+            if ldrf:
+                approved = (
+                    job["actor"] == "ldrf-accept" and job["parameters"].get("ldrf_approved") is True
+                )
+                retained = await verify_ldrf(
+                    conn, source, parsed, previous, approved=rollback or approved
+                )
+            else:
+                retained = {} if listing else await self.retained_identity(conn, previous, parsed)
             if same_file:
                 await self.verify_reprocessed_keys(conn, previous, parsed)
             elif previous and (old_key := previous["summary"].get("key_profile_hash")):
@@ -313,7 +337,8 @@ class ImportStore:
                     raise SourceFormatError(
                         "Новые правила ключей меняют существующий ассортимент источника"
                     )
-            verify_snapshot(parsed, source, previous, retained)
+            if not ldrf:
+                verify_snapshot(parsed, source, previous, retained)
             price_id = uuid4()
             original = previous if same_file else target if rollback else {}
             validator = {
