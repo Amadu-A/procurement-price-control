@@ -276,3 +276,53 @@ async def test_invalid_or_incomplete_catalog_samples_are_rejected(fault):
     sample = CatalogSample(fault)
     with pytest.raises(SearchUnavailable):
         await embedding_compatibility.verify_catalog(sample, sample, sample.name, sample.dimension)
+
+
+class ApproximateSample(CatalogSample):
+    """Два маршрута приближённого поиска, одна и та же первая точка."""
+
+    async def call(self, method, path, body):
+        if path.endswith("/scroll"):
+            return await super().call(method, path, body)
+        assert path == f"/collections/{self.name}/points" and method == "POST"
+        assert body["with_vector"] and not body["with_payload"]
+        if self.fault == "incomplete":
+            return []
+        result = []
+        for key in body["ids"]:
+            v = self.vector(0)
+            if key != self.ids[0]:
+                v[64] = 0.0
+                v[65] = -0.8 if UUID(key).int < 2**64 + 500 else 0.8
+            result.append(dict(id=key, vector=v))
+        return result
+
+    async def embed(self, texts):
+        result = await super().embed(texts)
+        if self.fault == "different" and self.texts[texts[0]] == 0:
+            result[0][65] = 0.01
+        return result
+
+    async def search(self, name, vectors, top_k):
+        rows = await super().search(name, vectors, top_k)
+        if self.queried == len(rows):
+            for i in range(3 if self.fault == "multiple" else 1):
+                row = rows[len(rows) // 2 + i]
+                row[1:] = [(str(UUID(int=2**64 + 600 + j)), 0.7) for j in range(49)]
+        return rows
+
+
+async def test_single_approximation_outlier_needs_same_exact_neighbors():
+    sample = ApproximateSample()
+    result = await embedding_compatibility.verify_catalog(
+        sample, sample, sample.name, sample.dimension
+    )
+    assert result["reranked"] == 1
+    assert result["worst50"] == 1 / 50 and result["top50"] < 1
+
+
+@pytest.mark.parametrize("fault", ["multiple", "incomplete", "different"])
+async def test_approximation_cannot_conceal_changed_neighbors(fault):
+    sample = ApproximateSample(fault)
+    with pytest.raises(SearchUnavailable):
+        await embedding_compatibility.verify_catalog(sample, sample, sample.name, sample.dimension)

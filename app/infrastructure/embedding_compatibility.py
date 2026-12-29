@@ -32,6 +32,26 @@ def _ids(hits: list) -> list:
     return ids
 
 
+async def _rerank(index, name, ids, old, new, dimension):
+    """Отделяем погрешность приближённого обхода от смены пространства векторов."""
+    scored = {}
+    for group in batched(sorted(ids), 32):
+        points = await index.call(
+            "POST",
+            f"/collections/{name}/points",
+            dict(ids=list(group), with_payload=False, with_vector=True),
+        )
+        for item in points:
+            scored[item["id"]] = tuple(
+                cosine(query, item["vector"], dimension) for query in (old, new)
+            )
+    if scored.keys() != ids:
+        raise SearchUnavailable("Неполная выборка для точного сравнения соседей")
+    a, b = (sorted(ids, key=lambda uid: (-scored[uid][n], uid))[:_DEPTH] for n in (0, 1))
+    if a[0] != b[0] or len(set(a).intersection(b)) / _DEPTH < 0.95:
+        raise SearchUnavailable("Не совпала точная выдача на объединении соседей")
+
+
 async def _window(index, models, name, dimension, offset, seen):
     result = await index.call(
         "POST",
@@ -63,24 +83,37 @@ async def _window(index, models, name, dimension, offset, seen):
         raise SearchUnavailable(f"Различаются полные векторы товаров (min={min(similarity):.6f})")
     hits = await index.search(name, old + new, _DEPTH)
     pairs = zip(similarity, hits[:_BATCH], hits[_BATCH:], strict=True)
-    for score, first, second in pairs:
+    for i, (score, first, second) in enumerate(pairs):
         a, b = _ids(first), _ids(second)
+        overlap = len(set(a).intersection(b)) / _DEPTH
+        outlier = None
+        if overlap < 0.70:
+            if a[0] != b[0]:
+                raise SearchUnavailable("Изменился лучший результат в расходящихся выдачах")
+            outlier = (set(a).union(b), old[i], new[i])
         yield (
             score,
             a[0] == b[0],
             len(set(a[:10]).intersection(b[:10])) / 10,
-            len(set(a).intersection(b)) / _DEPTH,
+            overlap,
+            outlier,
         )
 
 
 async def verify_catalog(index, models, name: str, dimension: int) -> dict:
     """Чтение из 16 частей пространства UUID, без записи в базу или индекс."""
-    seen, rows = set(), []
+    seen, rows, outliers = set(), [], []
     try:
         for i in range(_WINDOWS):
             start = str(UUID(int=((2 * i + 1) << 127) // _WINDOWS))
             async for row in _window(index, models, name, dimension, start, seen):
-                rows.append(row)
+                rows.append(row[:-1])
+                if row[-1]:
+                    outliers.append(row[-1])
+                    if len(outliers) > 2:
+                        raise SearchUnavailable("Систематическое расхождение выдачи индекса")
+        for ids, old, new in outliers:
+            await _rerank(index, name, ids, old, new, dimension)
     except (KeyError, TypeError, OverflowError, ValueError, IndexError) as exc:
         raise SearchUnavailable("Неверный формат контрольной выборки индекса") from exc
     scores, first, ten, fifty = zip(*rows, strict=True)
@@ -92,6 +125,7 @@ async def verify_catalog(index, models, name: str, dimension: int) -> dict:
         top10=sum(ten) / len(rows),
         top50=sum(fifty) / len(rows),
         worst50=min(fifty),
+        reranked=len(outliers),
         low=sum(s < 0.999 for s in scores),
     )
     if (
@@ -100,7 +134,6 @@ async def verify_catalog(index, models, name: str, dimension: int) -> dict:
         or stats["top1"] < 0.95
         or stats["top10"] < 0.95
         or stats["top50"] < 0.97
-        or stats["worst50"] < 0.70
     ):
         raise SearchUnavailable(f"Не подтверждена совместимость поиска по товарам {stats}")
     return stats
