@@ -160,7 +160,9 @@ async def test_first_stock_schedules_extraction_once_and_preserves_it_on_reprici
 
 async def test_joint_elbow_and_isolated_bore_across_revisions(db, tmp_path):
     app, conn = db
-    pid, pride = await incumbent(conn, "ЛД ПРАЙД", NAME, ELBOW)
+    pid, pride = await incumbent(
+        conn, "ЛД ПРАЙД", NAME, ELBOW, params=[dict(name="Материал корпуса", value="Латунь")]
+    )
     _, santech = await incumbent(conn, "Сантехкомплект", NAME + " " + ELBOW, "A-12", pid)
     different, _ = await incumbent(
         conn,
@@ -204,6 +206,7 @@ async def test_joint_elbow_and_isolated_bore_across_revisions(db, tmp_path):
                     [
                         dict(name="Номинальный диаметр, DN", value="15"),
                         dict(name="Тип резьбы", value="Внутренняя"),
+                        dict(name="Материал корпуса", value="Латунь ЛС59-1"),
                     ],
                 )
             )

@@ -163,6 +163,8 @@ def _measurements(label: str, value: str, unit: str, area: str) -> Iterator[tupl
     if role == "control":
         text = text.removeprefix("с ")
         text = _CONTROLS.get(text, text)
+        if text == "ручное с редуктором":
+            text = "редуктор"
     if role == "thread":
         styles = {"внутренняя": "вр", "наружная": "нр", "внешняя": "нр"}
         parts = [styles.get(s, s) for s in re.split(r"\s*/\s*", text)]
@@ -196,6 +198,15 @@ def technical_identity(values: Mapping) -> dict[str, str]:
         result["_ldrf_ambiguous_sku"] = "yes"
     conflicts = []
     for key, options in sorted(found.items()):
+        # У тройника API перечисляет два типа резьбы, название — три конца по порядку.
+        if key == "thread" and len(options) == 2:
+            short, full = sorted(options, key=len)
+            if (
+                len(short.split("/")) == 2
+                and len(full.split("/")) == 3
+                and set(short.split("/")) == set(full.split("/")) == {"вр", "нр"}
+            ):
+                options = {full}
         if len(options) == 1:
             result["_ldrf_" + key] = next(iter(options))
         else:
@@ -229,6 +240,11 @@ def ldrf_conflict(left: Mapping, right: Mapping) -> str | None:
                 return "ldrf_valve_medium"
     for key in a:
         if key.startswith("_ldrf_") and b.get(key) and a[key] != b[key]:
+            if key in {"_ldrf_body", "_ldrf_material"}:
+                # Неуказанная марка латуни не противоречит явной. Две разные марки — конфликт.
+                base, detailed = sorted((a[key], b[key]), key=len)
+                if base == "латунь" and re.fullmatch(r"латунь л[а-я]*\d+(?:-\d+)*", detailed):
+                    continue
             return key[1:]
     if a.get("_ldrf_pending") or b.get("_ldrf_pending"):
         return "ldrf_unresolved_parameters"

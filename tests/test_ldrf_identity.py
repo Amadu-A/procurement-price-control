@@ -143,6 +143,39 @@ def test_ldrf_conflicts_only_against_confirmed_roles(title, params, reason):
     assert len(group_products({1: own, 2: peer}).members) == (2 if reason else 1)
 
 
+def test_ldrf_grade_is_additional_evidence():
+    def elbow(material, direct):
+        return Evidence.from_values(
+            dict(
+                name="Угольник латунный DN15 ВР/ВР",
+                brand="LD",
+                article="LD.65.512.15",
+                ldrf=direct,
+                ldrf_peer=not direct,
+                param=[dict(name="Материал корпуса", value=material)],
+            ),
+            1 if direct else 2,
+        )
+
+    own = elbow("Латунь ЛС59-1", True)
+    peer = elbow("Латунь", False)
+    assert conflict(own, peer) is None and conflict(peer, own) is None
+    assert len(group_products({1: own, 2: peer}).members) == 1
+    for different in ("Латунь Л63", "Сталь 20", "Латунь ЛС59-2"):
+        assert conflict(own, elbow(different, False)) == "ldrf_body"
+
+
+def test_ldrf_complementary_technical_labels():
+    _, facts, _ = incoming(source(), params=[dict(name="Управление", value="Ручное с редуктором")])
+    assert facts["_ldrf_control"] == "редуктор"
+    _, facts, _ = incoming(
+        source(),
+        name="Тройник ВР/НР/ВР",
+        params=[dict(name="Тип резьбы", value="Внутренняя/Наружная")],
+    )
+    assert facts["_ldrf_thread"] == "вр/нр/вр"
+
+
 def test_ldrf_incompatible_api_and_name():
     params = [*PARAMS, dict(name="Ду", value="150/100"), dict(name="PN", value="25")]
     _, facts, _ = incoming(source(), params=params)
