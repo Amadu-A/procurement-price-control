@@ -30,12 +30,12 @@ async def process(container: Container, message, tasks=None) -> None:
         if claimed is None:
             return
         job, source = claimed
-        if job["kind"] in {"spec_pricing", "product_index"}:
+        if job["kind"] == "product_index":
+            await run_index(container, job)
+            return
+        if job["kind"] == "spec_pricing":
             try:
-                operation = (
-                    container.spec_pricing if job["kind"] == "spec_pricing" else container.indexing
-                )
-                await operation.execute(job)
+                await container.spec_pricing.execute(job)
             except Conflict:
                 # При отмене или смене аренды прежний исполнитель утрачивает право публикации.
                 return
@@ -65,6 +65,24 @@ async def process(container: Container, message, tasks=None) -> None:
                 tasks.create_task(run_listing(container, job, source))
             return
         await run_import(container, job, source)
+
+
+async def run_index(container: Container, job: dict) -> None:
+    """Фиксировать сбой полной сборки и синхронизации, пока аренда принадлежит нам."""
+    try:
+        await container.indexing.execute(job)
+    except Conflict:
+        return
+    except Exception as exc:
+        logger.warning("Индексация %s прервана (%s)", job["id"], type(exc).__name__)
+        temporary = isinstance(exc, SearchUnavailable)
+        detail = (
+            str(exc) if temporary or isinstance(exc, ValueError) else "Внутренняя ошибка индексации"
+        )
+        try:
+            await container.spec_jobs.index_error(job, detail, retryable=temporary)
+        except Conflict:
+            return
 
 
 async def run_listing(container, job, source):
@@ -167,6 +185,24 @@ async def maintain_listings(container: Container) -> None:
         await asyncio.sleep(60)
 
 
+async def schedule_index_sync(container: Container) -> None:
+    """После любого исхода полной сборки снова доставляем накопившиеся изменения."""
+    if not await container.spec_catalog.changes(1) or await container.spec_jobs.latest_index(
+        active=True
+    ):
+        return
+    try:
+        if await container.vectors.alias_target(container.vectors.alias):
+            await container.spec_jobs.create(
+                "scheduler", "product_index", {"mode": "sync"}, None, ""
+            )
+    except Conflict:
+        # Между проверкой и постановкой могли зарегистрировать или возобновить полную сборку.
+        return
+    except SearchUnavailable:
+        logger.warning("Синхронизация индекса отложена до следующей проверки Qdrant")
+
+
 async def dispatch(container: Container, channel) -> None:
     async def send(ident, kind):
         await publish(channel, ident, kind)
@@ -186,16 +222,7 @@ async def dispatch(container: Container, channel) -> None:
             for ident in await container.spec_jobs.expired(cutoff_spec):
                 await container.spec_documents.discard(ident)
                 await container.spec_jobs.mark_expired(ident)
-            if await container.spec_catalog.changes(
-                1
-            ) and not await container.spec_jobs.latest_index(active=True):
-                try:
-                    if await container.vectors.alias_target(container.vectors.alias):
-                        await container.spec_jobs.create(
-                            "scheduler", "product_index", {"mode": "sync"}, None, ""
-                        )
-                except (SearchUnavailable, Conflict):
-                    pass
+            await schedule_index_sync(container)
             last_cleanup = now
             cutoff = datetime.now(UTC) - timedelta(hours=container.settings.staging_retention_hours)
             for path in container.storage.path("staging").glob("*.xlsx"):

@@ -4,11 +4,11 @@
 import re
 from collections import defaultdict
 from contextlib import nullcontext
-from datetime import date, datetime
+from datetime import date
 from functools import wraps
 from uuid import UUID
 
-from sqlalchemy import case, delete, func, literal, or_, select, text, true, tuple_, union_all
+from sqlalchemy import case, func, literal, or_, select, true, union_all
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 
@@ -32,6 +32,7 @@ from app.infrastructure.database.catalog import (
     undated_price,
 )
 from app.infrastructure.database.fiztech import thermometer_products
+from app.infrastructure.database.index_delivery import IndexDelivery
 from app.infrastructure.database.schema import (
     index_changes,
     manufacturers,
@@ -238,7 +239,7 @@ def _adl_item_name():
     return case((sources.c.adapter == "adl", technical))
 
 
-class SpecificationCatalog:
+class SpecificationCatalog(IndexDelivery):
     def __init__(self, engine, agreements):
         self.engine = engine
         self.agreements = agreements
@@ -690,34 +691,3 @@ class SpecificationCatalog:
                 ),
                 await conn.scalar(select(func.count()).select_from(index_changes)),
             )
-
-    async def changes(self, limit):
-        async with self.engine.connect() as conn:
-            return (
-                await conn.execute(
-                    select(index_changes).order_by(index_changes.c.product_id).limit(limit)
-                )
-            ).all()
-
-    async def publish_if_complete(self, vectors, target, alias):
-        async with self.engine.begin() as conn:
-            # Снимок и переключение согласуются с транзакциями импорта и объединения.
-            await conn.execute(text("LOCK TABLE products, supplier_offers IN SHARE MODE"))
-            if await conn.scalar(select(index_changes.c.product_id).limit(1)):
-                return False
-            count = await conn.scalar(
-                select(func.count()).select_from(products).where(products.c.archived_at.is_(None))
-            )
-            if count != await vectors.count(target):
-                raise ValueError("Количество точек отличается от числа действующих товаров")
-            await vectors.switch(alias, target)
-            return True
-
-    async def acknowledge(self, values: list[tuple[UUID, datetime]]):
-        if values:
-            async with self.engine.begin() as conn:
-                await conn.execute(
-                    delete(index_changes).where(
-                        tuple_(index_changes.c.product_id, index_changes.c.changed_at).in_(values)
-                    )
-                )

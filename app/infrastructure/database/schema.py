@@ -230,6 +230,43 @@ index_changes = Table(
     Column(
         "changed_at", DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
     ),
+    Column("version", Uuid, nullable=False, server_default=func.gen_random_uuid()),
+    Column(
+        "first_changed_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.clock_timestamp(),
+    ),
+)
+Index("ix_index_fifo", index_changes.c.changed_at, index_changes.c.product_id)
+index_builds = Table(
+    "product_index_builds",
+    metadata,
+    Column("job_id", Uuid, primary_key=True),
+    Column("target", Text, unique=True, nullable=False),
+    Column("previous", Text),
+    Column("pending", BigInteger, nullable=False),
+    Column(
+        "started_at", DateTime(timezone=True), nullable=False, server_default=func.clock_timestamp()
+    ),
+    Column("published_at", DateTime(timezone=True)),
+)
+index_journal = Table(
+    "product_index_journal",
+    metadata,
+    Column("product_id", Uuid, primary_key=True),
+    Column("version", Uuid, nullable=False),
+    Column("changed_at", DateTime(timezone=True), nullable=False),
+    Column("first_changed_at", DateTime(timezone=True), nullable=False),
+    Column("delivered_to", Uuid, ForeignKey("product_index_builds.job_id")),
+    Column("delivered_at", DateTime(timezone=True)),
+    Column("synced_at", DateTime(timezone=True)),
+)
+Index(
+    "ix_index_journal_delivery",
+    index_journal.c.delivered_to,
+    index_journal.c.changed_at,
+    index_journal.c.product_id,
 )
 
 enrichment_items = Table(

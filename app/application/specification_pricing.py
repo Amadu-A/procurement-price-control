@@ -30,6 +30,9 @@ from app.domain.specification_review import EMPTY
 from app.domain.specification_selection import combine, name_input
 from app.domain.specification_variants import compare, shortlist
 
+LOCAL_SEARCH = "Векторный поиск недоступен. Использован локальный каталог"
+CATALOG_FAILURE = "Поиск по наименованию выполнен не полностью. Сохранены проверенные варианты"
+
 
 def matched_products(match):
     """Карточки, оценки и допустимые предложения одного технически подтверждённого изделия."""
@@ -251,8 +254,22 @@ class SpecificationPricing:
         state.pop("supplier_checks", None)
         total = len(rows)
 
-        async def stage(name, processed=0):
-            await self.jobs.pulse(job, stage=name, processed=processed, total=total)
+        notices = {}
+        search_mode = None
+
+        def warning():
+            return " · ".join(notices.values()) or None
+
+        async def stage(name, processed=0, reading=None):
+            await self.jobs.pulse(
+                job,
+                stage=name,
+                processed=processed,
+                total=total,
+                warning=warning(),
+                search_mode=search_mode,
+                search_collection=reading,
+            )
 
         async def persist():
             await self.documents.save_checkpoint(job, state)
@@ -359,24 +376,39 @@ class SpecificationPricing:
                 by_query[search_key(r)].append(r)
             else:
                 combine(r, features[k], matched.get(k), [], None)
-        warning = state.get("article_error")
+        if state.get("article_error"):
+            notices["article"] = state["article_error"]
         targets = [groups[key][0] for key in by_query]
         if targets and options["names"]:
             try:
                 collection, complete = await self.vectors.current()
-                if not complete:
-                    warning = (
-                        "Поиск по неполному тестовому индексу"
-                        if collection
-                        else "Индекс для поиска по наименованию ещё не построен"
-                    )
-                if collection:
-                    await self.vectors.verify(collection, await self.names.models.identity())
             except (SearchUnavailable, TimeoutError):
+                collection, complete = None, False
+                notices["vector"] = LOCAL_SEARCH
+            if collection and complete:
+                # Инвентаризация учитывает чтение уже на этапе сверки модели.
+                await stage("Проверка поискового индекса", reading=collection)
+                try:
+                    await self.vectors.verify(collection, await self.names.models.identity())
+                except (SearchUnavailable, TimeoutError):
+                    collection = None
+                    notices["vector"] = LOCAL_SEARCH
+            else:
+                # Тестовая выборка не определяет доступность рабочего поиска.
                 collection = None
-                warning = "Векторный поиск недоступен. Использован локальный каталог"
+                notices.setdefault("vector", "Нет полного индекса. Использован локальный каталог")
+            search_mode = "semantic" if collection else "local"
             if "semantic" not in state or state.get("collection") != collection:
+                # После переключения алиаса сохраняем факты, цены и проверку артикула,
+                # но не смешиваем соседей из разных физических коллекций.
                 state.update(collection=collection, semantic={})
+            else:
+                for k in list(state["semantic"]):
+                    if cache[k].get("catalog_error") or (
+                        collection and cache[k].get("vector_error")
+                    ):
+                        # Повторяем только неполные строки при возобновлении задания.
+                        del state["semantic"][k]
 
             async def search_progress():
                 pending = sum(
@@ -384,7 +416,9 @@ class SpecificationPricing:
                     for group in by_query.values()
                     if str(group[0]["row_id"]) not in state["semantic"]
                 )
-                await stage("Поиск по наименованиям", total - pending)
+                await stage(
+                    "Поиск по наименованиям", total - pending, collection if pending else None
+                )
 
             await search_progress()
             for offset in range(0, len(targets), self.s.spec_embedding_batch):
@@ -403,13 +437,26 @@ class SpecificationPricing:
                 try:
                     choices = await self.names.match(searches, inputs, collection)
                 except (SearchUnavailable, TimeoutError):
-                    warning = "Поиск по наименованию недоступен. Сохранены результаты по артикулу"
                     choices = {}
                     for found in inputs.values():
                         found["catalog_error"] = True
+                if any(found.get("vector_error") for found in inputs.values()):
+                    # Один отказ переводит оставшиеся пакеты в локальный режим.
+                    # Уже завершённые пакеты сохраняют фактические каналы поиска.
+                    search_mode = "mixed" if state["semantic"] else "local"
+                    notices["vector"] = (
+                        "Векторный поиск прерван. Для оставшихся строк использован локальный каталог"
+                        if search_mode == "mixed"
+                        else LOCAL_SEARCH
+                    )
+                    collection = None
+                if any(found.get("catalog_error") for found in inputs.values()):
+                    notices["catalog"] = CATALOG_FAILURE
                 for r in part:
                     k = str(r["row_id"])
                     props, found = cache[k], inputs[k]
+                    if not collection:
+                        found["vector_error"] = True
                     for field in (
                         "channels",
                         "expanded_groups",
@@ -421,15 +468,16 @@ class SpecificationPricing:
                         if field in found:
                             props[field] = found[field]
                     props.setdefault("query", {}).update(found.get("query", {}))
+                    # Совместная проверка иногда дополняет решение по артикулу
+                    # конфликтом. При смене индекса пересматриваем его заново.
+                    if "original_article_decision" in props:
+                        props["article_decision"] = props.pop("original_article_decision")
+                    before = dict(props.get("article_decision") or {})
                     choices[k] = combine(
                         r, props, matched.get(k), found.get("candidates", []), choices.get(k)
                     )
-                if any(cache.get(str(r["row_id"]), {}).get("vector_error") for r in part):
-                    warning = "Векторный поиск недоступен. Использован локальный каталог"
-                if any(inputs[str(r["row_id"])].get("catalog_error") for r in part):
-                    warning = (
-                        "Расширение поиска в каталоге недоступно. Сохранены проверенные варианты"
-                    )
+                    if before and props["article_decision"] != before:
+                        props["original_article_decision"] = before
                 state["semantic"].update(
                     {str(r["row_id"]): choices.get(str(r["row_id"])) for r in part}
                 )
@@ -445,8 +493,6 @@ class SpecificationPricing:
                         matched.pop(rk, None)
                     if k not in cache:
                         reasons[r["row_id"]] = "Извлечение обязательных признаков не подтверждено"
-        if state.get("article_error") and warning != state["article_error"]:
-            warning = " · ".join(filter(None, (state["article_error"], warning)))
         ids = {pid for choice in matched.values() for pid, _, _ in matched_products(choice)}
         variants = {key: shortlist(v) for key, v in state.get("features", {}).items()}
         ids.update(pid for pairs in variants.values() for pid, _ in pairs)
@@ -487,7 +533,7 @@ class SpecificationPricing:
             rules,
             context,
             reasons,
-            warning,
+            warning(),
             signature,
             state,
         )
@@ -502,6 +548,8 @@ class SpecificationPricing:
                 if fields := selected.get((pid, price["offer_id"])):
                     price.update(fields, product_card_url=f"{origin}/?product={pid}")
         doc["pricing_summary"] = dict(
+            search_mode=search_mode,
+            warning=warning(),
             budget=bool(options.get("budget")),
             reference_count=references,
             currency=options["comparison_currency"],
@@ -751,5 +799,18 @@ class SpecificationPricing:
                     summary["priced"] += 1
                     summary["unknown_vat_priced"] += "unknown_vat" in price["estimation_reasons"]
                     export_rows.append(price)
+            if extraction.get("catalog_error"):
+                price["search_warning"] = CATALOG_FAILURE
+            elif extraction.get("vector_error"):
+                price["search_warning"] = LOCAL_SEARCH
+            elif state.get("article_error"):
+                price["search_warning"] = state["article_error"]
+            if price.get("search_warning") and price["status"] == "not_found":
+                if price["match_status"] == "conflict" or price["variants"]:
+                    price["reason"] = " · ".join(
+                        filter(None, (price["search_warning"], price["reason"]))
+                    )
+                else:
+                    price["reason"] = price["search_warning"]
             item["pricing"] = price
         return summary, export_rows, main_total, reference_total, references

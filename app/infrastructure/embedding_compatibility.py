@@ -7,6 +7,9 @@ from uuid import UUID
 
 from app.application.product_indexing import index_text
 from app.application.specification_name_matching import SearchUnavailable
+from app.domain.catalog import fingerprint
+from app.infrastructure.embedding_reference import PROBES as PROBES
+from app.infrastructure.embedding_reference import unit
 
 _WINDOWS = 16
 _BATCH = 16
@@ -14,15 +17,7 @@ _DEPTH = 50
 
 
 def cosine(a: list, b: list, dimension: int) -> float:
-    if len(a) != dimension or len(b) != dimension:
-        raise SearchUnavailable("Размерность контрольных векторов не совпала")
-    norm = math.hypot(*a) * math.hypot(*b)
-    if not norm or not math.isfinite(norm):
-        raise SearchUnavailable("Некорректная норма контрольного вектора")
-    value = sum(x * y for x, y in zip(a, b, strict=True)) / norm
-    if not math.isfinite(value):
-        raise SearchUnavailable("Некорректное сходство контрольных векторов")
-    return value
+    return sum(x * y for x, y in zip(unit(a, dimension), unit(b, dimension), strict=True))
 
 
 def _ids(hits: list) -> list:
@@ -69,7 +64,8 @@ async def _window(index, models, name, dimension, offset, seen):
             or not key
             or card["product_id"] != key
             or not card["name"]
-            or not card["fingerprint"]
+            or card["fingerprint"]
+            != fingerprint({k: v for k, v in card.items() if k != "fingerprint"})
         ):
             raise SearchUnavailable("Нарушена целостность контрольной выборки")
         seen.add(key)

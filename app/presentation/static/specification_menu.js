@@ -158,11 +158,13 @@ export function reviewRow(row, navigate, open, controls) {
         const available = values.length || (!controls?.frozen && !web && (manual || v));
         const trigger = available ? action("", "spec-choice__trigger") : element("span");
         const desc = element("span");
-        const text = v?.product_name || (cleared ? "Без цены" : !web ? "Нет предложений" :
+        const emptyLocal = row.search_warning ? "Поиск ограничен" : "Нет предложений";
+        const text = v?.product_name || (cleared ? "Без цены" : !web ? emptyLocal :
             pending ? progress : !row.web_status ? "Не проверялось" : "Подходящих предложений нет");
         const detail = v ? [v.supplier_name, v.product_article || v.product_mpn || v.supplier_sku,
             !values.length && v.reason].filter(Boolean).join(" · ") :
-            cleared ? "" : web ? row.web_reason?.replace(/^Подходящих предложений нет\.?\s*/, "") : row.legacy_hint || row.reason;
+            cleared ? "" : web ? row.web_reason?.replace(/^Подходящих предложений нет\.?\s*/, "") :
+                row.search_warning ? row.reason || row.search_warning : row.legacy_hint || row.reason;
         desc.append(element(v ? "strong" : "span", text));
         if (detail && detail!==text) desc.append(element("small",detail));
         trigger.dataset.quality=flag(v);

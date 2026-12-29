@@ -453,6 +453,13 @@ def totals(rows: list[dict], state: dict, baseline: dict) -> dict:
     snapshot = state.get("currency_snapshot") or baseline.get("currency_snapshot")
     return dict(
         **({"currency_snapshot": snapshot} if snapshot else {}),
+        # У прежних заданий предупреждение было только в progress, но не в файле.
+        # При утверждении обе проекции должны дать один и тот же снимок итогов.
+        **(
+            dict(search_mode=baseline["search_mode"], warning=baseline.get("warning"))
+            if "search_mode" in baseline
+            else {}
+        ),
         budget=baseline["budget"],
         currency=baseline["currency"],
         total=len(rows),
@@ -555,6 +562,7 @@ def present(row: dict, state: dict) -> dict:
             display["display_offer"] = estimate
     return {k: row[k] for k in ("row_id", "excel_row", "name", "quantity", "unit")} | dict(
         article_note=row.get("article_note"),
+        search_warning=row["automatic"].get("search_warning"),
         automatic_offer_id=row["automatic"]["offer_id"],
         selected_offer_id=p["offer_id"],
         selected_offer_version_id=p["offer_version_id"],

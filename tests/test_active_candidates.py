@@ -24,27 +24,28 @@ postgres = pytest.mark.skipif(
 async def test_refill_only_incomplete_rows_and_keep_scores():
     settings = SimpleNamespace(spec_top_k=2, spec_qdrant_url="", spec_index_alias="test")
     vectors = ProductVectors(settings)
+    a, b, c, old, gone = (str(UUID(int=n)) for n in range(1, 6))
 
     def page(*ids):
         return {"points": [{"id": pid, "score": score} for pid, score in ids]}
 
     vectors.call = AsyncMock(
         side_effect=[
-            [page(("a", 0.9), ("b", 0.8)), page(("old", 0.95), ("c", 0.8))],
-            [page(("c", 0.8), ("gone", 0.7), ("a", 0.6), ("b", 0.5))],
+            [page((a, 0.9), (b, 0.8)), page((old, 0.95), (c, 0.8))],
+            [page((c, 0.8), (gone, 0.7), (a, 0.6), (b, 0.5))],
         ]
     )
     catalog = SimpleNamespace(
-        cards=AsyncMock(side_effect=lambda ids, structured: {k: {} for k in ids & {"a", "b", "c"}})
+        cards=AsyncMock(side_effect=lambda ids, structured: {k: {} for k in ids & {a, b, c}})
     )
     service = SpecificationNames(None, vectors, catalog, settings)
     ranked = [[], []]
     await service._active_vectors("test", [[1], [2]], {}, ranked)
-    assert ranked == [[("a", 0.9), ("b", 0.8)], [("c", 0.8), ("a", 0.6)]]
+    assert ranked == [[(a, 0.9), (b, 0.8)], [(c, 0.8), (a, 0.6)]]
     assert vectors.call.await_args.args[-1]["searches"] == [
         {"query": [2], "offset": 2, "limit": 4, "with_payload": False}
     ]
-    assert catalog.cards.await_args.args[0] == {"gone"}
+    assert catalog.cards.await_args.args[0] == {gone}
 
 
 @pytest.mark.parametrize("repeat", [False, True])

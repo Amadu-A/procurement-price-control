@@ -8,16 +8,56 @@ const form = document.querySelector("#spec-upload");
 const settings = document.querySelector("#product-index");
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+function age(seconds) {
+    if (seconds == null) return "—";
+    const n = Math.max(0, Math.floor(seconds));
+    if (n < 60) return n + " с";
+    if (n < 3600) return Math.floor(n / 60) + " мин " + n % 60 + " с";
+    return Math.floor(n / 3600) + " ч " + Math.floor(n % 3600 / 60) + " мин";
+}
+
+function jobProgress(status, job) {
+    const labels = {running:"Выполняется", queued:"В очереди", succeeded:"Завершено", failed:"Ошибка", cancelled:"Отменено"};
+    const kinds = {full:"Полная сборка", sample:"Тестовая сборка", sync:"Синхронизация"};
+    const parts = [kinds[job?.mode], labels[status]];
+    if (job?.stage && job.stage !== labels[status]) parts.push(job.stage);
+    if (job?.total != null) {
+        parts.push("обработано " + (job.processed ?? 0).toLocaleString("ru-RU") + " из " + job.total.toLocaleString("ru-RU"));
+    }
+    if (job?.embedded != null) parts.push("векторов " + job.embedded.toLocaleString("ru-RU"));
+    if (job?.verified != null) parts.push("проверено " + job.verified.toLocaleString("ru-RU"));
+    return parts.filter(Boolean).join(" · ") || "—";
+}
+
 async function indexStatus() {
     const status = await api(root + "/index");
-    if (form) document.querySelector("#spec-index-hint").textContent = status.complete ? "" : status.state + ". Точный поиск доступен.";
+    if (form) {
+        const hint = document.querySelector("#spec-index-hint");
+        hint.textContent = status.mode === "local"
+            ? ["Поиск по наименованию ограничен локальным каталогом. Поиск по артикулу доступен.", status.reason || status.state].filter(Boolean).join(" ")
+            : status.complete ? "" : status.state;
+    }
     if (settings) {
-        const values = {...status, last_sync: status.last_sync ? new Date(status.last_sync).toLocaleString("ru-RU") : "—"};
-        for (const field of settings.querySelectorAll("[data-index]")) field.textContent = values[field.dataset.index];
+        const available = value => value == null ? "Не проверено" : value ? "Доступен" : "Недоступен";
+        const values = {
+            ...status,
+            mode: {semantic:"Семантический и локальный", local:"Локальный каталог"}[status.mode],
+            qdrant_available: available(status.qdrant_available),
+            embedding_available: available(status.embedding_available),
+            compatible: status.compatible == null ? "Не проверена" : status.compatible ? "Совместимы" : "Несовместимы",
+            pending_seconds: status.pending === 0 ? "Очередь пуста" : age(status.pending_seconds),
+            job: jobProgress(status.job_status, status.job)
+        };
+        for (const key of ["last_sync", "checked_at", "oldest_pending_at"]) {
+            if (status[key]) values[key] = new Date(status[key]).toLocaleString("ru-RU", {timeZone:"UTC"}) + " UTC";
+        }
+        for (const field of settings.querySelectorAll("[data-index]")) {
+            const value = values[field.dataset.index];
+            field.textContent = typeof value === "number" ? value.toLocaleString("ru-RU") : value || "—";
+        }
         const running = ["running", "queued"].includes(status.job_status);
         settings.querySelector("button").disabled = running;
-        const job = status.job || {};
-        settings.querySelector("output").textContent = running ? (job.stage + " · " + job.processed + " из " + job.total) : status.last_error || "";
+        message(settings, "");
         if (running) setTimeout(() => indexStatus().catch(e => message(settings,e.message,true)), 3000);
     }
 }
@@ -76,6 +116,7 @@ if (form) {
                 const data = await api(root + "/" + id);
                 const p = data.progress;
                 progress.querySelector("[data-stage]").textContent = [p.stage, (p.processed || 0) + " из " + (p.total || 0)].join(" · ");
+                progress.querySelector("[data-warning]").textContent = p.warning || "";
                 progress.querySelector("progress").max = p.total || 1;
                 progress.querySelector("progress").value = p.processed || 0;
                 if (data.status === "succeeded") {

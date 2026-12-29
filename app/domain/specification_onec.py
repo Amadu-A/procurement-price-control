@@ -68,6 +68,8 @@ def reason_code(p, details, extraction):
         return "unconfirmed"
     if extraction.get("status") == "error" and not extraction.get("requirements"):
         return "extraction_failed"
+    if p.get("search_warning"):
+        return "source_failed"
     return "not_found"
 
 
@@ -75,7 +77,7 @@ def enrich(doc):
     """Фиксирует производные поля рядом с тарифом, не пересчитывает скидки и итоги."""
     summary = doc["pricing_summary"]
     exact = 0
-    warnings = []
+    warnings = [summary["warning"]] if summary.get("warning") else []
     for item in doc["items"]:
         src = item.get("source", item)
         p = item["pricing"]

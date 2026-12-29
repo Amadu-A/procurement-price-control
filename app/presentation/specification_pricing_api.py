@@ -7,7 +7,17 @@ from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -140,6 +150,7 @@ async def job_view(container, job):
             status = "failed" if failed else "running"
             error = state.get("publication_error") if failed else None
             progress = {
+                **{k: progress[k] for k in ("warning", "search_mode") if k in progress},
                 "stage": error
                 or web.get("paused")
                 or ("Формирование результата" if web_completed(state) else "Поиск в интернете"),
@@ -261,8 +272,9 @@ async def import_json(
     return await submit(request, who, "specification.json", bytes(data), params, key)
 
 
-@router.get("/index")
-async def index_status(request: Request, who: Owner):
+@router.get("/index", summary="Состояние поиска, совместимость и доставка изменений каталога")
+async def index_status(request: Request, response: Response, who: Owner):
+    response.headers["Cache-Control"] = "private, no-store"
     return await c(request).indexing.status()
 
 

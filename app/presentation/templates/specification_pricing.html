@@ -77,12 +77,13 @@
       <small id="spec-web-hint" class="muted" hidden>Платный поиск отправит в Kimi полные наименования отобранных позиций, артикулы, бренды, регион, количество и единицы измерения.</small>
       <button type="button" class="button" data-online-start hidden title="Запустить платный поиск для всех позиций текущей спецификации">Сравнить все позиции в интернете</button>
     </div>
-    <div id="spec-index-hint" class="muted"></div>
+    <div id="spec-index-hint" role="status"></div>
     <button type="submit" class="button button--primary" disabled>Заполнить цены</button>
     <output data-message aria-live="polite"></output>
   </form>
   <section id="spec-progress" class="panel spec-results" hidden aria-live="polite">
     <h2>Обработка спецификации</h2><p data-stage></p><progress value="0" max="1"></progress>
+    <p data-warning></p>
     <button type="button" class="button" data-cancel>Отменить обработку</button>
   </section>
   <section id="spec-result" class="panel spec-results" hidden aria-live="polite">
@@ -93,7 +94,7 @@
     <div class="spec-results__ratio"><progress data-ratio value="0" max="1"></progress><strong data-percent></strong></div>
     <p class="muted" data-estimates hidden></p>
     <details class="spec-methods"><summary>Способы сопоставления</summary>По артикулу — <span data-stat="by_article"></span> · По наименованию — <span data-stat="by_name"></span></details>
-    <p class="muted" data-warning></p>
+    <p data-warning></p>
   </section>
   <section id="spec-characteristics" class="panel spec-results" hidden>
     <header class="spec-section-head"><h2>Извлечённые характеристики</h2><button type="button" data-copy title="Скопировать характеристики всех позиций в формате JSON">⧉ JSON</button></header>

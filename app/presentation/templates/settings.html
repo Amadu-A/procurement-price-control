@@ -35,14 +35,28 @@
   </form></dialog>
 </section>
 <script type="module" src="/static/terms.js"></script>
-<form class="panel form settings" id="product-index">
-  <h2>Поиск товаров</h2>
-  <dl><dt>Состояние Qdrant</dt><dd data-index="state">Загрузка…</dd>
-  <dt>Действующих товаров</dt><dd data-index="active">—</dd>
-  <dt>Проиндексировано</dt><dd data-index="indexed">—</dd>
-  <dt>Ожидают обновления</dt><dd data-index="pending">—</dd>
-  <dt>Последняя синхронизация</dt><dd data-index="last_sync">—</dd></dl>
-  <button class="button" type="submit" title="Построить полную коллекцию в фоне и переключить поиск после проверки">Построить полный индекс</button>
+<form class="panel form settings" id="product-index" aria-labelledby="product-index-heading">
+  <h2 id="product-index-heading">Поиск товаров</h2>
+  <dl>
+    <div><dt>Режим поиска</dt><dd data-index="mode" role="status">Загрузка…</dd></div>
+    <div><dt>Состояние индекса</dt><dd data-index="state">—</dd></div>
+    <div><dt>Qdrant</dt><dd data-index="qdrant_available">—</dd></div>
+    <div><dt>Embedding</dt><dd data-index="embedding_available">—</dd></div>
+    <div><dt>Совместимость модели с индексом</dt><dd data-index="compatible">—</dd></div>
+    <div><dt>Причина ограничения</dt><dd data-index="reason">—</dd></div>
+    <div><dt>Активная коллекция</dt><dd data-index="collection">—</dd></div>
+    <div><dt>Точки в коллекции</dt><dd data-index="indexed">—</dd></div>
+    <div><dt>Ожидаемые карточки</dt><dd data-index="active">—</dd></div>
+    <div><dt>Ожидают обновления</dt><dd data-index="pending">—</dd></div>
+    <div><dt>Возраст очереди</dt><dd data-index="pending_seconds">—</dd></div>
+    <div><dt>Самое раннее изменение</dt><dd data-index="oldest_pending_at">—</dd></div>
+    <div><dt>UUID ожидающей карточки</dt><dd data-index="oldest_pending_id">—</dd></div>
+    <div><dt>Успешная синхронизация активного индекса</dt><dd data-index="last_sync">—</dd></div>
+    <div><dt>Последняя ошибка</dt><dd data-index="last_error">—</dd></div>
+    <div><dt>Время проверки</dt><dd data-index="checked_at">—</dd></div>
+    <div><dt>Задание</dt><dd data-index="job" role="status">—</dd></div>
+  </dl>
+  <button class="button" type="submit" disabled title="Построить полную коллекцию в фоне и переключить поиск после проверки">Построить полный индекс</button>
   <output data-message aria-live="polite"></output>
 </form>
 <script type="module" src="/static/specification.js"></script>

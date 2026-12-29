@@ -62,6 +62,10 @@ details[open]>.card__summary::after{transform:rotate(90deg)}
 .table-scroll{overflow-x:auto}
 .settings div{display:grid;grid-template-columns:minmax(8rem,1fr) 1.5fr;border-bottom:1px solid var(--border);padding:.35rem}
 .settings dd{margin:0}
+#product-index dl{margin:0}
+#product-index dd{overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#product-index dt{color:var(--muted);padding-right:.55rem}
+@media(max-width:40rem){#product-index div{grid-template-columns:1fr}}
 @media(max-width:40rem){.card__summary,.card--agreement{grid-template-columns:1fr}.card__actions{justify-items:start}.record{grid-template-columns:1rem minmax(0,1fr) auto}.record [data-progress]{grid-column:2/-1}.record .badge{grid-row:1;grid-column:3}.data-table th,.data-table td{padding:.35rem}.data-table .data-table__end{min-width:7rem}}
 .catalog-meta{display:flex;flex-wrap:wrap;gap:.15rem .8rem;margin-top:.18rem;color:var(--muted);font-size:.83rem}
 .catalog-meta b{color:var(--text);font-weight:500}

@@ -294,6 +294,10 @@ class SpecificationNames:
                     vectors = await self.models.embed(texts)
                     await self._active_vectors(collection, vectors, cards, ranked)
                 except (SearchUnavailable, TimeoutError):
+                    # Отказ на дозагрузке не должен оставлять случайную часть top-k
+                    # в ранжировании, которое теперь опирается на локальный каталог.
+                    ranked = [[] for _ in selected]
+                    collection = None
                     for row in selected:
                         features[str(row["row_id"])]["vector_error"] = True
             try:

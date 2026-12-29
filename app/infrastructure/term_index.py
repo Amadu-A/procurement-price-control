@@ -6,9 +6,12 @@ from uuid import uuid4
 
 from sqlalchemy import text
 
+from app.application.specification_name_matching import SearchUnavailable
 from app.domain.characteristics import dictionary
 from app.domain.terms import key
 from app.infrastructure.database.term_registry import dump, state
+from app.infrastructure.embedding_compatibility import cosine
+from app.infrastructure.embedding_reference import modern
 from app.infrastructure.specification_search import ProductVectors
 
 FORMAT = 101
@@ -29,11 +32,56 @@ def payload(t, d):
 
 
 class TermIndex(ProductVectors):
+    preparation = FORMAT
+
     def __init__(self, registry, models, settings):
         super().__init__(settings)
         self.alias = settings.characteristic_index_alias
         self.s, self.registry, self.models = settings, registry, models
         self.engine = registry.engine
+
+    def _configured_alias(self):
+        return self.settings.characteristic_index_alias
+
+    async def _verify_legacy(self, name: str, size: int) -> dict:
+        """Для старого словаря воспроизводим входы из его собственных написаний."""
+        rows = await self.call(
+            "POST",
+            f"/collections/{name}/points/scroll",
+            dict(limit=64, with_payload=["spelling"], with_vector=True),
+        )
+        try:
+            points = rows["points"]
+            texts = [key(p["payload"]["spelling"]) for p in points]
+            if (
+                not all(texts)
+                or not texts
+                or len({p["id"] for p in points}) != len(points)
+                or len(points) < 64
+                and len(points) != await self.count(name)
+            ):
+                raise SearchUnavailable("Неполная контрольная выборка справочника")
+            vectors = []
+            for batch in batched(texts, min(64, self.s.characteristic_batch)):
+                vectors.extend(await self.models.embed(list(batch)))
+            scores = [
+                cosine(p["vector"], vector, size) for p, vector in zip(points, vectors, strict=True)
+            ]
+            mean = sum(scores) / len(scores)
+            if min(scores) < 0.995 or mean < 0.9995:
+                raise SearchUnavailable(
+                    "Численное расхождение векторов справочника "
+                    f"(min={min(scores):.6f}, mean={mean:.6f})"
+                )
+            hits = await self.lookup(name, vectors[:3])
+            for spelling, found in zip(texts[:3], hits, strict=True):
+                if not any(
+                    key(h["payload"]["spelling"]) == spelling and h["score"] > 0.98 for h in found
+                ):
+                    raise SearchUnavailable("Не прошла контрольная выдача справочника")
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise SearchUnavailable("Некорректный ответ при проверке справочника") from exc
+        return dict(checked=len(scores), minimum=min(scores), mean=mean, queries=len(hits))
 
     async def lookup(self, name, vectors, limit=15):
         body = dict(searches=[dict(query=v, limit=limit, with_payload=True) for v in vectors])
@@ -50,11 +98,17 @@ class TermIndex(ProductVectors):
             not name
             or header["build"]
             or header["indexed"] != dictionary().revision
-            or header["model"]["model"] != self.s.spec_embedding_model
-            or header["model"]["preparation"] != FORMAT
             or await self.alias_target(self.alias) != name
         ):
             raise RuntimeError("Индекс характеристик обновляется")
+        if header["model"]["model"] != self.s.spec_embedding_model:
+            raise SearchUnavailable("Изменилась модель Embedding справочника")
+        if header["model"]["preparation"] != FORMAT:
+            raise SearchUnavailable("Изменился формат подготовки справочника")
+        identity = dict(
+            await self.models.identity(), preparation=FORMAT, revision=header["indexed"]
+        )
+        await self.verify(name, identity)
         vectors = await self.models.embed(names)
         results = await self.lookup(name, vectors)
         short = [
@@ -98,7 +152,8 @@ class TermIndex(ProductVectors):
             try:
                 return await self.update(action)
             except Exception as exc:
-                await self.save(index_error=type(exc).__name__)
+                detail = str(exc) if isinstance(exc, SearchUnavailable) else type(exc).__name__
+                await self.save(index_error=detail[:500])
                 raise
             finally:
                 await conn.execute(text(f"SELECT pg_advisory_unlock({lock})"))
@@ -163,7 +218,12 @@ class TermIndex(ProductVectors):
             for removed in batched(sorted(changed.difference(points)), 128):
                 await self.remove(name, list(removed))
         for batch in batched(ids, self.s.characteristic_batch):
-            vectors = await self.models.embed([key(points[i].spelling) for i in batch])
+            texts = [key(points[i].spelling) for i in batch]
+            vectors = (
+                await self.models.embed_checked(texts, identity)
+                if modern(identity)
+                else await self.models.embed(texts)
+            )
             await self.upsert(
                 name,
                 [
@@ -183,7 +243,9 @@ class TermIndex(ProductVectors):
                 text("""UPDATE characteristic_registry SET collection=:name,previous=:previous,
                   indexed=revision,index_error=NULL,build=NULL,model=CAST(:data AS jsonb)"""),
                 dict(
-                    name=name, previous=old if name != old else h["previous"], data=dump(identity)
+                    name=name,
+                    previous=old if name != old else h["previous"],
+                    data=dump({k: v for k, v in identity.items() if k != "controls"}),
                 ),
             )
         return dict(
