@@ -497,7 +497,8 @@ class SpecificationCatalog:
                                             "sheet_profile": row["sheet_detail"]["profile"],
                                             "row_name": row["sheet_detail"]["name"],
                                         }
-                                        if row.get("sheet_detail")
+                                        if (row.get("sheet_detail") or {}).get("profile")
+                                        and row["sheet_detail"].get("name")
                                         else {}
                                     ),
                                     "sku": row["sku"],

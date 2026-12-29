@@ -165,6 +165,17 @@ async def test_duplicates_order_and_stock_only_update(published):
     assert await _counts(conn, sid) == (2, 2, 2)
 
 
+async def test_specification_stock_metadata_is_not_a_sheet(published):
+    c, _, _, first = published
+    pid = str(first.product_id)
+    cards = await c.spec_catalog.cards([pid], structured=True)
+    [fact] = cards[pid]["offer_facts"]
+    assert fact["id"] == str(first.offer_id)
+    assert "sheet_profile" not in fact and "row_name" not in fact
+    groups, _ = await c.spec_catalog.commercial([pid])
+    assert groups[pid][0]["source_terms"]["selected"] == "personal"
+
+
 async def test_loss_review_approval_return_and_rollback(published):
     c, conn, sid, first = published
     jid, lost = await _queue(c, conn, sid, _row([]))
@@ -178,6 +189,8 @@ async def test_loss_review_approval_return_and_rollback(published):
     await _run(c, await replay(c, "accept", jid))
     hidden = await _current(conn, sid)
     assert not hidden.visible and _stocks(hidden) == {}
+    assert not await c.spec_catalog.cards([str(first.product_id)], structured=True)
+    assert not (await c.spec_catalog.commercial([str(first.product_id)]))[0]
     assert await _counts(conn, sid) == (2, 2, 2)
     jid, _ = await _queue(c, conn, sid, _row([dict(WEST, availableQuantity=19)]))
     await _run(c, jid)
