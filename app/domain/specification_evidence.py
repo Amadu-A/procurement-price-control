@@ -12,6 +12,13 @@ from app.domain.valve_requirements import requirements as valve_requirements
 from app.domain.vzlet_ter import requirements as meter_requirements
 
 FIELDS = ("name", "article", "brand", "note")
+_PN_CONTINUATION = r"[.,]\d|\s*[/×хx–—-]\s*\d+(?!\d|\s*шт\b)"
+_PRESSURE = re.compile(
+    r"(?<!\w)(?P<dn>(?:Ду|DN)\s*(?P<diameter>\d+))?"
+    r"(?P<pn>(?:Ру|PN)\s*[:=]?\s*(?P<value>\d+(?:[.,]\d+)?)\s*(?P<unit>МПа|MPa|бар|bar))"
+    rf"(?![\w/]|{_PN_CONTINUATION})",
+    re.I,
+)
 _CABLE_LS = re.compile(
     r"(?<![\w-])(?P<family>[АК]?ВВГ|ППГЭ?|МКШ|ПуГП)[-‐‑–\s]*нг[-‐‑–\s]*(?:\((?P<category>[АAБBВCСДD])\)[-\s]*|(?P<bare>[АA])[-\s]*)?"
     r"(?P<class>FRLSLTx|FRLS|LSLTx|LS|FRHF|HF)(?![\w-])",
@@ -96,14 +103,28 @@ def designation_parts(value, kind):
 
 
 def interpreted(text: str, context: str):
-    return _interpret(dictionary(), text, context)
+    return _interpret(dictionary(), text, context, comparison=True)
 
 
 @lru_cache(maxsize=4096)
-def _interpret(d, text: str, context: str):
+def _interpret(d, text: str, context: str, *, comparison: bool):
     """Известные грамматики дают и значение, и конкретное место его происхождения."""
     result = list(valve_requirements(text, context))
-    flange_ranges = [m.span() for m in FLANGE.finditer(text)] if result else []
+    covered_pn = [m.span() for m in FLANGE.finditer(text)] if result else []
+    # Правило без единицы может остановиться на «Ру4» внутри «Ру4,0МПа».
+    # Полное обозначение нормализуем тем же словарём, что и свойство поставщика.
+    for m in _PRESSURE.finditer(text) if comparison else ():
+        if any(start <= m.start("pn") < end for start, end in covered_pn):
+            continue
+        covered_pn.append(m.span("pn"))
+        symbol = "МПа" if key(m["unit"]) in {"мпа", "mpa"} else "бар"
+        fact, issue = d.fact(d.roles["pn"], m["value"], symbol)
+        if not issue:
+            result.append((fact, m["pn"]))
+        if m["dn"]:
+            diameter, issue = d.fact(d.roles["dn"], m["diameter"])
+            if not issue:
+                result.append((diameter, m["dn"]))
     for parts, fragment in meter_requirements(text, context):
         fact, issue = d.fact(*parts)
         if not issue:
@@ -138,8 +159,9 @@ def _interpret(d, text: str, context: str):
         # Сохраняем исходную цитату и её смещения при нормализации тире.
         line = text.replace("—", "-").replace("‐", "-") if name == d.roles["standard"] else text
         for match in rule.finditer(line):
-            if name == d.roles["pn"] and any(
-                start <= match.start() < end for start, end in flange_ranges
+            if name == d.roles["pn"] and (
+                any(start <= match.start() < end for start, end in covered_pn)
+                or (comparison and re.match(_PN_CONTINUATION, line[match.end() :], re.I))
             ):
                 continue
             if name == d.roles["thread"] and (
@@ -254,11 +276,11 @@ def legal_name(value):
     return re.search(r"^\s*(?:ооо|зао|ао|оао|пао)\b", value or "", re.I)
 
 
-def parsed_fields(row):
+def parsed_fields(row, *, comparison=True):
+    d = dictionary()
     parsed = []
     for k in ("name", "note"):
-        parsed.extend(interpreted(row.get(k) or "", row["name"]))
-    d = dictionary()
+        parsed.extend(_interpret(d, row.get(k) or "", row["name"], comparison=comparison))
     if legal_name(row.get("brand", "")):
         field = row["brand"]
         parsed.append((d.fact(d.roles["organization"], field)[0], field))
@@ -269,7 +291,8 @@ def parsed_fields(row):
 
 
 def validate_row(row, proposals):
-    parsed = parsed_fields(row)
+    # В каталоге уточнение единиц и диагностику составных PN выполняет catalog_validation.
+    parsed = parsed_fields(row, comparison=False)
     d = dictionary()
     verified = {}
     errors = []
