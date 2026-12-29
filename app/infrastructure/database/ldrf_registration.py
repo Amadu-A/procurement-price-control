@@ -45,7 +45,9 @@ async def _owner(conn: AsyncConnection) -> UUID:
             suppliers.c.id.in_(linked),
             suppliers.c.name.op("~*")(name),
             suppliers.c.legal_name.op("~*")(name),
-            suppliers.c.website_url.op("~*")(site),
+            # Домен общий у торгового дома и ЛД ПРАЙД. Он выявляет заготовку
+            # без ИНН, но не делает другого продавца претендентом на этот прайс.
+            suppliers.c.website_url.op("~*")(site) & (func.coalesce(suppliers.c.inn, "") == ""),
         )
     )
     records = (await conn.execute(statement.with_for_update())).mappings().all()

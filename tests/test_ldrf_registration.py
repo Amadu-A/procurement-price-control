@@ -48,7 +48,12 @@ async def test_register_once_and_keep_pride_separate(db):
     other, old = uuid4(), uuid4()
     await conn.execute(
         insert(suppliers).values(
-            id=other, slug="pride", name="ООО «ЛД ПРАЙД»", inn="7449114775", kpp=KPP
+            id=other,
+            slug="pride",
+            name="ООО «ЛД ПРАЙД»",
+            inn="7449114775",
+            kpp=KPP,
+            website_url="https://лд.рф/",
         )
     )
     await conn.execute(
