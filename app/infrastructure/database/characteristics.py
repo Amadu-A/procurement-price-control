@@ -14,6 +14,7 @@ from sqlalchemy import text
 from app.domain.catalog_characteristics import compose, raw_parameters
 from app.domain.catalog_enrichment import merge_text_sources, tag, unclassified
 from app.domain.characteristics import NUM, dictionary
+from app.domain.dreno import supplement
 from app.domain.terms import area_for
 from app.domain.valve_requirements import SUPPLEMENT_VERSION
 from app.domain.xlsx_profile import EQUIPMENT_PROFILES, KFLEX_PROFILE, KPSR_PROFILE
@@ -40,8 +41,13 @@ def file_fields():
 
 
 def projection(column):
-    return f"""(SELECT jsonb_object_agg(e.key,e.value) FROM jsonb_each({column}) e
+    return f"""(SELECT jsonb_object_agg(e.key,CASE WHEN e.key='columns' THEN
+                jsonb_build_object('A',e.value->'A','B',e.value->'B','D',e.value->'D','E',e.value->'E')
+                ELSE e.value END) FROM jsonb_each({column}) e
         WHERE (e.key=ANY(CAST(:fields AS text[]))
+               OR (src.config->>'parser'='electropompa' AND {column}->>'brand'='DRENO'
+                   AND {column}->>'model'='B4' AND e.key IN
+                    ('brand','article','name','series','model','mpn','columns','row','sheet'))
                OR (e.key='unit' AND src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))))
           AND e.value NOT IN ('null'::jsonb,'[]'::jsonb,'{{}}'::jsonb,'\"\"'::jsonb))"""
 
@@ -105,7 +111,10 @@ async def read_sources(conn, args):
         )
     ).mappings():
         if row["raw"]:
-            groups[row["product_id"]].append(dict(row))
+            entry = dict(row)
+            if row["origin"] == "file" and "columns" in row["raw"]:
+                entry["raw"] = supplement(row["raw"])
+            groups[row["product_id"]].append(entry)
     return groups
 
 

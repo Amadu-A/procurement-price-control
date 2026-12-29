@@ -17,11 +17,12 @@ from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.composition.container import Container
 from app.domain import catalog_characteristics_extractor as catalog
 from app.domain.catalog import fingerprint, normalized
+from app.domain.dreno import inlet
 from app.domain.product_identity import Evidence, conflict
 from app.domain.rosma_identity import rosma_code, rosma_conflict
 from app.domain.rotorica import tool_model, xml_correction
 from app.infrastructure.database.catalog_review import identity, write_batch
-from app.infrastructure.database.characteristics import skip_retag
+from app.infrastructure.database.characteristics import file_fields, read_sources, skip_retag
 from app.infrastructure.database.enrichment_inputs import inputs
 from app.infrastructure.database.jobs import Conflict, log
 from app.infrastructure.database.product_identity import (
@@ -111,6 +112,7 @@ def _partition(group, item, records, plan, ids, before):
             "rosma_conflict:Модель",
             "ld_medium",
             "rotorica_tool",
+            "dreno_inlet",
         }
         if (same and reason) or (not same and reason not in allowed):
             raise Conflict(f"{group} — нет подтверждения распределения пары {x}, {y}")
@@ -338,6 +340,18 @@ async def _calculate(conn: AsyncConnection, selected: dict, lock: bool):
         conn, product_ids=scope, preview_identity=values
     )
     _validate(selected, records, plan, scope)
+    inlets = {k: v["article"] for k, v in values.items() if inlet(v)}
+    if inlets:
+        # Подтверждение входа по наблюдениям каждого предложения, включая исходный UUID.
+        sources = await read_sources(conn, {"ids": list(scope), "fields": file_fields()})
+        confirmed = {
+            entry["offer_id"]: entry["raw"]["variant_source"].get("article")
+            for group in sources.values()
+            for entry in group
+            if entry["raw"].get("variant_source")
+        }
+        if not inlets.items() <= confirmed.items():
+            raise Conflict("Не подтверждён артикул входного фланца DRENO в исходной книге")
     if any(UUID(member) not in plan.moves for member in articles):
         raise Conflict("Уточнение разрешено только для отделяемого предложения")
     aliases, changes = await _amendments(conn, selected, before, plan)

@@ -10,6 +10,7 @@ from functools import lru_cache
 from itertools import combinations, product
 
 from app.domain.catalog import normalized
+from app.domain.dreno import inlet
 from app.domain.ld_fittings import fitting_conflict, ld_marking, normalize_ld, valve_medium
 from app.domain.rosma_identity import rosma_brand, rosma_code, rosma_conflict
 from app.domain.rotorica import tool_model
@@ -36,7 +37,7 @@ FIELDS = (
     "kit",
 )
 CONSTRAINTS = FIELDS[2:]
-_COMPARISONS = (*CONSTRAINTS, "ld_medium")
+_COMPARISONS = (*CONSTRAINTS, "ld_medium", "dreno_inlet")
 _LIMIT = 96
 _TOKEN = re.compile(r"\w+|[^\w\s]|\s+")
 _PART = re.compile(r"[\w./+‐‑–-]")
@@ -175,6 +176,8 @@ class Evidence:
         normalize_ld(facts)
         if medium := valve_medium(facts):
             facts["ld_medium"] = medium[0]
+        if size := inlet(facts):
+            facts["dreno_inlet"] = size
         if facts.get("brand") and rosma_brand(facts["brand"]):
             facts["brand"] = "росма"
             for key in ("article", "mpn"):
@@ -219,6 +222,9 @@ def differences(left: Evidence, right: Evidence) -> dict[str, tuple[str, str]]:
 
 def conflict(left: Evidence, right: Evidence) -> str | None:
     """Возвращает первый известный конфликт, пропуская отсутствующие признаки."""
+    if ("dreno_inlet" in left.values) != ("dreno_inlet" in right.values):
+        # Неполное обозначение B4 не позволяет выбрать вход даже при одном кандидате.
+        return "insufficient_evidence"
     if distinct_size(left.values.get("name", ""), right.values.get("name", "")):
         return "size"
     if reason := measure_conflict(left.values, right.values):

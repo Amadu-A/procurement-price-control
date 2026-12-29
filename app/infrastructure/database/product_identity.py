@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from app.application.timing import timed
 from app.application.vi_openapi import ADAPTER, INN, KPP
 from app.domain.catalog import normalized
+from app.domain.dreno import inlet
 from app.domain.ld_fittings import ld_marking
 from app.domain.product_identity import (
     FIELDS,
@@ -725,6 +726,9 @@ def assign(
         key: (None if split else base.get(key)) or values.get(key)
         for key in ("name", "mpn", "unit", "manufacturer")
     }
+    if (split or not base) and (size := inlet(entries[ordered[0]].values)):
+        if all(inlet(entries[k].values) == size for k in ordered):
+            card["name"] = f"{card['name']} · вход {size}"
     for name in _ATTRS:
         if split:
             attrs.pop(name, None)
