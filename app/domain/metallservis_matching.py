@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from decimal import Decimal
 
+from app.domain.characteristics import decimal_text
 from app.domain.specification_characteristic_matching import canonical
 from app.domain.specification_quantities import unit
 
@@ -123,6 +124,22 @@ def _sizes(text: str, kind: str) -> tuple[dict, str]:
 def _with_size(match, sizes, role):
     sizes[role].add(Decimal(match[2]))
     return match[1] + " "
+
+
+def tube_filter(row: dict) -> list[dict]:
+    """Стенка в прайсе вынесена из названия. Ищем её вместе с сечением в той же строке."""
+    text = _text(" ".join([row.get("name") or "", row.get("note") or ""]))
+    kind = _KIND.search(text)
+    if not kind or kind[1] != "труба":
+        return []
+    sizes, _ = _sizes(text, "труба")
+    for fields in [(_DN, _WALL), (_OD, _WALL), ("Ширина", "Высота", _WALL)]:
+        if all(len(sizes.get(key, ())) == 1 for key in fields):
+            return [
+                dict(name=key, value=decimal_text(next(iter(sizes[key]))), unit="мм")
+                for key in fields
+            ]
+    return []
 
 
 def _tokens(text):

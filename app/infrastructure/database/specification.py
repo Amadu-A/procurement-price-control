@@ -375,6 +375,20 @@ class SpecificationCatalog(IndexDelivery):
                     hints=[h for _, group in plan for h in group],
                     facts=[],
                 )
+            if geometry := plan.get("metallservis_tube"):
+                # Не вытесняем обычную текстовую выдачу. У этого источника полное
+                # сечение хранится только в параметрах, в имени нет толщины стенки.
+                statements.append(
+                    select(literal(row_id), offers.c.product_id)
+                    .join_from(offers, sources, sources.c.id == offers.c.source_id)
+                    .where(
+                        sources.c.adapter == "metallservis",
+                        offers.c.is_available_in_source.is_(True),
+                        offers.c.current_version_id.is_not(None),
+                        offers.c.source_details["metallservis"]["series"].astext == "truby",
+                        offers.c.source_details["params"].contains(geometry),
+                    )
+                )
             if plan["anchors"]:
                 # Имена CTE уникальны в пределах UNION, независимо от адресов объектов SQLAlchemy.
                 slot = len(statements) % BATCH_QUERIES

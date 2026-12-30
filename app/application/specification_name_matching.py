@@ -6,6 +6,7 @@ from collections import defaultdict
 from time import monotonic
 
 from app.application.timing import timed
+from app.domain.metallservis_matching import tube_filter
 from app.domain.specification_candidates import search_terms
 from app.domain.specification_grounding import grounded, valid_shape
 from app.domain.specification_inputs import prepare
@@ -113,6 +114,8 @@ def query_text(row: dict, feature: dict) -> str:
 
 def search_plans(row: dict, feature: dict) -> dict:
     words = search_terms(row, feature["verified"])
+    if geometry := tube_filter(row):
+        words[1]["metallservis_tube"] = geometry
     # Для свободного текста не нужен отдельный запрос и не требуется расширять выборку.
     hints = words[1]["hints"]
     for fact in feature["characteristics"]:

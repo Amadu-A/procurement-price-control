@@ -11,6 +11,8 @@ import pytest
 from sqlalchemy import text
 
 from app.application.source_ports import SourceFormatError
+from app.application.specification_name_matching import search_plans
+from app.domain.specification_inputs import prepare
 from app.infrastructure.database.enrichment_inputs import next_products
 from app.infrastructure.database.metallservis_registration import register
 from app.infrastructure.sources.metallservis import edition, publication
@@ -106,3 +108,19 @@ async def test_original_publication_postgres(db, package, monkeypatch):
         "Г/К ОБЫЧ КАЧЕСТВА" in item["name"] and item["price_from"] is None
         for item in result["items"]
     )
+    plans = {}
+    for i, caption in enumerate(["Труба ВГП Ду15 стенка 2 мм", "Труба профильная 30x20x1,2 мм"]):
+        row = dict(row_id=i, name=caption, unit="теор.т" if not i else "т", quantity="2")
+        _, words = search_plans(row, prepare(row, []))[""]
+        plans[str(i)] = ([], dict(anchors=[], metallservis_tube=words["metallservis_tube"]))
+    hits = await c.spec_catalog.additional_candidates(plans)
+    assert hits["0"] and hits["1"] and not set(hits["0"]) & set(hits["1"])
+    for i in ("0", "1"):
+        cards = await c.spec_catalog.cards(hits[i], structured=True)
+        assert cards
+        for card in cards.values():
+            params = card["offer_facts"][0]["metallservis"]["params"]
+            assert all(
+                any(f.items() <= p.items() for p in params)
+                for f in plans[i][1]["metallservis_tube"]
+            )
