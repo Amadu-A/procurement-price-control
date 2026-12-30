@@ -54,6 +54,16 @@ document.addEventListener("toggle", async event => {
             if (row.source_terms?.price_date) {
                 parts.push("Цена на " + historyDate.format(new Date(row.source_terms.price_date + "T12:00:00")));
             }
+            const terms = row.source_terms;
+            if (terms?.newinex || terms?.oem_confirmed === false) {
+                if (terms.file_date) parts.push("Дата файла " + historyDate.format(new Date(terms.file_date + "T12:00:00")));
+                else if (terms.source_period) parts.push("Год файла " + terms.source_period);
+                if (terms.oem_price != null) {
+                    const unit = terms.oem_currency ?? row.currency;
+                    parts.push(["OEM", historyMoney.format(terms.oem_price), unit === "RUB" ? "₽" : unit].filter(Boolean).join(" "));
+                    parts.push("Условия применения не подтверждены");
+                } else parts.push("OEM не указана");
+            }
             const first = row.source_terms?.metallservis && quote.amount == null ? 0 : 1;
             for (const other of (row.prices || []).slice(first)) {
                 if (other.field === "price_without_vat" && quote.secondary != null) continue;

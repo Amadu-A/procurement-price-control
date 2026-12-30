@@ -401,6 +401,12 @@ def estimate(
             missing.append(str(error))
             known_price = price = None
             batch = purchase = None
+    if terms.get("newinex") and terms.get("retail_only"):
+        # У РРЦ есть техническая копия в listed_price для учёта прайсов.
+        # В закупочном плане показываем исходный тариф без стоимости заказа.
+        missing.append("РРЦ NEWINEX — ориентир. Закупочные условия не подтверждены")
+        basis_field, known_price, price = "retail_price", offer.get("retail_price"), None
+        batch = purchase = None
     if terms.get("cnp"):
         missing.append("Розничная цена CNP — ориентир. Закупочные условия не подтверждены")
         batch = purchase = None
@@ -512,7 +518,7 @@ def estimate(
         "price_basis": field if price is not None else None,
         "source_price": known_price,
         "commercial_price_type": basis_field
-        if valuation or terms.get("ldrf")
+        if valuation or terms.get("ldrf") or terms.get("newinex")
         else "retail_price"
         if public_retail
         else "wholesale_price"

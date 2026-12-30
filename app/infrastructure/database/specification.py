@@ -672,6 +672,8 @@ class SpecificationCatalog(IndexDelivery):
                 products.c.name,
                 products.c.mpn,
                 offers.c.id.label("offer_id"),
+                offers.c.original_name,
+                offers.c.source_details["profile"].astext.label("profile"),
                 offers.c.supplier_article,
                 offers.c.mpn_raw,
             )
@@ -692,7 +694,9 @@ class SpecificationCatalog(IndexDelivery):
                     )
                 if row.offer_id:
                     result[pid, str(row.offer_id)] = dict(
-                        product_name=row.name,
+                        product_name=row.original_name
+                        if row.profile == "newinex_xlsx"
+                        else row.name,
                         product_article=row.supplier_article,
                         product_mpn=row.mpn_raw or row.mpn,
                     )

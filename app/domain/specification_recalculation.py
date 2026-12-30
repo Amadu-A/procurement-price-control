@@ -167,7 +167,11 @@ def materialize(row: dict, checked: dict, offer: dict, result: dict, source: str
         **EMPTY,
         **result,
         "product_id": checked["product_id"],
-        "product_name": (offer.get("original_name") if manual else None)
+        "product_name": (
+            offer.get("original_name")
+            if manual or (offer.get("source_details") or {}).get("profile") == "newinex_xlsx"
+            else None
+        )
         or offer.get("card_name")
         or offer.get("original_name"),
         "product_article": offer.get("supplier_article"),

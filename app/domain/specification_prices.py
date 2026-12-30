@@ -91,6 +91,17 @@ def source_tariffs(offer: dict, context: dict):
         raise PriceUnavailable("Розница и акция для клиента не подтверждены как закупочная цена")
     desired = context["tax_comparison_mode"]
     terms = offer.get("source_terms") or {}
+    if terms.get("newinex"):
+        # Роль определяется заголовком листа. Техническая копия РРЦ в
+        # listed_price не образует второго тарифа, OEM остаётся справочной.
+        retail_only = terms.get("retail_only")
+        field = "retail_price" if retail_only else "listed_price"
+        if not (amount := number(offer.get(field))):
+            raise PriceUnavailable("В прайсе NEWINEX нет основной цены")
+        base = tax(offer, field, amount, desired)
+        if retail_only:
+            return base, base, "retail", False
+        return base, None, "base", False
     if terms.get("metallservis"):
         amount = metallservis_pricing.selected(offer)
         return tax(offer, "price_with_vat", amount, desired), None, "catalog", False
@@ -431,6 +442,12 @@ def price_offer(
             f"Валюта {offer['currency']} отличается от валюты расчёта {context['comparison_currency']}"
         )
     check = offer.get("technical_match") or {}
+    newinex_retail = terms.get("newinex") and terms.get("retail_only")
+    if newinex_retail:
+        _check_price_status(offer)
+        if check.get("pricing_eligibility") != "reference_only":
+            raise PriceUnavailable("РРЦ NEWINEX доступна только как ориентир")
+        rules = []
     if terms.get("ldrf"):
         # Не заменяем снятый тариф договорной ценой или дополнительной скидкой.
         rules = []
@@ -610,6 +627,12 @@ def price_offer(
     )
     if terms.get("cnp"):
         mark_cnp_reference(result, offer["supplier_name"])
+    if newinex_retail:
+        result.update(
+            order_allowed=False,
+            discount_percent=None,
+            source_description=f"РРЦ · ориентир — {offer['supplier_name']}",
+        )
     if terms.get("metallservis"):
         metallservis_pricing.describe(result, offer, base.amount)
     if terms.get("ridan"):

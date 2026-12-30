@@ -327,6 +327,7 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
         (
             terms.get("cnp")
             or terms.get("ridan")
+            or (terms.get("newinex") and terms.get("retail_only"))
             or terms.get("ldrf")
             and terms.get("selected") in {"moc", "retail"}
         )

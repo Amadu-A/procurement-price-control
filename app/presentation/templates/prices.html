@@ -31,6 +31,8 @@
       <div>
         <strong data-filename>{{ job.filename or job.progress.filename or ('Уточнение цены SKU' if job.kind == 'offer_quote' else 'Обновление прайса') }}</strong>
         <div>{{ job.supplier_name }} · {{ job.source_name }}</div>
+        {% if job.progress.newinex_file_date %}<div>Дата файла {{ job.progress.newinex_file_date|publication_stamp }}</div>
+        {% elif job.progress.newinex_file_year %}<div>Год файла {{ job.progress.newinex_file_year }}</div>{% endif %}
         <div class="muted">{{ job.created_at|local_moment(supplier_timezone) }} {{ supplier_timezone }} · {{ 'По расписанию' if job.actor == 'scheduler' else 'Из расчёта спецификации' if job.from_calculation else 'Вручную · оператор' if job.actor == 'operator' else job.actor }}</div>
         {% if job.kind == 'refresh' %}<div class="muted">Последняя проверка · {{ job.last_checked_at|local_moment(supplier_timezone) }}<br>
           {% if metal and job.progress.published_on %}Страница Москвы · {{ job.progress.published_on|publication_stamp }}<br>{% endif %}

@@ -44,8 +44,10 @@ def file_fields():
 def projection(column):
     # Обе серии CNP передают проверенные ячейки. Для сравнения редакций и
     # первичного чтения нужен один состав полей, без цен и пределов серии.
-    return f"""CASE WHEN src.adapter IN ('cnp','ridan','metallservis') THEN
-        jsonb_build_object(src.adapter,true,'param',{column}->'param','unit',{column}->'unit',
+    return f"""CASE WHEN src.adapter IN ('cnp','ridan','metallservis')
+                         OR src.config->>'parser'='newinex_xlsx' THEN
+        jsonb_build_object(CASE WHEN src.config->>'parser'='newinex_xlsx' THEN 'newinex'
+                               ELSE src.adapter END,true,'param',{column}->'param','unit',{column}->'unit',
           'variant_source',jsonb_strip_nulls(jsonb_build_object(
             'sheet',{column}->'source_terms'->'sheet',
             'row',coalesce({column}->'source_terms'->'row',{column}->'quote'->'row'),

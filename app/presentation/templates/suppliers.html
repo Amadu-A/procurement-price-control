@@ -57,7 +57,9 @@
         <div class="muted">Последняя проверка · {{ registry.last_checked_at|local_moment(registry.clock_zone) }} {{ registry.clock_zone }}</div>
         {% else %}
         {% for file in row.files %}
-        <div class="muted">▤ {{ file.filename }} · {{ file.price_date.strftime('%d.%m.%Y') if file.price_date else 'дата не указана' }}</div>
+        <div class="muted">▤ {{ file.filename }} · {% if file.newinex_file_date %}Дата файла {{ file.newinex_file_date|publication_stamp }}
+          {% elif file.newinex_file_year %}Год файла {{ file.newinex_file_year }}
+          {% else %}{{ file.price_date.strftime('%d.%m.%Y') if file.price_date else 'дата не указана' }}{% endif %}</div>
         {% endfor %}
         {% endif %}
       </div>

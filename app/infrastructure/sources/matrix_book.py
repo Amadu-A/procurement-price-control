@@ -73,6 +73,7 @@ class Grid:
         self.title = sheet.title.strip()
         self.height = shape.rows
         self.hidden_rows = shape.hidden_rows
+        self.hyperlinks = shape.hyperlinks
         self.outlines = shape.outlines
         self.width = shape.width
         self.merge_count = len(shape.merges)

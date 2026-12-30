@@ -10,7 +10,7 @@ from time import perf_counter
 from typing import NamedTuple
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, insert, select, text, update
+from sqlalchemy import func, insert, null, select, text, update
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -23,7 +23,11 @@ from app.domain.catalog import fingerprint, normalized
 from app.domain.completeness import issues
 from app.domain.product_identity import known
 from app.domain.xlsx_profile import RASHWORK_PROFILES
-from app.infrastructure.database.characteristics import refresh_file_changes, refresh_products
+from app.infrastructure.database.characteristics import (
+    refresh_file_changes,
+    refresh_products,
+    skip_retag,
+)
 from app.infrastructure.database.enrichment_jobs import (
     enqueue_selective,
     invalidate_changed,
@@ -294,6 +298,9 @@ class Publisher:
         price_id: UUID,
         previous_id: UUID | None = None,
     ) -> dict:
+        if source["config"].get("parser") == "newinex_xlsx":
+            with skip_retag():
+                return await self.publish_rows(conn, source, parsed, price_id, previous_id)
         if not source["config"].get("listing"):
             return await self.publish_rows(conn, source, parsed, price_id, previous_id)
         # Снимок уже сгруппирован по коду. Не загружаем его целиком в план идентификации.
@@ -404,6 +411,22 @@ class Publisher:
         else:
             plan, old = await self.identity.plan(conn, incoming, source)
         facts = {key[1]: context["_identity"] for key, _, context in incoming}
+        if source["config"].get("parser") == "newinex_xlsx":
+            if plan.previous or plan.redirects or plan.moves:
+                raise SourceFormatError("NEWINEX · запрещено перемещение прежних предложений")
+            # В ранних выпусках часть предложений обрабатывалась моделью.
+            # Пересобираем их факты даже при неизменных параметрах книги.
+            plan.affected.update(
+                await conn.scalars(
+                    update(offers)
+                    .where(
+                        offers.c.source_id == source["id"],
+                        offers.c.characteristic_extraction.is_not(None),
+                    )
+                    .values(characteristic_extraction=null())
+                    .returning(offers.c.product_id)
+                )
+            )
         if source.get("adapter") == "ridan":
             from app.infrastructure.database.schema import ridan_documents
 

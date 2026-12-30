@@ -1,0 +1,50 @@
+<!-- app/presentation/templates/newinex_offer.html -->
+{% from "catalog_row.html" import amount %}
+{% macro newinex_prices(offer,terms) %}
+  {% set quote = offer.quote %}
+  {% set unit = 'шт.' if offer.terms_price_unit in ('шт','шт.') else offer.terms_price_unit %}
+  <div class="catalog-price-label">{{ terms.price_kind }}</div>
+  {% if quote.amount is not none %}
+    <div class="catalog-amount">{{ amount(quote.amount,quote.currency) }}{% if unit %}/{{ unit }}{% endif %}</div>
+  {% else %}<div>{{ quote.label }}</div>{% endif %}
+  <div class="muted">
+    {% if terms.file_date %}Дата файла {{ terms.file_date|publication_stamp }}
+    {% elif terms.source_period %}Год файла {{ terms.source_period }}
+    {% else %}Дата файла не указана{% endif %}
+    {% if quote.note %} · {{ quote.note }}{% elif offer.terms_vat_mode == 'unknown' %} · НДС не указан{% endif %}
+  </div>
+  {% if terms.oem_price %}
+    <div><strong>OEM {{ amount(terms.oem_price,terms.oem_currency) }}{% if unit %}/{{ unit }}{% endif %}</strong></div>
+    <div class="muted">Условия применения не подтверждены</div>
+  {% else %}<div class="muted">OEM не указана</div>{% endif %}
+{% endmacro %}
+
+{% macro newinex_basis(offer,terms,entry) %}
+  <div><dt>Источник</dt><dd>{{ offer.source_name }} · {{ terms.sheet }}
+    {% if terms.price_cell %} · {{ terms.price_kind }} {{ terms.price_cell }}{% endif %}
+    {% if terms.oem_cell %} · OEM {{ terms.oem_cell }}{% endif %}
+  </dd></div>
+  {{ entry('Статус по прайсу',terms.stock_status) }}
+  {% if terms.mpn_origin == 'model' %}{{ entry('Основание MPN','Модель из заказного кода') }}{% endif %}
+  {% if offer.catalog_received_at %}{{ entry('Получено',offer.catalog_received_at|local_moment('Europe/Moscow') ~ ' МСК') }}{% endif %}
+  {% set power = terms.unverified_power %}
+  {% if power %}
+    {{ entry(power.label ~ ' · ' ~ power.cell, power.value|string|replace('.',',') ~ ' · единица требует подтверждения') }}
+  {% endif %}
+  {% for warning in terms.warnings if warning not in ('Цена OEM не указана', 'Основная цена не указана') and not (power and 'единица требует подтверждения' in warning) %}
+    {{ entry('Проверьте',warning) }}
+  {% endfor %}
+{% endmacro %}
+
+{% macro newinex_facts(details,entry) %}
+  {% if details and details.params %}
+  <details>
+    <summary>Характеристики по прайсу NEWINEX</summary>
+    <dl class="catalog-facts">
+      {% for fact in details.params %}
+        {{ entry(fact.name,fact|characteristic_value ~ (' ' ~ fact.unit if fact.unit else '')) }}
+      {% endfor %}
+    </dl>
+  </details>
+  {% endif %}
+{% endmacro %}

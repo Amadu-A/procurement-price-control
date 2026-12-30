@@ -221,6 +221,13 @@ class ImportPrice:
                 raise SourceFormatError(
                     "Дата в имени отличается от даты уже принятого файла Лотара"
                 )
+        if source["config"].get("parser") == "newinex_xlsx":
+            # Период и дата файла задаются именем, байты книги могут совпасть.
+            hashes = import_hashes(source, f"{self.algorithm(source)}:{filename}")
+            same_profile = bool(
+                previous
+                and previous["summary"].get("import_profile_hash") == hashes["import_profile_hash"]
+            )
         if (
             same_profile
             and previous

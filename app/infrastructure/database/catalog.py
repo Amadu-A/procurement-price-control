@@ -11,6 +11,7 @@ from sqlalchemy import (
     Text,
     and_,
     case,
+    column,
     func,
     insert,
     or_,
@@ -19,6 +20,7 @@ from sqlalchemy import (
     union_all,
     update,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as upsert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -72,6 +74,7 @@ from app.infrastructure.database.schema import (
     versions,
 )
 
+_NEWINEX_PROFILE = "newinex_xlsx"
 _QUOTE_COLUMNS = (
     "price_status",
     "source_terms",
@@ -118,9 +121,12 @@ def ld_fitting_products(keys):
 
 
 def undated_price(listed):
-    """Момент получения GRANDFAR и ЛД не подтверждает дату действия цены."""
+    """Момент получения и дата файла не подтверждают дату действия цены."""
     return and_(
-        or_(sources.c.config["parser"].astext == GRANDFAR_PROFILE, sources.c.adapter == "ldrf"),
+        or_(
+            sources.c.config["parser"].astext.in_((GRANDFAR_PROFILE, _NEWINEX_PROFILE)),
+            sources.c.adapter == "ldrf",
+        ),
         listed.c.price_date.is_(None),
     ).label("undated_price")
 
@@ -252,6 +258,10 @@ class CurrentPrices:
         if (terms or {}).get("metallservis"):
             # Новая раскладка ячеек обновляется независимо от коммерческой версии.
             terms = details.get("metallservis") or terms
+        if details.get("profile") == _NEWINEX_PROFILE and details.get("newinex"):
+            # Статус, координаты и дата файла могут обновиться при прежнем тарифе.
+            # История читает собственные условия версии, не проходя через current().
+            terms = row[prefix + "source_terms"] = details["newinex"]
         if (terms or {}).get("ridan") or (terms or {}).get("metallservis"):
             # Единая поставка содержит прайсы с разными датами и без даты.
             stamp = (terms.get("book_time") or "")[:10] or terms.get("price_date")
@@ -329,6 +339,52 @@ def metallservis_products(q: str):
         offers.c.current_version_id.is_not(None),
         condition,
     )
+
+
+def newinex_products(q: str):
+    """Поиск по одному проверенному параметру предложения, включая общие карточки."""
+    query = " ".join(q.casefold().split()).removeprefix("newinex ")
+    if " " not in query:
+        return None
+    # Десятичная запятая при вводе числа, но без подмены символов в артикуле.
+    query = re.sub(r"(?<!\S)(\d+),(?=\d)", r"\1.", query)
+    # Раскрываем только параметры действующих строк профиля. Исходные спорные
+    # значения, комментарии и цены в поисковый текст не попадают.
+    series = (
+        select(sources.c.id)
+        .join_from(sources, suppliers, suppliers.c.id == sources.c.supplier_id)
+        .where(
+            sources.c.config["parser"].astext == _NEWINEX_PROFILE,
+            suppliers.c.archived_at.is_(None),
+            current_source(),
+        )
+    )
+    current = (
+        select(offers.c.product_id, offers.c.source_details["params"].label("params"))
+        .where(
+            offers.c.source_id.in_(series),
+            offers.c.is_available_in_source.is_(True),
+            offers.c.current_version_id.is_not(None),
+        )
+        .cte("newinex_current")
+        .prefix_with("MATERIALIZED")
+    )
+    params = current.c.params
+    array = case((func.jsonb_typeof(params) == "array", params))
+    facts = func.jsonb_array_elements(array).table_valued(column("value", JSONB))
+    name, value, unit = (facts.c.value[key].astext for key in ("name", "value", "unit"))
+    match = (
+        select(1)
+        .select_from(facts)
+        .where(
+            or_(
+                func.lower(func.concat_ws(" ", name, value, unit)) == query,
+                func.lower(func.concat_ws(" ", name, value)) == query,
+                func.lower(func.concat_ws(" ", value, unit)) == query,
+            )
+        )
+    )
+    return select(current.c.product_id).where(match.exists())
 
 
 def valve_products(q):
@@ -416,7 +472,7 @@ def price_options(row, prefix="") -> list[dict]:
             return
         if document_date:
             when = date.fromisoformat(document_date)
-        elif is_ridan:
+        elif is_ridan or source_terms.get("newinex"):
             when = None
         elif source_terms.get("metallservis"):
             when = row.get("price_date")
@@ -510,6 +566,15 @@ def price_options(row, prefix="") -> list[dict]:
         for key, amount in ldrf_pricing.tariffs(source_terms).items():
             add(key, ldrf_pricing.LABELS[key], row.get("price_date"), amount=amount, unit=confirmed)
             choices[-1]["unconfirmed_price_unit"] = not confirmed
+        return choices
+
+    if source_terms.get("newinex"):
+        # У РРЦ есть технический дубль в listed_price. OEM остаётся справочной
+        # суммой в условиях предложения, в том числе при пустой основной цене.
+        if source_terms.get("retail_only"):
+            add("retail_price", "РРЦ", listed_date)
+        else:
+            add("listed_price", "Прайс", listed_date)
         return choices
 
     region_ok = not vi or bool(api_date and row.get("quote_region") == row.get("region_id"))
@@ -739,11 +804,24 @@ class Catalog:
                 partition_by=(price_lists.c.source_id, price_lists.c.path),
                 order_by=(price_lists.c.accepted_at.desc(), price_lists.c.id),
             )
+            newinex = sources.c.config["parser"].astext == _NEWINEX_PROFILE
             files = (
                 select(
                     price_lists.c.id,
                     price_lists.c.filename,
                     price_lists.c.price_date,
+                    case((newinex, price_lists.c.summary["newinex_file_date"].astext)).label(
+                        "newinex_file_date"
+                    ),
+                    case(
+                        (
+                            newinex,
+                            func.coalesce(
+                                price_lists.c.summary["newinex_file_year"].astext,
+                                price_lists.c.summary["year_in_filename"].astext,
+                            ),
+                        )
+                    ).label("newinex_file_year"),
                     price_lists.c.source_id,
                     sources.c.supplier_id,
                     price_lists.c.accepted_at,
@@ -1333,6 +1411,9 @@ class Catalog:
         metal = metallservis_products(q)
         if metal is not None:
             branches.append(metal)
+        newinex = newinex_products(q)
+        if newinex is not None:
+            branches.append(newinex)
         # Модель комплекта АДЛ может включать два обозначения из разных
         # ячеек. Получаем только карточки действующих предложений АДЛ.
         if len(q) >= 3:
@@ -1495,6 +1576,8 @@ class Catalog:
                 item["prices"] = prices
             else:
                 item = quote(row)
+                if terms.get("newinex"):
+                    item["newinex_name"] = (row.get("source_details") or {}).get("name")
             quotes.append({**item, "supplier_name": row["supplier_name"]})
         common = {
             (
