@@ -17,6 +17,10 @@ def name_input(row: dict, feature: dict) -> tuple[dict, dict]:
     """Отдельная проекция уже проверенных фактов. Модель и числовые требования остаются."""
     decision = feature.get("article_decision") or {}
     search = dict(row, article="", explicit_article=bool(row.get("article")))
+    if row.get("article") and (feature.get("profile") or {}).get("kind") == "преобразователь":
+        # Поиск по названию остаётся независимым от N. Для проверки исполнения
+        # выбранного привода сохраняем полное обозначение до удаления из C.
+        search["comparison_article"] = row["article"]
     if "thermo" in feature.get("query", {}):
         feature = prepare(row, [])
     data = {

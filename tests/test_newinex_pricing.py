@@ -9,9 +9,11 @@ from openpyxl import load_workbook
 
 from app.domain.pricing import estimate
 from app.domain.specification_article_matching import _compare
+from app.domain.specification_inputs import prepare
 from app.domain.specification_onec import compact, enrich
 from app.domain.specification_prices import choose_price
-from app.domain.specification_profiles import profile
+from app.domain.specification_profiles import assess_profile, profile
+from app.domain.specification_selection import name_input
 from app.infrastructure.database.imports import price_record
 from app.infrastructure.sources.newinex import NewinexParser
 from app.infrastructure.specification_io import export
@@ -142,3 +144,19 @@ def test_drive_requires_own_complete_model_and_matching_voltage():
     assert check(suffix=" 220 В")["conflicting_characteristics"]
     assert check("DST-1.5-KS")["conflicting_characteristics"]
     assert check(facts=own[2:])["conflicting_characteristics"]
+
+    # Второй проход убирает артикул из поисковой фразы. Это не опровергает
+    # его совпадение, но несовместимое напряжение всё равно блокирует модель.
+    for suffix, valid in (("", True), (" 220 В", False)):
+        row = dict(
+            name=f"Преобразователь частоты NEWINEX {code}{suffix}",
+            article=code,
+            brand="NEWINEX",
+            unit="шт.",
+            note="",
+        )
+        search, features = name_input(row, prepare(row, []))
+        assert not search["article"] and code not in search["name"]
+        second = assess_profile(search, features["profile"], offer, own)
+        assert second["accepted"] is valid
+        assert bool(second["conflicting_characteristics"]) is not valid

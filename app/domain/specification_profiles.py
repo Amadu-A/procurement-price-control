@@ -441,16 +441,14 @@ def assess_profile(row, wanted, offer, own):
         # десятичную часть. Подтверждаем только полную модель собственной строки.
         models = {article(v["value"]) for v in own if v["name"] == "Модель"}
         mpn = article(offer.get("mpn"))
+        requested = row.get("article") or row.get("comparison_article")
         if (
             mpn
             and models == {mpn}
             and article(offer.get("article")) == mpn
             and f.get("тип изделия") == "преобразователь частоты"
             and whole(mpn, title)
-            and (
-                article(row.get("article")) == mpn
-                or (not row.get("article") and whole(mpn, row["name"]))
-            )
+            and (article(requested) == mpn or (not requested and whole(mpn, row["name"])))
         ):
             p.setdefault("kind", kind)
             p["model"] = norm(mpn)
