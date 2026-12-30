@@ -8,8 +8,10 @@ import pytest
 from openpyxl import load_workbook
 
 from app.domain.pricing import estimate
+from app.domain.specification_article_matching import _compare
 from app.domain.specification_onec import compact, enrich
 from app.domain.specification_prices import choose_price
+from app.domain.specification_profiles import profile
 from app.infrastructure.database.imports import price_record
 from app.infrastructure.sources.newinex import NewinexParser
 from app.infrastructure.specification_io import export
@@ -99,3 +101,44 @@ def test_missing_base_price_cannot_be_substituted(offers):
     assert choose_price(line("2"), [item], {}, CONTEXT) is None
     assert estimate(Decimal(2), "шт.", item, CONTEXT, [])["goods_total"] is None
     assert document(item)["items"][0]["pricing"]["total"] is None
+
+
+def test_drive_requires_own_complete_model_and_matching_voltage():
+    code = "DST-1.5-KS-IP65"
+    offer = dict(
+        name=f"Преобразователи частоты DST-KS-IP65 {code}, 3 фазы 380 В",
+        mpn=code,
+        article=code,
+        brand="NEWINEX",
+        sheet_profile="newinex_xlsx",
+    )
+    own = [
+        dict(name="Тип изделия", value="Преобразователь частоты"),
+        dict(name="Модель", value=code),
+        dict(name="Степень защиты", value="IP65"),
+        dict(name="Входное напряжение", value="380", unit="В"),
+    ]
+
+    def check(requested=code, suffix="", facts=own):
+        row = dict(
+            name=f"Преобразователь частоты NEWINEX {requested}{suffix}",
+            article=requested,
+            brand="NEWINEX",
+        )
+        return _compare(
+            row,
+            dict(profile=profile(row)),
+            offer,
+            offer,
+            [],
+            facts,
+            set(),
+            set(),
+            requested.lower(),
+        )
+
+    assert check()["match_status"] == "exact"
+    assert check(suffix=" 380 В")["accepted"]
+    assert check(suffix=" 220 В")["conflicting_characteristics"]
+    assert check("DST-1.5-KS")["conflicting_characteristics"]
+    assert check(facts=own[2:])["conflicting_characteristics"]

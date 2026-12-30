@@ -5,6 +5,7 @@ import re
 from decimal import Decimal
 from html import unescape
 
+from app.domain.specification_article_codes import article, whole
 from app.domain.specification_characteristic_matching import brand_agrees, canonical, contains
 from app.domain.specification_evidence import cable_designations
 
@@ -435,6 +436,27 @@ def assess_profile(row, wanted, offer, own):
     p = extract(title, own)
     kind = wanted["kind"]
     f = field_values(own)
+    if kind == "преобразователь" and offer.get("sheet_profile") == "newinex_xlsx":
+        # Шапка серии во множественном числе, а обозначение может содержать
+        # десятичную часть. Подтверждаем только полную модель собственной строки.
+        models = {article(v["value"]) for v in own if v["name"] == "Модель"}
+        mpn = article(offer.get("mpn"))
+        if (
+            mpn
+            and models == {mpn}
+            and article(offer.get("article")) == mpn
+            and f.get("тип изделия") == "преобразователь частоты"
+            and whole(mpn, title)
+            and (
+                article(row.get("article")) == mpn
+                or (not row.get("article") and whole(mpn, row["name"]))
+            )
+        ):
+            p.setdefault("kind", kind)
+            p["model"] = norm(mpn)
+            wanted = {"model": p["model"], **wanted}
+            if voltage := f.get("входное напряжение"):
+                p["voltage"] = norm(f"{voltage} В")
     if "country" in wanted:
         p["country"] = f.get("страна происхождения") or f.get("страна производства")
     if (
