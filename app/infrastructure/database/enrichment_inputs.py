@@ -14,7 +14,7 @@ ACTIVE_FOR_PRODUCT = f"SELECT 1 FROM {OFFER_TABLES} WHERE {active_offer_sql()}"
 # Оба прайса CNP обрабатываются структурно. Ограничение относится к конкретному
 # предложению, а не к товару и не к другим адаптерам с флагом structured_only.
 # Для Ридан только фрагмент, оставшийся без структурных фактов.
-VLM_ALLOWED = """(src.adapter <> 'cnp' AND
+VLM_ALLOWED = """(src.adapter NOT IN ('cnp','metallservis') AND
     (src.adapter <> 'ridan' OR o.source_details->>'ridan_residual' IS NOT NULL))"""
 PENDING = f"""({VLM_ALLOWED} AND
     (o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale'))"""

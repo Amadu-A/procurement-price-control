@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Any
 
 from app.domain import currency as fx_rates
-from app.domain import ldrf_pricing, valtec
+from app.domain import ldrf_pricing, metallservis_pricing, valtec
 from app.domain.specification_quantities import (
     OrderUnits,
     PriceUnavailable,
@@ -389,6 +389,18 @@ def estimate(
         (field, None),
     )
     valuation = fx_rates.selected(terms, basis_field)
+    if terms.get("metallservis"):
+        rules = []
+        try:
+            known_price = metallservis_pricing.selected(offer)
+            basis_field = "price_with_vat"
+            if field == "price_without_vat":
+                raise PriceUnavailable("Нет подтверждённой ставки НДС для пересчёта")
+            price = known_price
+        except PriceUnavailable as error:
+            missing.append(str(error))
+            known_price = price = None
+            batch = purchase = None
     if terms.get("cnp"):
         missing.append("Розничная цена CNP — ориентир. Закупочные условия не подтверждены")
         batch = purchase = None

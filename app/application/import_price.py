@@ -61,8 +61,10 @@ class ImportPrice:
         ldrf=None,
         cnp=None,
         ridan=None,
+        metallservis=None,
     ) -> None:
         self.ridan = ridan
+        self.metallservis = metallservis
         self.cnp = cnp
         self.store = store
         self.adl = adl
@@ -93,6 +95,17 @@ class ImportPrice:
 
     @timed
     async def execute(self, job: dict, source: dict, progress: Callable) -> None:
+        if source["adapter"] == "metallservis" or "metallservis_revision" in (
+            job.get("parameters") or {}
+        ):
+            if (
+                self.metallservis is None
+                or source["adapter"] != "metallservis"
+                or job["kind"] != "refresh"
+            ):
+                raise SourceFormatError("Для МЕТАЛЛСЕРВИС требуется проверка общего архива")
+            await self.metallservis.execute(job, source, progress)
+            return
         if source["adapter"] == "ridan" or "ridan_revision" in (job.get("parameters") or {}):
             if self.ridan is None or source["adapter"] != "ridan" or job["kind"] != "refresh":
                 raise SourceFormatError("Для Ридан требуется проверка всех публикаций с сайта")

@@ -21,6 +21,7 @@ from app.infrastructure.database import (
     currencies,
     fiztech,
     ldrf_registration,
+    metallservis_registration,
     ridan_registration,
 )
 from app.infrastructure.database.characteristics import backfill, inventory
@@ -55,7 +56,7 @@ async def configure_supplier_profiles(container: Container) -> None:
     for ident in await container.catalog.online_source_ids():
         source = await container.catalog.get_source(ident)
         if (
-            source["adapter"] in {"fiztech", "adl", "ldrf", "cnp", "ridan"}
+            source["adapter"] in {"fiztech", "adl", "ldrf", "cnp", "ridan", "metallservis"}
             or source["adapter"] in container.listing_adapters
         ):
             continue
@@ -93,8 +94,19 @@ async def execute(args) -> int:
 
             output({"job_id": await restore(container.jobs, args.ident, args.series)})
             return 0
-        if args.command in {"cnp", "ridan"}:
-            registration = ridan_registration if args.command == "ridan" else cnp_registration
+        if args.command in {"cnp", "ridan", "metallservis"}:
+            if args.action == "restore":
+                from app.infrastructure.database.metallservis_import import (
+                    restore as restore_metallservis,
+                )
+
+                output({"job_id": await restore_metallservis(container.jobs, args.ident)})
+                return 0
+            registration = {
+                "cnp": cnp_registration,
+                "ridan": ridan_registration,
+                "metallservis": metallservis_registration,
+            }[args.command]
             if args.action == "register":
                 output(await registration.register(container.jobs, settings.supplier_timezone))
             else:
@@ -297,6 +309,10 @@ def main() -> int:
     cbr.add_argument("action", choices=("status", "request"))
     cbr.add_argument("--day", type=date.fromisoformat)
     modes.add_parser("cnp").add_argument("action", choices=("register", "status"))
+    metal = modes.add_parser("metallservis").add_subparsers(dest="action", required=True)
+    metal.add_parser("register")
+    metal.add_parser("status")
+    metal.add_parser("restore").add_argument("ident", type=UUID, metavar="price_list_id")
     ridan = modes.add_parser("ridan").add_subparsers(dest="action", required=True)
     ridan.add_parser("register")
     ridan.add_parser("status")

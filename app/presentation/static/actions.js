@@ -54,7 +54,8 @@ document.addEventListener("toggle", async event => {
             if (row.source_terms?.price_date) {
                 parts.push("Цена на " + historyDate.format(new Date(row.source_terms.price_date + "T12:00:00")));
             }
-            for (const other of (row.prices || []).slice(1)) {
+            const first = row.source_terms?.metallservis && quote.amount == null ? 0 : 1;
+            for (const other of (row.prices || []).slice(first)) {
                 if (other.field === "price_without_vat" && quote.secondary != null) continue;
                 parts.push(other.label + " " + historyMoney.format(other.amount) + (other.currency ? " " + (other.currency === "RUB" ? "₽" : other.currency) : ""));
             }

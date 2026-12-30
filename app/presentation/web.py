@@ -137,6 +137,19 @@ def cnp_evidence(value: str | None) -> str | None:
     return None
 
 
+def metallservis_evidence(value: str | None) -> str | None:
+    """В журнале разрешена только ссылка на общий архив московского прайса."""
+    if value and supplier_url(value):
+        address = urlsplit(value)
+        if (
+            address.scheme == "https"
+            and address.hostname in {"mc.ru", "www.mc.ru"}
+            and address.path == "/prices/metserv.zip"
+        ):
+            return value
+    return None
+
+
 def ridan_evidence(value: str | None) -> str | None:
     """Ссылка на публикацию в карточке и истории доступна только на сайте Ридан."""
     if not value or not supplier_url(value):
@@ -163,6 +176,7 @@ templates.env.filters.update(
     adl_evidence=adl_evidence,
     cnp_evidence=cnp_evidence,
     ridan_evidence=ridan_evidence,
+    metallservis_evidence=metallservis_evidence,
     cnp_limits=cnp_limits,
     publication_stamp=publication_stamp,
     local_moment=local_moment,
@@ -360,7 +374,9 @@ def _series_result(source: dict, job: dict | None) -> dict:
     elif status in ("failed", "cancelled") or source.get("last_error"):
         message = "Ошибка обновления" if status != "cancelled" else "Остановлено"
         status = "failed"
-    elif source.get("adapter") in {"ldrf", "cnp", "ridan"} and not source.get("accepted_at"):
+    elif source.get("adapter") in {"ldrf", "cnp", "ridan", "metallservis"} and not source.get(
+        "accepted_at"
+    ):
         message = "Прайс не принят" if source.get("connection_checked_at") else "Не проверено"
         status = None
     elif status == "succeeded" or source.get("accepted_at"):
@@ -373,7 +389,7 @@ def _series_result(source: dict, job: dict | None) -> dict:
     else:
         message = "Ожидает первого запуска"
     if (
-        source.get("adapter") in {"adl", "cnp", "ridan"}
+        source.get("adapter") in {"adl", "cnp", "ridan", "metallservis"}
         and (job or {}).get("status") == "succeeded"
         and progress.get("message")
     ):
@@ -386,14 +402,18 @@ def _series_result(source: dict, job: dict | None) -> dict:
             status = "failed"
             message = "Проверьте результаты по сериям"
             error = error or failures[0].get("reason")
-    if source.get("adapter") == "ridan" and not active:
-        series = progress.get("series") or source["config"].get("ridan_status") or []
+    if source.get("adapter") in {"ridan", "metallservis"} and not active:
+        series = progress.get("series") or source["config"].get(f"{source['adapter']}_status") or []
         failures = [
             item for item in series if item["status"] in {"error", "partial", "missing", "review"}
         ]
         if failures and (job or {}).get("status") not in {"failed", "cancelled"}:
             status = "failed"
-            message = "Частично обновлено" if len(failures) < len(series) else "Ошибка обновления"
+            message = (
+                "Частично обновлено"
+                if source["adapter"] == "ridan" and len(failures) < len(series)
+                else "Ошибка обновления"
+            )
             error = error or failures[0].get("reason")
         elif status == "succeeded" and not series:
             status = None
@@ -414,30 +434,37 @@ async def suppliers(request: Request, q: str = Query("", max_length=240)):
     if rows:
         sources = await catalog.source_list(supplier_ids=[row["id"] for row in rows])
         managed = [
-            s for s in sources if s.get("adapter") in {"fiztech", "adl", "ldrf", "cnp", "ridan"}
+            s
+            for s in sources
+            if s.get("adapter") in {"fiztech", "adl", "ldrf", "cnp", "ridan", "metallservis"}
         ]
         if managed:
             latest = await catalog.latest_source_jobs([s["id"] for s in managed])
             jobs = {job["source_id"]: job for job in latest}
             for source in managed:
                 source["result"] = _series_result(source, jobs.get(source["id"]))
-                if source["adapter"] in {"ldrf", "cnp", "ridan"}:
+                if source["adapter"] in {"ldrf", "cnp", "ridan", "metallservis"}:
                     source["clock_zone"] = schedule_timezone(
                         source, c(request).settings.supplier_timezone
                     )
                 if source["adapter"] == "adl":
                     progress = (jobs.get(source["id"]) or {}).get("progress") or {}
                     source["result"]["series"] = progress.get("series") or []
-                if source["adapter"] == "ridan":
+                if source["adapter"] in {"ridan", "metallservis"}:
                     progress = (jobs.get(source["id"]) or {}).get("progress") or {}
                     source["result"]["series"] = (
-                        progress.get("series") or source["config"].get("ridan_status") or []
+                        progress.get("series")
+                        or source["config"].get(f"{source['adapter']}_status")
+                        or []
                     )
             for row in rows:
                 owned = [s for s in managed if s["supplier_id"] == row["id"]]
                 row["adl"] = next((s for s in owned if s["adapter"] == "adl"), None)
                 row["ldrf"] = next((s for s in owned if s["adapter"] == "ldrf"), None)
                 row["ridan"] = next((s for s in owned if s["adapter"] == "ridan"), None)
+                row["metallservis"] = next(
+                    (s for s in owned if s["adapter"] == "metallservis"), None
+                )
                 row["cnp"] = next(
                     (s for s in owned if s["adapter"] == "cnp" and s["code"] == "cnp_retail_rf_by"),
                     None,
@@ -479,7 +506,7 @@ async def prices(request: Request, source_id: UUID | None = None):
     owners = await catalog.supplier_choices() if operator else []
     sources = await catalog.source_choices() if operator else []
     # Запуск обхода доступен в карточке. Отдельные прайсы того же поставщика остаются здесь.
-    managed_parsers = {PETROVICH, "ldrf", "cnp", "ridan"}
+    managed_parsers = {PETROVICH, "ldrf", "cnp", "ridan", "metallservis"}
     managed = {r["supplier_id"] for r in sources if r.get("parser") in managed_parsers}
     choices = [r for r in sources if r.get("parser") not in managed_parsers]
     managed.difference_update(r["supplier_id"] for r in choices)

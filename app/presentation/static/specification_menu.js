@@ -194,7 +194,8 @@ export function reviewRow(row, navigate, open, controls) {
             pick.name="source-"+row.row_id;
             pick.value=side;
             pick.checked=selected && !row.needs_source;
-            pick.disabled=controls.frozen || !v.offer_id || v.selectable===false || v.verified===false;
+            const rates=v.tariff_decision?.provider==="metallservis" && v.tariff_decision.manual;
+            pick.disabled=controls.frozen || !v.offer_id || v.selectable===false || v.verified===false || rates;
             pick.setAttribute("aria-label",(web ? "Интернет" : "База")+" · "+row.name);
             pick.addEventListener("change",()=>{
                 for (const input of tr.querySelectorAll("input[type=radio]")) input.checked=input.value===row.selected_source && !row.needs_source;
@@ -277,11 +278,11 @@ export function offerMenu(box, commit) {
         if (same) return;
         anchor = button;
         anchor.setAttribute("aria-expanded","true");
-        function option(text, kind, id = null) {
+        function option(text, kind, id = null, rate = null) {
             const b = action(text,"spec-menu__" + (id ? "product" : "action"));
             b.addEventListener("click", () => {
                 close(true);
-                commit({row_id:row.row_id,action:kind,...(id ? {offer_id:id} : {})});
+                commit({row_id:row.row_id,action:kind,...(id ? {offer_id:id} : {}),...(rate ? {tariff_id:rate} : {})});
             });
             return b;
         }
@@ -291,7 +292,8 @@ export function offerMenu(box, commit) {
             const selected = row.selected_offer_id === v.offer_id;
             group.classList.toggle("is-current",selected);
             const pick = option("", "select", v.offer_id);
-            pick.disabled = row.frozen || v.selectable === false || v.verified === false;
+            const rates=v.tariff_decision?.provider==="metallservis" && v.tariff_decision.manual;
+            pick.disabled = row.frozen || v.selectable === false || v.verified === false || rates;
             pick.setAttribute("aria-pressed",String(selected));
             pick.title = label(v);
             const prefix = !pick.disabled && !selected && v.total!=null && flag(v)==="reference" ? "В бюджет +" : "";
@@ -306,6 +308,21 @@ export function offerMenu(box, commit) {
             pick.append(title,cost,context,element("small",info),status);
             if (freshness(v)) pick.append(element("small",freshness(v)));
             group.append(pick,link(v));
+            if (rates && v.tariff_options?.length) {
+                const list=element("div");
+                list.className="spec-menu__notes";
+                for (const t of v.tariff_options) {
+                    const active=selected && v.tariff_decision.tariff_id===t.id;
+                    const amount=money(t.amount,t.currency)+" / "+t.unit;
+                    const button=option((active ? "✓ " : "")+amount+(t.total ? " · в бюджет "+money(t.total,t.currency) : ""), "select",v.offer_id,t.id);
+                    button.className="spec-menu__action";
+                    button.disabled=row.frozen || !t.total || v.selectable===false;
+                    button.title=[t.label,t.basis].filter(Boolean).join(" · ");
+                    button.setAttribute("aria-pressed",String(active));
+                    list.append(button);
+                }
+                group.append(list);
+            }
             const explanation=differences(v);
             if (explanation) {
                 explanation.addEventListener("toggle",()=>{if(anchor)position();});

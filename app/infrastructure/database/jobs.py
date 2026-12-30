@@ -193,14 +193,15 @@ class JobRepository:
             )
             if not source:
                 raise NotFound("Источник не найден")
-            if source["adapter"] == "ridan" and (
+            if source["adapter"] in {"ridan", "metallservis"} and (
                 actor != "operator"
                 or bootstrap
                 or filename is not None
                 or offer_id is not None
                 or (idempotency_key or "").startswith("spec-")
             ):
-                raise Conflict("У Ридан доступно только общее обновление из карточки поставщика")
+                name = "Ридан" if source["adapter"] == "ridan" else "МЕТАЛЛСЕРВИС"
+                raise Conflict(f"У {name} доступно только общее обновление из карточки поставщика")
             if source["adapter"] == "cnp" and (
                 source["code"] != cnp.RETAIL
                 or actor != "operator"
@@ -309,7 +310,7 @@ class JobRepository:
                 (
                     source["config"].get("listing")
                     or _ldrf_source(source)
-                    or source["adapter"] in {"cnp", "ridan"}
+                    or source["adapter"] in {"cnp", "ridan", "metallservis"}
                 )
                 and source["next_refresh_at"]
                 and source["next_refresh_at"] <= now()
@@ -380,6 +381,10 @@ class JobRepository:
             ):
                 raise Conflict("Неверная серия обновления CNP")
             params.update(cnp_code=source["code"], retry_revision=source["revision"])
+        if source["adapter"] == "metallservis":
+            params.update(
+                metallservis_revision=source["revision"], retry_revision=source["revision"]
+            )
         if source["adapter"] == "ridan":
             params.update(ridan_revision=source["revision"], retry_revision=source["revision"])
         if _ldrf_source(source):
@@ -753,7 +758,10 @@ class JobRepository:
             return dict(job), dict(source)
 
     async def progress(self, job: dict, **values) -> None:
-        protected = bool({"ldrf_revision", "ridan_revision"} & job.get("parameters", {}).keys())
+        protected = bool(
+            {"ldrf_revision", "ridan_revision", "metallservis_revision"}
+            & job.get("parameters", {}).keys()
+        )
         if protected:
             values.pop("ldrf_attempted_at", None)
             values.pop("ldrf_not_before", None)
@@ -817,7 +825,8 @@ class JobRepository:
         )
         if (
             job.get("parameters", {}).get("listing")
-            or {"ldrf_revision", "cnp_code", "ridan_revision"} & job.get("parameters", {}).keys()
+            or {"ldrf_revision", "cnp_code", "ridan_revision", "metallservis_revision"}
+            & job.get("parameters", {}).keys()
         ):
             query = query.where(jobs.c.lease_until > func.clock_timestamp())
         active = await conn.scalar(query)
@@ -1064,6 +1073,16 @@ class JobRepository:
         if listing:
             summary = await self._listing_report(conn, job, summary, error)
         changes = {"last_error": error}
+        if "metallservis_revision" in job.get("parameters", {}):
+            from app.infrastructure.database.metallservis_import import (
+                completed as metallservis_completed,
+            )
+
+            changes.update(
+                await metallservis_completed(
+                    conn, job, revision, summary, error, now(), self.timezone
+                )
+            )
         if "ridan_revision" in job.get("parameters", {}):
             from app.infrastructure.database.ridan_state import completed as ridan_completed
 
@@ -1105,7 +1124,11 @@ class JobRepository:
             params = job.get("parameters") or {}
             if params.get("ldrf_snapshot"):
                 changes["last_checked_at"] = _snapshot_time(params["ldrf_snapshot"])
-            elif not _ldrf_replay(job) and not params.get("ridan_restore"):
+            elif (
+                not _ldrf_replay(job)
+                and not params.get("ridan_restore")
+                and not params.get("metallservis_restore")
+            ):
                 changes["last_checked_at"] = func.clock_timestamp()
         if job["source_id"] and job["kind"] != "offer_quote":
             target = update(sources).where(sources.c.id == job["source_id"])

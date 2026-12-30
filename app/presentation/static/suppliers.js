@@ -24,7 +24,7 @@ function connectionData(form) {
 
 function updateBadge(detail) {
     const badge = detail?.querySelector("[data-supplier-connection-badge]");
-    if (!badge || detail.querySelector("[data-listing], [data-fiztech], [data-ridan]")) return;
+    if (!badge || detail.querySelector("[data-listing], [data-fiztech], [data-ridan], [data-metallservis]")) return;
     const online = Boolean(detail.querySelector('[data-connection][data-saved-online="yes"]'));
     badge.classList.toggle("badge--succeeded", online);
     badge.textContent = online ? "Обновление цен подключено" : "Обновление цен не подключено";
@@ -60,8 +60,8 @@ function initializeEditor(form) {
     const sourceId = section.dataset.sourceId;
     const enabled = section.dataset.sourceEnabled === "yes";
     const adl = section.hasAttribute("data-adl");
-    const managedRefresh = section.matches("[data-ldrf], [data-cnp], [data-ridan]");
-    const ridanCheck = form.querySelector("[data-ridan-check]");
+    const managedRefresh = section.matches("[data-ldrf], [data-cnp], [data-ridan], [data-metallservis]");
+    const registryCheck = form.querySelector("[data-ridan-check], [data-metallservis-check]");
     if (managedRefresh && card && location.hash === "#" + card.id) card.open = true;
     const initial = JSON.stringify(connectionData(form));
     const initialOrigin = origin(fields.price_url.value);
@@ -151,7 +151,7 @@ function initializeEditor(form) {
         section.addEventListener("input", invalidate);
         indicator.addEventListener("click", check);
     }
-    ridanCheck?.addEventListener("click", () => withFeedback(ridanCheck, form, async () => {
+    registryCheck?.addEventListener("click", () => withFeedback(registryCheck, form, async () => {
         const submit = form.querySelector('[type="submit"]');
         refresh.disabled = submit.disabled = true;
         section.dataset.connectionState = "loading";

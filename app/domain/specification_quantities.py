@@ -428,6 +428,29 @@ def _order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> Order
     quoted = unit(offer.get("price_unit"))
     basis = number(offer.get("price_quantity"))
     terms = offer.get("source_terms") or {}
+    if terms.get("metallservis"):
+        # Упаковка и масса по геометрии проката в прайсе не подтверждены.
+        original = unit(terms.get("unit"))
+        thousand = original == "тыс.шт"
+        if thousand and re.fullmatch(r"тыс\.?\s*шт\.?", requested):
+            requested = original
+        if (
+            original not in {"т", "теор.т", "кг", "тыс.шт", "шт.", "м", "м²", "км", "упак."}
+            or quoted != ("шт." if thousand else original)
+            or basis != (1000 if thousand else 1)
+        ):
+            raise PriceUnavailable("Не подтверждён базис цены МЕТАЛЛСЕРВИСА")
+        if thousand and requested == original:
+            basis = ONE
+        elif requested != quoted:
+            raise PriceUnavailable(
+                f"Нет подтверждённого пересчёта из {terms['unit']} в {requested}"
+            )
+        if terms.get("threshold_t") is not None:
+            threshold = number(terms["threshold_t"])
+            if not threshold or requested not in {"т", "теор.т"} or wanted < threshold:
+                raise PriceUnavailable(f"Цена от {terms['threshold_t']} т одной позиции")
+        return same_units(wanted, requested, offer, basis, pack_step=None)
     if terms.get("ldrf") and (terms.get("unconfirmed_price_unit") or not quoted or not basis):
         raise PriceUnavailable("ЛД не подтвердил единицу и базу цены. Пересчёт недоступен")
     if terms.get("ridan") and (

@@ -72,6 +72,14 @@ def propose(rows: list[dict], state: dict, request: dict) -> tuple[dict, set[str
             )
             side = "web" if selected else "local"
             selected = selected or choice(row, request["offer_id"])
+            decision = selected.get("tariff_decision") or {}
+            rate_id = request.get("tariff_id")
+            if decision.get("provider") == "metallservis" and decision.get("manual"):
+                if not any(r["id"] == rate_id and r["total"] for r in selected["tariff_options"]):
+                    raise InvalidSelection("Выберите доступную цену МЕТАЛЛСЕРВИСА в этой строке")
+                selected = dict(selected, tariff_decision=dict(decision, tariff_id=rate_id))
+            elif rate_id:
+                raise InvalidSelection("Предложение не предусматривает выбор тарифа")
             draft["sides"][key] = {**draft["sides"].get(key, {}), side: selected["offer_id"]}
             draft["updates"][key] = {"source": "manual", "price": selected}
         case _:
@@ -241,6 +249,14 @@ def recalculate(
         original = current_offers.get(p["offer_id"])
         validate(row, checked, original)
         offer = original | {"technical_match": checked}
+        decision = checked.get("tariff_decision") or {}
+        if decision.get("provider") == "metallservis" and decision.get("manual"):
+            rate_id = (p.get("tariff_decision") or {}).get("tariff_id")
+            if not rate_id or str(offer["offer_version_id"]) != checked["offer_version_id"]:
+                raise InvalidSelection(
+                    "Тариф МЕТАЛЛСЕРВИСА требует нового выбора. Повторите подбор"
+                )
+            offer["metallservis_tariff_id"] = rate_id
         selected[k] = (row, checked, offer)
         bucket = (
             references
@@ -263,6 +279,16 @@ def recalculate(
     deltas = []
     for k, (row, checked, offer) in selected.items():
         result, reason = costs[k]
+        rate_id = offer.get("metallservis_tariff_id")
+        if rate_id:
+            if not result:
+                raise InvalidSelection(reason or "Выбранный тариф больше недоступен")
+            result["tariff_options"] = checked["tariff_options"]
+            result["calculation_error"] = None
+            checked = dict(
+                checked,
+                reasons=[r for r in checked["reasons"] if r != checked.get("calculation_error")],
+            )
         tariff = _tariff(offer, context, result)
         if result:
             result = dict(
@@ -301,6 +327,9 @@ def recalculate(
             else (checked | state.get("quotes", {}).get(k, {}).get(checked["offer_id"], {}))
         )
         delta = differences(old, new)
+        if rate_id and request["action"] == "select" and k == key:
+            preview = next(r for r in checked["tariff_options"] if r["id"] == rate_id)
+            delta = differences({"total": preview["total"]}, new)
         if (
             not approval
             and checked["supplier_id"] in thresholds
@@ -334,6 +363,7 @@ def recalculate(
         active = entry["price"]
         if (
             active is not checked
+            and not (k == key and rate_id and request["action"] == "select")
             and not differences(active, new)
             and all(
                 active.get(f) == new.get(f)
@@ -365,7 +395,8 @@ def recalculate(
                 "requires_confirmation",
             )
         }
-        draft["quotes"][k] = {**draft["quotes"].get(k, {}), checked["offer_id"]: quote}
+        if not rate_id:
+            draft["quotes"][k] = {**draft["quotes"].get(k, {}), checked["offer_id"]: quote}
         draft["updates"][k] = dict(price=new, source=source)
         changed.add(k)
     if thresholds and not approval:

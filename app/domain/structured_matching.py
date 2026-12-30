@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from decimal import Decimal
 
+from app.domain import metallservis_matching
 from app.domain.catalog_characteristics import effective_values, objects, snapshot_values, triplet
 from app.domain.characteristics import dictionary, key
 from app.domain.cnp_requirements import pump_conflicts, same_designation, same_flange_pair
@@ -565,7 +566,13 @@ def evaluate(row, features, ranked, cards):
         matches = []
         for offer, common, own, shared, disputed in offer_contexts(card):
             assessment = (
-                assess_technical(row, technical, required, offer, own)
+                metallservis_matching.assess(
+                    row,
+                    offer["metallservis"],
+                    issue=problem or ("Проверьте расхождения источников" if disputed else None),
+                )
+                if offer.get("metallservis")
+                else assess_technical(row, technical, required, offer, own)
                 if technical
                 else assess_profile(row, custom, offer, own)
                 if custom

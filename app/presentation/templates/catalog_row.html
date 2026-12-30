@@ -1,22 +1,33 @@
 <!-- app/presentation/templates/catalog_row.html -->
+{% from "metallservis_offer.html" import metal_variant,metal_prices %}
 {% macro amount(value,currency) -%}{{ value|money }}{% if currency %} {{ '₽' if currency == 'RUB' else currency }}{% endif %}{%- endmacro %}
 {% macro catalog_row(row,detail_filters) %}
     {% set detail_url = '/?' ~ detail_filters ~ ('&' if detail_filters else '') ~ 'product=' ~ row.id ~ '#offers' %}
     <tr data-product-id="{{ row.id }}">
       <td><strong><a class="catalog-name" href="{{ detail_url }}">{{ row.name }}</a></strong>
         <div class="catalog-meta">{% for label,value in row.mpn|identifiers(row.articles) %}<span>{{ label }} <b>{{ value }}</b></span>{% endfor %}
-          {% if row.brand %}<span>Бренд <b>{{ row.brand }}</b></span>{% endif %}<span>Поставщиков {{ row.supplier_count }}</span></div></td>
+          {% if row.brand %}<span>Бренд <b>{{ row.brand }}</b></span>{% endif %}<span>Поставщиков {{ row.supplier_count }}</span></div>
+        {% for item in row.display_prices if item.metallservis %}
+          {% if item.metallservis.name and item.metallservis.name != row.name %}<div class="catalog-meta">{{ item.metallservis.name }}</div>{% endif %}
+          {{ metal_variant(item.metallservis) }}
+        {% endfor %}
+      </td>
       <td class="data-table__end">
         {% if row.price_from is not none and row.display_prices|length > 1 %}
           <div class="catalog-amount">от {{ amount(row.price_from,row.currency) }}</div>
           <div class="muted">{{ row.comparison_basis }} · за {{ '%g'|format(row.quote_quantity) }} {{ row.quote_unit }}</div>
         {% elif row.display_prices %}
           {% for item in row.display_prices %}
+            {% if item.metallservis %}
+            <div class="catalog-price-label">{{ item.supplier_name }}{% if row.display_prices|length > 1 %} · {{ item.note }}{% endif %} · {{ item.metallservis.book_time|publication_stamp }}</div>
+            {{ metal_prices(item.metallservis,item.prices,true) }}
+            {% else %}
             <div class="catalog-list-quote">
               {% if item.amount is not none %}<strong class="catalog-amount">{{ amount(item.amount,item.currency) }}</strong>{% endif %}
               <span class="catalog-price-label">{% if row.display_prices|length > 1 %}{{ item.supplier_name }} · {% endif %}{{ item.label }}</span>
               {% if item.unconfirmed_price_unit %}<span class="muted">Единица цены не подтверждена</span>{% endif %}
             </div>
+            {% endif %}
           {% endfor %}
         {% else %}<span class="muted">Цена не указана</span>{% endif %}
         <a class="offer-link" href="{{ detail_url }}" title="Посмотреть цены, источники и историю по товару">Предложения ›</a>

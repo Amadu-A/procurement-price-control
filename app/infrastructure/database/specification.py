@@ -499,6 +499,11 @@ class SpecificationCatalog(IndexDelivery):
                                     "name": row["original_name"],
                                     **({"cnp_retail": True} if row["cnp_retail"] else {}),
                                     **(
+                                        {"metallservis": row["sheet_detail"]}
+                                        if (row.get("sheet_detail") or {}).get("metallservis")
+                                        else {}
+                                    ),
+                                    **(
                                         {
                                             "sheet_profile": row["sheet_detail"]["profile"],
                                             "row_name": row["sheet_detail"]["name"],
@@ -626,6 +631,11 @@ class SpecificationCatalog(IndexDelivery):
                     stmt = stmt.with_for_update(of=offers, read=True)
                 for mapping in (await conn.execute(stmt)).mappings():
                     row = await prices.current(dict(mapping))
+                    if row.get("source_adapter") == "metallservis":
+                        # Смена координат строки не создаёт ценовой версии.
+                        current_terms = (row.get("source_details") or {}).get("metallservis")
+                        if current_terms:
+                            row["source_terms"] = current_terms
                     if (row.get("source_terms") or {}).get("adl"):
                         row["adl_day"] = prices.day
                     row["quote_currency_confirmed"] = (

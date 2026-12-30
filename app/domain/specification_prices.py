@@ -9,7 +9,7 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 from zoneinfo import ZoneInfo
 
 from app.domain import currency as fx_rates
-from app.domain import ldrf_pricing, valtec
+from app.domain import ldrf_pricing, metallservis_matching, metallservis_pricing, valtec
 from app.domain.adl_pricing import evaluate as evaluate_adl
 from app.domain.fiztech_pricing import evaluate, requested_row
 from app.domain.pricing import (
@@ -91,6 +91,9 @@ def source_tariffs(offer: dict, context: dict):
         raise PriceUnavailable("Розница и акция для клиента не подтверждены как закупочная цена")
     desired = context["tax_comparison_mode"]
     terms = offer.get("source_terms") or {}
+    if terms.get("metallservis"):
+        amount = metallservis_pricing.selected(offer)
+        return tax(offer, "price_with_vat", amount, desired), None, "catalog", False
     if terms.get("ridan"):
         # Это две налоговые колонки одного тарифа, не два предложения.
         pair = ("price_with_vat", "price_without_vat")
@@ -227,7 +230,7 @@ def apply_agreement(base, kind, units, offer, rules, context, supplier_extra):
         and terms.get("discount_percent") is not None
     ):
         regular.percent = Decimal(terms["discount_percent"])
-    if kind == "contract" or terms.get("ldrf") or terms.get("cnp") or terms.get("ridan"):
+    if kind == "contract" or any(terms.get(k) for k in ("ldrf", "cnp", "ridan", "metallservis")):
         return regular
     eligible = discount_candidates(
         rules,
@@ -363,6 +366,19 @@ def price_offer(
         raise PriceUnavailable("Поставщик отозвал тариф. Актуальной цены нет")
     if (offer.get("source_details") or {}).get("profile") == "valtec_public":
         raise PriceUnavailable(valtec.LIMITATION)
+    if (offer.get("source_terms") or {}).get("metallservis"):
+        rules = []
+        detail = offer.get("source_details") or {}
+        if detail.get("metallservis") and detail.get("params"):
+            comparison = metallservis_matching.assess(row, detail)
+            if comparison["replacement_blocked"]:
+                raise PriceUnavailable(" · ".join(comparison["reasons"]))
+            if not (
+                comparison["accepted"]
+                or (offer.get("technical_match") or {}).get("manual_only")
+                or offer.get("metallservis_tariff_id")
+            ):
+                raise PriceUnavailable("Проверьте исполнение МЕТАЛЛСЕРВИСА вручную")
     if (offer.get("source_terms") or {}).get("cnp"):
         # У CNP нет договорной замены. Без суммы в USD курс не объясняет отказ.
         _check_price_status(offer)
@@ -445,7 +461,8 @@ def price_offer(
             )
         rules = []
     try:
-        _check_price_status(offer)
+        if not terms.get("metallservis"):
+            _check_price_status(offer)
         base, retail, kind, from_quote = source_tariffs(offer, context)
     except PriceUnavailable as exc:
         units, applied = standalone_contract(row, offer, rules, context, supplier_extra, str(exc))
@@ -593,6 +610,8 @@ def price_offer(
     )
     if terms.get("cnp"):
         mark_cnp_reference(result, offer["supplier_name"])
+    if terms.get("metallservis"):
+        metallservis_pricing.describe(result, offer, base.amount)
     if terms.get("ridan"):
         mark_ridan_reference(result, offer)
     if terms.get("ldrf"):

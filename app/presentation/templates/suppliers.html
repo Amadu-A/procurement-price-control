@@ -22,14 +22,15 @@
 {% set sources = connections.get(row.id, []) %}
 {% set listings = sources | selectattr('config.listing') | list %}
 {% set main_source = sources | selectattr('code', 'equalto', 'main') | first | default(none) %}
-{% set scheduled = row.ldrf or row.cnp or row.ridan %}
+{% set registry = row.ridan or row.metallservis %}
+{% set scheduled = row.ldrf or row.cnp or registry %}
 <article class="panel card">
   <details data-supplier-details{% if scheduled %} id="{{ scheduled.adapter }}-{{ scheduled.id }}"{% endif %}>
     <summary class="card__summary">
       <div>
         <h2>{{ row.name }}</h2>
         <p>{{ row.offer_count|number }} предложений</p>
-        <span class="muted">Прайсы · {{ row.ridan.result.series|length if row.ridan else row.files|length }} &nbsp; Соглашения · {{ row.agreement_count }}</span>
+        <span class="muted">Прайсы · {{ registry.result.series|length if registry else row.files|length }} &nbsp; Соглашения · {{ row.agreement_count }}</span>
       </div>
       <div>
         <span class="badge {% if row.online and (not row.fiztech or row.fiztech.online == row.fiztech.series|length and not row.fiztech.failed) and (not scheduled or scheduled.result.status == 'succeeded') %}badge--succeeded{% endif %}" data-supplier-connection-badge>
@@ -52,8 +53,8 @@
         </span>
         {% if row.adl %}
         <div class="muted">{{ row.adl.result.message }}</div>
-        {% elif row.ridan %}
-        <div class="muted">Последняя проверка · {{ row.ridan.last_checked_at|local_moment(row.ridan.clock_zone) }} {{ row.ridan.clock_zone }}</div>
+        {% elif registry %}
+        <div class="muted">Последняя проверка · {{ registry.last_checked_at|local_moment(registry.clock_zone) }} {{ registry.clock_zone }}</div>
         {% else %}
         {% for file in row.files %}
         <div class="muted">▤ {{ file.filename }} · {{ file.price_date.strftime('%d.%m.%Y') if file.price_date else 'дата не указана' }}</div>
@@ -135,7 +136,7 @@
       {% endif %}
       {% endif %}
       {% if row.cnp %}{{ series_report(row.cnp.config.cnp_status, operator) }}{% endif %}
-      {% if row.ridan and not operator %}{{ series_report(row.ridan.result.series, false, 'ridan') }}{% endif %}
+      {% if registry and not operator %}{{ series_report(registry.result.series, false, registry.adapter) }}{% endif %}
       {% if operator %}
       {% if scheduled %}{{ managed_supplier(row) }}{% endif %}
       {% if (not row.fiztech and not row.adl and not scheduled) or main_source %}
@@ -152,7 +153,7 @@
         {{ extra_source(row) }}
       </details>
       {% endif %}
-      {% for source in sources if source.code != 'vi-xlsx' and not source.config.listing and source.adapter not in ('fiztech', 'adl', 'ldrf', 'cnp', 'ridan') %}
+      {% for source in sources if source.code != 'vi-xlsx' and not source.config.listing and source.adapter not in ('fiztech', 'adl', 'ldrf', 'cnp', 'ridan', 'metallservis') %}
       {{ advanced_source(source) }}
       {% endfor %}
       {% else %}

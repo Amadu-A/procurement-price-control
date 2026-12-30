@@ -303,6 +303,16 @@ class ImportStore:
                     "edition", ""
                 ):
                     raise SourceFormatError("Редакция ФИЗТЕХ старше принятого прайса")
+            if source["adapter"] == "metallservis":
+                # Возврат прежнего состава у поставщика допустим с контролем даты и покрытия.
+                prior_sha = None
+                if ident := job["parameters"].get("metallservis_restore"):
+                    from app.infrastructure.database.metallservis_import import _snapshot
+
+                    target = await _snapshot(conn, source["id"], UUID(ident))
+                    if target["sha256"] != file.sha256:
+                        raise SourceFormatError("Изменился архив для восстановления")
+                    rollback = True
             if prior_sha and not same_file and not rollback:
                 raise SourceFormatError("Этот файл уже вытеснен более новой версией")
             if (
@@ -337,7 +347,7 @@ class ImportStore:
                     raise SourceFormatError(
                         "Новые правила ключей меняют существующий ассортимент источника"
                     )
-            if not ldrf:
+            if not ldrf and not (rollback and source["adapter"] == "metallservis"):
                 verify_snapshot(parsed, source, previous, retained)
             price_id = uuid4()
             original = previous if same_file else target if rollback else {}

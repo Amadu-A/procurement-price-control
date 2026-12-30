@@ -153,6 +153,10 @@ def commercial_hash(commercial: dict, extra: dict | None = None) -> str:
     """Пустые новые тарифы сохраняют прежний отпечаток обычного прайса."""
     if (terms := commercial.get("source_terms") or {}).get("adl"):
         return adl_key(terms)
+    if terms.get("metallservis"):
+        # Условия определяет набор цен, а не место ячейки или время пересборки XLS.
+        fields = ("unit", "prices", "threshold_t", "defective", "check_size")
+        commercial = dict(commercial, source_terms={k: terms[k] for k in fields})
     return fingerprint(
         {
             **{
@@ -415,6 +419,10 @@ class Publisher:
                     for data in parsed.groups
                 ],
             )
+        if source.get("adapter") == "metallservis" and (
+            plan.previous or plan.redirects or plan.moves
+        ):
+            raise SourceFormatError("МЕТАЛЛСЕРВИС · запрещено перемещение прежних предложений")
         if source.get("adapter") == "cnp":
             if plan.previous or plan.redirects:
                 raise SourceFormatError("CNP · запрещено перемещение прежних предложений")

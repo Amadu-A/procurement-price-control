@@ -80,7 +80,7 @@ def schedule_timezone(source, timezone: str) -> str:
     """Календарь ЛД хранит свою зону, чтобы смена зоны сервиса не двигала слот."""
     if source.get("adapter") == PETROVICH:
         return MOSCOW_TIMEZONE
-    if source.get("adapter") in {"ldrf", "cnp", "ridan"}:
+    if source.get("adapter") in {"ldrf", "cnp", "ridan", "metallservis"}:
         return (source.get("config") or {}).get("schedule_timezone") or (
             MOSCOW_TIMEZONE if timezone == MOSCOW_TIMEZONE else "UTC"
         )

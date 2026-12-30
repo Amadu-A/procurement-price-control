@@ -104,4 +104,9 @@ def candidate(v, src, *, frozen=False):
         and bool(v.get("selectable") or v.get("manual_only"))
         and v.get("refresh_status") != "withdrawn",
     )
+    decision = v.get("tariff_decision") or {}
+    if decision.get("provider") == "metallservis":
+        item.update(tariff_decision=decision, tariff_options=v["tariff_options"])
+        if decision.get("manual") and not any(r.get("total") for r in v["tariff_options"]):
+            item["selectable"] = False
     return item

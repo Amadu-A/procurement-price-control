@@ -4,7 +4,7 @@
 from decimal import Decimal
 from html import unescape
 
-from app.domain import ldrf_pricing
+from app.domain import ldrf_pricing, metallservis_pricing
 from app.domain.catalog import fingerprint
 from app.domain.pricing import applies
 from app.domain.specification_decisions import mapper_issues
@@ -113,6 +113,12 @@ def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
     terms = offer.get("source_terms") or {}
     if terms.get("unconfirmed_client_prices") or terms.get("currency_assumption"):
         return {}
+    if terms.get("metallservis"):
+        if not calculated:
+            return {}
+        return dict(
+            calculated, purchase_price=calculated["raw_price"], supplier_unit=calculated["raw_unit"]
+        )
     if terms.get("ridan"):
         if calculated:
             return calculated
@@ -199,6 +205,12 @@ def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
 
 def technical_key(offer: dict) -> str:
     """Цена может меняться отдельно от товара и параметров, на которых основан допуск."""
+    terms = offer.get("source_terms") or {}
+    extra = []
+    if terms.get("metallservis"):
+        extra = [
+            terms.get(k) for k in ("variant", "unit", "threshold_t", "defective", "check_size")
+        ]
     return fingerprint(
         [
             offer.get(k)
@@ -215,6 +227,7 @@ def technical_key(offer: dict) -> str:
                 "catalog_parameters",
             )
         ]
+        + extra
     )
 
 
@@ -273,6 +286,38 @@ def menu_order(variants: list[dict], selected: str | None) -> list[dict]:
         options.append(choice)
         rest = [v for v in rest if v["offer_id"] != choice["offer_id"]]
     return options
+
+
+def _metallservis(row, check, offer, context, data, value):
+    terms = offer["source_terms"]
+    label = metallservis_pricing.caption(terms)
+    data["search_note"] = " · ".join(filter(None, (label, data.get("search_note"))))
+    data["source_url"] = terms.get("url")
+    if value:
+        data.update(
+            tariff_options=value["tariff_options"], tariff_decision=value["tariff_decision"]
+        )
+        return
+    prices = metallservis_pricing.options(offer)
+    for rate in prices:
+        preview = choose_price(
+            row,
+            [dict(offer, technical_match=check, metallservis_tariff_id=rate["id"])],
+            {},
+            context,
+        )
+        rate["total"] = preview["total"] if preview else None
+    data.update(
+        currency=offer.get("currency"),
+        pricing_eligibility="excluded",
+        tariff_options=prices,
+        tariff_decision=dict(
+            provider="metallservis",
+            manual=True,
+            status="ambiguous" if len(prices) > 1 else "unknown",
+        ),
+        warnings=[label, *(f"{r['amount']} ₽/{r['unit']} с НДС · {r['basis']}" for r in prices)],
+    )
 
 
 def _variant(row, pid, check, offer, rules, context, origin, chosen):
@@ -416,6 +461,8 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
         data["raw_price"] = data["purchase_price"]
         data["raw_unit"] = data["supplier_unit"]
         data["quote_warning"] = context.get("quote_errors", {}).get(data["offer_id"])
+    if terms.get("metallservis"):
+        _metallservis(row, check, offer, context, data, value)
     return data, value
 
 

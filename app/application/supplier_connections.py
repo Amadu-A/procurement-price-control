@@ -22,7 +22,7 @@ from app.application.source_ports import (
 from app.application.supplier_enrichment import supplier_origin, supplier_url
 from app.application.supplier_profiles import source_profile
 from app.application.vi_openapi import ADAPTER, profile
-from app.domain import cnp, ridan
+from app.domain import cnp, metallservis, ridan
 from app.domain.catalog import fingerprint
 from app.domain.ldrf import URL as LDRF_URL
 
@@ -64,6 +64,15 @@ def managed_ridan_page(url: str) -> bool:
     return host == registered.hostname and (
         unquote(page.path).strip("/").casefold() == registered.path.strip("/").casefold()
     )
+
+
+def managed_metallservis_page(url: str) -> bool:
+    """Общий московский ZIP и его страница обслуживаются одним источником."""
+    page = urlsplit(url)
+    host = (page.hostname or "").rstrip(".").removeprefix("www.")
+    return host == urlsplit(metallservis.BASE).hostname and unquote(page.path).strip(
+        "/"
+    ).casefold() in {"price/msk", "prices/metserv.zip"}
 
 
 class ConnectionRepository(Protocol):
@@ -128,6 +137,7 @@ class SupplierConnections:
         *,
         adl_probe: Callable[[dict], Awaitable[SourceConnectionResult]] | None = None,
         ridan_probe: Callable[[], Awaitable[SourceConnectionResult]] | None = None,
+        metallservis_probe: Callable[[dict], Awaitable[SourceConnectionResult]] | None = None,
     ) -> None:
         self.repository = repository
         self.downloader = downloader
@@ -135,6 +145,7 @@ class SupplierConnections:
         self.directory = directory
         self.adl_probe = adl_probe
         self.ridan_probe = ridan_probe
+        self.metallservis_probe = metallservis_probe
         self.slots = asyncio.Semaphore(3)
         self._checks: dict[str, asyncio.Task] = {}
         self._recent: dict[str, tuple[float, SourceConnectionResult]] = {}
@@ -165,7 +176,7 @@ class SupplierConnections:
                 "Для серии ФИЗТЕХ доступно управление подключением и расписанием"
             )
         updated = self.settings(current, changes)
-        if current and current["adapter"] in {"ldrf", "cnp", "ridan"}:
+        if current and current["adapter"] in {"ldrf", "cnp", "ridan", "metallservis"}:
             # Даже verify_connection не должен инициировать отдельный экспорт.
             return SourceChange(dict(changes), current["id"], current["revision"])
         reset = not current or not same_connection(current, updated)
@@ -195,12 +206,17 @@ class SupplierConnections:
         return result
 
     def settings(self, current: dict | None, changes: dict) -> dict:
-        if current and current.get("adapter") in {"ldrf", "cnp", "ridan"}:
+        if current and current.get("adapter") in {"ldrf", "cnp", "ridan", "metallservis"}:
             is_cnp = current["adapter"] == "cnp"
             if is_cnp and current.get("code") != cnp.RETAIL:
                 raise ConnectionSettingsError("Расписание ЗИП задаётся в общем источнике CNP")
             if changes.keys() - {"refresh_interval_hours", "refresh_time", "refresh_weekday"}:
-                name = {"cnp": "CNP", "ldrf": "ТД ЛД", "ridan": "Ридан"}[current["adapter"]]
+                name = {
+                    "cnp": "CNP",
+                    "ldrf": "ТД ЛД",
+                    "ridan": "Ридан",
+                    "metallservis": "МЕТАЛЛСЕРВИС",
+                }[current["adapter"]]
                 raise ConnectionSettingsError(f"Для {name} можно изменить только расписание")
             return {**current, **changes}
         if (
@@ -277,6 +293,12 @@ class SupplierConnections:
             raise ConnectionSettingsError("Для API ТД ЛД используйте управляемый источник")
         if url and managed_cnp_page(url):
             raise ConnectionSettingsError("Для прайсов CNP используйте управляемый источник")
+        if (
+            values["adapter"] == "metallservis"
+            or config.get("parser") == "metallservis"
+            or (url and managed_metallservis_page(url))
+        ):
+            raise ConnectionSettingsError("Для МЕТАЛЛСЕРВИС используйте управляемый источник")
         if values["adapter"] == "ridan" or (url and managed_ridan_page(url)):
             raise ConnectionSettingsError("Для прайсов Ридан используйте управляемый источник")
         if values["enabled"] and not url:
@@ -359,6 +381,18 @@ class SupplierConnections:
             raise ConnectionSettingsError("Подключение ТД ЛД проверяется при обновлении прайса")
         if source.get("adapter") == "cnp" or managed_cnp_page(source.get("url") or ""):
             raise ConnectionSettingsError("Подключение CNP проверяется при обновлении прайсов")
+        if source.get("adapter") == "metallservis" or managed_metallservis_page(
+            source.get("url") or ""
+        ):
+            if (
+                source.get("adapter") != "metallservis"
+                or source.get("code") != "metallservis"
+                or source.get("url") != metallservis.BASE
+                or self.metallservis_probe is None
+            ):
+                raise ConnectionSettingsError("Проверка страницы МЕТАЛЛСЕРВИС не настроена")
+            async with self.slots:
+                return await self.metallservis_probe(source)
         if source.get("adapter") == "ridan" or managed_ridan_page(source.get("url") or ""):
             if (
                 source.get("adapter") != "ridan"

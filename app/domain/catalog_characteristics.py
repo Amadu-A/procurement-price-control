@@ -237,7 +237,7 @@ def compose(observations: list, previous: dict):
             if issue:
                 if any(
                     row["raw"].get(k) is True
-                    for k in ("fiztech", "adl", "valtec", "ldrf", "cnp", "ridan")
+                    for k in ("fiztech", "adl", "valtec", "ldrf", "cnp", "ridan", "metallservis")
                 ):
                     # Ячейка и привязка к исполнению проверены профильным парсером.
                     # Сохраняем исходную подпись, не создавая строгий алиас в словаре.
@@ -265,7 +265,9 @@ def compose(observations: list, previous: dict):
             reference,
             # Новая выгрузка CNP дополняет общую карточку, сохраняя эталон
             # существующих продавцов и порядок выбора среди них.
-            not (row["raw"].get("cnp") or row["raw"].get("ridan")),
+            not (
+                row["raw"].get("cnp") or row["raw"].get("ridan") or row["raw"].get("metallservis")
+            ),
             str(row.get("observed_at") or ""),
             row.get("observation_id") or 0,
         )

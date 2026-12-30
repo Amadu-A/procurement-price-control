@@ -81,11 +81,12 @@ def incoming_row(source, key, row):
         values = dict(values, name=detail["name"])
     facts = known(
         dict(values, param=row["raw"].get("param"))
-        if source.get("adapter") in {"cnp", "ridan"} or "ТЭР" in values["name"].upper()
+        if source.get("adapter") in {"cnp", "ridan", "metallservis"}
+        or "ТЭР" in values["name"].upper()
         else values
     )
     context = {} if values.get("brand") else {"missing_order_brand": True}
-    if source.get("adapter") in {"cnp", "ridan"}:
+    if source.get("adapter") in {"cnp", "ridan", "metallservis"}:
         # Не дублируем параметры в _identity. Они уже сохраняются в исходной строке.
         context["param"] = row["raw"].get("param")
     if values["name"] != row["values"]["name"]:

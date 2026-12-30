@@ -23,6 +23,7 @@
 <section class="panel job-list" aria-label="Последние операции" data-timezone="{{ supplier_timezone }}">
   {% for job in jobs %}
     {% set publications = job.progress.series if job.progress.series is sequence and job.progress.series|first is mapping else [] %}
+    {% set metal = publications and (publications[0].vendor == 'metallservis' or publications[0].book_time is defined) %}
     {% set partial = publications and publications|selectattr('status', 'in', ('missing', 'review', 'error', 'partial'))|list and job.status == 'succeeded' %}
     {% set vi = job.progress.vi %}
     <article class="record" data-job="{{ job.id }}" data-status="{{ vi.work_status if vi else job.status }}">
@@ -32,6 +33,7 @@
         <div>{{ job.supplier_name }} · {{ job.source_name }}</div>
         <div class="muted">{{ job.created_at|local_moment(supplier_timezone) }} {{ supplier_timezone }} · {{ 'По расписанию' if job.actor == 'scheduler' else 'Из расчёта спецификации' if job.from_calculation else 'Вручную · оператор' if job.actor == 'operator' else job.actor }}</div>
         {% if job.kind == 'refresh' %}<div class="muted">Последняя проверка · {{ job.last_checked_at|local_moment(supplier_timezone) }}<br>
+          {% if metal and job.progress.published_on %}Страница Москвы · {{ job.progress.published_on|publication_stamp }}<br>{% endif %}
           {% if not publications %}Дата прайса · {{ job.current_date.strftime('%d.%m.%Y') if job.current_date else '—' }}<br>{% endif %}
           По плану · {{ job.next_refresh_at|local_moment(supplier_timezone) }} {{ supplier_timezone }}</div>{% endif %}
       </div>
@@ -62,7 +64,7 @@
       {% elif job.progress.products_cycle or job.progress.products_error %}
         <span data-badge class="badge">{{ 'Ошибка' if job.progress.products_error else 'XML принят' }}</span>
       {% else %}
-      <span data-badge class="badge badge--{{ 'failed' if partial else job.status }}">{{ 'Частично обновлено' if partial else 'Остановлен' if job.status == 'cancelled' else 'Неполный обход' if job.progress.incomplete and job.status == 'succeeded' else 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
+      <span data-badge class="badge badge--{{ 'failed' if partial else job.status }}">{{ 'Предыдущая редакция сохранена' if partial and metal else 'Частично обновлено' if partial else 'Остановлен' if job.status == 'cancelled' else 'Неполный обход' if job.progress.incomplete and job.status == 'succeeded' else 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
       {% if publications %}<div class="record__details">{{ series_report(publications, operator) }}</div>{% endif %}
       {% endif %}
       {% if job.status == 'succeeded' %}<details class="record__details"><summary title="Показать результаты принятого прайса">Сводка</summary>

@@ -1,5 +1,6 @@
 <!-- app/presentation/templates/product_drawer.html -->
 {% from "catalog_row.html" import amount,catalog_row %}
+{% from "metallservis_offer.html" import metal_variant,metal_prices,metal_details %}
 {% from "ridan_offer.html" import ridan_summary, ridan_details, ridan_link, ridan_states %}
 {% macro display_quote(item,show_update) %}
   {% if item.amount is not none %}
@@ -105,19 +106,23 @@
     <header><h4>{{ group.name }}</h4></header>
     {% for offer in group.offers %}
     <section class="supplier-offer-line" data-offer-id="{{ offer.id }}" data-version-id="{{ offer.current_version_id }}">
-      {% if group.offers|length > 1 %}<h5>{{ offer.source_name }} · {{ offer.sku or offer.supplier_article or offer.source_item_key }}</h5>{% endif %}
       {% set terms = offer.terms_source_terms or {} %}
+      {% if terms.metallservis %}
+        {% if offer.original_name and offer.original_name != detail.name %}<h5>{{ offer.original_name }}</h5>{% endif %}
+        {{ metal_variant(terms) }}
+      {% elif group.offers|length > 1 %}<h5>{{ offer.source_name }} · {{ offer.sku or offer.supplier_article or offer.source_item_key }}</h5>{% endif %}
       <div class="catalog-quote">
-        {% if terms.ridan and terms.price_kind in ridan_states %}
+        {% if terms.metallservis %}{{ metal_prices(terms,offer.prices) }}
+        {% elif terms.ridan and terms.price_kind in ridan_states %}
           <span class="muted">{{ ridan_states[terms.price_kind] }}</span>
         {% else %}{{ display_quote(offer.quote,not terms.ldrf) }}{% endif %}
       </div>
       <dl class="catalog-facts">
-        {% for item in offer.prices[1:] if not terms.ridan and not (item.field == 'price_without_vat' and offer.quote.secondary is not none) %}
+        {% for item in offer.prices[1:] if not terms.ridan and not terms.metallservis and not (item.field == 'price_without_vat' and offer.quote.secondary is not none) %}
           <div><dt>{{ item.label }}</dt><dd>{{ amount(item.amount,item.currency) }}{% if item.date %} · {{ item.date.strftime('%d.%m.%Y') }}{% endif %}{% if item.note %} · {{ item.note }}{% endif %}</dd></div>
         {% endfor %}
         {% if offer.source_kind == 'openapi' and offer.terms_wholesale_price is none %}{{ entry('Оптовая цена','Не обновлена') }}{% endif %}
-        {{ entry('Код для заказа',offer.raw_item_code or offer.sku) }}
+        {% if not terms.metallservis %}{{ entry('Код для заказа',offer.raw_item_code or offer.sku) }}{% endif %}
         {% if offer.terms_source_terms %}
           {% set fx = offer.quote.valuation %}
           {% for item in offer.terms_source_terms.conflict_valuations %}
@@ -181,7 +186,11 @@
           {% if ref.variant %}{{ entry('Исполнение по прайсу', ref.variant ~ ' · ' ~ ref.variant_cell ~ ' от ' ~ ref.edition.split('-')|reverse|join('.')) }}{% endif %}
           {% if detail.evidence %}{{ entry('Уточнение', 'В текущем выпуске поле пустое. Исполнение подтверждено предыдущей строкой этого артикула.') }}{% endif %}
         {% endif %}
-        {% if terms.ridan %}
+        {% if terms.metallservis %}
+          {{ entry('Время в книге',terms.book_time|publication_stamp) }}
+          {% if terms.variant and terms.variant != terms.label %}{{ entry('Вариант по прайсу',terms.variant) }}{% endif %}
+          {% if offer.catalog_received_at %}{{ entry('Получено',offer.catalog_received_at|local_moment('Europe/Moscow') ~ ' МСК') }}{% endif %}
+        {% elif terms.ridan %}
           {{ ridan_summary(terms,entry) }}
         {% elif terms.adl %}
           {{ adl_basis(terms, offer.quote.note) }}
@@ -204,15 +213,16 @@
         {% endif %}
       </dl>
       {% if terms.ridan %}{{ ridan_details(terms,entry) }}{% endif %}
+      {% if terms.metallservis %}{{ metal_details(terms) }}{% endif %}
       {% if offer.source_kind == 'openapi' and offer.source_enabled and offer.is_available_in_source and offer.sku and offer.sku == offer.source_item_key %}
         {% if operator %}<button class="button offer-refresh" type="button" data-refresh-offer="/api/v1/sources/{{ offer.source_id }}/offers/{{ offer.id }}/refresh-price" title="Получить у поставщика цены и остаток для SKU {{ offer.sku }}">Уточнить цену</button><div role="status" class="muted" data-quote-status></div>
         {% else %}<a href="/login" class="button offer-refresh" title="Войти как оператор для обновления цены">Войти для обновления цены</a>{% endif %}
       {% endif %}
       {% if terms.ridan %}
         {% if offer.product_url %}{{ ridan_link('Прайсы на сайте поставщика',offer.product_url,false) }}{% endif %}
-      {% elif offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech or terms.adl or terms.cnp %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>
+      {% elif offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech or terms.adl or terms.cnp or terms.metallservis %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>
       {% elif terms.ldrf and offer.supplier_website %}<a href="{{ offer.supplier_website }}" target="_blank" rel="noopener noreferrer">Сайт поставщика ↗</a>
-      {% elif not terms.adl and not terms.cnp %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
+      {% elif not terms.adl and not terms.cnp and not terms.metallservis %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
     </section>
     {% endfor %}
     <details data-history><summary title="Посмотреть историю действующих предложений поставщика">История цен</summary>

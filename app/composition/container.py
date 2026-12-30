@@ -16,6 +16,7 @@ from app.application.specification_review import SpecificationReview
 from app.application.supplier_connections import (
     SupplierConnections,
     managed_ldrf_host,
+    managed_metallservis_page,
     managed_ridan_page,
 )
 from app.application.term_resolution import Resolution
@@ -49,6 +50,7 @@ from app.infrastructure.database.imports import Publisher
 from app.infrastructure.database.jobs import JobRepository
 from app.infrastructure.database.ldrf_import import LdrfImport
 from app.infrastructure.database.listings import Listings
+from app.infrastructure.database.metallservis_import import MetallservisImport
 from app.infrastructure.database.offer_prices import OfferPrices
 from app.infrastructure.database.onec import OneCRepository
 from app.infrastructure.database.petrovich_registry import RegistryPublication
@@ -98,6 +100,7 @@ from app.infrastructure.sources.krats import VERSION as KRATS_VERSION
 from app.infrastructure.sources.krats import KratsParser
 from app.infrastructure.sources.ld_pride import VERSION as LD_PRIDE_VERSION
 from app.infrastructure.sources.ld_pride import LdPrideParser
+from app.infrastructure.sources.metallservis import publication as metallservis_publication
 from app.infrastructure.sources.newinex import NewinexParser
 from app.infrastructure.sources.price_formats import tabular_price
 from app.infrastructure.sources.pumpman import PumpmanParser
@@ -140,6 +143,10 @@ class SourceDownloader:
     def download(self, source, path, previous):
         if source.get("adapter") == "ldrf" or managed_ldrf_host(source.get("url") or ""):
             raise SourceAccessError("Для ТД ЛД разрешён только управляемый экспорт")
+        if source.get("adapter") == "metallservis" or managed_metallservis_page(
+            source.get("url") or ""
+        ):
+            raise SourceAccessError("Для МЕТАЛЛСЕРВИС используйте общий архив")
         if source.get("adapter") == "ridan" or managed_ridan_page(source.get("url") or ""):
             raise SourceAccessError("Ридан обновляется только по реестру публикаций")
         client = self.vi if source["kind"] == "openapi" else self.websites
@@ -255,6 +262,7 @@ class Container:
             cipher,
             checks,
             adl_probe=lambda source: AdlClient(websites, source).probe(self.adl),
+            metallservis_probe=lambda source: metallservis_publication.probe(settings, source),
             ridan_probe=lambda: RidanClient(settings, checks).probe(),
         )
 
@@ -413,5 +421,6 @@ class Container:
             adl=self.adl,
             ldrf=self.ldrf,
             cnp=CnpImport(self.import_store, settings),
+            metallservis=MetallservisImport(self.import_store, settings),
             ridan=RidanImport(self.import_store, settings),
         )

@@ -795,6 +795,7 @@ def make_plan(
     if source.get("adapter") == "ldrf":
         profile = "ldrf"
     preserve_existing = source.get("recovery", False) or profile in {
+        "metallservis",
         "ldrf",
         *RASHWORK_PROFILES,
         *EFI_PROFILES,
@@ -828,6 +829,8 @@ def make_plan(
         separate_series = profile in RASHWORK_PROFILES and any(
             k[0] != source["id"] and entries[k].supplier == source["supplier_id"] for k in group
         )
+        if profile == "metallservis" and sum(k in incoming_keys for k in group) > 1:
+            rejected.add(n)
         if separate_series:
             changes_existing = True
         if (

@@ -32,7 +32,7 @@ from app.application.supplier_connections import (
 from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
-from app.domain import cnp, ldrf_pricing, ridan, valtec
+from app.domain import cnp, ldrf_pricing, metallservis, metallservis_pricing, ridan, valtec
 from app.domain import currency as fx_rates
 from app.domain.adl_offers import evaluated
 from app.domain.catalog import normalized
@@ -248,16 +248,19 @@ class CurrentPrices:
         self, row: dict, prefix: str = "", *, quantity: Decimal | None = Decimal(1)
     ) -> dict:
         terms = row.pop("adl_terms", None) or row.get(prefix + "source_terms")
-        if (terms or {}).get("ridan"):
+        details = row.get("source_details") or {}
+        if (terms or {}).get("metallservis"):
+            # Новая раскладка ячеек обновляется независимо от коммерческой версии.
+            terms = details.get("metallservis") or terms
+        if (terms or {}).get("ridan") or (terms or {}).get("metallservis"):
             # Единая поставка содержит прайсы с разными датами и без даты.
-            stamp = terms.get("price_date")
+            stamp = (terms.get("book_time") or "")[:10] or terms.get("price_date")
             row[prefix + "source_terms"] = terms
             row["price_date"] = date.fromisoformat(stamp) if stamp else None
             if "published_on" in row:
                 row["published_on"] = stamp
             if "undated_price" in row:
                 row["undated_price"] = not stamp
-        details = row.get("source_details") or {}
         if details.get("profile") == "valtec_public":
             row[prefix + "source_terms"] = dict(
                 terms or {}, price_date=details.get("edition"), public_note=valtec.LIMITATION
@@ -288,6 +291,44 @@ class CurrentPrices:
 
 # Совместимость с проверками прежних изданий АДЛ.
 AdlPrices = CurrentPrices
+
+
+_METAL_UNIT = r"(?:т|теор\.т|кг|тыс\.шт|шт|м|м2|км|уп)"
+
+
+def metallservis_products(q: str):
+    """Поиск размера без включения служебного ключа или варианта в название."""
+    if not re.search(rf"\d|(?:^|\s){_METAL_UNIT}$", q, re.I):
+        return None
+    # Ограничиваем поиск индексом активных предложений (source_id, product_id).
+    metal = (
+        select(sources.c.id)
+        .join_from(sources, suppliers, suppliers.c.id == sources.c.supplier_id)
+        .where(sources.c.adapter == "metallservis", suppliers.c.archived_at.is_(None))
+    )
+    details = offers.c.source_details
+    name = offers.c.original_name
+    label = details["label"].astext
+    unit = details["unit"].astext
+    condition = func.concat_ws(" ", name, label, unit).ilike(like(q))
+    # «Ст3 н/обр 2 мм» и «Ст3 н/обр Толщина 2 мм» должны находить один
+    # вариант. Проверяем число целиком, не принимаем 12 или 0,2 за 2.
+    size = re.fullmatch(rf"(?:(.+?)\s+)?(\d+(?:[.,]\d+)?)\s*мм(?:\s+({_METAL_UNIT}))?", q, re.I)
+    if size:
+        value = size[2].replace(",", ".") + " мм"
+        dimension = func.replace(label, ",", ".")
+        exact = or_(dimension.ilike(value), dimension.ilike("% " + value))
+        if size[3]:
+            exact = and_(exact, unit.ilike(size[3]))
+        if size[1]:
+            exact = and_(exact, or_(name.ilike(like(size[1])), condition))
+        condition = exact
+    return select(offers.c.product_id).where(
+        offers.c.source_id.in_(metal),
+        offers.c.is_available_in_source.is_(True),
+        offers.c.current_version_id.is_not(None),
+        condition,
+    )
 
 
 def valve_products(q):
@@ -377,6 +418,8 @@ def price_options(row, prefix="") -> list[dict]:
             when = date.fromisoformat(document_date)
         elif is_ridan:
             when = None
+        elif source_terms.get("metallservis"):
+            when = row.get("price_date")
         elif prefix == "terms_" and "confirmed_" + key in row:
             when = row["confirmed_" + key]
         currency = (source_terms.get("currency_by_field") or {}).get(key, value("currency"))
@@ -454,6 +497,14 @@ def price_options(row, prefix="") -> list[dict]:
             }
         )
 
+    if source_terms.get("metallservis"):
+        # Набор опубликованных сумм тот же, что и при ручном выборе в спецификации.
+        offer = {"source_terms": source_terms, "offer_id": row.get("offer_id") or row.get("id")}
+        for rate in metallservis_pricing.options(offer):
+            add("price_with_vat", "Цена с НДС", listed_date, amount=rate["amount"])
+            choices[-1].update(tariff_id=rate["id"], basis=rate["basis"])
+        return choices
+
     if source_terms.get("ldrf"):
         confirmed = not source_terms.get("unconfirmed_price_unit")
         for key, amount in ldrf_pricing.tariffs(source_terms).items():
@@ -526,11 +577,28 @@ def price_options(row, prefix="") -> list[dict]:
     return choices
 
 
-def quote(row, prefix: str = "") -> dict:
-    choices = price_options(row, prefix)
+def quote(row, prefix: str = "", *, choices: list[dict] | None = None) -> dict:
+    if choices is None:
+        choices = price_options(row, prefix)
+    terms = row.get(prefix + "source_terms") or {}
+    if terms.get("metallservis"):
+        # Порядок обхода ячеек не задаёт приоритет тарифа.
+        note = metallservis_pricing.caption(terms)
+        if terms.get("check_size"):
+            note += " · проверьте размер"
+        if len(choices) == 1:
+            return {**choices[0], "note": note}
+        return {
+            "label": "Выберите цену в спецификации" if choices else "Цена требует уточнения",
+            "amount": None,
+            "secondary": None,
+            "currency": row.get(prefix + "currency"),
+            "unit": row.get(prefix + "price_unit"),
+            "quantity": row.get(prefix + "price_quantity"),
+            "note": note,
+        }
     if choices:
         return choices[0]
-    terms = row.get(prefix + "source_terms") or {}
     return {
         "label": terms.get("price_status_label")
         or (
@@ -810,6 +878,17 @@ class Catalog:
                 )
             ):
                 raise Conflict("У поставщика с прайсами Ридан нельзя изменить ИНН и КПП")
+            if (
+                ident is not None
+                and {"inn", "kpp"} & values.keys()
+                and (row["inn"], row["kpp"]) != (metallservis.INN, metallservis.KPP)
+                and await conn.scalar(
+                    select(sources.c.id).where(
+                        sources.c.supplier_id == ident, sources.c.adapter == "metallservis"
+                    )
+                )
+            ):
+                raise Conflict("У поставщика с прайсами МЕТАЛЛСЕРВИС нельзя изменить ИНН и КПП")
             if primary:
                 active = await self.main_source(conn, row["id"])
                 if active is not None and active["id"] != primary.source_id:
@@ -950,7 +1029,9 @@ class Catalog:
                 select(sources.c.adapter)
                 .where(
                     sources.c.supplier_id == supplier_id,
-                    sources.c.adapter.in_(("fiztech", "adl", "ldrf", "cnp", "ridan")),
+                    sources.c.adapter.in_(
+                        ("fiztech", "adl", "ldrf", "cnp", "ridan", "metallservis")
+                    ),
                 )
                 .limit(1)
             )
@@ -964,6 +1045,8 @@ class Catalog:
                 raise Conflict("Оборудование и ЗИП CNP обновляются через общий источник")
             if managed == "ridan" or code == "ridan" or values.get("adapter") == "ridan":
                 raise Conflict("Все прайсы Ридан обновляются через один существующий источник")
+            if "metallservis" in (managed, code, values.get("adapter")):
+                raise Conflict("У МЕТАЛЛСЕРВИС один источник для всего московского архива")
             ident = uuid4()
             if values.get("refresh_interval_hours"):
                 values["next_refresh_at"] = next_check(values, datetime.now(UTC), self.timezone)
@@ -996,8 +1079,13 @@ class Catalog:
             values = {key: value for key, value in values.items() if row[key] != value}
             if row["adapter"] == "cnp" and row["code"] != cnp.RETAIL:
                 raise Conflict("Расписание ЗИП задаётся в общем источнике CNP")
-            if row["adapter"] in {"ldrf", "cnp", "ridan"} and values:
-                name = {"cnp": "CNP", "ldrf": "ТД ЛД", "ridan": "Ридан"}[row["adapter"]]
+            if row["adapter"] in {"ldrf", "cnp", "ridan", "metallservis"} and values:
+                name = {
+                    "cnp": "CNP",
+                    "ldrf": "ТД ЛД",
+                    "ridan": "Ридан",
+                    "metallservis": "МЕТАЛЛСЕРВИС",
+                }[row["adapter"]]
                 if values.keys() - {"refresh_interval_hours", "refresh_time", "refresh_weekday"}:
                     raise Conflict(f"Для {name} можно изменить только расписание")
                 if await conn.scalar(
@@ -1232,11 +1320,19 @@ class Catalog:
                 # Технический отпечаток позиции КПСР может содержать, например,
                 # последовательность 1F. Это не код запорности и не артикул.
                 or_(
-                    and_(~cols[0].like("kpsr-%"), ~cols[0].like("fiztech-%"), cols[0].ilike(term)),
+                    and_(
+                        ~cols[0].like("kpsr-%"),
+                        ~cols[0].like("fiztech-%"),
+                        ~cols[0].like("metallservis:%"),
+                        cols[0].ilike(term),
+                    ),
                     *(col.ilike(term) for col in cols[1:]),
                 ),
             ),
         ]
+        metal = metallservis_products(q)
+        if metal is not None:
+            branches.append(metal)
         # Модель комплекта АДЛ может включать два обозначения из разных
         # ячеек. Получаем только карточки действующих предложений АДЛ.
         if len(q) >= 3:
@@ -1328,6 +1424,7 @@ class Catalog:
                 await conn.execute(
                     select(
                         offers.c.product_id,
+                        offers.c.id.label("offer_id"),
                         offers.c.supplier_id,
                         offers.c.supplier_article,
                         suppliers.c.name.label("supplier_name"),
@@ -1374,7 +1471,31 @@ class Catalog:
     @staticmethod
     def display_price(product: dict, current: list) -> dict:
         """Сравнивает цены только на единой известной коммерческой базе."""
-        quotes = [{**quote(row), "supplier_name": row["supplier_name"]} for row in current]
+        quotes = []
+        for row in current:
+            terms = row.get("source_terms") or {}
+            if terms.get("metallservis"):
+                prices = price_options(row)
+                item = quote(row, choices=prices)
+                item["metallservis"] = {
+                    key: terms.get(key)
+                    for key in (
+                        "label",
+                        "variant",
+                        "unit",
+                        "threshold_t",
+                        "defective",
+                        "check_size",
+                        "filename",
+                        "book_time",
+                        "url",
+                    )
+                }
+                item["metallservis"]["name"] = (row.get("source_details") or {}).get("name")
+                item["prices"] = prices
+            else:
+                item = quote(row)
+            quotes.append({**item, "supplier_name": row["supplier_name"]})
         common = {
             (
                 r["currency"],
@@ -1448,6 +1569,7 @@ class Catalog:
                     or (r.get("source_terms") or {}).get("ldrf")
                     or (r.get("source_terms") or {}).get("cnp")
                     or (r.get("source_terms") or {}).get("ridan")
+                    or (r.get("source_terms") or {}).get("metallservis")
                     for r in current
                 ):
                     continue
@@ -1678,11 +1800,12 @@ class Catalog:
                 row["supplier_website"] = (
                     product_url(website) or ldrf_registration.DETAILS["website_url"]
                 )
+            options = price_options(row, "terms_")
             row.update(
                 product_url=product_url(row["product_url"]),
                 supplier_article=row["supplier_article"] or row["quote_article"],
-                prices=price_options(row, "terms_"),
-                quote=quote(row, "terms_"),
+                prices=options,
+                quote=quote(row, "terms_", choices=options),
             )
             result.append(row)
         if not result:
@@ -1720,8 +1843,8 @@ class Catalog:
             terms = row.get("source_terms") or {}
             if terms.get("adl") and terms.get("price_date"):
                 row["price_date"] = date.fromisoformat(terms["price_date"])
-            if terms.get("ridan"):
-                stamp = terms.get("price_date")
+            if terms.get("ridan") or terms.get("metallservis"):
+                stamp = (terms.get("book_time") or "")[:10] or terms.get("price_date")
                 row["price_date"] = date.fromisoformat(stamp) if stamp else None
             display = row
             if (
@@ -1732,7 +1855,8 @@ class Catalog:
                 and row["listed_price"] == Decimal(row["observed_wholesale"])
             ):
                 display = {**row, "listed_price": None, "wholesale_price": row["listed_price"]}
-            result.append({**row, "quote": quote(display), "prices": price_options(display)})
+            options = price_options(display)
+            result.append({**row, "quote": quote(display, choices=options), "prices": options})
         return result
 
     async def snapshots(self, source_id: UUID | None) -> list[dict]:

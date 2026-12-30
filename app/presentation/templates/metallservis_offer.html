@@ -1,0 +1,48 @@
+<!-- app/presentation/templates/metallservis_offer.html -->
+{% macro metal_variant(terms) %}
+  <div class="catalog-meta">
+    {% if terms.label or terms.variant %}<b>{{ terms.label or terms.variant }}</b>{% endif %}
+    <span>Единица цены <b>{{ terms.unit }}</b></span>
+    {% if terms.threshold_t %}<b>Цена от {{ terms.threshold_t|replace('.', ',') }} т одной позиции</b>{% endif %}
+    {% if terms.defective %}<b>Некондиция</b>{% endif %}
+    {% if terms.check_size %}<b>Проверьте размер</b>{% endif %}
+  </div>
+{% endmacro %}
+
+{% macro metal_link(terms, text) -%}
+  {% set url = terms.url|metallservis_evidence %}
+  {% if url %}<a href="{{ url }}" target="_blank" rel="noopener noreferrer" title="Скачать московский архив МЕТАЛЛСЕРВИС">{{ text }} ↗</a>{% else %}{{ text }}{% endif %}
+{%- endmacro %}
+
+{% macro metal_prices(terms, prices, compact=false) %}
+  {% if prices %}
+    {% for price in prices %}
+      <div{% if compact %} class="catalog-list-quote"{% endif %}>
+        <strong class="catalog-amount">{{ price.amount|money }} ₽</strong>
+        <span class="catalog-price-label">за {{ '1 000 шт' if terms.unit == 'тыс.шт' else terms.unit }} с НДС</span>
+        <span class="catalog-price-label">{{ metal_link(terms,price.basis) }}</span>
+      </div>
+    {% endfor %}
+    {% if prices|length > 1 %}<div class="muted">Несколько цен. Выберите тариф при заполнении спецификации.</div>{% endif %}
+  {% else %}<span class="muted">Цена требует уточнения · {{ metal_link(terms,terms.filename) }}</span>{% endif %}
+{% endmacro %}
+
+{% macro metal_details(terms) %}
+  {% if terms.occurrences %}
+    <details>
+      <summary>Строки прайса · {{ terms.occurrences|length }}</summary>
+      <ul>
+        {% for cell in terms.occurrences %}
+          <li>
+            {% if cell.sheet or terms.sheet %}{{ cell.sheet or terms.sheet }} · {% endif %}{{ cell.address }}
+            {% if cell.second_address %} · вариант {{ cell.second_address }}{% endif %}
+            {% if cell.group_address %} · группа {{ cell.group_address }}{% endif %}
+            {% if cell.block %} · шапка {{ cell.block }}{% endif %}
+            {% for continuation in cell.continued %} · {{ continuation[0] }}{% endfor %}
+            · цена {{ cell.price_address }}{% if not cell.price %} отсутствует{% elif cell.price|float == 0 %} указана нулём{% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    </details>
+  {% endif %}
+{% endmacro %}

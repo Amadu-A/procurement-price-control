@@ -348,12 +348,15 @@ class Selection(Approval):
     row_id: str = Field(pattern="^(0|[1-9][0-9]{0,5})$")
     action: Literal["select", "clear", "reset"]
     offer_id: UUID | None = None
+    tariff_id: str | None = Field(None, pattern="^[0-9a-f]{64}$", exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def consistent(self):
         """Запрещает неоднозначные сочетания действия и предложения."""
         if (self.action == "select") != (self.offer_id is not None):
             raise ValueError("Укажите предложение только для действия select")
+        if self.tariff_id and self.action != "select":
+            raise ValueError("Идентификатор тарифа доступен только при выборе предложения")
         return self
 
 
