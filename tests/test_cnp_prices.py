@@ -148,7 +148,10 @@ def test_no_rate_or_no_price_no_fallback_even_with_agreement():
         item = _offer(status=status, confirmed=True)
         assert not price_options(item)
         assert not choose_price(line(), [item], {item["supplier_id"]: [fixed]}, CONTEXT)
-        assert document(item)["items"][0]["pricing"]["total"] is None
+        pricing = document(item)["items"][0]["pricing"]
+        assert pricing["total"] is None
+        reason = "Цена по запросу" if status == "on_request" else "отсутствует корректная"
+        assert reason in pricing["variants"][0]["calculation_error"]
 
 
 async def test_calendar_patch_only_for_master_preserves_config_without_http(tmp_path, settings):

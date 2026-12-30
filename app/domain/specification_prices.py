@@ -315,6 +315,15 @@ def _adl_offer(row: dict, offer: dict, day: date) -> tuple[dict, str, OrderUnits
     )
 
 
+def _check_price_status(offer: dict) -> None:
+    if offer.get("price_status") in ("invalid", "missing", "on_request"):
+        raise PriceUnavailable(
+            "Цена по запросу"
+            if offer["price_status"] == "on_request"
+            else "В прайсе отсутствует корректная числовая цена"
+        )
+
+
 def price_offer(
     row: dict, offer: dict, rules: list, context: dict, supplier_extra: Decimal = ZERO
 ) -> dict:
@@ -324,6 +333,9 @@ def price_offer(
         raise PriceUnavailable("Поставщик отозвал тариф. Актуальной цены нет")
     if (offer.get("source_details") or {}).get("profile") == "valtec_public":
         raise PriceUnavailable(valtec.LIMITATION)
+    if (offer.get("source_terms") or {}).get("cnp"):
+        # У CNP нет договорной замены. Без суммы в USD курс не объясняет отказ.
+        _check_price_status(offer)
     formula = ""
     offer = fx_rates.for_calculation(offer, context)
     terms = offer.get("source_terms") or {}
@@ -395,12 +407,7 @@ def price_offer(
             )
         rules = []
     try:
-        if offer.get("price_status") in ("invalid", "missing", "on_request"):
-            raise PriceUnavailable(
-                "Цена по запросу"
-                if offer["price_status"] == "on_request"
-                else "В прайсе отсутствует корректная числовая цена"
-            )
+        _check_price_status(offer)
         base, retail, kind, from_quote = source_tariffs(offer, context)
     except PriceUnavailable as exc:
         units, applied = standalone_contract(row, offer, rules, context, supplier_extra, str(exc))
