@@ -20,6 +20,7 @@ from app.infrastructure.database.enrichment_inputs import (
     OBSERVATIONS,
     OFFER_TABLES,
     PROJECTION,
+    VLM_ALLOWED,
     build_item,
     input_columns,
     inputs,
@@ -51,7 +52,8 @@ async def snapshot(engine, path: Path, supplier=None):
         stream = await conn.stream(
             text(f"""SELECT {PROJECTION},o.sku
            FROM {OFFER_TABLES} JOIN products p ON p.id=o.product_id {OBSERVATIONS}
-           WHERE {active_offer_sql()} AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=:supplier)
+           WHERE {active_offer_sql()} AND {VLM_ALLOWED}
+           AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=:supplier)
            ORDER BY o.id"""),
             dict(fields=input_columns(), supplier=supplier),
         )

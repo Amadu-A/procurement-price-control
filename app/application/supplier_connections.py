@@ -22,6 +22,7 @@ from app.application.source_ports import (
 from app.application.supplier_enrichment import supplier_origin, supplier_url
 from app.application.supplier_profiles import source_profile
 from app.application.vi_openapi import ADAPTER, profile
+from app.domain import cnp
 from app.domain.catalog import fingerprint
 from app.domain.ldrf import URL as LDRF_URL
 
@@ -46,6 +47,14 @@ def managed_ldrf_host(url: str) -> bool:
     """Адрес ЛД зарезервирован для одного серверного экспорта, включая IDN и www."""
     host = (urlsplit(url).hostname or "").rstrip(".").removeprefix("www.")
     return host in {urlsplit(LDRF_URL).hostname, "лд.рф"}
+
+
+def managed_cnp_page(url: str) -> bool:
+    """Страница с двумя сериями требует сверки форматов и дат перед публикацией."""
+    page, registered = urlsplit(url), urlsplit(cnp.BASE)
+    host = (page.hostname or "").rstrip(".").removeprefix("www.")
+    owner = (registered.hostname or "").removeprefix("www.")
+    return host == owner and page.path.rstrip("/") == registered.path.rstrip("/")
 
 
 class ConnectionRepository(Protocol):
@@ -145,7 +154,7 @@ class SupplierConnections:
                 "Для серии ФИЗТЕХ доступно управление подключением и расписанием"
             )
         updated = self.settings(current, changes)
-        if current and current["adapter"] == "ldrf":
+        if current and current["adapter"] in {"ldrf", "cnp"}:
             # Даже verify_connection не должен инициировать отдельный экспорт.
             return SourceChange(dict(changes), current["id"], current["revision"])
         reset = not current or not same_connection(current, updated)
@@ -175,9 +184,13 @@ class SupplierConnections:
         return result
 
     def settings(self, current: dict | None, changes: dict) -> dict:
-        if current and current.get("adapter") == "ldrf":
+        if current and current.get("adapter") in {"ldrf", "cnp"}:
+            is_cnp = current["adapter"] == "cnp"
+            if is_cnp and current.get("code") != cnp.RETAIL:
+                raise ConnectionSettingsError("Расписание ЗИП задаётся в общем источнике CNP")
             if changes.keys() - {"refresh_interval_hours", "refresh_time", "refresh_weekday"}:
-                raise ConnectionSettingsError("Для ТД ЛД можно изменить только расписание")
+                name = "CNP" if is_cnp else "ТД ЛД"
+                raise ConnectionSettingsError(f"Для {name} можно изменить только расписание")
             return {**current, **changes}
         if (
             current
@@ -251,6 +264,8 @@ class SupplierConnections:
             raise ConnectionSettingsError("Укажите корректный адрес прайс-листа")
         if url and managed_ldrf_host(url):
             raise ConnectionSettingsError("Для API ТД ЛД используйте управляемый источник")
+        if url and managed_cnp_page(url):
+            raise ConnectionSettingsError("Для прайсов CNP используйте управляемый источник")
         if values["enabled"] and not url:
             raise ConnectionSettingsError("Для интернет-обновления укажите адрес прайс-листа")
         if not url or not values["enabled"]:
@@ -329,6 +344,8 @@ class SupplierConnections:
         """Совмещает одновременные проверки большого архива одной серии OpenAPI."""
         if source.get("adapter") == "ldrf" or managed_ldrf_host(source.get("url") or ""):
             raise ConnectionSettingsError("Подключение ТД ЛД проверяется при обновлении прайса")
+        if source.get("adapter") == "cnp" or managed_cnp_page(source.get("url") or ""):
+            raise ConnectionSettingsError("Подключение CNP проверяется при обновлении прайсов")
         if source.get("adapter") == "adl":
             if self.adl_probe is None:
                 raise ConnectionSettingsError("Проверка реестра АДЛ не настроена")

@@ -2,6 +2,7 @@
 """Один пакет существующего worker. Во время вывода модели соединение БД свободно."""
 
 import asyncio
+from collections import Counter
 from time import monotonic
 
 from app.application.specification_name_matching import SearchUnavailable
@@ -31,6 +32,15 @@ class CatalogEnrichment:
             rows.append(row)
         metrics = {
             "sent": len(rows),
+            # Только реально отправляемые строки. Повторы и разные предложения
+            # общей карточки учитываются по источнику конкретного предложения.
+            "sent_by_source": dict(
+                Counter(
+                    str(items[pid]["source_id"])
+                    for pid in pending.values()
+                    if items[pid].get("source_id")
+                )
+            ),
             "requests": 0,
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -43,13 +53,14 @@ class CatalogEnrichment:
                 async with asyncio.timeout(self.s.catalog_vlm_timeout):
                     reply = await self.models.extract_catalog(rows)
             except asyncio.CancelledError:
-                await self.store.interrupted(job)
+                await self.store.interrupted(job, metrics)
                 raise
             except (SearchUnavailable, TimeoutError) as exc:
                 await self.store.unavailable(
                     job,
                     str(exc) or "Истекло время запроса к shared VLM",
                     round(monotonic() - start, 3),
+                    metrics,
                 )
                 return True
             usage = reply["usage"]

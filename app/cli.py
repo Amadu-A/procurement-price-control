@@ -17,6 +17,7 @@ from app.composition.container import Container
 from app.infrastructure.database import (
     adl_registration,
     catalog_review,
+    cnp_registration,
     currencies,
     fiztech,
     ldrf_registration,
@@ -53,7 +54,7 @@ async def configure_supplier_profiles(container: Container) -> None:
     for ident in await container.catalog.online_source_ids():
         source = await container.catalog.get_source(ident)
         if (
-            source["adapter"] in {"fiztech", "adl", "ldrf"}
+            source["adapter"] in {"fiztech", "adl", "ldrf", "cnp"}
             or source["adapter"] in container.listing_adapters
         ):
             continue
@@ -85,6 +86,12 @@ async def execute(args) -> int:
                     request=args.action == "request",
                 )
             )
+            return 0
+        if args.command == "cnp":
+            if args.action == "register":
+                output(await cnp_registration.register(container.jobs, settings.supplier_timezone))
+            else:
+                output(await cnp_registration.status(container.jobs))
             return 0
         if args.command == "ldrf":
             if args.action == "register":
@@ -282,6 +289,7 @@ def main() -> int:
     cbr = modes.add_parser("cbr", help="Курсы ЦБ на московскую дату")
     cbr.add_argument("action", choices=("status", "request"))
     cbr.add_argument("--day", type=date.fromisoformat)
+    modes.add_parser("cnp").add_argument("action", choices=("register", "status"))
     ldrf = modes.add_parser("ldrf").add_subparsers(dest="action", required=True)
     ldrf.add_parser("status")
     ldrf.add_parser("register").add_argument(

@@ -4,6 +4,8 @@
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from app.domain.cnp import activation
+
 PETROVICH = "petrovich"
 MOSCOW_TIMEZONE = "Europe/Moscow"
 
@@ -78,7 +80,7 @@ def schedule_timezone(source, timezone: str) -> str:
     """Календарь ЛД хранит свою зону, чтобы смена зоны сервиса не двигала слот."""
     if source.get("adapter") == PETROVICH:
         return MOSCOW_TIMEZONE
-    if source.get("adapter") == "ldrf":
+    if source.get("adapter") in {"ldrf", "cnp"}:
         return (source.get("config") or {}).get("schedule_timezone") or (
             MOSCOW_TIMEZONE if timezone == MOSCOW_TIMEZONE else "UTC"
         )
@@ -90,6 +92,15 @@ def next_check(source, now: datetime, timezone: str) -> datetime | None:
     hours = source["refresh_interval_hours"]
     if not hours:
         return None
+    slot = _slot(source, now, timezone, hours)
+    if source.get("adapter") == "cnp" and (stamp := source["config"].get("cnp_pending")):
+        start = activation(stamp)
+        if start > now:
+            return min(slot, start)
+    return slot
+
+
+def _slot(source, now: datetime, timezone: str, hours: int) -> datetime:
     if hours not in (24, 168):
         return now + timedelta(hours=hours)
     zone = ZoneInfo(schedule_timezone(source, timezone))

@@ -80,9 +80,14 @@ def incoming_row(source, key, row):
     if detail := row.get("source_details"):
         values = dict(values, name=detail["name"])
     facts = known(
-        dict(values, param=row["raw"].get("param")) if "ТЭР" in values["name"].upper() else values
+        dict(values, param=row["raw"].get("param"))
+        if source.get("adapter") == "cnp" or "ТЭР" in values["name"].upper()
+        else values
     )
     context = {} if values.get("brand") else {"missing_order_brand": True}
+    if source.get("adapter") == "cnp":
+        # Не дублируем параметры в _identity. Они уже сохраняются в исходной строке.
+        context["param"] = row["raw"].get("param")
     if values["name"] != row["values"]["name"]:
         context["source_display" if row.get("source_details") else "adl_display"] = row["values"][
             "name"

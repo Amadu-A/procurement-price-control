@@ -400,6 +400,12 @@ class Publisher:
         else:
             plan, old = await self.identity.plan(conn, incoming, source)
         facts = {key[1]: context["_identity"] for key, _, context in incoming}
+        if source.get("adapter") == "cnp":
+            if plan.previous or plan.redirects:
+                raise SourceFormatError("CNP · запрещено перемещение прежних предложений")
+            totals["cnp_reasons"] = dict(
+                Counter(f["_cnp_reason"] for f in facts.values() if f.get("_cnp_reason"))
+            )
         if source.get("adapter") == "ldrf":
             totals["ldrf_reasons"] = dict(
                 Counter(f["_ldrf_reason"] for f in facts.values() if f.get("_ldrf_reason"))

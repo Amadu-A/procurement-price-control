@@ -235,7 +235,9 @@ def compose(observations: list, previous: dict):
                 n = "Первый условный проход"
                 link = d.describe(n, unit, area)
             if issue:
-                if any(row["raw"].get(k) is True for k in ("fiztech", "adl", "valtec", "ldrf")):
+                if any(
+                    row["raw"].get(k) is True for k in ("fiztech", "adl", "valtec", "ldrf", "cnp")
+                ):
                     # Ячейка и привязка к исполнению проверены профильным парсером.
                     # Сохраняем исходную подпись, не создавая строгий алиас в словаре.
                     values.add((name, value, unit))
@@ -260,6 +262,9 @@ def compose(observations: list, previous: dict):
         groups[group].append((str(row.get("observed_at") or ""), values))
         rank = (
             reference,
+            # Новая выгрузка CNP дополняет общую карточку, сохраняя эталон
+            # существующих продавцов и порядок выбора среди них.
+            row["raw"].get("cnp") is not True,
             str(row.get("observed_at") or ""),
             row.get("observation_id") or 0,
         )

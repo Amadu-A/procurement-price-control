@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import DateTime, delete, func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from app.domain import ldrf
+from app.domain import cnp, ldrf
 from app.domain.catalog import fingerprint
 from app.domain.source_schedule import (
     PETROVICH,
@@ -193,6 +193,15 @@ class JobRepository:
             )
             if not source:
                 raise NotFound("Источник не найден")
+            if source["adapter"] == "cnp" and (
+                source["code"] != cnp.RETAIL
+                or actor != "operator"
+                or bootstrap
+                or filename is not None
+                or offer_id is not None
+                or (idempotency_key or "").startswith("spec-")
+            ):
+                raise Conflict("Для CNP доступна только общая проверка двух серий из карточки")
             if _ldrf_source(source) and (
                 actor != "operator"
                 or bootstrap
@@ -289,7 +298,11 @@ class JobRepository:
                     raise Conflict(f"Повторный экспорт ТД ЛД доступен с {pause.isoformat()}")
             ident = job_id or uuid4()
             if (
-                (source["config"].get("listing") or _ldrf_source(source))
+                (
+                    source["config"].get("listing")
+                    or _ldrf_source(source)
+                    or source["adapter"] == "cnp"
+                )
                 and source["next_refresh_at"]
                 and source["next_refresh_at"] <= now()
             ):
@@ -353,6 +366,12 @@ class JobRepository:
                 .mappings()
                 .one()
             )
+        if source["adapter"] == "cnp":
+            if source["code"] not in cnp.TITLES or (source["code"] == cnp.SPARES) != (
+                actor == "cnp-cycle"
+            ):
+                raise Conflict("Неверная серия обновления CNP")
+            params.update(cnp_code=source["code"], retry_revision=source["revision"])
         if _ldrf_source(source):
             if filename is not None or offer_id is not None or source["id"] != source_id:
                 raise Conflict("У ТД ЛД доступно только обновление прайса целиком")
@@ -786,7 +805,10 @@ class JobRepository:
             )
             .with_for_update()
         )
-        if job.get("parameters", {}).get("listing") or "ldrf_revision" in job.get("parameters", {}):
+        if (
+            job.get("parameters", {}).get("listing")
+            or {"ldrf_revision", "cnp_code"} & job.get("parameters", {}).keys()
+        ):
             query = query.where(jobs.c.lease_until > func.clock_timestamp())
         active = await conn.scalar(query)
         if active is None:
@@ -1024,6 +1046,10 @@ class JobRepository:
                         .where(sources.c.id == source["id"])
                         .values(next_refresh_at=next_check(source, moment, self.timezone))
                     )
+        if "cnp_code" in (job.get("parameters") or {}):
+            from app.infrastructure.database.cnp_state import completed
+
+            summary = await completed(conn, job, revision, summary, error, now(), self.timezone)
         listing = (job.get("parameters") or {}).get("listing")
         if listing:
             summary = await self._listing_report(conn, job, summary, error)

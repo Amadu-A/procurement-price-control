@@ -14,6 +14,8 @@ from app.infrastructure.database.characteristics import refresh_products
 from app.infrastructure.database.enrichment_inputs import (
     ELIGIBLE,
     OFFER_TABLES,
+    PENDING,
+    VLM_ALLOWED,
     input_columns,
     inputs,
     next_products,
@@ -84,7 +86,7 @@ async def enqueue_selective(conn, price_id, previous_id=None):
               (SELECT jsonb_object_agg(k,v) FROM jsonb_each(i.original_payload) f(k,v) WHERE k=ANY(CAST(:fields AS text[])))
               IS DISTINCT FROM
               (SELECT jsonb_object_agg(k,v) FROM jsonb_each(prior.original_payload) f(k,v) WHERE k=ANY(CAST(:fields AS text[]))))
-          AND (o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale')
+          AND {PENDING}
     """),
         dict(
             price=price_id,
@@ -141,6 +143,7 @@ async def invalidate_changed(conn, source_id=None, *, products=None):
                 text(f"""SELECT o.id,o.product_id FROM {OFFER_TABLES}
             JOIN products p ON p.id=o.product_id
             WHERE (CAST(:source AS uuid) IS NULL OR o.source_id=:source) AND {active_offer_sql()}
+            AND {VLM_ALLOWED}
             AND (CAST(:products AS uuid[]) IS NULL OR o.product_id=ANY(CAST(:products AS uuid[])))
             AND o.characteristic_extraction IS NOT NULL AND NOT (o.characteristic_extraction ? 'stale')
             AND (CAST(:after AS uuid) IS NULL OR o.id>:after)
@@ -180,6 +183,18 @@ async def enqueue_observations(conn, products):
     await invalidate_changed(conn, products=list(products))
     pending = await inputs(conn, list(products), selective_only=True)
     await schedule(conn, list(pending), True)
+
+
+async def _batch_log(conn, job, metrics, result="succeeded"):
+    """Один журнал отправки для очереди, ручной проверки, повторов и ошибок."""
+    await log(
+        conn,
+        "catalog_enrich_batch",
+        job["actor"],
+        result,
+        job_id=job["id"],
+        details={**metrics, "retry": job["retry"]},
+    )
 
 
 class EnrichmentJobs:
@@ -345,6 +360,7 @@ class EnrichmentJobs:
         p["last_batch"] = metrics
         p.pop("retry_at", None)
         p.pop("service_failures", None)
+        await _batch_log(conn, job, metrics)
         await self._release(conn, job["id"], p, "paused" if p.get("pause_requested") else "queued")
 
     async def review_answers(self, jid):
@@ -482,16 +498,18 @@ class EnrichmentJobs:
             raise Conflict("Аренда пакета утрачена")
         return dict(row.progress)
 
-    async def interrupted(self, job):
+    async def interrupted(self, job, metrics):
         async with self.engine.begin() as conn:
             p = await self.locked(conn, job)
+            await _batch_log(conn, job, metrics, "interrupted")
             await self._release(
                 conn, job["id"], p, "paused" if p.get("pause_requested") else "queued"
             )
 
-    async def unavailable(self, job, error, seconds):
+    async def unavailable(self, job, error, seconds, metrics):
         async with self.engine.begin() as conn:
             p = await self.locked(conn, job)
+            await _batch_log(conn, job, metrics, "failed")
             failures = p.get("service_failures", 0) + 1
             p.update(
                 service_failures=failures,
@@ -636,14 +654,7 @@ class EnrichmentJobs:
             p["last_batch"] = metrics
             p.pop("service_failures", None)
             p.pop("retry_at", None)
-            await log(
-                conn,
-                "catalog_enrich_batch",
-                job["actor"],
-                "succeeded",
-                job_id=job["id"],
-                details={**metrics, "retry": job["retry"]},
-            )
+            await _batch_log(conn, job, metrics)
             await self._release(
                 conn, job["id"], p, "paused" if p.get("pause_requested") else "queued"
             )

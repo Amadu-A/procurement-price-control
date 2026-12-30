@@ -240,6 +240,8 @@ async def upload(
             raise HTTPException(
                 422, "Прайс и остатки ТД ЛД обновляются только через API поставщика"
             )
+        if source["adapter"] == "cnp":
+            raise HTTPException(422, "Обе серии CNP обновляются вместе из карточки поставщика")
         sha256 = await save_upload(container, file, target)
         if source["adapter"] == "adl" and not file.filename.lower().endswith((".xlsx", ".pdf")):
             raise HTTPException(422, "Для АДЛ выберите оригинальный прайс XLSX или PDF")

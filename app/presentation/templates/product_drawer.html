@@ -13,6 +13,30 @@
 {% macro evidence_link(label, href) -%}
   {% if href %}<a href="{{ href }}" target="_blank" rel="noopener noreferrer">{{ label }} ↗</a>{% else %}{{ label }}{% endif %}
 {%- endmacro %}
+{% macro cnp_basis(terms) %}
+  <div><dt>Розничный прайс</dt><dd>
+    {{ evidence_link(terms.filename, terms.url|cnp_evidence) }}
+    {% if terms.page %} · стр. {{ terms.page }}{% endif %}
+    {% if terms.table %} · заголовок таблицы в строке {{ terms.table }}{% endif %}
+    {% if terms.sheet %} · {{ terms.sheet }}{% if terms.cell %} · {{ terms.cell }}{% elif terms.row %} · строка {{ terms.row }}{% endif %}{% endif %}
+  </dd></div>
+  {{ entry('Раздел',terms.section) }}
+  {{ entry('Код поставщика',terms.supplier_code) }}
+  {% if terms.price_kind == 'zero' %}
+    {{ entry('Цена в оригинале', 'Указан ноль. Стоимость нужно уточнить у поставщика.') }}
+  {% elif terms.price_kind in ('empty','missing') %}
+    {{ entry('Цена в оригинале', 'Ячейка не заполнена') }}
+  {% endif %}
+  {{ entry('Действует с',terms.effective|publication_stamp) }}
+  {{ entry('Получено',terms.received_at|local_moment('Europe/Moscow') ~ ' МСК') }}
+  {% if terms.stock_program_mark is defined and terms.stock_program_mark is not none %}
+    {{ entry('Складская программа', 'Отметка «' ~ terms.stock_program_mark ~ '» · остаток уточняйте' if terms.stock_program_mark else 'Без отметки') }}
+  {% endif %}
+  {% for condition in terms.conditions %}{{ entry('Условия из прайса',condition) }}{% endfor %}
+  <div><dt>Условия оплаты</dt><dd>Оценка по ЦБ РФ служит ориентиром.
+    Для оплаты уточните {{ evidence_link('курс CNP на день платежа', 'https://www.cnprussia.ru/course-history/') }}.
+  </dd></div>
+{% endmacro %}
 {% macro adl_basis(terms, note) %}
   {% set base = terms.base %}
   {% set chosen = terms.chosen %}
@@ -65,7 +89,13 @@
   <section class="catalog-characteristics" aria-label="Характеристики">
     <h3 class="catalog-offers-title">Характеристики</h3>
     {% set facts = detail.attributes.get('characteristics',[]) %}
-    {% if facts %}<dl class="catalog-facts">{% for f in facts if f.name == 'Единица измерения' %}{{ entry(f.name,f.value) }}{% endfor %}{% for f in facts if f.name != 'Единица измерения' %}{{ entry(f.name,f|characteristic_value ~ (' ' ~ f.unit if f.unit else '')) }}{% endfor %}</dl>
+    {% set limits = supplier_groups|cnp_limits %}
+    {% if facts or limits %}
+    <dl class="catalog-facts">
+      {% for f in facts if f.name == 'Единица измерения' %}{{ entry(f.name,f.value) }}{% endfor %}
+      {% for f in facts if f.name != 'Единица измерения' %}{{ entry(f.name,f|characteristic_value ~ (' ' ~ f.unit if f.unit else '')) }}{% endfor %}
+      {% for title,value in limits %}{{ entry(title,value) }}{% endfor %}
+    </dl>
     {% else %}<p class="muted">Характеристики отсутствуют</p>{% endif %}
   </section>
   <h3 class="catalog-offers-title">Предложения поставщиков</h3>
@@ -124,7 +154,7 @@
           {% for stock in terms.warehouseStocks %}
             {{ entry('Склад · ' ~ stock.warehouseName,stock.availableQuantity|string|replace('.',',')) }}
           {% endfor %}
-        {% elif not terms.adl %}
+        {% elif not terms.adl and not terms.cnp %}
         {% if offer.terms_available_quantity is not none %}{{ entry('В наличии','%g'|format(offer.terms_available_quantity) ~ (' ' ~ offer.terms_price_unit if offer.terms_price_unit else '')) }}{% elif offer.raw_available_quantity and not offer.vi_state %}{{ entry('В наличии',('Более ' ~ offer.raw_available_quantity[1:]|trim) if offer.raw_available_quantity.startswith('>') else offer.raw_available_quantity) }}{% endif %}
         {% endif %}
         {% if offer.terms_lead_time_days is not none %}{{ entry('Срок поставки',offer.terms_lead_time_days|days) }}{% else %}{{ entry('Срок поставки',offer.raw_lead_time_days) }}{% endif %}
@@ -146,6 +176,8 @@
         {% endif %}
         {% if terms.adl %}
           {{ adl_basis(terms, offer.quote.note) }}
+        {% elif terms.cnp %}
+          {{ cnp_basis(terms) }}
         {% elif terms.ldrf %}
           {{ entry('Источник',offer.source_name) }}
           {% if offer.catalog_received_at %}{{ entry('Получено',offer.catalog_received_at|local_moment('Europe/Moscow') ~ ' МСК') }}{% endif %}
@@ -166,9 +198,9 @@
         {% if operator %}<button class="button offer-refresh" type="button" data-refresh-offer="/api/v1/sources/{{ offer.source_id }}/offers/{{ offer.id }}/refresh-price" title="Получить у поставщика цены и остаток для SKU {{ offer.sku }}">Уточнить цену</button><div role="status" class="muted" data-quote-status></div>
         {% else %}<a href="/login" class="button offer-refresh" title="Войти как оператор для обновления цены">Войти для обновления цены</a>{% endif %}
       {% endif %}
-      {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech or terms.adl %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>
+      {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech or terms.adl or terms.cnp %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>
       {% elif terms.ldrf and offer.supplier_website %}<a href="{{ offer.supplier_website }}" target="_blank" rel="noopener noreferrer">Сайт поставщика ↗</a>
-      {% elif not terms.adl %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
+      {% elif not terms.adl and not terms.cnp %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
     </section>
     {% endfor %}
     <details data-history><summary title="Посмотреть историю действующих предложений поставщика">История цен</summary>

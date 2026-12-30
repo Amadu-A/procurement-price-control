@@ -11,9 +11,14 @@ from app.infrastructure.database.active_offers import active_offer_sql
 OFFER_TABLES = """supplier_offers o JOIN suppliers s ON s.id=o.supplier_id
     JOIN supplier_sources src ON src.id=o.source_id"""
 ACTIVE_FOR_PRODUCT = f"SELECT 1 FROM {OFFER_TABLES} WHERE {active_offer_sql()}"
-PENDING = """(o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale')"""
+# Оба прайса CNP обрабатываются структурно. Ограничение относится к конкретному
+# предложению, а не к товару и не к другим адаптерам с флагом structured_only.
+VLM_ALLOWED = "src.adapter <> 'cnp'"
+PENDING = f"""({VLM_ALLOWED} AND
+    (o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale'))"""
 ELIGIBLE = f"""p.archived_at IS NULL AND EXISTS
-    ({ACTIVE_FOR_PRODUCT} AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid)))"""
+    ({ACTIVE_FOR_PRODUCT} AND {VLM_ALLOWED}
+    AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid)))"""
 UNPROCESSED = f"""EXISTS ({ACTIVE_FOR_PRODUCT} AND {PENDING}
     AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid)))"""
 
@@ -136,7 +141,7 @@ async def inputs(
     stmt = text(f"""SELECT {PROJECTION}
         FROM {OFFER_TABLES} JOIN products p ON o.product_id=p.id
         {OBSERVATIONS}
-        WHERE o.product_id=ANY(CAST(:ids AS uuid[])) AND {active_offer_sql()}
+        WHERE o.product_id=ANY(CAST(:ids AS uuid[])) AND {active_offer_sql()} AND {VLM_ALLOWED}
         AND (NOT :selective_only OR {PENDING})
         AND (CAST(:offer_ids AS uuid[]) IS NULL OR o.id=ANY(CAST(:offer_ids AS uuid[])))
         AND (CAST(:supplier AS uuid) IS NULL OR o.supplier_id=CAST(:supplier AS uuid))

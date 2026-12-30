@@ -366,6 +366,9 @@ def estimate(
         (field, None),
     )
     valuation = fx_rates.selected(terms, basis_field)
+    if terms.get("cnp"):
+        missing.append("Розничная цена CNP — ориентир. Закупочные условия не подтверждены")
+        batch = purchase = None
     if terms.get("ldrf"):
         rules = []
         basis_field, known_price = "listed_price", ldrf_pricing.selected(offer)

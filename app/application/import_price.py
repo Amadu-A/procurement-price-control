@@ -59,7 +59,9 @@ class ImportPrice:
         listings: dict | None = None,
         adl=None,
         ldrf=None,
+        cnp=None,
     ) -> None:
+        self.cnp = cnp
         self.store = store
         self.adl = adl
         self.ldrf = ldrf
@@ -89,6 +91,11 @@ class ImportPrice:
 
     @timed
     async def execute(self, job: dict, source: dict, progress: Callable) -> None:
+        if source["adapter"] == "cnp" or "cnp_code" in (job.get("parameters") or {}):
+            if self.cnp is None or source["adapter"] != "cnp" or job["kind"] != "refresh":
+                raise SourceFormatError("Для CNP требуется проверка публикаций с сайта")
+            await self.cnp.execute(job, source, progress)
+            return
         if source["adapter"] == "ldrf" or "ldrf_revision" in (job.get("parameters") or {}):
             if self.ldrf is None or source["adapter"] != "ldrf" or job["kind"] != "refresh":
                 raise SourceFormatError("Для ТД ЛД требуется задание выгрузки прайса и остатков")

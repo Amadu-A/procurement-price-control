@@ -1,12 +1,13 @@
 <!-- app/presentation/templates/adl_series.html -->
 {% macro series_report(series, reasons=true) %}
 {% if series and series is sequence and series|first is mapping %}
-{% set labels = {'end': 'Акция завершена', 'bind': 'Привязано', 'unbind': 'Привязка снята', 'accepted': 'Принят', 'unchanged': 'Без изменений', 'review': 'Нужна проверка', 'error': 'Ошибка', 'missing': 'Ссылка отсутствует', 'reissued': 'Изменилась дата', 'rollback': 'Возврат к предыдущей версии'} %}
+{% set cnp = series[0].key in ('cnp_retail_rf_by', 'cnp_spares') %}
+{% set labels = {'end': 'Акция завершена', 'bind': 'Привязано', 'unbind': 'Привязка снята', 'accepted': 'Принят', 'unchanged': 'Без изменений', 'review': 'Нужна проверка', 'error': 'Ошибка', 'missing': 'Ссылка отсутствует', 'reissued': 'Изменилась дата', 'rollback': 'Возврат к предыдущей версии', 'pending': 'Ожидает вступления в силу'} %}
 <details class="supplier-form__advanced">
-  <summary>Прайсы АДЛ · {{ series|length }}</summary>
+  <summary>Прайсы {{ 'CNP' if cnp else 'АДЛ' }} · {{ series|length }}</summary>
   <div class="table-scroll">
     <table class="data-table">
-      <thead><tr><th scope="col">Прайс</th><th scope="col">Дата на сайте</th><th scope="col">Результат</th></tr></thead>
+      <thead><tr><th scope="col">Прайс</th><th scope="col">{{ 'Дата действия' if cnp else 'Дата на сайте' }}</th><th scope="col">Результат</th></tr></thead>
       <tbody>
         {% for item in series %}
         <tr>
@@ -14,6 +15,7 @@
           <td>{{ item.stamp|publication_stamp }}</td>
           <td {% if item.status in ('review', 'error', 'missing') %}class="supplier-form__error"{% endif %}>
             {{ labels.get(item.status, item.status) }}
+            {% if cnp and item.get('count') is number %} · позиций {{ item['count']|number }}{% endif %}
             {% if reasons and item.reason %}<div>{{ item.reason }}</div>{% endif %}
           </td>
         </tr>

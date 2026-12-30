@@ -37,6 +37,16 @@ from app.domain.specification_quantities import (
 ZERO = Decimal(0)
 
 
+def mark_cnp_reference(tariff: dict, supplier: str) -> None:
+    """Помечает оценку ЦБ и исходный тариф до подтверждения расчётной единицы."""
+    tariff.update(
+        discount_percent=None,
+        source_description=f"Розничная цена · ориентир — {supplier}",
+        order_allowed=False,
+    )
+    tariff["warnings"].append("При оплате в рублях уточните курс CNP на день платежа.")
+
+
 def unit_amount(value: Decimal | None) -> str | None:
     if value is None:
         return None
@@ -187,7 +197,7 @@ def apply_agreement(base, kind, units, offer, rules, context, supplier_extra):
         and terms.get("discount_percent") is not None
     ):
         regular.percent = Decimal(terms["discount_percent"])
-    if kind == "contract" or terms.get("ldrf"):
+    if kind == "contract" or terms.get("ldrf") or terms.get("cnp"):
         return regular
     eligible = discount_candidates(
         rules,
@@ -359,7 +369,7 @@ def price_offer(
         # Не заменяем снятый тариф договорной ценой или дополнительной скидкой.
         rules = []
         formula = ldrf_pricing.LABELS.get(terms.get("selected"), "")
-    if (offer.get("source_terms") or {}).get("fiztech"):
+    if terms.get("fiztech") or terms.get("cnp"):
         rules = []
     if "thermo_query" in check and not (offer.get("source_terms") or {}).get("thermo"):
         raise PriceUnavailable("Не найдена действующая матрица термометров ФИЗТЕХ")
@@ -396,6 +406,13 @@ def price_offer(
         units, applied = standalone_contract(row, offer, rules, context, supplier_extra, str(exc))
         retail, from_quote, discount_base_total = None, False, applied.total
     else:
+        if terms.get("cnp"):
+            if terms.get("unconfirmed_price_unit"):
+                raise PriceUnavailable(
+                    "Поставщик не подтвердил единицу и базу цены. Пересчёт недоступен"
+                )
+            if check.get("pricing_eligibility") != "reference_only":
+                raise PriceUnavailable("Розничная цена CNP доступна только как ориентир")
         quantity_offer = offer
         if offer.get("source_kind") == "openapi" and not from_quote:
             # Для XML берём единицу из собственного предложения. Единица сторонней котировки может отличаться.
@@ -524,6 +541,8 @@ def price_offer(
         + " — "
         + offer["supplier_name"],
     )
+    if terms.get("cnp"):
+        mark_cnp_reference(result, offer["supplier_name"])
     if terms.get("ldrf"):
         result.update(
             discount_percent=None,

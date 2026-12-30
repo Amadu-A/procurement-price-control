@@ -18,7 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.application.timing import timed
 from app.application.vi_openapi import ADAPTER, INN, KPP
+from app.domain import cnp_identity
 from app.domain.catalog import normalized
+from app.domain.cnp import SPARES
 from app.domain.dreno import inlet
 from app.domain.ld_fittings import ld_marking, ld_source_key
 from app.domain.product_identity import (
@@ -74,6 +76,35 @@ async def candidate_products(conn, source, incoming):
     )
     brands = {normalized(v["brand"]) for _, v, _ in incoming if v.get("brand")}
     profile = source["config"].get("parser")
+    if profile == "cnp":
+        if source["code"] == SPARES:
+            # В книге ЗИП нет артикулов производителя. Модели насосов относятся
+            # только к применимости, а не к самой детали.
+            return list(
+                await conn.scalars(
+                    select(offers.c.product_id).where(offers.c.source_id == source["id"]).distinct()
+                )
+            )
+        return list(
+            await conn.scalars(
+                text("""
+                SELECT id FROM products WHERE archived_at IS NULL
+                    AND normalized_mpn=ANY(CAST(:codes AS text[]))
+                UNION SELECT product_id FROM supplier_offers
+                WHERE source_id=:source OR lower(original_brand)=ANY(CAST(:brands AS text[]))
+                    OR lower(original_manufacturer)=ANY(CAST(:brands AS text[]))
+                    OR lower(mpn_raw)=ANY(CAST(:codes AS text[]))
+                    OR lower(supplier_article)=ANY(CAST(:codes AS text[]))
+                    OR (original_brand IS NULL AND original_name ~* :pattern)
+            """),
+                dict(
+                    source=source["id"],
+                    codes=codes,
+                    brands=sorted(brands),
+                    pattern="|".join(re.escape(b) for b in sorted(brands)) or "(?!)",
+                ),
+            )
+        )
     if source["config"].get("listing"):
         # Ограничиваем чтение самим пакетом. Отбор лишь даёт кандидатов общему group_products.
         names = {normalized(v["name"]) for _, v, _ in incoming}
@@ -443,6 +474,79 @@ def vi_order_pairs(
     return [((old, sku), (api, sku)) for sku in sorted(matched)]
 
 
+def _preserve_cnp(catalog: dict, entries: dict, incoming: list, source: dict, frozen: set) -> Plan:
+    """Вариант preserve_existing без построения рёбер между прежними предложениями."""
+    plan = Plan()
+    existing = defaultdict(list)
+    occupied = set()
+    for entry in entries.values():
+        existing[entry.product].append(entry.values)
+        if entry.supplier == source["supplier_id"]:
+            occupied.add(entry.product)
+    records = {pid: rows for pid, rows in existing.items() if pid not in occupied}
+    codes = Counter(cnp_identity.designation(values) for _, values, _ in incoming)
+    matches = cnp_identity.peers(set(codes) - {""}, records) if records else {}
+    pending = defaultdict(list)
+    for key, values, row in incoming:
+        facts = row["_identity"] = known(values)
+        if previous := entries.get(key):
+            pid = plan.targets[key] = previous.product
+            old = previous.values
+            if old.get("article") != facts.get("article") or old.get("brand") != facts.get("brand"):
+                raise Conflict("У прежнего ключа CNP изменился артикул или бренд")
+            if reason := old.get("_cnp_reason"):
+                facts["_cnp_reason"] = reason
+            if known(old) != known(facts):
+                plan.changed[key] = pid
+                plan.affected.add(pid)
+                # Собственное исправленное обозначение обновляем только в своей карточке.
+                # Чужие предложения и ручные правки никогда не перепроецируем.
+                if len(existing[pid]) == 1 and pid not in frozen:
+                    prior = catalog[pid]
+                    card = dict(prior, attributes=prior["attributes"].copy())
+                    if prior["name"] == old["name"]:
+                        card["name"] = facts["name"]
+                    if card["attributes"].get("model") == old.get("model"):
+                        if model := facts.get("model"):
+                            card["attributes"]["model"] = model
+                        else:
+                            card["attributes"].pop("model", None)
+                    if prior != card:
+                        plan.cards[pid] = card
+            continue
+        entries[key] = Item(None, None, source["supplier_id"], facts)
+        full = cnp_identity.designation(facts)
+        candidates = matches.get(full, ())
+        if candidates:
+            own = dict(facts, param=row.get("param"))
+            valid, reasons = [], set()
+            for pid in candidates:
+                if pid in frozen:
+                    reasons.add("protected_existing")
+                    continue
+                for other in records[pid]:
+                    plan.comparisons += 1
+                    if reason := cnp_identity.incompatibility(own, other, full):
+                        reasons.add(reason)
+                        break
+                else:
+                    valid.append(pid)
+            if len(valid) == 1 and codes[full] == 1:
+                pending[valid[0]].append(key)
+                continue
+            facts["_cnp_reason"] = "ambiguous_existing" if valid else ", ".join(sorted(reasons))
+        assign((key,), (), entries, catalog, plan)
+    for pid, group in pending.items():
+        if len(group) == 1:
+            plan.targets[group[0]] = pid
+        else:
+            # Два разных артикула одного выпуска претендуют на одну карточку.
+            for key in group:
+                entries[key].values["_cnp_reason"] = "multiple_executions"
+                assign((key,), (), entries, catalog, plan)
+    return plan
+
+
 def make_plan(
     catalog: dict,
     entries: dict[Key, Item],
@@ -457,6 +561,10 @@ def make_plan(
 ) -> Plan:
     """Распределяет исходные предложения до записи, сохраняя старейшие пригодные UUID."""
     frozen = set(frozen or ())
+    # У CNP исполнение уже выделено профилем. Сравнение только с прежними
+    # карточками до расчёта переносов гарантирует сохранность их привязок.
+    if source.get("adapter") == "cnp":
+        return _preserve_cnp(catalog, entries, incoming, source, frozen)
     changed = {}
     replacements = set()
     for key, values, row in incoming:
@@ -929,10 +1037,15 @@ class ProductIdentityRepository:
             ).mappings()
         }
         ldrf = bool(source and source.get("adapter") == "ldrf")
+        cnp = bool(source and source.get("adapter") == "cnp")
         query = _LOAD_SQL
         if scope is not None:
             query += " WHERE o.product_id=ANY(CAST(:scope AS uuid[]))"
-        raw = (await conn.execute(text(query), {"scope": scope, "ldrf": ldrf})).mappings().all()
+        raw = (
+            (await conn.execute(text(query), {"scope": scope, "ldrf": ldrf or cnp}))
+            .mappings()
+            .all()
+        )
         mappings_by_product = defaultdict(set)
         for pid, guid, characteristic in await conn.execute(
             select(
@@ -1030,8 +1143,13 @@ class ProductIdentityRepository:
                     vals = preview_identity[r["id"]]
                 if ldrf:
                     vals["ldrf_peer"] = True
+                facts = known(vals)
+                if cnp:
+                    facts["param"] = vals.get("param")
+                    if reason := vals.get("_cnp_reason"):
+                        facts["_cnp_reason"] = reason
                 entries[(r["source_id"], r["source_item_key"])] = Item(
-                    pid, r["id"], r["supplier_id"], known(vals)
+                    pid, r["id"], r["supplier_id"], facts
                 )
             for pid in cards.keys() - populated.keys():
                 entries[_ZERO, str(pid)] = Item(

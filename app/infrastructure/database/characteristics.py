@@ -42,7 +42,17 @@ def file_fields():
 
 
 def projection(column):
-    return f"""(SELECT jsonb_object_agg(e.key,CASE WHEN e.key='columns' THEN
+    # Обе серии CNP передают проверенные ячейки. Для сравнения редакций и
+    # первичного чтения нужен один состав полей, без цен и пределов серии.
+    return f"""CASE WHEN src.adapter='cnp' THEN
+        jsonb_build_object('cnp',true,'param',{column}->'param','unit',{column}->'unit',
+          'variant_source',jsonb_strip_nulls(jsonb_build_object(
+            'sheet',{column}->'source_terms'->'sheet',
+            'row',coalesce({column}->'source_terms'->'row',{column}->'quote'->'row'),
+            'cell',{column}->'source_terms'->'cell',
+            'page',{column}->'source_terms'->'page',
+            'param_sources',{column}->'param_sources')))
+        ELSE (SELECT jsonb_object_agg(e.key,CASE WHEN e.key='columns' THEN
                 jsonb_build_object('A',e.value->'A','B',e.value->'B','D',e.value->'D','E',e.value->'E')
                 ELSE e.value END) FROM jsonb_each({column}) e
         WHERE (e.key=ANY(CAST(:fields AS text[]))
@@ -50,7 +60,7 @@ def projection(column):
                    AND {column}->>'model'='B4' AND e.key IN
                     ('brand','article','name','series','model','mpn','columns','row','sheet'))
                OR (e.key='unit' AND src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))))
-          AND e.value NOT IN ('null'::jsonb,'[]'::jsonb,'{{}}'::jsonb,'\"\"'::jsonb))"""
+          AND e.value NOT IN ('null'::jsonb,'[]'::jsonb,'{{}}'::jsonb,'\"\"'::jsonb)) END"""
 
 
 _LOAD = """
@@ -76,7 +86,7 @@ _LOAD = """
                WHEN src.adapter IN ('fiztech','adl') THEN
                  jsonb_build_object(src.adapter,true,'param',i.original_payload->'param','unit',i.original_payload->'unit')
                ELSE {file} END AS raw,
-               (src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))) IS TRUE AS supplement
+               (src.adapter='cnp' OR src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))) IS TRUE AS supplement
          FROM (SELECT l.* FROM price_list_items l
             WHERE l.offer_id=o.id AND l.source_id=o.source_id AND l.id>=o.identity_from_item
             AND l.is_primary AND l.price_list_id IS NOT NULL ORDER BY l.id DESC LIMIT 1) i

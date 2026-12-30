@@ -37,6 +37,7 @@ from app.domain.xlsx_profile import (
 from app.infrastructure.database.adl import AdlImport
 from app.infrastructure.database.agreements import AgreementRepository
 from app.infrastructure.database.catalog import Catalog
+from app.infrastructure.database.cnp_import import CnpImport
 from app.infrastructure.database.connection import database
 from app.infrastructure.database.enrichment_jobs import EnrichmentJobs
 from app.infrastructure.database.import_store import ImportStore
@@ -401,4 +402,5 @@ class Container:
             self.listing_adapters,
             adl=self.adl,
             ldrf=self.ldrf,
+            cnp=CnpImport(self.import_store, settings),
         )

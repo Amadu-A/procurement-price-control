@@ -22,8 +22,9 @@
 {% set sources = connections.get(row.id, []) %}
 {% set listings = sources | selectattr('config.listing') | list %}
 {% set main_source = sources | selectattr('code', 'equalto', 'main') | first | default(none) %}
+{% set scheduled = row.ldrf or row.cnp %}
 <article class="panel card">
-  <details data-supplier-details{% if row.ldrf %} id="ldrf-{{ row.ldrf.id }}"{% endif %}>
+  <details data-supplier-details{% if scheduled %} id="{{ scheduled.adapter }}-{{ scheduled.id }}"{% endif %}>
     <summary class="card__summary">
       <div>
         <h2>{{ row.name }}</h2>
@@ -31,9 +32,9 @@
         <span class="muted">Прайсы · {{ row.files|length }} &nbsp; Соглашения · {{ row.agreement_count }}</span>
       </div>
       <div>
-        <span class="badge {% if row.online and (not row.fiztech or row.fiztech.online == row.fiztech.series|length and not row.fiztech.failed) and (not row.ldrf or row.ldrf.result.status == 'succeeded') %}badge--succeeded{% endif %}" data-supplier-connection-badge>
-          {%- if row.ldrf -%}
-            {{- row.ldrf.result.message -}}
+        <span class="badge {% if row.online and (not row.fiztech or row.fiztech.online == row.fiztech.series|length and not row.fiztech.failed) and (not scheduled or scheduled.result.status == 'succeeded') %}badge--succeeded{% endif %}" data-supplier-connection-badge>
+          {%- if scheduled -%}
+            {{- scheduled.result.message -}}
           {%- elif row.fiztech -%}
             Подключено серий · {{ row.fiztech.online }} из {{ row.fiztech.series|length }}
           {%- elif listings -%}
@@ -131,23 +132,24 @@
       {% if not main_source %}{{ managed_supplier(row) }}{% endif %}
       {% endif %}
       {% endif %}
+      {% if row.cnp %}{{ series_report(row.cnp.config.cnp_status, operator) }}{% endif %}
       {% if operator %}
-      {% if row.ldrf %}{{ managed_supplier(row) }}{% endif %}
-      {% if (not row.fiztech and not row.adl and not row.ldrf) or main_source %}
+      {% if scheduled %}{{ managed_supplier(row) }}{% endif %}
+      {% if (not row.fiztech and not row.adl and not scheduled) or main_source %}
       {% if listings and not main_source %}<details class="supplier-form__advanced"><summary>Реквизиты и отдельный прайс</summary>{% endif %}
       {{ supplier_editor(row, main_source) }}
       {% if listings and not main_source %}</details>{% endif %}
       {% endif %}
-      {% for source in sources if source.code not in ('main', 'vi-xlsx') and not source.config.listing and source.adapter != 'fiztech' %}
+      {% for source in sources if source.code not in ('main', 'vi-xlsx') and not source.config.listing and source.adapter != 'fiztech' and not (source.adapter == 'cnp' and source.code == 'cnp_spares') %}
       {{ extra_source(row, source) }}
       {% endfor %}
-      {% if not row.fiztech and not row.adl and not row.ldrf %}
+      {% if not row.fiztech and not row.adl and not scheduled %}
       <details class="supplier-form__advanced">
         <summary>Добавить источник прайса</summary>
         {{ extra_source(row) }}
       </details>
       {% endif %}
-      {% for source in sources if source.code != 'vi-xlsx' and not source.config.listing and source.adapter not in ('fiztech', 'adl', 'ldrf') %}
+      {% for source in sources if source.code != 'vi-xlsx' and not source.config.listing and source.adapter not in ('fiztech', 'adl', 'ldrf', 'cnp') %}
       {{ advanced_source(source) }}
       {% endfor %}
       {% else %}

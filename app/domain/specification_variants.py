@@ -8,7 +8,13 @@ from app.domain import ldrf_pricing
 from app.domain.catalog import fingerprint
 from app.domain.pricing import applies
 from app.domain.specification_decisions import mapper_issues
-from app.domain.specification_prices import best_price, choose_price, source_tariffs, unit_amount
+from app.domain.specification_prices import (
+    best_price,
+    choose_price,
+    mark_cnp_reference,
+    source_tariffs,
+    unit_amount,
+)
 from app.domain.specification_quantities import PriceUnavailable, mass_pack, parameters, unit
 
 _REFERENCE = "Только для бюджета. Требуется подтверждение до заказа."
@@ -107,13 +113,21 @@ def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
     if terms.get("unconfirmed_client_prices") or terms.get("currency_assumption"):
         return {}
     if fx := terms.get("valuation"):
-        return calculated or dict(
+        if calculated:
+            return calculated
+        tariff = dict(
             valuation=fx,
             purchase_price=fx.get("rub") or fx.get("original"),
             supplier_unit=fx.get("unit"),
             currency="RUB" if fx.get("rub") else fx.get("currency"),
             warnings=[terms["assessment"]],
         )
+        if terms.get("cnp"):
+            mark_cnp_reference(tariff, offer["supplier_name"])
+            tariff["price_date"] = fx.get("price_date")
+            if terms.get("unconfirmed_price_unit"):
+                tariff["supplier_unit"] = None
+        return tariff
     if (offer.get("source_terms") or {}).get("adl"):
         # У АДЛ цена одной штуки может быть недействительна для этой партии.
         return calculated or {}
@@ -245,8 +259,7 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
     reasons = []
     terms = offer.get("source_terms") or {}
     if (
-        terms.get("ldrf")
-        and terms.get("selected") in {"moc", "retail"}
+        (terms.get("cnp") or terms.get("ldrf") and terms.get("selected") in {"moc", "retail"})
         and check.get("pricing_eligibility", "automatic") == "automatic"
         and check.get("accepted")
     ):

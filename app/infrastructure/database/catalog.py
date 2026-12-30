@@ -32,8 +32,8 @@ from app.application.supplier_connections import (
 from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
+from app.domain import cnp, ldrf_pricing, valtec
 from app.domain import currency as fx_rates
-from app.domain import ldrf_pricing, valtec
 from app.domain.adl_offers import evaluated
 from app.domain.catalog import normalized
 from app.domain.catalog_characteristics import visible_attributes
@@ -415,10 +415,14 @@ def price_options(row, prefix="") -> list[dict]:
         if source_terms.get("public_note"):
             label = "Публичная цена VALTEC"
             note = [source_terms["public_note"], *note] if fx else [source_terms["public_note"]]
+        unconfirmed = source_terms.get("cnp") and source_terms.get("unconfirmed_price_unit")
+        if unconfirmed:
+            unit = False
         choices.append(
             {
                 "field": key,
                 "label": label,
+                **({"unconfirmed_price_unit": True} if unconfirmed else {}),
                 **({"valuation": fx} if fx else {}),
                 "amount": amount,
                 "date": when,
@@ -751,6 +755,19 @@ class Catalog:
                 raise Conflict(
                     "У поставщика с подключённым прайсом ТД ЛД нельзя изменить ИНН и КПП"
                 )
+            if (
+                ident is not None
+                and {"inn", "kpp"} & values.keys()
+                and (row["inn"], row["kpp"]) != (cnp.INN, cnp.KPP)
+                and await conn.scalar(
+                    select(sources.c.id)
+                    .where(sources.c.supplier_id == ident, sources.c.adapter == "cnp")
+                    .limit(1)
+                )
+            ):
+                raise Conflict(
+                    "У поставщика с подключёнными прайсами CNP нельзя изменить ИНН и КПП"
+                )
             if primary:
                 active = await self.main_source(conn, row["id"])
                 if active is not None and active["id"] != primary.source_id:
@@ -891,7 +908,7 @@ class Catalog:
                 select(sources.c.adapter)
                 .where(
                     sources.c.supplier_id == supplier_id,
-                    sources.c.adapter.in_(("fiztech", "adl", "ldrf")),
+                    sources.c.adapter.in_(("fiztech", "adl", "ldrf", "cnp")),
                 )
                 .limit(1)
             )
@@ -901,6 +918,8 @@ class Catalog:
                 raise Conflict("У ФИЗТЕХ выберите одну из четырёх существующих серий")
             if managed == "ldrf" or code == ldrf_registration.CODE:
                 raise Conflict("У ТД ЛД один управляемый источник прайса и остатков")
+            if managed == "cnp" or code in cnp.TITLES:
+                raise Conflict("Оборудование и ЗИП CNP обновляются через общий источник")
             ident = uuid4()
             if values.get("refresh_interval_hours"):
                 values["next_refresh_at"] = next_check(values, datetime.now(UTC), self.timezone)
@@ -931,15 +950,20 @@ class Catalog:
                 raise Conflict("Настройки источника изменились. Откройте карточку заново")
             previous_policy = robots_policy(row["config"])
             values = {key: value for key, value in values.items() if row[key] != value}
-            if row["adapter"] == "ldrf" and values:
+            if row["adapter"] == "cnp" and row["code"] != cnp.RETAIL:
+                raise Conflict("Расписание ЗИП задаётся в общем источнике CNP")
+            if row["adapter"] in {"ldrf", "cnp"} and values:
+                name = "CNP" if row["adapter"] == "cnp" else "ТД ЛД"
                 if values.keys() - {"refresh_interval_hours", "refresh_time", "refresh_weekday"}:
-                    raise Conflict("Для ТД ЛД можно изменить только расписание")
+                    raise Conflict(f"Для {name} можно изменить только расписание")
                 if await conn.scalar(
                     select(jobs.c.id).where(
                         jobs.c.source_id == row["id"], jobs.c.status.in_(("queued", "running"))
                     )
                 ):
-                    raise Conflict("Дождитесь завершения обновления ТД ЛД перед сменой расписания")
+                    raise Conflict(
+                        f"Дождитесь завершения обновления {name} перед сменой расписания"
+                    )
             schedule = {**row, **values}
             hours = schedule["refresh_interval_hours"]
             if (
@@ -1378,6 +1402,7 @@ class Catalog:
                 if any(
                     (r.get("source_terms") or {}).get("unconfirmed_client_prices")
                     or (r.get("source_terms") or {}).get("ldrf")
+                    or (r.get("source_terms") or {}).get("cnp")
                     for r in current
                 ):
                     continue
