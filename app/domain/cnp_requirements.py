@@ -14,6 +14,7 @@ _QUALIFIED = re.compile(
 )
 _TEMP = re.compile(rf"\bдо\s*([+−-]?{_NUMBER})\s*°\s*[CС]\b", re.I)
 _SPAN = re.compile(rf"([+−-]?{_NUMBER})…([+−-]?{_NUMBER})")
+_FLANGE = re.compile(r"(?<!\w)PN\s*(\d+)\s*/\s*PN\s*(\d+)(?![\w./])", re.I)
 
 
 def _number(value: str) -> Decimal:
@@ -27,6 +28,19 @@ def same_designation(fact: dict, offer: dict, own: list[dict]) -> bool:
         value
         and value == code(offer.get("article"))
         and {code(f["value"]) for f in own if f["name"] == "Артикул"} == {value}
+    )
+
+
+def same_flange_pair(caption: str, title: str, values: set, wanted: list[dict]) -> bool:
+    """Двойная маркировка присоединения должна совпасть полностью и в том же порядке."""
+    pairs = _FLANGE.findall(caption)
+    if len(pairs) != 1 or pairs != _FLANGE.findall(title):
+        return False
+    requested = [f["value"] for f in wanted if f["name"] == "Номинальное давление"]
+    return (
+        tuple(requested) == pairs[0]
+        and len(values) == 2
+        and {v for v, _ in values} == set(requested)
     )
 
 

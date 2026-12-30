@@ -7,7 +7,7 @@ from decimal import Decimal
 
 from app.domain.catalog_characteristics import effective_values, objects, snapshot_values, triplet
 from app.domain.characteristics import dictionary, key
-from app.domain.cnp_requirements import pump_conflicts, same_designation
+from app.domain.cnp_requirements import pump_conflicts, same_designation, same_flange_pair
 from app.domain.energy_request import request as energy_request
 from app.domain.kpsr import KV, STAMP, TEMP
 from app.domain.kpsr import LIMIT as DRIVE_LIMIT
@@ -224,6 +224,13 @@ def assess(
         if role == "model" and offer.get("cnp_retail") and same_designation(f, offer, own):
             evidence.setdefault(n, {})["supplier_article"] = [offer["article"]]
             local, named = True, None
+        if (
+            role == "pn"
+            and offer.get("cnp_retail")
+            and local is None
+            and same_flange_pair(row["name"], technical, title[n], wanted)
+        ):
+            named = True
         if role == "execution" and offer.get("sheet_profile") == "gazovik":
             # «Фланцевый регулятор» и «фланцевое исполнение» — одна отметка в полосе.
             forms = {("фланцевый", ""), ("фланцевое", "")}

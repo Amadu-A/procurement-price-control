@@ -74,3 +74,37 @@ def test_cnp_fluid_temperature_bound_and_same_model_do_not_allow_substitution():
 def test_unrelated_source_retains_model_check():
     chosen, check = _match("R", "0,37 кВт", cnp=False)
     assert not chosen and any("Модель" in msg for msg in check["conflicting_characteristics"])
+
+
+@pytest.mark.parametrize(
+    ("flange", "agrees"),
+    [("PN6/PN10", True), ("PN10/PN6", False), ("PN6/PN16", False), ("PN6", False)],
+)
+def test_adapter_dual_flange_is_one_ordered_mark(flange, agrees):
+    row = dict(
+        name=f"Адаптер CNP {flange} DN80 Тип2 ADP80T2",
+        article="ADP80T2",
+        unit="шт.",
+        brand="CNP",
+        note="",
+    )
+    title = "Принадлежности для насосов WQ, Адаптер PN6/PN10 DN80 Тип2, Артикул ADP80T2"
+    offer = dict(
+        id="o", name=title, brand="CNP", supplier_id="s", article="ADP80T2", cnp_retail=True
+    )
+    card = dict(
+        name=title,
+        product_id="p",
+        articles=["ADP80T2"],
+        brand="CNP",
+        common=[],
+        offer_facts=[offer],
+        names=[title],
+        provenance={},
+    )
+    feature = prepare(row, [])
+    primary = decide(row, {"adp80t2": {"p"}}, {"p": card}, feature)
+    assert bool(primary) is agrees
+    _, named = evaluate(*name_input(row, feature), [("p", 1.0)], {"p": card})
+    conflicts = named[0]["offers"][0]["conflicting_characteristics"]
+    assert bool(conflicts) is not agrees
