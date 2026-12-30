@@ -35,16 +35,3 @@
     {{ entry('Проверьте',warning) }}
   {% endfor %}
 {% endmacro %}
-
-{% macro newinex_facts(details,entry) %}
-  {% if details and details.params %}
-  <details>
-    <summary>Характеристики по прайсу NEWINEX</summary>
-    <dl class="catalog-facts">
-      {% for fact in details.params %}
-        {{ entry(fact.name,fact|characteristic_value ~ (' ' ~ fact.unit if fact.unit else '')) }}
-      {% endfor %}
-    </dl>
-  </details>
-  {% endif %}
-{% endmacro %}

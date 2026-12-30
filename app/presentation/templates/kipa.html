@@ -1,0 +1,76 @@
+<!-- app/presentation/templates/kipa.html -->
+{% macro publication(batch, operator=false) %}
+{% if batch and batch.files %}
+<details class="supplier-form__advanced" data-kipa-files>
+  <summary>Файлы комплекта · {{ batch.files|length }}{% if batch.edition %} · редакция {{ batch.edition }}{% endif %}</summary>
+  <div class="table-scroll">
+    <table class="data-table">
+      <thead><tr><th scope="col">Серия</th><th scope="col">Прайс</th><th scope="col">Строк</th><th scope="col">Моделей</th></tr></thead>
+      <tbody>
+      {% for code, file in batch.files|dictsort %}
+        <tr>
+          <td>{{ code }}</td>
+          <td>
+            {% set href = file.url|kipa_evidence %}
+            {% set name = file.filename or file.title or code %}
+            {% if href %}<a href="{{ href }}" target="_blank" rel="noopener noreferrer" title="Открыть файл на сайте КИПА">{{ name }}&nbsp;↗</a>
+            {% else %}{{ name }}{% endif %}
+            {% if operator and file.sha256 %}<div class="muted" title="{{ file.sha256 }}">SHA-256 · {{ file.sha256[:12] }}</div>{% endif %}
+          </td>
+          <td>{{ file.rows|number if file.rows is number else '—' }}</td>
+          <td>{{ file.models|number if file.models is number else '—' }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</details>
+{% endif %}
+{% endmacro %}
+
+{% macro accepted(source, operator=false) %}
+<dl class="supplier-form__schedule">
+  <dt>Принятая редакция</dt>
+  <dd>{{ source.kipa.edition if source.kipa and source.kipa.edition else 'Не указана' if source.accepted_at else 'Прайс не принят' }}</dd>
+  {% if not operator %}
+  <dt>Подключение</dt><dd>{{ 'Доступно' if source.connection_ok else 'Ошибка проверки' if source.connection_ok is sameas false else 'Не проверено' }}{% if source.connection_http_status %} · HTTP {{ source.connection_http_status }}{% endif %}</dd>
+  <dt>Последняя успешная проверка</dt><dd>{{ source.last_checked_at|local_moment(source.clock_zone) }} {{ source.clock_zone }}</dd>
+  <dt>Следующая проверка</dt><dd>
+    {% if source.next_refresh_at %}
+      {{ source.next_refresh_at|local_moment(source.clock_zone) }} {{ source.clock_zone }}
+      {% if source.clock_zone != 'UTC' %} · {{ source.next_refresh_at|local_moment('UTC') }} UTC{% endif %}
+    {% else %}{{ 'Ожидается назначение' if source.refresh_interval_hours else 'Расписание отключено' }}{% endif %}
+  </dd>
+  {% endif %}
+</dl>
+{{ publication(source.kipa, operator) }}
+{% if operator %}
+<details class="supplier-form__advanced">
+  <summary>История ошибок по сериям</summary>
+  <dl class="supplier-form__schedule">
+    {% for job in source.kipa_errors %}
+    <dt>{{ job.created_at|local_moment(source.clock_zone) }}{% if job.progress.series is string %} · {{ job.progress.series }}{% endif %}</dt><dd>{{ job.error }}</dd>
+    {% else %}
+    <dt>Последние операции</dt><dd>Ошибок нет</dd>
+    {% endfor %}
+  </dl>
+  <a href="/prices?source_id={{ source.id }}">Открыть журнал КИПА</a>
+</details>
+{% endif %}
+{% endmacro %}
+
+{% macro basis(offer,entry) %}
+  {% set file = offer.source_details.kipa %}
+  {% if file %}
+    {% set href = file.url|kipa_evidence %}
+    <div><dt>Источник цены</dt><dd>
+      {% if href %}<a href="{{ href }}" target="_blank" rel="noopener noreferrer" title="Открыть прайс на сайте КИПА">{{ file.filename or file.code }} ↗</a>
+      {% else %}{{ file.filename or offer.source_name }}{% endif %}
+      {% if file.sheet %} · {{ file.sheet }}{% endif %}{% if file.cell %} · {{ file.cell }}{% elif file.row %} · строка {{ file.row }}{% endif %}
+    </dd></div>
+    {{ entry('Редакция прайса', file.edition) }}
+  {% endif %}
+  {{ entry('Дата прайса', offer.price_date|publication_stamp if offer.price_date else 'Не указана') }}
+  {% if offer.catalog_received_at %}{{ entry('Получено',offer.catalog_received_at|local_moment('Europe/Moscow') ~ ' МСК') }}{% endif %}
+  {% if offer.terms_vat_mode == 'included' and offer.terms_vat_rate is none %}{{ entry('Ставка НДС', 'Не указана') }}{% endif %}
+{% endmacro %}

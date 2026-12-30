@@ -30,6 +30,9 @@ def _columns(raw: dict):
 
     params = list(unpack(raw.get("param")))
     yield from params
+    if raw.get("kipa") is True and params:
+        # Серия и единица уже включены в проверенные параметры насосов.
+        return
     yield from unpack(raw.get("technicalSpecifications"))
     for key, label in dictionary().data["normalization"]["source_fields"].items():
         if raw.get(key):
@@ -246,6 +249,7 @@ def compose(observations: list, previous: dict):
                         "ridan",
                         "metallservis",
                         "newinex",
+                        "kipa",
                     )
                 ):
                     # Ячейка и привязка к исполнению проверены профильным парсером.
@@ -279,6 +283,7 @@ def compose(observations: list, previous: dict):
                 or row["raw"].get("ridan")
                 or row["raw"].get("metallservis")
                 or row["raw"].get("newinex")
+                or row["raw"].get("kipa")
             ),
             str(row.get("observed_at") or ""),
             row.get("observation_id") or 0,

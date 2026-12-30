@@ -73,6 +73,7 @@ class SourceResult(ObjectResult):
     refresh_weekday: int = 0
     accepted_at: datetime | None = None
     next_refresh_at: datetime | None = None
+    kipa: dict | None = None
 
 
 class ConnectionResult(BaseModel):
@@ -82,6 +83,7 @@ class ConnectionResult(BaseModel):
     checked_at: datetime
     filename: str | None = None
     published_on: date | None = None
+    kipa: dict | None = None
 
 
 class PriceListResult(ObjectResult):

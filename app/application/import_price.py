@@ -19,6 +19,7 @@ from app.application.source_ports import (
     SourcePriceList,
 )
 from app.application.timing import timed
+from app.domain import kipa
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,9 +63,11 @@ class ImportPrice:
         cnp=None,
         ridan=None,
         metallservis=None,
+        kipa_import=None,
     ) -> None:
         self.ridan = ridan
         self.metallservis = metallservis
+        self.kipa_import = kipa_import
         self.cnp = cnp
         self.store = store
         self.adl = adl
@@ -95,6 +98,11 @@ class ImportPrice:
 
     @timed
     async def execute(self, job: dict, source: dict, progress: Callable) -> None:
+        if kipa.matches(source) or "kipa_revision" in (job.get("parameters") or {}):
+            if self.kipa_import is None or not kipa.matches(source):
+                raise SourceFormatError("Изменился профиль насосов КИПА")
+            await self.kipa_import.execute(job, source, progress)
+            return
         if source["adapter"] == "metallservis" or "metallservis_revision" in (
             job.get("parameters") or {}
         ):

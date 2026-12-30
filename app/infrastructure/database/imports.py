@@ -298,7 +298,7 @@ class Publisher:
         price_id: UUID,
         previous_id: UUID | None = None,
     ) -> dict:
-        if source["config"].get("parser") == "newinex_xlsx":
+        if source["config"].get("parser") in {"newinex_xlsx", "kipa_xlsx"}:
             with skip_retag():
                 return await self.publish_rows(conn, source, parsed, price_id, previous_id)
         if not source["config"].get("listing"):
@@ -411,9 +411,9 @@ class Publisher:
         else:
             plan, old = await self.identity.plan(conn, incoming, source)
         facts = {key[1]: context["_identity"] for key, _, context in incoming}
-        if source["config"].get("parser") == "newinex_xlsx":
+        if source["config"].get("parser") in {"newinex_xlsx", "kipa_xlsx"}:
             if plan.previous or plan.redirects or plan.moves:
-                raise SourceFormatError("NEWINEX · запрещено перемещение прежних предложений")
+                raise SourceFormatError("Запрещено перемещение прежних предложений этой серии")
             # В ранних выпусках часть предложений обрабатывалась моделью.
             # Пересобираем их факты даже при неизменных параметрах книги.
             plan.affected.update(

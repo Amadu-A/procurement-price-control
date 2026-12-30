@@ -56,6 +56,7 @@ class SourceConnectionResult:
     checked_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     filename: str | None = None
     published_on: date | None = None
+    kipa: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)

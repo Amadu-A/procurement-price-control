@@ -3,6 +3,7 @@
 {% from "listing_progress.html" import progress_rows, next_run %}
 {% from "supplier_form.html" import supplier_editor, extra_source, advanced_source, fiztech_panel, managed_supplier with context %}
 {% from "adl_series.html" import series_report %}
+{% from "kipa.html" import accepted as kipa_accepted %}
 {% block action %}
 {% if operator %}<button class="button button--primary" type="button" data-add-supplier>＋ Добавить</button>{% endif %}
 {% endblock %}
@@ -23,9 +24,9 @@
 {% set listings = sources | selectattr('config.listing') | list %}
 {% set main_source = sources | selectattr('code', 'equalto', 'main') | first | default(none) %}
 {% set registry = row.ridan or row.metallservis %}
-{% set scheduled = row.ldrf or row.cnp or registry %}
+{% set scheduled = row.ldrf or row.cnp or row.kipa or registry %}
 <article class="panel card">
-  <details data-supplier-details{% if scheduled %} id="{{ scheduled.adapter }}-{{ scheduled.id }}"{% endif %}>
+  <details data-supplier-details{% if scheduled %} id="{{ 'kipa' if scheduled.is_kipa else scheduled.adapter }}-{{ scheduled.id }}"{% endif %}>
     <summary class="card__summary">
       <div>
         <h2>{{ row.name }}</h2>
@@ -139,6 +140,12 @@
       {% endif %}
       {% if row.cnp %}{{ series_report(row.cnp.config.cnp_status, operator) }}{% endif %}
       {% if registry and not operator %}{{ series_report(registry.result.series, false, registry.adapter) }}{% endif %}
+      {% if row.kipa and not operator %}
+      <h3>Прайсы КИПА</h3>
+      {% if row.kipa.url|kipa_evidence %}<a href="{{ row.kipa.url }}" target="_blank" rel="noopener noreferrer">Документация КИПА ↗</a>{% endif %}
+      {{ kipa_accepted(row.kipa) }}
+      <a href="/prices?source_id={{ row.kipa.id }}">История проверок</a>
+      {% endif %}
       {% if operator %}
       {% if scheduled %}{{ managed_supplier(row) }}{% endif %}
       {% if (not row.fiztech and not row.adl and not scheduled) or main_source %}
@@ -155,7 +162,7 @@
         {{ extra_source(row) }}
       </details>
       {% endif %}
-      {% for source in sources if source.code != 'vi-xlsx' and not source.config.listing and source.adapter not in ('fiztech', 'adl', 'ldrf', 'cnp', 'ridan', 'metallservis') %}
+      {% for source in sources if not source.is_kipa and source.code != 'vi-xlsx' and not source.config.listing and source.adapter not in ('fiztech', 'adl', 'ldrf', 'cnp', 'ridan', 'metallservis') %}
       {{ advanced_source(source) }}
       {% endfor %}
       {% else %}

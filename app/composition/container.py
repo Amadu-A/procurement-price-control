@@ -48,6 +48,7 @@ from app.infrastructure.database.enrichment_jobs import EnrichmentJobs
 from app.infrastructure.database.import_store import ImportStore
 from app.infrastructure.database.imports import Publisher
 from app.infrastructure.database.jobs import JobRepository
+from app.infrastructure.database.kipa_import import KipaImport
 from app.infrastructure.database.ldrf_import import LdrfImport
 from app.infrastructure.database.listings import Listings
 from app.infrastructure.database.metallservis_import import MetallservisImport
@@ -95,6 +96,7 @@ from app.infrastructure.sources.katvul import KatvulParser
 from app.infrastructure.sources.kflex import VERSION as KFLEX_VERSION
 from app.infrastructure.sources.kflex import KflexParser
 from app.infrastructure.sources.kipa import KipaParser
+from app.infrastructure.sources.kipa_web import KipaWeb
 from app.infrastructure.sources.kpsr import KpsrParser
 from app.infrastructure.sources.krats import VERSION as KRATS_VERSION
 from app.infrastructure.sources.krats import KratsParser
@@ -253,6 +255,7 @@ class Container:
             settings=settings,
         )
         self.downloader = SourceDownloader(websites, self.vi)
+        self.kipa_web = KipaWeb(websites, settings)
         self.adl = AdlImport(self.import_store, websites, settings)
         self.ldrf = LdrfImport(self.import_store, settings, self.catalog.record_connection)
         checks = Path(".tmp/temp/supplier-connections")
@@ -264,6 +267,7 @@ class Container:
             adl_probe=lambda source: AdlClient(websites, source).probe(self.adl),
             metallservis_probe=lambda source: metallservis_publication.probe(settings, source),
             ridan_probe=lambda: RidanClient(settings, checks).probe(),
+            kipa_discover=lambda source: self.kipa_web.discover(source),
         )
 
         equipment = {
@@ -422,5 +426,6 @@ class Container:
             ldrf=self.ldrf,
             cnp=CnpImport(self.import_store, settings),
             metallservis=MetallservisImport(self.import_store, settings),
+            kipa_import=KipaImport(self.import_store, KipaParser(settings), self.kipa_web),
             ridan=RidanImport(self.import_store, settings),
         )

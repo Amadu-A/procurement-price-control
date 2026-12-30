@@ -11,11 +11,12 @@ from app.infrastructure.database.active_offers import active_offer_sql
 OFFER_TABLES = """supplier_offers o JOIN suppliers s ON s.id=o.supplier_id
     JOIN supplier_sources src ON src.id=o.source_id"""
 ACTIVE_FOR_PRODUCT = f"SELECT 1 FROM {OFFER_TABLES} WHERE {active_offer_sql()}"
-# Оба прайса CNP обрабатываются структурно. Ограничение относится к конкретному
-# предложению, а не к товару и не к другим адаптерам с флагом structured_only.
+# Ограничение относится к предложению, а не к товару или всем structured_only.
+# У КИПА запрет только для насосов kipa_xlsx. Профиль GRANDFAR независим.
 # Для Ридан только фрагмент, оставшийся без структурных фактов.
 VLM_ALLOWED = """(src.adapter NOT IN ('cnp','metallservis') AND
     (src.config->>'parser') IS DISTINCT FROM 'newinex_xlsx' AND
+    (src.config->>'parser') IS DISTINCT FROM 'kipa_xlsx' AND
     (src.adapter <> 'ridan' OR o.source_details->>'ridan_residual' IS NOT NULL))"""
 PENDING = f"""({VLM_ALLOWED} AND
     (o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale'))"""

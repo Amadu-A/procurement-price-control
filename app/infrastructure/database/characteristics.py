@@ -24,7 +24,14 @@ from app.infrastructure.database.rashwork_offers import CATALOG
 from app.infrastructure.database.term_observations import record
 
 _skip_retag = ContextVar("skip_retag", default=False)
-_SUPPLEMENT_PROFILES = [CATALOG, KPSR_PROFILE, KFLEX_PROFILE, *EQUIPMENT_PROFILES, "ldrf"]
+_SUPPLEMENT_PROFILES = [
+    CATALOG,
+    KPSR_PROFILE,
+    KFLEX_PROFILE,
+    *EQUIPMENT_PROFILES,
+    "ldrf",
+    "kipa_xlsx",
+]
 
 
 @contextmanager
@@ -44,7 +51,15 @@ def file_fields():
 def projection(column):
     # Обе серии CNP передают проверенные ячейки. Для сравнения редакций и
     # первичного чтения нужен один состав полей, без цен и пределов серии.
-    return f"""CASE WHEN src.adapter IN ('cnp','ridan','metallservis')
+    return f"""CASE WHEN src.config->>'parser'='kipa_xlsx' THEN
+        jsonb_build_object('kipa',true,'param',{column}->'param','unit',{column}->'unit',
+          'variant_source',jsonb_strip_nulls(jsonb_build_object(
+            'code',{column}->'kipa_part',
+            'sheet',{column}->'sheet',
+            'row',{column}->'row',
+            'cell',{column}->'price_cell',
+            'param_sources',{column}->'param_sources')))
+        WHEN src.adapter IN ('cnp','ridan','metallservis')
                          OR src.config->>'parser'='newinex_xlsx' THEN
         jsonb_build_object(CASE WHEN src.config->>'parser'='newinex_xlsx' THEN 'newinex'
                                ELSE src.adapter END,true,'param',{column}->'param','unit',{column}->'unit',

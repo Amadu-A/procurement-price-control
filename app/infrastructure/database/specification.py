@@ -695,7 +695,7 @@ class SpecificationCatalog(IndexDelivery):
                 if row.offer_id:
                     result[pid, str(row.offer_id)] = dict(
                         product_name=row.original_name
-                        if row.profile == "newinex_xlsx"
+                        if row.profile in {"newinex_xlsx", "kipa_xlsx"}
                         else row.name,
                         product_article=row.supplier_article,
                         product_mpn=row.mpn_raw or row.mpn,

@@ -17,10 +17,15 @@ export function initializePrices() {
         function fileDate() {
             const parser = source.selectedOptions[0]?.dataset.parser;
             const adl = parser === "adl";
-            file.accept = adl ? ".xlsx,.pdf" : formats;
-            formatHint.textContent = adl ? "XLSX или PDF" : defaultHint;
-            hint.hidden = parser !== "lotar_xlsx" && !adl;
+            const kipa = parser === "kipa_xlsx";
+            file.accept = adl ? ".xlsx,.pdf" : kipa ? ".xlsx" : formats;
+            formatHint.textContent = adl ? "XLSX или PDF" : kipa ? "Сводная книга XLSX" : defaultHint;
+            hint.hidden = parser !== "lotar_xlsx" && !adl && !kipa;
             if (hint.hidden) return;
+            if (kipa) {
+                hint.textContent = "Для ручной загрузки выберите одну книгу с листами ЦНК, МНВ, ИНК и ИНЛ. Кнопка «Обновить прайс» загружает комплект с сайта КИПА.";
+                return;
+            }
             if (adl) {
                 hint.textContent = "Сохраните исходное имя файла АДЛ. Сервис сверит серию и дату публикации на сайте.";
                 return;

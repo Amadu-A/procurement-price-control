@@ -124,7 +124,9 @@ def undated_price(listed):
     """Момент получения и дата файла не подтверждают дату действия цены."""
     return and_(
         or_(
-            sources.c.config["parser"].astext.in_((GRANDFAR_PROFILE, _NEWINEX_PROFILE)),
+            sources.c.config["parser"].astext.in_(
+                (GRANDFAR_PROFILE, _NEWINEX_PROFILE, "kipa_xlsx")
+            ),
             sources.c.adapter == "ldrf",
         ),
         listed.c.price_date.is_(None),
@@ -986,6 +988,11 @@ class Catalog:
             .correlate(sources)
             .scalar_subquery()
             .label("accepted_at"),
+            select(price_lists.c.summary["kipa"])
+            .where(price_lists.c.source_id == sources.c.id, price_lists.c.is_current)
+            .correlate(sources)
+            .scalar_subquery()
+            .label("kipa"),
         ).order_by(sources.c.name)
         if supplier_id is not None:
             stmt = stmt.where(sources.c.supplier_id == supplier_id)
@@ -1578,6 +1585,8 @@ class Catalog:
                 item = quote(row)
                 if terms.get("newinex"):
                     item["newinex_name"] = (row.get("source_details") or {}).get("name")
+                if (row.get("source_details") or {}).get("profile") == "kipa_xlsx":
+                    item["kipa_name"] = row["source_details"].get("name")
             quotes.append({**item, "supplier_name": row["supplier_name"]})
         common = {
             (

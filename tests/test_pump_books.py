@@ -18,6 +18,7 @@ from app.domain.specification_quantities import PriceUnavailable
 from app.infrastructure.database.catalog import price_options
 from app.infrastructure.database.imports import price_record
 from app.presentation.schemas import SourceConfig
+from tests.kipa_books import kipa_workbook
 from tests.test_imp_pumps import calculate
 
 
@@ -249,58 +250,14 @@ def test_shimge_codes_medium_and_units(settings, tmp_path):
 
 
 def test_kipa_repeats_and_merged_units(settings, tmp_path):
-    book = Workbook()
-    s = book.active
-    s.title = "ЦНК"
-    s["C2"] = "Циркуляционные насосы"
-    s.append(
-        [
-            "",
-            "Модель",
-            "DN",
-            "Напряжение питания",
-            "Мощность",
-            "Максимальная производ-ть",
-            "Максимальный\nнапор",
-            "Цена",
-        ]
-    )
-    s.merge_cells("D3:D4")
-    s.append(["", "", "мм", "", "Вт", "м³/ч", "м", "USD с НДС"])
-    for mode in ("1х220В", "3х380В"):
-        s.append(
-            [
-                "",
-                "ЦНК2-1" + ("Т" if mode.startswith("3") else ""),
-                "DN25",
-                mode + " / 50Гц",
-                "80/90/100",
-                "2/3/4",
-                "3/4/5",
-                90,
-            ]
-        )
-    s = book.create_sheet("ИНЛ")
-    s["C2"] = "Линейные насосы"
-    s.append(
-        [
-            "",
-            "Модель",
-            "DN",
-            "Напряжение питания",
-            "Мощность",
-            "Номинальная производ-ть",
-            "Номинальный напор",
-            "Номинальная частота вращения",
-            "Цена",
-        ]
-    )
-    s.append(["", "", "мм", "", "кВт", "м³/ч", "м", "об/мин", "USD с НДС"])
-    for _ in range(2):
-        s.append(["", "ИНЛ2-5/2", "DN40", "380В / 50Гц", 1.1, 10, 5, "2900 об/мин", 178])
+    book = kipa_workbook()
+    s = book["ЦНК"]
+    s.append([None, "ЦНК2-1Т", "DN25", "3х380В / 50Гц", "80/90/100", "2/3/4", "3/4/5", 100])
+    s = book["ИНЛ"]
+    s.append([cell.value for cell in s[6]])
     doc = parse(settings, tmp_path, book, "kipa_xlsx")
-    p, q, r, dup = doc.rows
-    assert doc.counts["unique_items"] == 3 and not dup["primary"] and len(groups(doc.rows)) == 3
+    p, q, *_, r, dup = doc.rows
+    assert doc.counts["unique_items"] == 6 and not dup["primary"] and len(groups(doc.rows)) == 6
     assert facts(p)["Количество фаз"] == "1" and facts(q)["Количество фаз"] == "3"
     assert p["raw"]["modes"][2]["Максимальный расход"]["value"] == "4"
     assert facts(r)["Частота вращения"] == "2900" and "Количество фаз" not in facts(r)

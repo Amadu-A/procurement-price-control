@@ -1,5 +1,6 @@
 <!-- app/presentation/templates/supplier_form.html -->
 {% from "adl_series.html" import series_report %}
+{% from "kipa.html" import accepted as kipa_accepted %}
 {% macro supplier_fields(row, managed=false) %}
 <label>Наименование
   <input name="name" required maxlength="240" value="{{ row.name if row else '' }}" autofocus>
@@ -9,7 +10,7 @@
     <input name="inn" inputmode="numeric" pattern="([0-9]{10}|[0-9]{12})" maxlength="12" placeholder="Введите ИНН" value="{{ row.inn or '' if row else '' }}" {% if managed %}readonly{% endif %}>
   </label>
   <label>КПП
-    <input name="kpp" inputmode="numeric" pattern="[0-9]{9}" maxlength="9" placeholder="Введите КПП" value="{{ row.kpp or '' if row else '' }}" {% if row and (row.ldrf or row.cnp or row.ridan or row.metallservis) %}readonly{% endif %}>
+    <input name="kpp" inputmode="numeric" pattern="[0-9]{9}" maxlength="9" placeholder="Введите КПП" value="{{ row.kpp or '' if row else '' }}" {% if row and (row.ldrf or row.cnp or row.ridan or row.metallservis or row.kipa) %}readonly{% endif %}>
   </label>
 </div>
 <label>Адрес сайта
@@ -20,6 +21,7 @@
   <label>Полное наименование<input name="legal_name" value="{{ row.legal_name or '' if row else '' }}"></label>
   <label>Электронная почта<input type="email" name="email" value="{{ row.email or '' if row else '' }}"></label>
   <label>Телефон<input type="tel" name="phone" value="{{ row.phone or '' if row else '' }}"></label>
+  {% if row and row.kipa %}<label>Контактное лицо<input name="contact_name" value="{{ row.contact_name or '' }}"></label>{% endif %}
   <label>Примечание<textarea name="notes">{{ row.notes or '' if row else '' }}</textarea></label>
 </details>
 {% endmacro %}
@@ -30,6 +32,7 @@
 {% set cnp = source and source.adapter == 'cnp' %}
 {% set ridan = source and source.adapter == 'ridan' %}
 {% set metal = source and source.adapter == 'metallservis' %}
+{% set kipa = source and source.is_kipa %}
 {% set ldrf = source and source.adapter == 'ldrf' %}
 {% set required = source and source.auth_required %}
 {% set saved = source and source.password_saved %}
@@ -42,20 +45,21 @@
     {% if cnp %}data-cnp{% endif %}
     {% if ridan %}data-ridan{% endif %}
     {% if metal %}data-metallservis{% endif %}
+    {% if kipa %}data-kipa{% endif %}
     data-password-saved="{{ 'yes' if saved else 'no' }}"
     data-source-enabled="{{ 'yes' if source and source.enabled else 'no' }}"
     data-http-status="{{ source.connection_http_status or '' if source else '' }}">
-  <h3>{{ 'Прайсы МЕТАЛЛСЕРВИС' if metal else 'Прайсы Ридан' if ridan else 'Подключение обновления цен' }}</h3>
+  <h3>{{ 'Прайсы КИПА' if kipa else 'Прайсы МЕТАЛЛСЕРВИС' if metal else 'Прайсы Ридан' if ridan else 'Подключение обновления цен' }}</h3>
   {% if api %}
   <p><strong>Официальный API (OpenAPI)</strong> · <a href="/journal">Еженедельное обновление каталога в журнале</a></p>
   <p>Токен {{ 'настроен' if source.token_configured else 'отсутствует' }} · Регион цен: {{ 'Москва' if source.config.region_id == '0c5b2444-70a0-4932-980c-b4dc0d3f02b5' else source.config.region_id }}</p>
   {% endif %}
-  <label for="price-url-{{ key }}">{{ 'Страница прайсов' if ridan or metal else 'Адрес API' if api or ldrf else 'Страница прайсов АДЛ' if adl else 'Страница прайсов CNP' if cnp else 'Адрес прайс-листа на сайте' }}</label>
+  <label for="price-url-{{ key }}">{{ 'Страница документации' if kipa else 'Страница прайсов' if ridan or metal else 'Адрес API' if api or ldrf else 'Страница прайсов АДЛ' if adl else 'Страница прайсов CNP' if cnp else 'Адрес прайс-листа на сайте' }}</label>
   <div class="supplier-form__address">
-    <input id="price-url-{{ key }}" name="price_url" type="url" {% if api or adl or ldrf or cnp or ridan or metal %}readonly{% endif %} maxlength="1500"
+    <input id="price-url-{{ key }}" name="price_url" type="url" {% if api or adl or ldrf or cnp or ridan or metal or kipa %}readonly{% endif %} maxlength="1500"
         value="{{ source.url or '' if source else '' }}" placeholder="https://supplier.ru/prices"
         aria-describedby="price-status-{{ key }}">
-    {% if not ldrf and not cnp and not ridan and not metal %}
+    {% if not ldrf and not cnp and not ridan and not metal and not kipa %}
     <button class="supplier-form__indicator" type="button" data-check-connection
         title="Проверить подключение" aria-label="Проверить подключение"
         {% if not source or not source.url %}disabled{% endif %}>
@@ -64,7 +68,10 @@
     {% endif %}
   </div>
   <p class="supplier-form__status" id="price-status-{{ key }}" data-connection-status role="status">
-    {%- if ldrf or cnp -%}
+    {%- if kipa -%}
+      {{ 'Подключение доступно' if state == 'ready' else (source.connection_error or 'Ошибка проверки') if state == 'error' else 'Подключение не проверено' }}
+      {% if source.connection_http_status %} · HTTP {{ source.connection_http_status }}{% endif %}
+    {%- elif ldrf or cnp -%}
       {% set vendor = 'CNP' if cnp else 'ЛД' %}
       {% if source.connection_http_status %}Ответ {{ vendor }} · HTTP {{ source.connection_http_status }}
       {% elif source.connection_ok is sameas false %}Ответ {{ vendor }} не получен
@@ -77,6 +84,10 @@
   </p>
   {% if api %}
   <p class="muted">Обновление каталога не запрашивает индивидуальные цены для всех SKU. Уточнить цену можно в карточке товара.</p>
+  {% elif kipa %}
+  <p class="muted">Проверка ищет четыре файла на сайте. Обновление заменит прайс только после проверки всех четырёх книг. GRANDFAR загружается отдельно.</p>
+  <div data-kipa-discovered></div>
+  {{ kipa_accepted(source, true) }}
   {% elif metal %}
   <p class="muted">Москва · общий архив XLS. Проверка открывает страницу прайсов. Обновление загружает весь архив. При ошибке любой книги сохраняется предыдущая редакция.</p>
   {{ series_report(source.result.series, true, 'metallservis') }}
@@ -127,7 +138,7 @@
 
 {% macro schedule_fields(source) %}
 {% set zone = source.clock_zone if source and source.clock_zone else supplier_timezone %}
-{% set scheduled = source and source.adapter in ('ldrf', 'cnp', 'ridan', 'metallservis') %}
+{% set scheduled = source and (source.is_kipa or source.adapter in ('ldrf', 'cnp', 'ridan', 'metallservis')) %}
 <label>Автоматическое обновление
   <select name="refresh_interval_hours" {% if not source or not source.url %}disabled{% endif %}>
     {% set hours = source.refresh_interval_hours if source else 0 %}
@@ -161,6 +172,9 @@
   <dt>Прайс принят</dt><dd>{{ source.accepted_at|local_moment(zone) }}</dd>
   {% endif %}
   <dt>Следующая проверка</dt><dd>{{ source.next_refresh_at|local_moment(zone) if hours else 'Расписание отключено' }}</dd>
+  {% if source.is_kipa and hours and source.next_refresh_at and zone != 'UTC' %}
+  <dt>Время в UTC</dt><dd>{{ source.next_refresh_at|local_moment('UTC') }} UTC</dd>
+  {% endif %}
   {% if source.adapter in ('cnp', 'ridan') %}
   {% set publications = source.result.series if source.adapter == 'ridan' else source.config.cnp_status %}
   {% for item in publications if item.status == 'pending' %}
@@ -252,12 +266,15 @@
 {% macro extra_source(supplier, source=none) %}
 {% set ridan = source and source.adapter == 'ridan' %}
 {% set metal = source and source.adapter == 'metallservis' %}
-{% set calendar_only = source and source.adapter in ('adl','ldrf','cnp','ridan','metallservis') %}
-{% set processing = source and source.adapter in ('ldrf','cnp','ridan','metallservis') and source.result.active_id %}
+{% set kipa = source and source.is_kipa %}
+{% set calendar_only = source and (kipa or source.adapter in ('adl','ldrf','cnp','ridan','metallservis')) %}
+{% set processing = calendar_only and source.adapter != 'adl' and source.result.active_id %}
 <form class="form supplier-form" data-source-editor
     data-method="{{ 'PATCH' if source else 'POST' }}"
     data-supplier-endpoint="{{ '/api/v1/sources/' ~ source.id if source else '/api/v1/suppliers/' ~ supplier.id ~ '/sources' }}{% if not calendar_only %}?verify_connection=true{% endif %}">
-  {% if ridan %}
+  {% if kipa %}
+  <a href="/?source={{ source.id }}">Насосы КИПА в базе цен</a>
+  {% elif ridan %}
   <a href="/?source={{ source.id }}">Товары Ридан в базе цен</a>
   {% elif metal %}
   <a href="/?source={{ source.id }}">Товары МЕТАЛЛСЕРВИС в базе цен</a>
@@ -269,8 +286,8 @@
   {{ connection_fields(source, source.id if source else supplier.id ~ '-extra') }}
   <div class="form__actions supplier-form__actions">
     {% if source and source.enabled %}
-    {% if ridan or metal %}
-    <button class="button" type="button" {% if metal %}data-metallservis-check{% else %}data-ridan-check{% endif %} {% if not source.url or processing %}disabled{% endif %}
+    {% if ridan or metal or kipa %}
+    <button class="button" type="button" {% if kipa %}data-kipa-check{% elif metal %}data-metallservis-check{% else %}data-ridan-check{% endif %} {% if not source.url or processing %}disabled{% endif %}
         title="Проверить доступность страницы и перечня публикаций без приёмки цен">Проверить подключение</button>
     {% endif %}
     <button class="button" type="button" data-refresh-supplier {% if not source.url or processing %}disabled{% endif %}

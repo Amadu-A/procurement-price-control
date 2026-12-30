@@ -1,7 +1,8 @@
 <!-- app/presentation/templates/product_drawer.html -->
 {% from "catalog_row.html" import amount,catalog_row %}
 {% from "metallservis_offer.html" import metal_variant,metal_prices,metal_details %}
-{% from "newinex_offer.html" import newinex_prices,newinex_basis,newinex_facts %}
+{% from "newinex_offer.html" import newinex_prices,newinex_basis %}
+{% from "kipa.html" import basis as kipa_basis %}
 {% from "ridan_offer.html" import ridan_summary, ridan_details, ridan_link, ridan_states %}
 {% macro display_quote(item,show_update) %}
   {% if item.amount is not none %}
@@ -108,10 +109,14 @@
     {% for offer in group.offers %}
     <section class="supplier-offer-line" data-offer-id="{{ offer.id }}" data-version-id="{{ offer.current_version_id }}">
       {% set terms = offer.terms_source_terms or {} %}
+      {% set kipa = offer.source_details and offer.source_details.profile == 'kipa_xlsx' %}
       {% if terms.metallservis %}
         {% if offer.original_name and offer.original_name != detail.name %}<h5>{{ offer.original_name }}</h5>{% endif %}
         {{ metal_variant(terms) }}
       {% elif terms.newinex %}<h5>{{ offer.original_name }}</h5>
+      {% elif kipa %}
+        {% set name = offer.source_details.name or offer.original_name %}
+        {% if name != detail.name or group.offers|length > 1 %}<h5>{{ name }}</h5>{% endif %}
       {% elif group.offers|length > 1 %}<h5>{{ offer.source_name }} · {{ offer.sku or offer.supplier_article or offer.source_item_key }}</h5>{% endif %}
       <div class="catalog-quote">
         {% if terms.metallservis %}{{ metal_prices(terms,offer.prices) }}
@@ -196,6 +201,8 @@
           {% if offer.catalog_received_at %}{{ entry('Получено',offer.catalog_received_at|local_moment('Europe/Moscow') ~ ' МСК') }}{% endif %}
         {% elif terms.newinex %}
           {{ newinex_basis(offer,terms,entry) }}
+        {% elif kipa %}
+          {{ kipa_basis(offer,entry) }}
         {% elif terms.ridan %}
           {{ ridan_summary(terms,entry) }}
         {% elif terms.adl %}
@@ -220,7 +227,16 @@
       </dl>
       {% if terms.ridan %}{{ ridan_details(terms,entry) }}{% endif %}
       {% if terms.metallservis %}{{ metal_details(terms) }}{% endif %}
-      {% if terms.newinex %}{{ newinex_facts(offer.source_details,entry) }}{% endif %}
+      {% if (terms.newinex or kipa) and offer.source_details and offer.source_details.params %}
+      <details>
+        <summary>Характеристики по прайсу {{ 'КИПА' if kipa else 'NEWINEX' }}</summary>
+        <dl class="catalog-facts">
+          {% for fact in offer.source_details.params %}
+            {{ entry(fact.name,fact|characteristic_value ~ (' ' ~ fact.unit if fact.unit else '')) }}
+          {% endfor %}
+        </dl>
+      </details>
+      {% endif %}
       {% if offer.source_kind == 'openapi' and offer.source_enabled and offer.is_available_in_source and offer.sku and offer.sku == offer.source_item_key %}
         {% if operator %}<button class="button offer-refresh" type="button" data-refresh-offer="/api/v1/sources/{{ offer.source_id }}/offers/{{ offer.id }}/refresh-price" title="Получить у поставщика цены и остаток для SKU {{ offer.sku }}">Уточнить цену</button><div role="status" class="muted" data-quote-status></div>
         {% else %}<a href="/login" class="button offer-refresh" title="Войти как оператор для обновления цены">Войти для обновления цены</a>{% endif %}
@@ -229,7 +245,7 @@
         {% if offer.product_url %}{{ ridan_link('Прайсы на сайте поставщика',offer.product_url,false) }}{% endif %}
       {% elif offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech or terms.adl or terms.cnp or terms.metallservis %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>
       {% elif terms.ldrf and offer.supplier_website %}<a href="{{ offer.supplier_website }}" target="_blank" rel="noopener noreferrer">Сайт поставщика ↗</a>
-      {% elif not terms.adl and not terms.cnp and not terms.metallservis and not terms.newinex %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
+      {% elif not terms.adl and not terms.cnp and not terms.metallservis and not terms.newinex and not (kipa and offer.source_details.kipa) %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
     </section>
     {% endfor %}
     <details data-history><summary title="Посмотреть историю действующих предложений поставщика">История цен</summary>

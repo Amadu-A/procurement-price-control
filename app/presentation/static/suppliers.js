@@ -1,5 +1,5 @@
 // app/presentation/static/suppliers.js
-import {api, message, withFeedback} from "./api.js";
+import {api, element, message, withFeedback} from "./api.js";
 
 const delayMs = 450;
 
@@ -24,7 +24,7 @@ function connectionData(form) {
 
 function updateBadge(detail) {
     const badge = detail?.querySelector("[data-supplier-connection-badge]");
-    if (!badge || detail.querySelector("[data-listing], [data-fiztech], [data-ridan], [data-metallservis]")) return;
+    if (!badge || detail.querySelector("[data-listing], [data-fiztech], [data-ridan], [data-metallservis], [data-kipa]")) return;
     const online = Boolean(detail.querySelector('[data-connection][data-saved-online="yes"]'));
     badge.classList.toggle("badge--succeeded", online);
     badge.textContent = online ? "Обновление цен подключено" : "Обновление цен не подключено";
@@ -47,6 +47,29 @@ function scheduleData(fields) {
     return data;
 }
 
+function showKipaFiles(target, batch) {
+    const list = element("dl");
+    list.className = "supplier-form__schedule";
+    for (const [code, file] of Object.entries(batch.files)) {
+        const row = element("dd");
+        const url = new URL(file.url);
+        const name = url.pathname.split("/").pop();
+        if (["https://www.kipa.ru", "https://kipa.ru"].includes(url.origin)
+            && !url.username && !url.password && url.pathname.toLowerCase().startsWith("/assets/docs/")) {
+            const link = element("a", name + "\u00A0↗");
+            link.href = url.href;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.title = file.title || "Открыть файл на сайте КИПА";
+            row.append(link);
+        } else {
+            row.textContent = file.title || name;
+        }
+        list.append(element("dt", code), row);
+    }
+    target.replaceChildren(element("strong", "Найдено на сайте · редакция " + batch.edition), list);
+}
+
 function initializeEditor(form) {
     const section = form.querySelector("[data-connection]");
     const fields = form.elements;
@@ -60,8 +83,8 @@ function initializeEditor(form) {
     const sourceId = section.dataset.sourceId;
     const enabled = section.dataset.sourceEnabled === "yes";
     const adl = section.hasAttribute("data-adl");
-    const managedRefresh = section.matches("[data-ldrf], [data-cnp], [data-ridan], [data-metallservis]");
-    const registryCheck = form.querySelector("[data-ridan-check], [data-metallservis-check]");
+    const managedRefresh = section.matches("[data-ldrf], [data-cnp], [data-ridan], [data-metallservis], [data-kipa]");
+    const registryCheck = form.querySelector("[data-ridan-check], [data-metallservis-check], [data-kipa-check]");
     if (managedRefresh && card && location.hash === "#" + card.id) card.open = true;
     const initial = JSON.stringify(connectionData(form));
     const initialOrigin = origin(fields.price_url.value);
@@ -153,11 +176,14 @@ function initializeEditor(form) {
     }
     registryCheck?.addEventListener("click", () => withFeedback(registryCheck, form, async () => {
         const submit = form.querySelector('[type="submit"]');
+        const discovered = section.querySelector("[data-kipa-discovered]");
+        discovered?.replaceChildren();
         refresh.disabled = submit.disabled = true;
         section.dataset.connectionState = "loading";
         status.textContent = "Проверяем страницу прайсов…";
         try {
             const result = await api("/api/v1/sources/check", "POST", {source_id: sourceId});
+            if (result.ok && result.kipa && discovered) showKipaFiles(discovered, result.kipa);
             section.dataset.connectionState = result.ok ? "ready" : "error";
             const http = result.http_status ? "HTTP " + result.http_status : "";
             const detail = result.ok ? result.message || result.filename : result.error;

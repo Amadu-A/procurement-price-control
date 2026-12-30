@@ -1,6 +1,7 @@
 <!-- app/presentation/templates/prices.html -->
 {% extends "base.html" %}
 {% from "adl_series.html" import series_report %}
+{% from "kipa.html" import publication as kipa_publication %}
 {% from "listing_progress.html" import retry_notice %}
 {% block content %}
 {% if source_id %}
@@ -67,7 +68,8 @@
         <span data-badge class="badge">{{ 'Ошибка' if job.progress.products_error else 'XML принят' }}</span>
       {% else %}
       <span data-badge class="badge badge--{{ 'failed' if partial else job.status }}">{{ 'Предыдущая редакция сохранена' if partial and metal else 'Частично обновлено' if partial else 'Остановлен' if job.status == 'cancelled' else 'Неполный обход' if job.progress.incomplete and job.status == 'succeeded' else 'Обработан' if job.status == 'succeeded' else 'Не обработан' if job.status == 'failed' else 'Обрабатывается' }}</span>
-      {% if publications %}<div class="record__details">{{ series_report(publications, operator) }}</div>{% endif %}
+      {% if job.progress.kipa %}<div class="record__details">{{ kipa_publication(job.progress.kipa, operator) }}</div>
+      {% elif publications %}<div class="record__details">{{ series_report(publications, operator) }}</div>{% endif %}
       {% endif %}
       {% if job.status == 'succeeded' %}<details class="record__details"><summary title="Показать результаты принятого прайса">Сводка</summary>
         {% if job.progress.conflicts %}<p>Расхождений при приёмке · {{ job.progress.conflicts }}. Осталось применить · {{ job.pending }}</p>{% endif %}

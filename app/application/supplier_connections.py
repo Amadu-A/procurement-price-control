@@ -22,7 +22,7 @@ from app.application.source_ports import (
 from app.application.supplier_enrichment import supplier_origin, supplier_url
 from app.application.supplier_profiles import source_profile
 from app.application.vi_openapi import ADAPTER, profile
-from app.domain import cnp, metallservis, ridan
+from app.domain import cnp, kipa, metallservis, ridan
 from app.domain.catalog import fingerprint
 from app.domain.ldrf import URL as LDRF_URL
 
@@ -138,6 +138,7 @@ class SupplierConnections:
         adl_probe: Callable[[dict], Awaitable[SourceConnectionResult]] | None = None,
         ridan_probe: Callable[[], Awaitable[SourceConnectionResult]] | None = None,
         metallservis_probe: Callable[[dict], Awaitable[SourceConnectionResult]] | None = None,
+        kipa_discover: Callable[[dict], Awaitable[dict]] | None = None,
     ) -> None:
         self.repository = repository
         self.downloader = downloader
@@ -146,6 +147,7 @@ class SupplierConnections:
         self.adl_probe = adl_probe
         self.ridan_probe = ridan_probe
         self.metallservis_probe = metallservis_probe
+        self.kipa_discover = kipa_discover
         self.slots = asyncio.Semaphore(3)
         self._checks: dict[str, asyncio.Task] = {}
         self._recent: dict[str, tuple[float, SourceConnectionResult]] = {}
@@ -184,9 +186,7 @@ class SupplierConnections:
             updated.update(connection_columns(None))
         if check and updated["url"] and updated["enabled"] and updated.get("connection_ok") is None:
             updated.update(
-                connection_columns(
-                    await self.probe({**updated, "id": (current or {}).get("id")}, reuse=True)
-                )
+                connection_columns(await self.probe({**(current or {}), **updated}, reuse=True))
             )
         elif not reset:
             for name in connection_columns(None):
@@ -200,7 +200,7 @@ class SupplierConnections:
         proposed = self.settings(current, changes)
         if not proposed["url"]:
             raise ConnectionSettingsError("Укажите адрес прайс-листа")
-        result = await self.probe({**proposed, "id": source_id})
+        result = await self.probe({**(current or {}), **proposed, "id": source_id})
         if current and same_connection(current, proposed):
             await self.repository.record_connection(current, result)
         return result
@@ -260,6 +260,19 @@ class SupplierConnections:
         )
         config = deepcopy(values["config"])
         url = values["url"]
+        if current and kipa.matches(current):
+            if (
+                url not in (None, kipa.URL)
+                or values["auth_required"]
+                or values["kind"] != "xlsx"
+                or values["adapter"] != "generic"
+                or config.get("parser") != "kipa_xlsx"
+            ):
+                raise ConnectionSettingsError("КИПА · требуется открытая страница " + kipa.URL)
+            if url:
+                config["allowed_hosts"] = list(kipa.HOSTS)
+        elif url == kipa.URL:
+            raise ConnectionSettingsError("Для документации КИПА используйте источник насосов КИПА")
         if values["kind"] == "openapi":
             if (
                 values["adapter"] != ADAPTER
@@ -377,6 +390,15 @@ class SupplierConnections:
 
     async def probe(self, source: dict, *, reuse: bool = False) -> SourceConnectionResult:
         """Совмещает одновременные проверки большого архива одной серии OpenAPI."""
+        if kipa.matches(source):
+            if self.kipa_discover is None:
+                raise ConnectionSettingsError("Проверка документации КИПА не настроена")
+            async with self.slots:
+                try:
+                    manifest = await self.kipa_discover(source)
+                except (SourceAccessError, SourceFormatError) as error:
+                    return SourceConnectionResult(False, error.http_status, str(error))
+                return SourceConnectionResult(True, 200, kipa=manifest)
         if source.get("adapter") == "ldrf" or managed_ldrf_host(source.get("url") or ""):
             raise ConnectionSettingsError("Подключение ТД ЛД проверяется при обновлении прайса")
         if source.get("adapter") == "cnp" or managed_cnp_page(source.get("url") or ""):

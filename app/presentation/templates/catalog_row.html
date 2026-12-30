@@ -11,8 +11,9 @@
           {% if item.metallservis.name and item.metallservis.name != row.name %}<div class="catalog-meta">{{ item.metallservis.name }}</div>{% endif %}
           {{ metal_variant(item.metallservis) }}
         {% endfor %}
-        {% for item in row.display_prices if item.newinex_name and item.newinex_name != row.name %}
-          <div class="catalog-meta">{{ item.supplier_name }} · {{ item.newinex_name }}</div>
+        {% for item in row.display_prices if item.newinex_name or item.kipa_name %}
+          {% set name = item.kipa_name or item.newinex_name %}
+          {% if name != row.name %}<div class="catalog-meta">{{ item.supplier_name }} · {{ name }}</div>{% endif %}
         {% endfor %}
       </td>
       <td class="data-table__end">

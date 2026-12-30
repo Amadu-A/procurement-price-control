@@ -677,18 +677,18 @@ def make_plan(
         return _preserve_ridan(catalog, entries, incoming, source, frozen)
     changed = {}
     replacements = set()
-    newinex = (source.get("config") or {}).get("parser") == "newinex_xlsx"
+    stable_profile = (source.get("config") or {}).get("parser")
     for key, values, row in incoming:
         previous = entries.get(key)
         facts = known(values)
-        if newinex:
+        if stable_profile in {"newinex_xlsx", "kipa_xlsx"}:
             row["source_display"] = values["name"]
             if previous:
                 # Новый заголовок и ячейки не меняют исполнение с прежним заказным кодом.
                 # Не перестраиваем состав общей карточки и ручные решения из-за смены текста.
                 if any(previous.values.get(k) != facts.get(k) for k in ("article", "mpn")):
                     raise Conflict(
-                        "NEWINEX · изменилось написание артикула или модели, требуется сверка"
+                        f"{stable_profile} · изменилось написание артикула или модели, требуется сверка"
                     )
                 previous.values = row["_identity"] = facts
                 continue

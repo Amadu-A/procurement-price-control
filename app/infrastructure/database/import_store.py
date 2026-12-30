@@ -11,6 +11,7 @@ from sqlalchemy import delete, func, insert, select, update
 
 from app.application.import_price import ImportFile
 from app.application.source_ports import SourceDownload, SourceFormatError, SourcePriceList
+from app.domain import kipa
 from app.domain.xlsx_profile import KFLEX_PROFILE
 from app.infrastructure.database.characteristics import (
     refresh_missing_supplements,
@@ -313,6 +314,18 @@ class ImportStore:
                     if target["sha256"] != file.sha256:
                         raise SourceFormatError("Изменился архив для восстановления")
                     rollback = True
+            if kipa.matches(source):
+                from app.infrastructure.database.kipa_import import check_edition, snapshot
+
+                if ident := job["parameters"].get("kipa_restore"):
+                    target = await snapshot(conn, source["id"], UUID(ident))
+                    if target["sha256"] != file.sha256:
+                        raise SourceFormatError("Изменился комплект для восстановления КИПА")
+                    rollback = True
+                elif previous:
+                    await check_edition(conn, source, previous, parsed, report["kipa"])
+                    if job["kind"] == "refresh" and previous["summary"].get("restored_from"):
+                        prior_sha = None
             if prior_sha and not same_file and not rollback:
                 raise SourceFormatError("Этот файл уже вытеснен более новой версией")
             if (
@@ -347,7 +360,9 @@ class ImportStore:
                     raise SourceFormatError(
                         "Новые правила ключей меняют существующий ассортимент источника"
                     )
-            if not ldrf and not (rollback and source["adapter"] == "metallservis"):
+            if not ldrf and not (
+                rollback and (source["adapter"] == "metallservis" or kipa.matches(source))
+            ):
                 verify_snapshot(parsed, source, previous, retained)
             price_id = uuid4()
             original = previous if same_file else target if rollback else {}

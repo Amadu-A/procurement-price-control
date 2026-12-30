@@ -170,3 +170,28 @@
 .supplier-form__schedule dt { color: #53647b; }
 .supplier-form__schedule dd { margin: 0; }
 .supplier-form__error { color: #9a2424; }
+
+.supplier-form__connection[data-kipa] {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-wrap: anywhere;
+}
+
+.supplier-form__connection[data-kipa] .supplier-form__address {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+[data-kipa-files] {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 32rem) {
+    [data-kipa-discovered] .supplier-form__schedule { grid-template-columns: auto minmax(0, 1fr); }
+
+    [data-kipa-files] .data-table :is(th, td) {
+        padding: .4rem .25rem;
+        font-size: .82rem;
+    }
+
+    [data-kipa-files] .data-table th { white-space: nowrap; }
+}

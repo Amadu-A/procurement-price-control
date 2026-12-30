@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import DateTime, delete, func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from app.domain import cnp, ldrf
+from app.domain import cnp, kipa, ldrf
 from app.domain.catalog import fingerprint
 from app.domain.source_schedule import (
     PETROVICH,
@@ -193,6 +193,8 @@ class JobRepository:
             )
             if not source:
                 raise NotFound("Источник не найден")
+            if kipa.matches(source) and (bootstrap or (idempotency_key or "").startswith("spec-")):
+                raise Conflict("КИПА обновляется из карточки поставщика или по расписанию")
             if source["adapter"] in {"ridan", "metallservis"} and (
                 actor != "operator"
                 or bootstrap
@@ -310,6 +312,7 @@ class JobRepository:
                 (
                     source["config"].get("listing")
                     or _ldrf_source(source)
+                    or (kipa.matches(source) and not filename)
                     or source["adapter"] in {"cnp", "ridan", "metallservis"}
                 )
                 and source["next_refresh_at"]
@@ -381,6 +384,8 @@ class JobRepository:
             ):
                 raise Conflict("Неверная серия обновления CNP")
             params.update(cnp_code=source["code"], retry_revision=source["revision"])
+        if kipa.matches(source) and not offer_id:
+            params.update(kipa_revision=source["revision"], retry_revision=source["revision"])
         if source["adapter"] == "metallservis":
             params.update(
                 metallservis_revision=source["revision"], retry_revision=source["revision"]
@@ -759,7 +764,7 @@ class JobRepository:
 
     async def progress(self, job: dict, **values) -> None:
         protected = bool(
-            {"ldrf_revision", "ridan_revision", "metallservis_revision"}
+            {"ldrf_revision", "ridan_revision", "metallservis_revision", "kipa_revision"}
             & job.get("parameters", {}).keys()
         )
         if protected:
@@ -825,7 +830,13 @@ class JobRepository:
         )
         if (
             job.get("parameters", {}).get("listing")
-            or {"ldrf_revision", "cnp_code", "ridan_revision", "metallservis_revision"}
+            or {
+                "ldrf_revision",
+                "cnp_code",
+                "ridan_revision",
+                "metallservis_revision",
+                "kipa_revision",
+            }
             & job.get("parameters", {}).keys()
         ):
             query = query.where(jobs.c.lease_until > func.clock_timestamp())
@@ -1073,6 +1084,18 @@ class JobRepository:
         if listing:
             summary = await self._listing_report(conn, job, summary, error)
         changes = {"last_error": error}
+        kipa_job = "kipa_revision" in job.get("parameters", {})
+        kipa_online = (
+            kipa_job and job["kind"] == "refresh" and not job["parameters"].get("kipa_restore")
+        )
+        if kipa_online:
+            state = await conn.scalar(select(jobs.c.progress).where(jobs.c.id == job["id"]))
+            changes.update(
+                connection_ok=not error,
+                connection_checked_at=func.clock_timestamp(),
+                connection_http_status=state.get("http_status") if error else 200,
+                connection_error=error,
+            )
         if "metallservis_revision" in job.get("parameters", {}):
             from app.infrastructure.database.metallservis_import import (
                 completed as metallservis_completed,
@@ -1128,16 +1151,22 @@ class JobRepository:
                 not _ldrf_replay(job)
                 and not params.get("ridan_restore")
                 and not params.get("metallservis_restore")
+                and (not kipa_job or kipa_online)
             ):
                 changes["last_checked_at"] = func.clock_timestamp()
         if job["source_id"] and job["kind"] != "offer_quote":
             target = update(sources).where(sources.c.id == job["source_id"])
+            if kipa_job:
+                target = target.where(sources.c.revision == job["parameters"]["kipa_revision"])
+                if not kipa_online:
+                    changes.pop("last_error", None)
             if "ldrf_revision" in job.get("parameters", {}):
                 target = target.where(
                     sources.c.revision == job["parameters"]["ldrf_revision"],
                     sources.c.adapter == "ldrf",
                 )
-            await conn.execute(target.values(**changes))
+            if changes:
+                await conn.execute(target.values(**changes))
         await log(
             conn,
             "price_import" if job["kind"] in {"refresh", "upload"} else job["kind"],

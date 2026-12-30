@@ -94,6 +94,11 @@ async def execute(args) -> int:
 
             output({"job_id": await restore(container.jobs, args.ident, args.series)})
             return 0
+        if args.command == "kipa":
+            from app.infrastructure.database.kipa_import import restore as restore_kipa
+
+            output({"job_id": await restore_kipa(container.jobs, args.ident)})
+            return
         if args.command in {"cnp", "ridan", "metallservis"}:
             if args.action == "restore":
                 from app.infrastructure.database.metallservis_import import (
@@ -313,6 +318,8 @@ def main() -> int:
     metal.add_parser("register")
     metal.add_parser("status")
     metal.add_parser("restore").add_argument("ident", type=UUID, metavar="price_list_id")
+    kipa = modes.add_parser("kipa").add_subparsers(dest="action", required=True)
+    kipa.add_parser("restore").add_argument("ident", type=UUID, metavar="price_list_id")
     ridan = modes.add_parser("ridan").add_subparsers(dest="action", required=True)
     ridan.add_parser("register")
     ridan.add_parser("status")

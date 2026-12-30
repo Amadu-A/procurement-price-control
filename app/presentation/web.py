@@ -16,6 +16,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BeforeValidator
 
 from app.application.supplier_enrichment import supplier_url
+from app.domain import kipa
 from app.domain.catalog import normalized
 from app.domain.characteristics import NUM, RANGE
 from app.domain.source_schedule import PETROVICH, schedule_timezone
@@ -137,6 +138,19 @@ def cnp_evidence(value: str | None) -> str | None:
     return None
 
 
+def kipa_evidence(value: str | None) -> str | None:
+    """В журнале и карточке разрешены только ссылки на документы самой КИПА."""
+    if value and supplier_url(value):
+        address = urlsplit(value)
+        if (
+            address.scheme == "https"
+            and address.hostname in kipa.HOSTS
+            and (address.path == "/docs/" or address.path.lower().startswith("/assets/docs/"))
+        ):
+            return value
+    return None
+
+
 def metallservis_evidence(value: str | None) -> str | None:
     """В журнале разрешена только ссылка на общий архив московского прайса."""
     if value and supplier_url(value):
@@ -175,6 +189,7 @@ def cnp_limits(groups: list[dict]) -> list[tuple[str, str]]:
 templates.env.filters.update(
     adl_evidence=adl_evidence,
     cnp_evidence=cnp_evidence,
+    kipa_evidence=kipa_evidence,
     ridan_evidence=ridan_evidence,
     metallservis_evidence=metallservis_evidence,
     cnp_limits=cnp_limits,
@@ -374,9 +389,9 @@ def _series_result(source: dict, job: dict | None) -> dict:
     elif status in ("failed", "cancelled") or source.get("last_error"):
         message = "Ошибка обновления" if status != "cancelled" else "Остановлено"
         status = "failed"
-    elif source.get("adapter") in {"ldrf", "cnp", "ridan", "metallservis"} and not source.get(
-        "accepted_at"
-    ):
+    elif (
+        source.get("adapter") in {"ldrf", "cnp", "ridan", "metallservis"} or source.get("is_kipa")
+    ) and not source.get("accepted_at"):
         message = "Прайс не принят" if source.get("connection_checked_at") else "Не проверено"
         status = None
     elif status == "succeeded" or source.get("accepted_at"):
@@ -433,20 +448,31 @@ async def suppliers(request: Request, q: str = Query("", max_length=240)):
     connections = {}
     if rows:
         sources = await catalog.source_list(supplier_ids=[row["id"] for row in rows])
+        for source in sources:
+            source["is_kipa"] = kipa.matches(source)
         managed = [
             s
             for s in sources
             if s.get("adapter") in {"fiztech", "adl", "ldrf", "cnp", "ridan", "metallservis"}
+            or s["is_kipa"]
         ]
         if managed:
             latest = await catalog.latest_source_jobs([s["id"] for s in managed])
             jobs = {job["source_id"]: job for job in latest}
             for source in managed:
                 source["result"] = _series_result(source, jobs.get(source["id"]))
-                if source["adapter"] in {"ldrf", "cnp", "ridan", "metallservis"}:
+                if source["is_kipa"] or source["adapter"] in {
+                    "ldrf",
+                    "cnp",
+                    "ridan",
+                    "metallservis",
+                }:
                     source["clock_zone"] = schedule_timezone(
                         source, c(request).settings.supplier_timezone
                     )
+                if source["is_kipa"] and request.session.get("operator"):
+                    history = await catalog.job_list(source_id=source["id"])
+                    source["kipa_errors"] = [job for job in history if job.get("error")]
                 if source["adapter"] == "adl":
                     progress = (jobs.get(source["id"]) or {}).get("progress") or {}
                     source["result"]["series"] = progress.get("series") or []
@@ -461,6 +487,7 @@ async def suppliers(request: Request, q: str = Query("", max_length=240)):
                 owned = [s for s in managed if s["supplier_id"] == row["id"]]
                 row["adl"] = next((s for s in owned if s["adapter"] == "adl"), None)
                 row["ldrf"] = next((s for s in owned if s["adapter"] == "ldrf"), None)
+                row["kipa"] = next((s for s in owned if s["is_kipa"]), None)
                 row["ridan"] = next((s for s in owned if s["adapter"] == "ridan"), None)
                 row["metallservis"] = next(
                     (s for s in owned if s["adapter"] == "metallservis"), None
