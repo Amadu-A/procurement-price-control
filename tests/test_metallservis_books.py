@@ -104,6 +104,29 @@ def test_broken_structure_or_unexplained_continuation(r, c, value):
         _parse(sheet)
 
 
+@pytest.mark.parametrize("with_header", [True, False])
+def test_title_carried_before_first_price(with_header):
+    sheet = _Sheet()
+    sheet.merged_cells.append((8, 9, 5, 9))
+    sheet.rows[8][5] = "Такелаж"
+    sheet.rows[11][0] = "Такелаж (продолжение)"
+    sheet.rows[13][:4] = ["Трос", "2", "км", "480"]
+    if with_header:
+        sheet.rows[9][5:] = sheet.rows[12][:4]
+    else:
+        sheet.rows[14][:4] = sheet.rows[13][:4]
+        sheet.rows[13][:4] = sheet.rows[12][:4]
+    rows = _parse(sheet)["rows"]
+    assert rows[3]["display"] == "Такелаж Трос"
+    assert rows[3]["block"] == ("A13" if with_header else "A14")
+    sheet.rows[12][1] = "ширина"
+    with pytest.raises(ValueError, match="шапка"):
+        _parse(sheet)
+    sheet.rows[11][0] = "Другая группа"
+    with pytest.raises(ValueError, match="границы"):
+        _parse(sheet)
+
+
 def test_damaged_book_and_read_limits():
     with pytest.raises(ValueError, match="повреждена книга"):
         parse_book("x.xls", bytes.fromhex("D0CF11E0A1B11AE1") + bytes(512))

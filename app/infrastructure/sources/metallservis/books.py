@@ -126,14 +126,30 @@ def _parse(sheet, settings=None) -> dict:
     header_raw = []
     populated = True
     previous = None
+    title_page = 0
+    repeat_header = False
+    expected_header = None
     for page, r, col, address, values, cells_raw in _records(sheet, start, breaks):
         primary, secondary, unit, amount = values
         if (r, col) in starts:
-            if not populated or not primary or any(values[1:]):
-                raise ValueError(f"{address} — нарушены границы группы")
             title = _CONTINUED.sub("", primary)
+            # Печать может оставить само название или название и шапку внизу
+            # правой полосы. Слева следующей страницы издатель их повторяет.
+            carried = (
+                not populated
+                and page == title_page + 1
+                and col == 0
+                and group_address.startswith("F")
+                and title == group
+                and bool(_CONTINUED.search(primary))
+            )
+            if (not populated and not carried) or not primary or any(values[1:]):
+                raise ValueError(f"{address} — нарушены границы группы")
             if not title or (_CONTINUED.search(primary) and title != group):
                 raise ValueError(f"{address} — продолжение без исходной группы")
+            repeat_header = carried and not block
+            expected_header = header if carried and block else None
+            title_page = page
             if title != group:
                 previous = None
             group, group_address, block = title, address, ""
@@ -145,9 +161,13 @@ def _parse(sheet, settings=None) -> dict:
             if (
                 (_label(unit), _label(amount)) != ("едизм", "цена")
                 or not group
-                or (block and not populated)
+                or (expected_header is not None and values[:2] != expected_header)
+                or (block and not populated and not (repeat_header and header == values[:2]))
             ):
                 raise ValueError(f"{address} — не распознана шапка цен")
+            expected_header = None
+            if block:
+                repeat_header = False
             header = values[:2]
             header_raw = [c.value for c in cells_raw]
             headers += 1
