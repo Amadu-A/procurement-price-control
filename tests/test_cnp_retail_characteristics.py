@@ -78,7 +78,7 @@ def test_unknown_cnp_field_is_searchable_with_evidence_without_a_global_alias():
 @pytest.mark.skipif(not os.getenv("PPC_TEST_POSTGRES_PORT"), reason="Нужна изолированная база")
 @pytest.mark.parametrize("code", [RETAIL, SPARES])
 async def test_initial_and_next_cnp_file_use_identical_projection(db, code):
-    _, conn = db
+    c, conn = db
     seller = await _add(conn, suppliers, slug=uuid4().hex, name="Стенд CNP")
     series = await _series(conn, seller, code)
     _, source, first = series
@@ -96,6 +96,8 @@ async def test_initial_and_next_cnp_file_use_identical_projection(db, code):
     )
 
     async def verify(value):
+        card = (await c.spec_catalog.cards([pid], structured=True))[str(pid)]
+        assert bool(card["offer_facts"][0].get("cnp_retail")) == (code == RETAIL)
         state = await conn.scalar(select(products.c.attributes).where(products.c.id == pid))
         assert _facts(state["characteristics"]) == {
             "Материал корпуса": "чугун",

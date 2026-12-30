@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from app.domain.catalog_characteristics import effective_values, objects, snapshot_values, triplet
 from app.domain.characteristics import dictionary, key
+from app.domain.cnp_requirements import pump_conflicts, same_designation
 from app.domain.energy_request import request as energy_request
 from app.domain.kpsr import KV, STAMP, TEMP
 from app.domain.kpsr import LIMIT as DRIVE_LIMIT
@@ -207,6 +208,8 @@ def assess(
             )
     if problem := construction_conflict(kind, req, properties, desc):
         conflicts.append(problem)
+    if offer.get("cnp_retail"):
+        conflicts.extend(pump_conflicts(row, own, evidence))
     issues = {"construction"} if conflicts else set()
     for f in wanted:
         n = f["name"]
@@ -218,6 +221,9 @@ def assess(
         actual = title[n] | properties[n]
         local = matches_value(role, f, properties[n], req)
         named = matches_value(role, f, title[n], req)
+        if role == "model" and offer.get("cnp_retail") and same_designation(f, offer, own):
+            evidence.setdefault(n, {})["supplier_article"] = [offer["article"]]
+            local, named = True, None
         if role == "execution" and offer.get("sheet_profile") == "gazovik":
             # «Фланцевый регулятор» и «фланцевое исполнение» — одна отметка в полосе.
             forms = {("фланцевый", ""), ("фланцевое", "")}

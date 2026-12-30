@@ -17,6 +17,7 @@ from app.application.supplier_enrichment import product_url
 from app.application.vi_openapi import MOSCOW
 from app.domain.catalog import fingerprint
 from app.domain.catalog_characteristics import visible_attributes
+from app.domain.cnp import RETAIL as CNP_RETAIL
 from app.domain.ld_fittings import ld_source_key
 from app.domain.specification_article_codes import DASHES, article, spellings, title_key
 from app.domain.specification_candidates import index_spellings, token_pattern
@@ -470,6 +471,9 @@ class SpecificationCatalog(IndexDelivery):
                             offers.c.supplier_id,
                             offers.c.original_brand,
                             offers.c.original_manufacturer,
+                            ((sources.c.adapter == "cnp") & (sources.c.code == CNP_RETAIL)).label(
+                                "cnp_retail"
+                            ),
                             case(
                                 (
                                     sources.c.config["parser"].astext == "zenon_xlsx",
@@ -493,6 +497,7 @@ class SpecificationCatalog(IndexDelivery):
                                 {
                                     "id": str(row["id"]),
                                     "name": row["original_name"],
+                                    **({"cnp_retail": True} if row["cnp_retail"] else {}),
                                     **(
                                         {
                                             "sheet_profile": row["sheet_detail"]["profile"],
