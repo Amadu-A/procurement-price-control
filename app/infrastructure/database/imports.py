@@ -400,6 +400,21 @@ class Publisher:
         else:
             plan, old = await self.identity.plan(conn, incoming, source)
         facts = {key[1]: context["_identity"] for key, _, context in incoming}
+        if source.get("adapter") == "ridan":
+            from app.infrastructure.database.schema import ridan_documents
+
+            if plan.previous or plan.redirects:
+                raise SourceFormatError("Ридан · запрещено перемещение прежних предложений")
+            totals["ridan_reasons"] = dict(
+                Counter(f.get("_ridan_reason", "new") for f in facts.values())
+            )
+            await conn.execute(
+                insert(ridan_documents),
+                [
+                    dict(price_list_id=price_id, series=data["series"], evidence=data["evidence"])
+                    for data in parsed.groups
+                ],
+            )
         if source.get("adapter") == "cnp":
             if plan.previous or plan.redirects:
                 raise SourceFormatError("CNP · запрещено перемещение прежних предложений")
@@ -552,6 +567,16 @@ class Publisher:
             await refresh_products(conn, affected)
         totals["unchanged_items"] = totals["updated_offers"] - totals["changed_items"]
         if not recovery:
+            if source.get("adapter") == "ridan":
+                await conn.execute(
+                    update(offers)
+                    .where(
+                        offers.c.source_id == source["id"],
+                        offers.c.source_details["ridan_residual"].astext.is_(None),
+                        offers.c.characteristic_extraction.is_not(None),
+                    )
+                    .values(characteristic_extraction=None)
+                )
             await invalidate_changed(conn, source["id"])
             await enqueue_selective(conn, price_id, previous_id)
         if recovery:
@@ -680,6 +705,8 @@ class Publisher:
                 "source_group_path": " / ".join(val.get("category_path", [])) or None,
                 "product_url": val.get("info_url"),
             }
+            if source.get("adapter") == "ridan":
+                offer_values["source_details"] = {"ridan_residual": row["raw"]["residual"]}
             if row.get("source_details") or source["config"].get("parser") == "gazovik_xlsx":
                 offer_values["source_details"] = row.get("source_details")
             if source.get("adapter") == "ldrf":

@@ -80,7 +80,7 @@ def schedule_timezone(source, timezone: str) -> str:
     """Календарь ЛД хранит свою зону, чтобы смена зоны сервиса не двигала слот."""
     if source.get("adapter") == PETROVICH:
         return MOSCOW_TIMEZONE
-    if source.get("adapter") in {"ldrf", "cnp"}:
+    if source.get("adapter") in {"ldrf", "cnp", "ridan"}:
         return (source.get("config") or {}).get("schedule_timezone") or (
             MOSCOW_TIMEZONE if timezone == MOSCOW_TIMEZONE else "UTC"
         )
@@ -93,7 +93,10 @@ def next_check(source, now: datetime, timezone: str) -> datetime | None:
     if not hours:
         return None
     slot = _slot(source, now, timezone, hours)
-    if source.get("adapter") == "cnp" and (stamp := source["config"].get("cnp_pending")):
+    adapter = source.get("adapter")
+    if adapter in {"cnp", "ridan"} and (
+        stamp := (source.get("config") or {}).get(f"{adapter}_pending")
+    ):
         start = activation(stamp)
         if start > now:
             return min(slot, start)

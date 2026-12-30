@@ -23,7 +23,7 @@
 <section class="panel job-list" aria-label="Последние операции" data-timezone="{{ supplier_timezone }}">
   {% for job in jobs %}
     {% set publications = job.progress.series if job.progress.series is sequence and job.progress.series|first is mapping else [] %}
-    {% set partial = publications and publications|selectattr('status', 'in', ('missing', 'review', 'error'))|list and job.status == 'succeeded' %}
+    {% set partial = publications and publications|selectattr('status', 'in', ('missing', 'review', 'error', 'partial'))|list and job.status == 'succeeded' %}
     {% set vi = job.progress.vi %}
     <article class="record" data-job="{{ job.id }}" data-status="{{ vi.work_status if vi else job.status }}">
       <span class="record__icon" aria-hidden="true">▤</span>

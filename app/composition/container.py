@@ -3,6 +3,8 @@
 
 from pathlib import Path
 
+from app.infrastructure.database.ridan_import import RidanImport
+
 from app.application.catalog_enrichment import CatalogEnrichment
 from app.application.import_price import ImportPrice
 from app.application.mapper_matching import MapperMatching
@@ -13,7 +15,11 @@ from app.application.specification_name_matching import SpecificationNames
 from app.application.specification_online import OnlinePricing
 from app.application.specification_pricing import SpecificationPricing
 from app.application.specification_review import SpecificationReview
-from app.application.supplier_connections import SupplierConnections, managed_ldrf_host
+from app.application.supplier_connections import (
+    SupplierConnections,
+    managed_ldrf_host,
+    managed_ridan_page,
+)
 from app.application.term_resolution import Resolution
 from app.domain import valtec
 from app.domain.xlsx_profile import (
@@ -98,6 +104,7 @@ from app.infrastructure.sources.price_formats import tabular_price
 from app.infrastructure.sources.pumpman import PumpmanParser
 from app.infrastructure.sources.rashwork import VERSION as RASHWORK_VERSION
 from app.infrastructure.sources.rashwork import RashworkParser
+from app.infrastructure.sources.ridan.publication import Client as RidanClient
 from app.infrastructure.sources.rosma import RosmaParser
 from app.infrastructure.sources.santech.parser import VERSION as SANTECH_VERSION
 from app.infrastructure.sources.santech.parser import SantechParser
@@ -134,6 +141,8 @@ class SourceDownloader:
     def download(self, source, path, previous):
         if source.get("adapter") == "ldrf" or managed_ldrf_host(source.get("url") or ""):
             raise SourceAccessError("Для ТД ЛД разрешён только управляемый экспорт")
+        if source.get("adapter") == "ridan" or managed_ridan_page(source.get("url") or ""):
+            raise SourceAccessError("Ридан обновляется только по реестру публикаций")
         client = self.vi if source["kind"] == "openapi" else self.websites
         return client.download(source, path, previous)
 
@@ -240,12 +249,14 @@ class Container:
         self.downloader = SourceDownloader(websites, self.vi)
         self.adl = AdlImport(self.import_store, websites, settings)
         self.ldrf = LdrfImport(self.import_store, settings, self.catalog.record_connection)
+        checks = Path(".tmp/temp/supplier-connections")
         self.connections = SupplierConnections(
             self.catalog,
             self.downloader,
             cipher,
-            Path(".tmp/temp/supplier-connections"),
+            checks,
             adl_probe=lambda source: AdlClient(websites, source).probe(self.adl),
+            ridan_probe=lambda: RidanClient(settings, checks).probe(),
         )
 
         equipment = {
@@ -403,4 +414,5 @@ class Container:
             adl=self.adl,
             ldrf=self.ldrf,
             cnp=CnpImport(self.import_store, settings),
+            ridan=RidanImport(self.import_store, settings),
         )

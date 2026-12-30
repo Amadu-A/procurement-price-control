@@ -20,6 +20,7 @@ from app.domain.pricing import (
     conditional_amount,
     discount_candidates,
     needs_public_retail,
+    ridan_notes,
     tax,
 )
 from app.domain.specification_quantities import (
@@ -47,6 +48,25 @@ def mark_cnp_reference(tariff: dict, supplier: str) -> None:
     tariff["warnings"].append("При оплате в рублях уточните курс CNP на день платежа.")
 
 
+def mark_ridan_reference(tariff: dict, offer: dict) -> None:
+    """Показываем розницу и место публикации, не назначая договорную скидку."""
+    terms = offer["source_terms"]
+    url = terms.get("url") or ""
+    tariff.update(
+        price_date=terms.get("price_date"),
+        discount_percent=None,
+        order_allowed=False,
+        is_estimated=True,
+        source_description=f"Розничная цена · ориентир — {offer['supplier_name']}",
+        source_url=url
+        if url.startswith("https://ridan.ru/") and not re.search(r"[\\\s]", url)
+        else None,
+    )
+    if terms.get("unconfirmed_price_unit"):
+        tariff["supplier_unit"] = None
+    tariff.setdefault("warnings", []).extend(ridan_notes(terms))
+
+
 def unit_amount(value: Decimal | None) -> str | None:
     if value is None:
         return None
@@ -71,6 +91,16 @@ def source_tariffs(offer: dict, context: dict):
         raise PriceUnavailable("Розница и акция для клиента не подтверждены как закупочная цена")
     desired = context["tax_comparison_mode"]
     terms = offer.get("source_terms") or {}
+    if terms.get("ridan"):
+        # Это две налоговые колонки одного тарифа, не два предложения.
+        pair = ("price_with_vat", "price_without_vat")
+        if desired == "without_vat":
+            pair = pair[::-1]
+        for field in (*pair, "listed_price"):
+            if amount := number(offer.get(field)):
+                retail = tax(offer, field, amount, desired)
+                return retail, retail, "retail", False
+        raise PriceUnavailable("Ридан не указал числовую цену")
     if terms.get("ldrf"):
         amount = ldrf_pricing.selected(offer)
         if amount is None:
@@ -197,7 +227,7 @@ def apply_agreement(base, kind, units, offer, rules, context, supplier_extra):
         and terms.get("discount_percent") is not None
     ):
         regular.percent = Decimal(terms["discount_percent"])
-    if kind == "contract" or terms.get("ldrf") or terms.get("cnp"):
+    if kind == "contract" or terms.get("ldrf") or terms.get("cnp") or terms.get("ridan"):
         return regular
     eligible = discount_candidates(
         rules,
@@ -336,6 +366,14 @@ def price_offer(
     if (offer.get("source_terms") or {}).get("cnp"):
         # У CNP нет договорной замены. Без суммы в USD курс не объясняет отказ.
         _check_price_status(offer)
+    if (offer.get("source_terms") or {}).get("ridan"):
+        terms = offer["source_terms"]
+        rules = []
+        if terms.get("price_kind") in {"blocked", "conflict"}:
+            raise PriceUnavailable(terms.get("warning") or "Цена Ридан требует уточнения")
+        _check_price_status(offer)
+        if fx_rates.rule(offer) == "unspecified":
+            raise PriceUnavailable("Ридан не подтвердил валюту условной единицы и курс пересчёта")
     formula = ""
     offer = fx_rates.for_calculation(offer, context)
     terms = offer.get("source_terms") or {}
@@ -413,6 +451,11 @@ def price_offer(
         units, applied = standalone_contract(row, offer, rules, context, supplier_extra, str(exc))
         retail, from_quote, discount_base_total = None, False, applied.total
     else:
+        if terms.get("ridan"):
+            if not base.comparable:
+                raise PriceUnavailable(base.warning or "Не подтверждена налоговая база Ридан")
+            if check.get("pricing_eligibility") != "reference_only":
+                raise PriceUnavailable("Розничная цена Ридан доступна только как ориентир")
         if terms.get("cnp"):
             if terms.get("unconfirmed_price_unit"):
                 raise PriceUnavailable(
@@ -550,6 +593,8 @@ def price_offer(
     )
     if terms.get("cnp"):
         mark_cnp_reference(result, offer["supplier_name"])
+    if terms.get("ridan"):
+        mark_ridan_reference(result, offer)
     if terms.get("ldrf"):
         result.update(
             discount_percent=None,

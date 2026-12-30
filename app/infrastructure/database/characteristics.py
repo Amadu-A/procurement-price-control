@@ -44,8 +44,8 @@ def file_fields():
 def projection(column):
     # Обе серии CNP передают проверенные ячейки. Для сравнения редакций и
     # первичного чтения нужен один состав полей, без цен и пределов серии.
-    return f"""CASE WHEN src.adapter='cnp' THEN
-        jsonb_build_object('cnp',true,'param',{column}->'param','unit',{column}->'unit',
+    return f"""CASE WHEN src.adapter IN ('cnp','ridan') THEN
+        jsonb_build_object(src.adapter,true,'param',{column}->'param','unit',{column}->'unit',
           'variant_source',jsonb_strip_nulls(jsonb_build_object(
             'sheet',{column}->'source_terms'->'sheet',
             'row',coalesce({column}->'source_terms'->'row',{column}->'quote'->'row'),
@@ -86,7 +86,7 @@ _LOAD = """
                WHEN src.adapter IN ('fiztech','adl') THEN
                  jsonb_build_object(src.adapter,true,'param',i.original_payload->'param','unit',i.original_payload->'unit')
                ELSE {file} END AS raw,
-               (src.adapter='cnp' OR src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))) IS TRUE AS supplement
+               (src.adapter IN ('cnp','ridan') OR src.config->>'parser'=ANY(CAST(:supplement_profiles AS text[]))) IS TRUE AS supplement
          FROM (SELECT l.* FROM price_list_items l
             WHERE l.offer_id=o.id AND l.source_id=o.source_id AND l.id>=o.identity_from_item
             AND l.is_primary AND l.price_list_id IS NOT NULL ORDER BY l.id DESC LIMIT 1) i

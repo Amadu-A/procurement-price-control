@@ -13,7 +13,9 @@ OFFER_TABLES = """supplier_offers o JOIN suppliers s ON s.id=o.supplier_id
 ACTIVE_FOR_PRODUCT = f"SELECT 1 FROM {OFFER_TABLES} WHERE {active_offer_sql()}"
 # Оба прайса CNP обрабатываются структурно. Ограничение относится к конкретному
 # предложению, а не к товару и не к другим адаптерам с флагом structured_only.
-VLM_ALLOWED = "src.adapter <> 'cnp'"
+# Для Ридан только фрагмент, оставшийся без структурных фактов.
+VLM_ALLOWED = """(src.adapter <> 'cnp' AND
+    (src.adapter <> 'ridan' OR o.source_details->>'ridan_residual' IS NOT NULL))"""
 PENDING = f"""({VLM_ALLOWED} AND
     (o.characteristic_extraction IS NULL OR o.characteristic_extraction ? 'stale'))"""
 ELIGIBLE = f"""p.archived_at IS NULL AND EXISTS
@@ -95,7 +97,8 @@ def build_item(row):
 # Заголовок раздела, добавленный адаптером к витринному названию, не цитата.
 PROJECTION = """o.product_id,o.id offer_id,o.source_id,o.supplier_id,o.current_version_id version_id,
     src.adapter='ldrf' AS ldrf,
-    CASE WHEN src.adapter='adl' THEN coalesce(nullif(obs.own,''),o.original_name) ELSE coalesce(o.source_details->>'name',o.original_name) END name,
+    CASE WHEN src.adapter='ridan' THEN o.source_details->>'ridan_residual'
+         WHEN src.adapter='adl' THEN coalesce(nullif(obs.own,''),o.original_name) ELSE coalesce(o.source_details->>'name',o.original_name) END name,
     CASE WHEN src.adapter='adl' THEN obs.own_model END own_model,
     o.supplier_article article,o.mpn_raw mpn,o.original_brand brand,o.original_manufacturer manufacturer,
     o.source_group_path category,o.characteristic_extraction ex,

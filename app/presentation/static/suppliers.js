@@ -24,7 +24,7 @@ function connectionData(form) {
 
 function updateBadge(detail) {
     const badge = detail?.querySelector("[data-supplier-connection-badge]");
-    if (!badge || detail.querySelector("[data-listing], [data-fiztech]")) return;
+    if (!badge || detail.querySelector("[data-listing], [data-fiztech], [data-ridan]")) return;
     const online = Boolean(detail.querySelector('[data-connection][data-saved-online="yes"]'));
     badge.classList.toggle("badge--succeeded", online);
     badge.textContent = online ? "Обновление цен подключено" : "Обновление цен не подключено";
@@ -60,7 +60,8 @@ function initializeEditor(form) {
     const sourceId = section.dataset.sourceId;
     const enabled = section.dataset.sourceEnabled === "yes";
     const adl = section.hasAttribute("data-adl");
-    const managedRefresh = section.matches("[data-ldrf], [data-cnp]");
+    const managedRefresh = section.matches("[data-ldrf], [data-cnp], [data-ridan]");
+    const ridanCheck = form.querySelector("[data-ridan-check]");
     if (managedRefresh && card && location.hash === "#" + card.id) card.open = true;
     const initial = JSON.stringify(connectionData(form));
     const initialOrigin = origin(fields.price_url.value);
@@ -150,6 +151,25 @@ function initializeEditor(form) {
         section.addEventListener("input", invalidate);
         indicator.addEventListener("click", check);
     }
+    ridanCheck?.addEventListener("click", () => withFeedback(ridanCheck, form, async () => {
+        const submit = form.querySelector('[type="submit"]');
+        refresh.disabled = submit.disabled = true;
+        section.dataset.connectionState = "loading";
+        status.textContent = "Проверяем страницу прайсов…";
+        try {
+            const result = await api("/api/v1/sources/check", "POST", {source_id: sourceId});
+            section.dataset.connectionState = result.ok ? "ready" : "error";
+            const http = result.http_status ? "HTTP " + result.http_status : "";
+            const detail = result.ok ? result.message || result.filename : result.error;
+            status.textContent = [result.ok ? "Страница доступна" : "Ошибка проверки", http, detail]
+                .filter(Boolean).join(" · ");
+        } catch (error) {
+            section.dataset.connectionState = "error";
+            status.textContent = error.message;
+        } finally {
+            refresh.disabled = submit.disabled = false;
+        }
+    }));
     eye?.addEventListener("click", () => showPassword(fields.auth_password.type === "password"));
     flag?.addEventListener("change", () => { if (!flag.checked) showPassword(false); });
     if (card && sourceId && !adl && !managedRefresh && section.dataset.openapi !== "yes" && section.dataset.connectionState === "idle") {

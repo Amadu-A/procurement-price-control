@@ -236,7 +236,8 @@ def compose(observations: list, previous: dict):
                 link = d.describe(n, unit, area)
             if issue:
                 if any(
-                    row["raw"].get(k) is True for k in ("fiztech", "adl", "valtec", "ldrf", "cnp")
+                    row["raw"].get(k) is True
+                    for k in ("fiztech", "adl", "valtec", "ldrf", "cnp", "ridan")
                 ):
                     # Ячейка и привязка к исполнению проверены профильным парсером.
                     # Сохраняем исходную подпись, не создавая строгий алиас в словаре.
@@ -264,7 +265,7 @@ def compose(observations: list, previous: dict):
             reference,
             # Новая выгрузка CNP дополняет общую карточку, сохраняя эталон
             # существующих продавцов и порядок выбора среди них.
-            row["raw"].get("cnp") is not True,
+            not (row["raw"].get("cnp") or row["raw"].get("ridan")),
             str(row.get("observed_at") or ""),
             row.get("observation_id") or 0,
         )

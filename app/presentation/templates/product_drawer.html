@@ -1,5 +1,6 @@
 <!-- app/presentation/templates/product_drawer.html -->
 {% from "catalog_row.html" import amount,catalog_row %}
+{% from "ridan_offer.html" import ridan_summary, ridan_details, ridan_link, ridan_states %}
 {% macro display_quote(item,show_update) %}
   {% if item.amount is not none %}
     <div class="catalog-price-label">{{ item.label }}</div>
@@ -106,9 +107,13 @@
     <section class="supplier-offer-line" data-offer-id="{{ offer.id }}" data-version-id="{{ offer.current_version_id }}">
       {% if group.offers|length > 1 %}<h5>{{ offer.source_name }} · {{ offer.sku or offer.supplier_article or offer.source_item_key }}</h5>{% endif %}
       {% set terms = offer.terms_source_terms or {} %}
-      <div class="catalog-quote">{{ display_quote(offer.quote,not terms.ldrf) }}</div>
+      <div class="catalog-quote">
+        {% if terms.ridan and terms.price_kind in ridan_states %}
+          <span class="muted">{{ ridan_states[terms.price_kind] }}</span>
+        {% else %}{{ display_quote(offer.quote,not terms.ldrf) }}{% endif %}
+      </div>
       <dl class="catalog-facts">
-        {% for item in offer.prices[1:] if not (item.field == 'price_without_vat' and offer.quote.secondary is not none) %}
+        {% for item in offer.prices[1:] if not terms.ridan and not (item.field == 'price_without_vat' and offer.quote.secondary is not none) %}
           <div><dt>{{ item.label }}</dt><dd>{{ amount(item.amount,item.currency) }}{% if item.date %} · {{ item.date.strftime('%d.%m.%Y') }}{% endif %}{% if item.note %} · {{ item.note }}{% endif %}</dd></div>
         {% endfor %}
         {% if offer.source_kind == 'openapi' and offer.terms_wholesale_price is none %}{{ entry('Оптовая цена','Не обновлена') }}{% endif %}
@@ -119,10 +124,12 @@
             {{ entry('Спорная цена · ' ~ loop.index, item.formula or item.error) }}
           {% endfor %}
           {% if fx and fx.original %}
-            {{ entry('Цена в прайсе', fx.original|replace('.', ',') ~ ' ' ~ fx.currency ~ (' / ' ~ fx.unit if fx.unit else '') ~ (' с НДС' if fx.vat_mode == 'included' else ' без НДС' if fx.vat_mode in ('excluded','no_vat') else ' · НДС не указан')) }}
+            {% set shown = fx.original|money if terms.ridan else fx.original|replace('.', ',') %}
+            {{ entry('Цена в прайсе', shown ~ ' ' ~ (fx.original_currency or fx.currency) ~ (' / ' ~ fx.unit if fx.unit else '') ~ (' с НДС' if fx.vat_mode == 'included' else ' без НДС' if fx.vat_mode in ('excluded','no_vat') else ' · НДС не указан')) }}
             {% if fx.rate %}
             <div><dt>Курс ЦБ РФ</dt><dd>{{ evidence_link(fx.rate|replace('.', ',') ~ ' ₽/' ~ fx.currency ~ ' от ' ~ (fx.effective|publication_stamp), fx.url|adl_evidence(rate=true)) }}</dd></div>
             {{ entry('Дата оценки', fx.day|publication_stamp) }}
+            {% if terms.ridan and fx.coefficient %}{{ entry('Коэффициент',fx.coefficient|replace('.',',')) }}{% endif %}
             {% endif %}
           {% endif %}
           {% if offer.terms_source_terms.requires_recipient_match %}{{ entry('Цена для покупателя',offer.terms_source_terms.personal_recipient) }}{% endif %}
@@ -154,7 +161,7 @@
           {% for stock in terms.warehouseStocks %}
             {{ entry('Склад · ' ~ stock.warehouseName,stock.availableQuantity|string|replace('.',',')) }}
           {% endfor %}
-        {% elif not terms.adl and not terms.cnp %}
+        {% elif not terms.adl and not terms.cnp and not terms.ridan %}
         {% if offer.terms_available_quantity is not none %}{{ entry('В наличии','%g'|format(offer.terms_available_quantity) ~ (' ' ~ offer.terms_price_unit if offer.terms_price_unit else '')) }}{% elif offer.raw_available_quantity and not offer.vi_state %}{{ entry('В наличии',('Более ' ~ offer.raw_available_quantity[1:]|trim) if offer.raw_available_quantity.startswith('>') else offer.raw_available_quantity) }}{% endif %}
         {% endif %}
         {% if offer.terms_lead_time_days is not none %}{{ entry('Срок поставки',offer.terms_lead_time_days|days) }}{% else %}{{ entry('Срок поставки',offer.raw_lead_time_days) }}{% endif %}
@@ -174,7 +181,9 @@
           {% if ref.variant %}{{ entry('Исполнение по прайсу', ref.variant ~ ' · ' ~ ref.variant_cell ~ ' от ' ~ ref.edition.split('-')|reverse|join('.')) }}{% endif %}
           {% if detail.evidence %}{{ entry('Уточнение', 'В текущем выпуске поле пустое. Исполнение подтверждено предыдущей строкой этого артикула.') }}{% endif %}
         {% endif %}
-        {% if terms.adl %}
+        {% if terms.ridan %}
+          {{ ridan_summary(terms,entry) }}
+        {% elif terms.adl %}
           {{ adl_basis(terms, offer.quote.note) }}
         {% elif terms.cnp %}
           {{ cnp_basis(terms) }}
@@ -194,11 +203,14 @@
           {{ entry('Дата прайса', offer.published_on.split('-')|reverse|join('.') if offer.published_on else file_date.strftime('%d.%m.%Y') if file_date else 'Не указана') }}
         {% endif %}
       </dl>
+      {% if terms.ridan %}{{ ridan_details(terms,entry) }}{% endif %}
       {% if offer.source_kind == 'openapi' and offer.source_enabled and offer.is_available_in_source and offer.sku and offer.sku == offer.source_item_key %}
         {% if operator %}<button class="button offer-refresh" type="button" data-refresh-offer="/api/v1/sources/{{ offer.source_id }}/offers/{{ offer.id }}/refresh-price" title="Получить у поставщика цены и остаток для SKU {{ offer.sku }}">Уточнить цену</button><div role="status" class="muted" data-quote-status></div>
         {% else %}<a href="/login" class="button offer-refresh" title="Войти как оператор для обновления цены">Войти для обновления цены</a>{% endif %}
       {% endif %}
-      {% if offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech or terms.adl or terms.cnp %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>
+      {% if terms.ridan %}
+        {% if offer.product_url %}{{ ridan_link('Прайсы на сайте поставщика',offer.product_url,false) }}{% endif %}
+      {% elif offer.product_url %}<a href="{{ offer.product_url }}" target="_blank" rel="noopener noreferrer">{% if terms.fiztech or terms.adl or terms.cnp %}Прайсы на сайте поставщика{% else %}Открыть товар на сайте{% endif %} ↗</a>
       {% elif terms.ldrf and offer.supplier_website %}<a href="{{ offer.supplier_website }}" target="_blank" rel="noopener noreferrer">Сайт поставщика ↗</a>
       {% elif not terms.adl and not terms.cnp %}<p class="muted">Источник: прайс-лист поставщика</p>{% endif %}
     </section>

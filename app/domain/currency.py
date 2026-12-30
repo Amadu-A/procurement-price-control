@@ -26,6 +26,7 @@ def convert(
     *,
     gross: bool = True,
     vat_mode: str | None = None,
+    original_currency: str | None = None,
 ) -> dict:
     """Снимок содержит рубли за единицу. Номинал учтён один раз при чтении ЦБ."""
     data = snapshot or {}
@@ -46,6 +47,8 @@ def convert(
         day=day.isoformat(),
         vat_mode=mode,
     )
+    if original_currency:
+        result["original_currency"] = original_currency
     try:
         effective = date.fromisoformat(fields["effective"])
         unit = Decimal(fields["unit"])
@@ -66,7 +69,7 @@ def convert(
     except (TypeError, KeyError, ValueError, InvalidOperation):
         return dict(
             result,
-            error=f"Валюта {code} указана в прайсе. Нет подтверждённого курса {code} ЦБ РФ "
+            error=f"Валюта {original_currency or code} указана в прайсе. Нет подтверждённого курса {code} ЦБ РФ "
             f"на {day:%d.%m.%Y}. Оценка в рублях недоступна.",
         )
     return dict(
@@ -78,7 +81,7 @@ def convert(
         raw=fields.get("raw"),
         rub=f"{rub:.2f}",
         formula=(
-            f"Оценка на {day:%d.%m.%Y} · {original} {code} × {unit} ₽/{code} "
+            f"Оценка на {day:%d.%m.%Y} · {original} {original_currency or code} × {unit} ₽/{code} "
             f"× {coefficient} (ЦБ с {effective:%d.%m.%Y}) = {rub:.2f} ₽ "
             f"{tax}."
         ),
@@ -104,6 +107,21 @@ def rule(row: dict, prefix: str = "") -> str | None:
     if terms.get("valuations") or terms.get("valuation"):
         return None
     if terms.get("currency_assumption"):
+        return "unspecified"
+    if terms.get("ridan"):
+        # Условные единицы привязаны к евро только для подтверждённой области действия.
+        code = row.get(prefix + "currency")
+        if code == "RUB":
+            return None
+        if code == "EUR" and (
+            terms.get("original_currency") == "EUR"
+            or (
+                terms.get("original_currency") == "у.е."
+                and terms.get("rate_condition")
+                and _positive(terms.get("rate_factor"))
+            )
+        ):
+            return "ridan"
         return "unspecified"
     if gazovik.confirmed(row.get("source_details") or {}, terms):
         return "madas"
@@ -155,7 +173,12 @@ def _value(
     kind: str,
 ) -> dict:
     mode = _vat(row, prefix, terms, key)
-    result = convert(amount, code, rate, day, vat_mode=mode)
+    original = terms.get("original_currency") if kind == "ridan" else None
+    factor = Decimal(str(terms["rate_factor"])) if original == "у.е." else Decimal("1.00")
+    if kind == "ridan":
+        # Убираем только дописанные разрядностью БД нули. Расчёт ведём до копейки результата.
+        amount = amount.normalize()
+    result = convert(amount, code, rate, day, factor, vat_mode=mode, original_currency=original)
     result.update(
         rule=kind,
         field=key,
@@ -164,7 +187,13 @@ def _value(
         source=row.get("series"),
     )
     details = result.get("formula") or result["error"]
-    if kind in {"madas", "payment"}:
+    if kind == "ridan":
+        result["price_date"] = terms.get("price_date")
+        result["source"] = terms.get("filename")
+        if terms.get("rate_condition"):
+            details += " " + terms["rate_condition"].rstrip(". ") + "."
+        details += " Розничная оценка для бюджета. Сумму к оплате уточните у Ридан."
+    elif kind in {"madas", "payment"}:
         if kind == "madas":
             fields = row["source_details"]
             result["source"] = f"{fields['sheet']}!{fields['payment_cell']}"

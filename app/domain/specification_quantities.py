@@ -430,6 +430,13 @@ def _order_units(row: dict, offer: dict, *, catalog_unit: bool = False) -> Order
     terms = offer.get("source_terms") or {}
     if terms.get("ldrf") and (terms.get("unconfirmed_price_unit") or not quoted or not basis):
         raise PriceUnavailable("ЛД не подтвердил единицу и базу цены. Пересчёт недоступен")
+    if terms.get("ridan") and (
+        terms.get("unconfirmed_price_unit")
+        or not quoted
+        or not basis
+        or quoted != unit(terms.get("unit"))
+    ):
+        raise PriceUnavailable("Ридан не подтвердил единицу и базу цены. Пересчёт недоступен")
     if not quoted and xml_unit and catalog_unit:
         quoted, basis = xml_unit, ONE
     if not quoted or not basis or basis.normalize().as_tuple().exponent < -8:

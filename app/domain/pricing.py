@@ -237,6 +237,29 @@ def _conversion(offer: dict, batch: OrderUnits | None) -> dict:
     }
 
 
+def ridan_notes(terms: dict) -> list[str]:
+    """Реквизиты одной редакции для расчёта закупки, сметы и примечания в Excel."""
+    location = [
+        terms.get("filename"),
+        terms.get("file"),
+        f"лист {terms['sheet']}" if terms.get("sheet") else None,
+        terms.get("cell") or (f"строка {terms['row']}" if terms.get("row") else None),
+        f"стр. {terms['page']}" if terms.get("page") else None,
+    ]
+    group = f"Группа {terms['discount']} · " if terms.get("discount") else ""
+    notes = [
+        " · ".join(filter(None, [terms.get("code"), *location])),
+        f"Поставка — {terms.get('availability') or 'не указана'} · {group}скидка не подтверждена.",
+    ]
+    if terms.get("pack"):
+        notes.append(f"В упаковке — {terms['pack']}.")
+    if terms.get("min_order"):
+        notes.append(f"Минимальный заказ — {terms['min_order']}.")
+    if terms.get("warning"):
+        notes.append(terms["warning"])
+    return list(filter(None, notes))
+
+
 def estimate(
     quantity: Decimal,
     unit: str | None,
@@ -368,6 +391,14 @@ def estimate(
     valuation = fx_rates.selected(terms, basis_field)
     if terms.get("cnp"):
         missing.append("Розничная цена CNP — ориентир. Закупочные условия не подтверждены")
+        batch = purchase = None
+    if terms.get("ridan"):
+        missing.append("Розничная цена Ридан — ориентир. Закупочные условия не подтверждены")
+        missing.extend(ridan_notes(terms))
+        if not terms.get("price_date"):
+            missing.append("Дата прайса не указана")
+        if offer.get("price_status") == "on_request":
+            missing.append("Цена по запросу")
         batch = purchase = None
     if terms.get("ldrf"):
         rules = []

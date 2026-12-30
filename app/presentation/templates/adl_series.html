@@ -1,21 +1,27 @@
 <!-- app/presentation/templates/adl_series.html -->
-{% macro series_report(series, reasons=true) %}
+{% macro series_report(series, reasons=true, vendor=none) %}
 {% if series and series is sequence and series|first is mapping %}
 {% set cnp = series[0].key in ('cnp_retail_rf_by', 'cnp_spares') %}
-{% set labels = {'end': 'Акция завершена', 'bind': 'Привязано', 'unbind': 'Привязка снята', 'accepted': 'Принят', 'unchanged': 'Без изменений', 'review': 'Нужна проверка', 'error': 'Ошибка', 'missing': 'Ссылка отсутствует', 'reissued': 'Изменилась дата', 'rollback': 'Возврат к предыдущей версии', 'pending': 'Ожидает вступления в силу'} %}
+{% set ridan = vendor == 'ridan' or series[0].vendor == 'ridan' %}
+{% set labels = {'end': 'Акция завершена', 'bind': 'Привязано', 'unbind': 'Привязка снята', 'accepted': 'Принят', 'unchanged': 'Без изменений', 'review': 'Нужна проверка', 'error': 'Ошибка', 'partial': 'Частично обновлено', 'missing': 'Ссылка отсутствует', 'reissued': 'Изменилась дата', 'rollback': 'Возврат к предыдущей версии', 'pending': 'Ожидает вступления в силу'} %}
 <details class="supplier-form__advanced">
-  <summary>Прайсы {{ 'CNP' if cnp else 'АДЛ' }} · {{ series|length }}</summary>
+  <summary>{{ 'Документы' if vendor == 'ridan' and reasons else 'Прайсы Ридан' if ridan else 'Прайсы CNP' if cnp else 'Прайсы АДЛ' }} · {{ series|length }}</summary>
   <div class="table-scroll">
     <table class="data-table">
-      <thead><tr><th scope="col">Прайс</th><th scope="col">{{ 'Дата действия' if cnp else 'Дата на сайте' }}</th><th scope="col">Результат</th></tr></thead>
+      <thead><tr><th scope="col">{{ 'Документ' if ridan else 'Прайс' }}</th><th scope="col">{{ 'Дата действия' if cnp else 'Редакция' if ridan else 'Дата на сайте' }}</th><th scope="col">Результат</th></tr></thead>
       <tbody>
         {% for item in series %}
         <tr>
-          <td>{{ item.title or item.key }}</td>
+          <td>
+            {% set evidence = item.url|ridan_evidence if ridan and item.url else none %}
+            {% if evidence %}<a href="{{ evidence }}" target="_blank" rel="noopener noreferrer" title="Открыть оригинал документа на сайте Ридан">{{ item.title or item.key }}</a>
+            {% else %}{{ item.title or item.key }}{% endif %}
+            {% if ridan and item.sha256 and reasons %}<div class="muted" title="{{ item.sha256 }}">SHA-256 · {{ item.sha256[:12] }}</div>{% endif %}
+          </td>
           <td>{{ item.stamp|publication_stamp }}</td>
-          <td {% if item.status in ('review', 'error', 'missing') %}class="supplier-form__error"{% endif %}>
+          <td {% if item.status in ('review', 'error', 'missing', 'partial') %}class="supplier-form__error"{% endif %}>
             {{ labels.get(item.status, item.status) }}
-            {% if cnp and item.get('count') is number %} · позиций {{ item['count']|number }}{% endif %}
+            {% if (cnp or ridan) and item.get('count') is number %} · {{ 'связей' if ridan and item.key in ('cross_pl01','cross_pl40') else 'позиций' }} {{ item['count']|number }}{% endif %}
             {% if reasons and item.reason %}<div>{{ item.reason }}</div>{% endif %}
           </td>
         </tr>

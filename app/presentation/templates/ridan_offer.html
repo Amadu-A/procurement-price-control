@@ -1,0 +1,107 @@
+<!-- app/presentation/templates/ridan_offer.html -->
+{% set ridan_states = {'conflict':'Расхождение цен. Требуется уточнение.', 'blocked':'Цена не применяется', 'on_request':'Цена по запросу', 'missing':'Цена не указана'} %}
+{% macro ridan_link(label, url, fallback=true) -%}
+  {% if url is string and url.startswith('https://ridan.ru/') and not ('\\' in url or '\n' in url or '\r' in url or '\t' in url) %}
+    <a href="{{ url }}" target="_blank" rel="noopener noreferrer">{{ label }} ↗</a>
+  {% elif fallback %}{{ label }}{% endif %}
+{%- endmacro %}
+
+{% macro ridan_summary(terms,entry) -%}
+  {{ entry('Дата прайса', terms.price_date|publication_stamp if terms.price_date else 'Не указана') }}
+  {{ entry('Поставка', terms.availability or 'Наличие не указано') }}
+  {% if terms.discount %}{{ entry('Группа скидок', terms.discount ~ ' · скидка не подтверждена') }}{% endif %}
+  {% if terms.warning %}{{ entry('Ограничения', terms.warning) }}{% endif %}
+{%- endmacro %}
+
+{% macro source_amount(label, value, currency) -%}
+  {% if value is defined and value is not none and value != '' %}
+    <div><dt>{{ label }}</dt><dd>
+      <data value="{{ value }}" title="Исходная сумма {{ value|replace('.', ',') }}">{{ value|money }}</data>
+      {{ '₽' if currency == 'RUB' else currency or 'валюта не указана' }}
+    </dd></div>
+  {% endif %}
+{%- endmacro %}
+
+{% macro position(item) -%}
+  <div><dt>Прайс</dt><dd>
+    {{ ridan_link(item.filename or 'Документ Ридан',item.url) }}
+    {% if item.price_date %} · {{ item.price_date|publication_stamp }}{% endif %}
+    {% if item.file %}<br>{{ item.file }}{% endif %}
+    {% if item.sheet %} · лист {{ item.sheet }}{% endif %}
+    {% if item.cell %} · {{ item.cell }}{% elif item.row %} · строка {{ item.row }}{% endif %}
+    {% if item.page and not item.pdf_url %} · стр. {{ item.page }}{% endif %}
+  </dd></div>
+{%- endmacro %}
+
+{% macro tariff_details(item,entry) -%}
+  <dl class="catalog-facts">
+    {{ position(item) }}
+    {{ entry('Раздел сайта', item.section) }}
+    {{ entry('Наименование', item.name) }}
+    {{ entry('Путь в каталоге', item.group) }}
+    {{ entry('Модель', item.model) }}
+    {{ entry('Код заказа', item.code) }}
+    {% if item.history %}{{ entry('Редакция', 'Архивная, для расчёта не применяется') }}{% endif %}
+    {% if item.price_kind in ridan_states %}
+      {{ entry('Условие',ridan_states[item.price_kind]) }}
+    {% endif %}
+    {{ source_amount('Без НДС',item.net,item.original_currency) }}
+    {{ source_amount('С НДС',item.gross,item.original_currency) }}
+    {{ source_amount('В рублях с НДС',item.rub,'RUB') }}
+    {% if item.vat_rate is defined and item.vat_rate is not none and item.vat_rate != '' %}
+      {{ entry('Ставка НДС',item.vat_rate|replace('.', ',') ~ ' %') }}
+    {% endif %}
+    {% if item.pdf_url or item.pdf_net or item.pdf_gross %}
+      <div><dt>Печатная версия</dt><dd>
+        {{ ridan_link('PDF',item.pdf_url) }}{% if item.page %} · стр. {{ item.page }}{% endif %}
+      </dd></div>
+      {{ source_amount('PDF без НДС',item.pdf_net,item.original_currency) }}
+      {{ source_amount('PDF с НДС',item.pdf_gross,item.original_currency) }}
+      {{ entry('Поставка в PDF',item.pdf_availability) }}
+    {% endif %}
+    {{ entry('Единица цены',item.unit or 'Не указана') }}
+    {{ entry('В упаковке',item.pack) }}
+    {{ source_amount('Упаковка без НДС',item.pack_net,item.original_currency) }}
+    {{ source_amount('Упаковка с НДС',item.pack_gross,item.original_currency) }}
+    {{ entry('Минимальный заказ',item.min_order) }}
+    {{ entry('Складская программа',item.stock_program) }}
+    {{ entry('Минимальный запас',item.min_stock) }}
+    {{ entry('Поставка',item.availability) }}
+    {{ entry('Группа скидок',item.discount) }}
+    {{ entry('Условия пересчёта',item.rate_condition) }}
+    {% if item.original_currency in ('у.е.','у. е.','UE') and not item.rate_condition and not item.rub %}
+      {{ entry('Пересчёт в рубли','Курс условной единицы не подтверждён') }}
+    {% endif %}
+    {{ entry('Ограничения',item.warning) }}
+    {% for note in item.warnings or [] if note and note != item.warning %}
+      {{ entry('Примечание',note) }}
+    {% endfor %}
+  </dl>
+{%- endmacro %}
+
+{% macro ridan_details(terms,entry) -%}
+  <details>
+    <summary title="Посмотреть документы, исходные суммы и условия каждого тарифа">Прайсы Ридан и условия цены</summary>
+    {% for item in terms.tariffs or [terms] %}
+      {% if not loop.first %}<hr>{% endif %}
+      {{ tariff_details(item,entry) }}
+    {% endfor %}
+  </details>
+  {% if terms.links %}
+    {% set labels = {'component':'Компонент', 'series':'Соответствие серий', 'alternative':'Вариант замены', 'replacement':'Замена', 'direct':'Прямая замена', 'old_code':'Прежний код', 'accessory':'Принадлежность'} %}
+    <details>
+      <summary title="Посмотреть состав комплектов и справочную информацию производителя">Состав и справочные связи</summary>
+      <dl class="catalog-facts">
+        {% for link in terms.links %}
+          <div><dt>{{ labels.get(link.kind,'Связь по прайсу') }}</dt><dd>
+            {% if link.kind != 'component' and link.from_code %}{{ link.from_code }} → {% endif %}
+            {{ link.to_code or link.to_name or 'Код не указан' }}
+            {% if link.quantity %} · {{ link.quantity }} {{ link.unit or 'шт.' }}{% endif %}
+            {% if link.kind != 'component' and link.comment and link.comment != link.to_name %}<br>{{ link.comment }}{% endif %}
+            {% if link.verified is sameas false %} · требуется сверка{% endif %}
+          </dd></div>
+        {% endfor %}
+      </dl>
+    </details>
+  {% endif %}
+{%- endmacro %}

@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.application.timing import timed
 from app.application.vi_openapi import ADAPTER, INN, KPP
-from app.domain import cnp_identity
+from app.domain import cnp_identity, ridan_identity
 from app.domain.catalog import normalized
 from app.domain.cnp import SPARES
 from app.domain.dreno import inlet
@@ -76,6 +76,22 @@ async def candidate_products(conn, source, incoming):
     )
     brands = {normalized(v["brand"]) for _, v, _ in incoming if v.get("brand")}
     profile = source["config"].get("parser")
+    if profile == "ridan":
+        # Все прежние привязки и только кандидаты по явным кодам или бренду.
+        # Вхождения в списках совместимости и аналогов не являются кодами заказа.
+        return list(
+            await conn.scalars(
+                text("""
+                SELECT id FROM products WHERE archived_at IS NULL
+                    AND normalized_mpn=ANY(CAST(:codes AS text[]))
+                UNION SELECT product_id FROM supplier_offers
+                WHERE supplier_id=:supplier OR lower(original_brand) IN ('ридан', 'ridan')
+                    OR lower(mpn_raw)=ANY(CAST(:codes AS text[]))
+                    OR lower(supplier_article)=ANY(CAST(:codes AS text[]))
+            """),
+                dict(supplier=source["supplier_id"], codes=codes),
+            )
+        )
     if profile == "cnp":
         if source["code"] == SPARES:
             # В книге ЗИП нет артикулов производителя. Модели насосов относятся
@@ -547,6 +563,98 @@ def _preserve_cnp(catalog: dict, entries: dict, incoming: list, source: dict, fr
     return plan
 
 
+def _ridan_comparison(own: dict, item: Item, blocked: str | None = None) -> dict:
+    """Ссылки на чужие доказательства для отчёта, без переноса их в param."""
+    return dict(
+        product_id=str(item.product),
+        offer_id=str(item.offer) if item.offer else None,
+        supplier_id=str(item.supplier) if item.supplier else None,
+        reason=blocked or ridan_identity.incompatibility(own, item.values) or "match",
+    )
+
+
+def _preserve_ridan(
+    catalog: dict, entries: dict, incoming: list, source: dict, frozen: set
+) -> Plan:
+    """Сверяет уже сведённые позиции, не передвигая ни одного прежнего предложения."""
+    plan = Plan()
+    existing = defaultdict(list)
+    occupied = set()
+    by_code = defaultdict(set)
+    for item in entries.values():
+        existing[item.product].append(item)
+        if item.supplier == source["supplier_id"]:
+            occupied.add(item.product)
+        else:
+            for field in ("mpn", "article"):
+                if code := ridan_identity.code(item.values.get(field)):
+                    by_code[code].add(item.product)
+    counts = Counter(ridan_identity.code(v.get("mpn")) for _, v, _ in incoming)
+    for key, values, row in incoming:
+        facts = row["_identity"] = known(values)
+        own = dict(facts, param=row.get("param"))
+        if old := entries.get(key):
+            pid = plan.targets[key] = old.product
+            if any(
+                ridan_identity.code(old.values.get(k)) != ridan_identity.code(facts.get(k))
+                for k in ("article", "mpn", "brand", "configuration_key")
+            ):
+                raise Conflict("У прежнего ключа Ридан изменился артикул, бренд или исполнение")
+            for field in ("_ridan_reason", "_ridan_review"):
+                if field in old.values:
+                    facts[field] = old.values[field]
+            if known(old.values) != known(facts) or old.values.get("param") != row.get("param"):
+                plan.changed[key] = pid
+                plan.affected.add(pid)
+            # Новая редакция может опровергнуть прежнее совпадение. Фиксируем
+            # расхождение, но не разрываем уже существующую связь автоматически.
+            others = [
+                _ridan_comparison(own, item)
+                for item in existing[pid]
+                if item.supplier != source["supplier_id"]
+            ]
+            if others:
+                plan.comparisons += len(others)
+                issues = {record["reason"] for record in others} - {"match"}
+                facts["_ridan_review"] = others
+                facts["_ridan_reason"] = (
+                    "review_existing:" + ", ".join(sorted(issues))
+                    if issues
+                    else "exact_code_and_brand"
+                )
+            continue
+        entries[key] = Item(None, None, source["supplier_id"], facts)
+        full = ridan_identity.code(facts.get("mpn"))
+        eligible, review, reasons = [], [], set()
+        for pid in sorted(by_code.get(full, ())):
+            blocked = None
+            if pid in frozen:
+                blocked = "protected_existing"
+            elif pid in occupied or counts[full] > 1:
+                blocked = "multiple_executions"
+            compared = [_ridan_comparison(own, item, blocked) for item in existing[pid]]
+            plan.comparisons += len(compared)
+            review.extend(compared)
+            issues = {record["reason"] for record in compared} - {"match"}
+            if issues:
+                reasons.update(issues)
+            else:
+                eligible.append(pid)
+        if review:
+            facts["_ridan_review"] = review
+        if len(eligible) == 1:
+            plan.targets[key] = eligible[0]
+            facts["_ridan_reason"] = "exact_code_and_brand"
+            occupied.add(eligible[0])
+            continue
+        if eligible:
+            facts["_ridan_reason"] = "ambiguous_existing"
+        elif reasons:
+            facts["_ridan_reason"] = ", ".join(sorted(reasons))
+        assign((key,), (), entries, catalog, plan)
+    return plan
+
+
 def make_plan(
     catalog: dict,
     entries: dict[Key, Item],
@@ -565,6 +673,8 @@ def make_plan(
     # карточками до расчёта переносов гарантирует сохранность их привязок.
     if source.get("adapter") == "cnp":
         return _preserve_cnp(catalog, entries, incoming, source, frozen)
+    if source.get("adapter") == "ridan":
+        return _preserve_ridan(catalog, entries, incoming, source, frozen)
     changed = {}
     replacements = set()
     for key, values, row in incoming:
@@ -1038,11 +1148,12 @@ class ProductIdentityRepository:
         }
         ldrf = bool(source and source.get("adapter") == "ldrf")
         cnp = bool(source and source.get("adapter") == "cnp")
+        ridan = bool(source and source.get("adapter") == "ridan")
         query = _LOAD_SQL
         if scope is not None:
             query += " WHERE o.product_id=ANY(CAST(:scope AS uuid[]))"
         raw = (
-            (await conn.execute(text(query), {"scope": scope, "ldrf": ldrf or cnp}))
+            (await conn.execute(text(query), {"scope": scope, "ldrf": ldrf or cnp or ridan}))
             .mappings()
             .all()
         )
@@ -1144,10 +1255,14 @@ class ProductIdentityRepository:
                 if ldrf:
                     vals["ldrf_peer"] = True
                 facts = known(vals)
-                if cnp:
+                if cnp or ridan:
                     facts["param"] = vals.get("param")
                     if reason := vals.get("_cnp_reason"):
                         facts["_cnp_reason"] = reason
+                    if ridan:
+                        for field in ("_ridan_reason", "_ridan_review"):
+                            if field in vals:
+                                facts[field] = vals[field]
                 entries[(r["source_id"], r["source_item_key"])] = Item(
                     pid, r["id"], r["supplier_id"], facts
                 )

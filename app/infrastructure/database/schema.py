@@ -464,6 +464,15 @@ offers.append_constraint(
         use_alter=True,
     )
 )
+# Связи без действующего предложения и скрытые строки тоже принадлежат редакции.
+ridan_documents = Table(
+    "ridan_documents",
+    metadata,
+    Column("price_list_id", Uuid, ForeignKey("price_lists.id"), primary_key=True),
+    Column("series", Text, primary_key=True),
+    Column("evidence", JSONB, nullable=False),
+)
+
 observations = Table(
     "price_list_items",
     metadata,

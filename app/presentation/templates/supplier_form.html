@@ -1,4 +1,5 @@
 <!-- app/presentation/templates/supplier_form.html -->
+{% from "adl_series.html" import series_report %}
 {% macro supplier_fields(row, managed=false) %}
 <label>Наименование
   <input name="name" required maxlength="240" value="{{ row.name if row else '' }}" autofocus>
@@ -8,7 +9,7 @@
     <input name="inn" inputmode="numeric" pattern="([0-9]{10}|[0-9]{12})" maxlength="12" placeholder="Введите ИНН" value="{{ row.inn or '' if row else '' }}" {% if managed %}readonly{% endif %}>
   </label>
   <label>КПП
-    <input name="kpp" inputmode="numeric" pattern="[0-9]{9}" maxlength="9" placeholder="Введите КПП" value="{{ row.kpp or '' if row else '' }}" {% if row and (row.ldrf or row.cnp) %}readonly{% endif %}>
+    <input name="kpp" inputmode="numeric" pattern="[0-9]{9}" maxlength="9" placeholder="Введите КПП" value="{{ row.kpp or '' if row else '' }}" {% if row and (row.ldrf or row.cnp or row.ridan) %}readonly{% endif %}>
   </label>
 </div>
 <label>Адрес сайта
@@ -27,6 +28,7 @@
 {% set api = source and source.kind == 'openapi' %}
 {% set adl = source and source.adapter == 'adl' %}
 {% set cnp = source and source.adapter == 'cnp' %}
+{% set ridan = source and source.adapter == 'ridan' %}
 {% set ldrf = source and source.adapter == 'ldrf' %}
 {% set required = source and source.auth_required %}
 {% set saved = source and source.password_saved %}
@@ -37,20 +39,21 @@
     {% if adl %}data-adl{% endif %}
     {% if ldrf %}data-ldrf{% endif %}
     {% if cnp %}data-cnp{% endif %}
+    {% if ridan %}data-ridan{% endif %}
     data-password-saved="{{ 'yes' if saved else 'no' }}"
     data-source-enabled="{{ 'yes' if source and source.enabled else 'no' }}"
     data-http-status="{{ source.connection_http_status or '' if source else '' }}">
-  <h3>Подключение обновления цен</h3>
+  <h3>{{ 'Прайсы Ридан' if ridan else 'Подключение обновления цен' }}</h3>
   {% if api %}
   <p><strong>Официальный API (OpenAPI)</strong> · <a href="/journal">Еженедельное обновление каталога в журнале</a></p>
   <p>Токен {{ 'настроен' if source.token_configured else 'отсутствует' }} · Регион цен: {{ 'Москва' if source.config.region_id == '0c5b2444-70a0-4932-980c-b4dc0d3f02b5' else source.config.region_id }}</p>
   {% endif %}
-  <label for="price-url-{{ key }}">{{ 'Адрес API' if api or ldrf else 'Страница прайсов АДЛ' if adl else 'Страница прайсов CNP' if cnp else 'Адрес прайс-листа на сайте' }}</label>
+  <label for="price-url-{{ key }}">{{ 'Страница прайсов' if ridan else 'Адрес API' if api or ldrf else 'Страница прайсов АДЛ' if adl else 'Страница прайсов CNP' if cnp else 'Адрес прайс-листа на сайте' }}</label>
   <div class="supplier-form__address">
-    <input id="price-url-{{ key }}" name="price_url" type="url" {% if api or adl or ldrf or cnp %}readonly{% endif %} maxlength="1500"
+    <input id="price-url-{{ key }}" name="price_url" type="url" {% if api or adl or ldrf or cnp or ridan %}readonly{% endif %} maxlength="1500"
         value="{{ source.url or '' if source else '' }}" placeholder="https://supplier.ru/prices"
         aria-describedby="price-status-{{ key }}">
-    {% if not ldrf and not cnp %}
+    {% if not ldrf and not cnp and not ridan %}
     <button class="supplier-form__indicator" type="button" data-check-connection
         title="Проверить подключение" aria-label="Проверить подключение"
         {% if not source or not source.url %}disabled{% endif %}>
@@ -72,6 +75,9 @@
   </p>
   {% if api %}
   <p class="muted">Обновление каталога не запрашивает индивидуальные цены для всех SKU. Уточнить цену можно в карточке товара.</p>
+  {% elif ridan %}
+  <p class="muted">Обновление охватывает все разделы. Если документ не прошёл проверку, в каталоге остаётся его последняя принятая редакция.</p>
+  {{ series_report(source.result.series, true, 'ridan') }}
   {% elif adl %}
   <p class="muted">Проверка сверяет даты без загрузки файлов. Обновление загружает только изменившиеся прайсы и спецпредложения.</p>
   {% elif cnp %}
@@ -116,7 +122,7 @@
 
 {% macro schedule_fields(source) %}
 {% set zone = source.clock_zone if source and source.clock_zone else supplier_timezone %}
-{% set scheduled = source and source.adapter in ('ldrf', 'cnp') %}
+{% set scheduled = source and source.adapter in ('ldrf', 'cnp', 'ridan') %}
 <label>Автоматическое обновление
   <select name="refresh_interval_hours" {% if not source or not source.url %}disabled{% endif %}>
     {% set hours = source.refresh_interval_hours if source else 0 %}
@@ -150,8 +156,9 @@
   <dt>Прайс принят</dt><dd>{{ source.accepted_at|local_moment(zone) }}</dd>
   {% endif %}
   <dt>Следующая проверка</dt><dd>{{ source.next_refresh_at|local_moment(zone) if hours else 'Расписание отключено' }}</dd>
-  {% if source.adapter == 'cnp' %}
-  {% for item in source.config.cnp_status if item.status == 'pending' %}
+  {% if source.adapter in ('cnp', 'ridan') %}
+  {% set publications = source.result.series if source.adapter == 'ridan' else source.config.cnp_status %}
+  {% for item in publications if item.status == 'pending' %}
   <dt>Ожидается · {{ item.title }}</dt><dd>{{ item.stamp|publication_stamp }} 00:00 МСК</dd>
   {% endfor %}
   {% endif %}
@@ -238,12 +245,15 @@
 {% endmacro %}
 
 {% macro extra_source(supplier, source=none) %}
-{% set calendar_only = source and source.adapter in ('adl','ldrf','cnp') %}
-{% set processing = source and source.adapter in ('ldrf','cnp') and source.result.active_id %}
+{% set ridan = source and source.adapter == 'ridan' %}
+{% set calendar_only = source and source.adapter in ('adl','ldrf','cnp','ridan') %}
+{% set processing = source and source.adapter in ('ldrf','cnp','ridan') and source.result.active_id %}
 <form class="form supplier-form" data-source-editor
     data-method="{{ 'PATCH' if source else 'POST' }}"
     data-supplier-endpoint="{{ '/api/v1/sources/' ~ source.id if source else '/api/v1/suppliers/' ~ supplier.id ~ '/sources' }}{% if not calendar_only %}?verify_connection=true{% endif %}">
-  {% if source %}
+  {% if ridan %}
+  <a href="/?source={{ source.id }}">Товары Ридан в базе цен</a>
+  {% elif source %}
   <h3>{{ source.name }}</h3>
   {% else %}
   <label>Наименование прайса<input name="source_name" placeholder="Дополнительный прайс" maxlength="240"></label>
@@ -251,8 +261,12 @@
   {{ connection_fields(source, source.id if source else supplier.id ~ '-extra') }}
   <div class="form__actions supplier-form__actions">
     {% if source and source.enabled %}
+    {% if ridan %}
+    <button class="button" type="button" data-ridan-check {% if not source.url or processing %}disabled{% endif %}
+        title="Проверить доступность страницы и перечня публикаций без приёмки цен">Проверить подключение</button>
+    {% endif %}
     <button class="button" type="button" data-refresh-supplier {% if not source.url or processing %}disabled{% endif %}
-        title="{{ 'Проверить оборудование и запасные части CNP без изменения расписания' if source.adapter == 'cnp' else 'Проверить и обработать только этот источник без изменения расписания' }}">{{ 'Обновить каталог' if source.kind == 'openapi' else 'Обновить прайс' }}</button>
+        title="{{ 'Проверить и обновить все разделы Ридан без изменения расписания' if ridan else 'Проверить оборудование и запасные части CNP без изменения расписания' if source.adapter == 'cnp' else 'Проверить и обработать только этот источник без изменения расписания' }}">{{ 'Обновить каталог' if source.kind == 'openapi' else 'Обновить прайс' }}</button>
     {% endif %}
     <button class="button" type="submit" {% if processing %}disabled{% endif %}>{{ 'Сохранить расписание' if calendar_only else 'Сохранить источник' if source else 'Добавить источник' }}</button>
   </div>

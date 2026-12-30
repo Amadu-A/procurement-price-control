@@ -21,6 +21,7 @@ from app.infrastructure.database import (
     currencies,
     fiztech,
     ldrf_registration,
+    ridan_registration,
 )
 from app.infrastructure.database.characteristics import backfill, inventory
 from app.infrastructure.database.conflict_review import apply_source_updates
@@ -54,7 +55,7 @@ async def configure_supplier_profiles(container: Container) -> None:
     for ident in await container.catalog.online_source_ids():
         source = await container.catalog.get_source(ident)
         if (
-            source["adapter"] in {"fiztech", "adl", "ldrf", "cnp"}
+            source["adapter"] in {"fiztech", "adl", "ldrf", "cnp", "ridan"}
             or source["adapter"] in container.listing_adapters
         ):
             continue
@@ -87,11 +88,17 @@ async def execute(args) -> int:
                 )
             )
             return 0
-        if args.command == "cnp":
+        if args.command == "ridan" and args.action == "restore":
+            from app.infrastructure.database.ridan_state import restore
+
+            output({"job_id": await restore(container.jobs, args.ident, args.series)})
+            return 0
+        if args.command in {"cnp", "ridan"}:
+            registration = ridan_registration if args.command == "ridan" else cnp_registration
             if args.action == "register":
-                output(await cnp_registration.register(container.jobs, settings.supplier_timezone))
+                output(await registration.register(container.jobs, settings.supplier_timezone))
             else:
-                output(await cnp_registration.status(container.jobs))
+                output(await registration.status(container.jobs))
             return 0
         if args.command == "ldrf":
             if args.action == "register":
@@ -290,6 +297,12 @@ def main() -> int:
     cbr.add_argument("action", choices=("status", "request"))
     cbr.add_argument("--day", type=date.fromisoformat)
     modes.add_parser("cnp").add_argument("action", choices=("register", "status"))
+    ridan = modes.add_parser("ridan").add_subparsers(dest="action", required=True)
+    ridan.add_parser("register")
+    ridan.add_parser("status")
+    restore = ridan.add_parser("restore")
+    restore.add_argument("ident", type=UUID, metavar="price_list_id")
+    restore.add_argument("series")
     ldrf = modes.add_parser("ldrf").add_subparsers(dest="action", required=True)
     ldrf.add_parser("status")
     ldrf.add_parser("register").add_argument(

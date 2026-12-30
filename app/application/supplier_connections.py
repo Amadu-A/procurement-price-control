@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import Protocol
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 from app.application.source_ports import (
@@ -22,7 +22,7 @@ from app.application.source_ports import (
 from app.application.supplier_enrichment import supplier_origin, supplier_url
 from app.application.supplier_profiles import source_profile
 from app.application.vi_openapi import ADAPTER, profile
-from app.domain import cnp
+from app.domain import cnp, ridan
 from app.domain.catalog import fingerprint
 from app.domain.ldrf import URL as LDRF_URL
 
@@ -55,6 +55,15 @@ def managed_cnp_page(url: str) -> bool:
     host = (page.hostname or "").rstrip(".").removeprefix("www.")
     owner = (registered.hostname or "").removeprefix("www.")
     return host == owner and page.path.rstrip("/") == registered.path.rstrip("/")
+
+
+def managed_ridan_page(url: str) -> bool:
+    """Страница серий не должна становиться обычной ссылкой на первый Excel-файл."""
+    page, registered = urlsplit(url), urlsplit(ridan.BASE)
+    host = (page.hostname or "").rstrip(".").removeprefix("www.")
+    return host == registered.hostname and (
+        unquote(page.path).strip("/").casefold() == registered.path.strip("/").casefold()
+    )
 
 
 class ConnectionRepository(Protocol):
@@ -118,12 +127,14 @@ class SupplierConnections:
         directory: Path,
         *,
         adl_probe: Callable[[dict], Awaitable[SourceConnectionResult]] | None = None,
+        ridan_probe: Callable[[], Awaitable[SourceConnectionResult]] | None = None,
     ) -> None:
         self.repository = repository
         self.downloader = downloader
         self.credentials = credentials
         self.directory = directory
         self.adl_probe = adl_probe
+        self.ridan_probe = ridan_probe
         self.slots = asyncio.Semaphore(3)
         self._checks: dict[str, asyncio.Task] = {}
         self._recent: dict[str, tuple[float, SourceConnectionResult]] = {}
@@ -154,7 +165,7 @@ class SupplierConnections:
                 "Для серии ФИЗТЕХ доступно управление подключением и расписанием"
             )
         updated = self.settings(current, changes)
-        if current and current["adapter"] in {"ldrf", "cnp"}:
+        if current and current["adapter"] in {"ldrf", "cnp", "ridan"}:
             # Даже verify_connection не должен инициировать отдельный экспорт.
             return SourceChange(dict(changes), current["id"], current["revision"])
         reset = not current or not same_connection(current, updated)
@@ -184,12 +195,12 @@ class SupplierConnections:
         return result
 
     def settings(self, current: dict | None, changes: dict) -> dict:
-        if current and current.get("adapter") in {"ldrf", "cnp"}:
+        if current and current.get("adapter") in {"ldrf", "cnp", "ridan"}:
             is_cnp = current["adapter"] == "cnp"
             if is_cnp and current.get("code") != cnp.RETAIL:
                 raise ConnectionSettingsError("Расписание ЗИП задаётся в общем источнике CNP")
             if changes.keys() - {"refresh_interval_hours", "refresh_time", "refresh_weekday"}:
-                name = "CNP" if is_cnp else "ТД ЛД"
+                name = {"cnp": "CNP", "ldrf": "ТД ЛД", "ridan": "Ридан"}[current["adapter"]]
                 raise ConnectionSettingsError(f"Для {name} можно изменить только расписание")
             return {**current, **changes}
         if (
@@ -266,6 +277,8 @@ class SupplierConnections:
             raise ConnectionSettingsError("Для API ТД ЛД используйте управляемый источник")
         if url and managed_cnp_page(url):
             raise ConnectionSettingsError("Для прайсов CNP используйте управляемый источник")
+        if values["adapter"] == "ridan" or (url and managed_ridan_page(url)):
+            raise ConnectionSettingsError("Для прайсов Ридан используйте управляемый источник")
         if values["enabled"] and not url:
             raise ConnectionSettingsError("Для интернет-обновления укажите адрес прайс-листа")
         if not url or not values["enabled"]:
@@ -346,6 +359,16 @@ class SupplierConnections:
             raise ConnectionSettingsError("Подключение ТД ЛД проверяется при обновлении прайса")
         if source.get("adapter") == "cnp" or managed_cnp_page(source.get("url") or ""):
             raise ConnectionSettingsError("Подключение CNP проверяется при обновлении прайсов")
+        if source.get("adapter") == "ridan" or managed_ridan_page(source.get("url") or ""):
+            if (
+                source.get("adapter") != "ridan"
+                or source.get("code") != "ridan"
+                or source.get("url") != ridan.BASE
+                or self.ridan_probe is None
+            ):
+                raise ConnectionSettingsError("Проверка реестра Ридан не настроена")
+            async with self.slots:
+                return await self.ridan_probe()
         if source.get("adapter") == "adl":
             if self.adl_probe is None:
                 raise ConnectionSettingsError("Проверка реестра АДЛ не настроена")

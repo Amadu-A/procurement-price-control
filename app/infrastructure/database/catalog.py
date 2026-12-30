@@ -32,7 +32,7 @@ from app.application.supplier_connections import (
 from app.application.supplier_enrichment import product_url
 from app.application.supplier_profiles import vi_cabinet
 from app.application.vi_openapi import ADAPTER, BASE, INN, KPP, MOSCOW
-from app.domain import cnp, ldrf_pricing, valtec
+from app.domain import cnp, ldrf_pricing, ridan, valtec
 from app.domain import currency as fx_rates
 from app.domain.adl_offers import evaluated
 from app.domain.catalog import normalized
@@ -159,6 +159,7 @@ def price_observations(owner, at=None, *, specification=False, current_version=F
             # Переиздание книги без смены цены остаётся наблюдением той же версии.
             case(
                 (raw["source_terms"]["adl"].astext == "true", raw["source_terms"]),
+                (raw["source_terms"]["ridan"].astext == "true", raw["source_terms"]),
             ).label("adl_terms"),
             *(
                 [
@@ -247,6 +248,15 @@ class CurrentPrices:
         self, row: dict, prefix: str = "", *, quantity: Decimal | None = Decimal(1)
     ) -> dict:
         terms = row.pop("adl_terms", None) or row.get(prefix + "source_terms")
+        if (terms or {}).get("ridan"):
+            # Единая поставка содержит прайсы с разными датами и без даты.
+            stamp = terms.get("price_date")
+            row[prefix + "source_terms"] = terms
+            row["price_date"] = date.fromisoformat(stamp) if stamp else None
+            if "published_on" in row:
+                row["published_on"] = stamp
+            if "undated_price" in row:
+                row["undated_price"] = not stamp
         details = row.get("source_details") or {}
         if details.get("profile") == "valtec_public":
             row[prefix + "source_terms"] = dict(
@@ -343,6 +353,7 @@ def price_options(row, prefix="") -> list[dict]:
 
     vi = row.get("source_kind") == "openapi"
     source_terms = value("source_terms") or {}
+    is_ridan = source_terms.get("ridan")
     document_date = source_terms.get("price_date")
     listed_date = (
         (row.get("catalog_seen") if prefix == "terms_" else None)
@@ -364,9 +375,14 @@ def price_options(row, prefix="") -> list[dict]:
             return
         if document_date:
             when = date.fromisoformat(document_date)
+        elif is_ridan:
+            when = None
         elif prefix == "terms_" and "confirmed_" + key in row:
             when = row["confirmed_" + key]
         currency = (source_terms.get("currency_by_field") or {}).get(key, value("currency"))
+        if is_ridan and not currency and source_terms.get("original_currency") == "у.е.":
+            # Только подпись исходной суммы. Валюта для расчёта остаётся неопределённой.
+            currency = "у.е."
         fx = fx_rates.selected(source_terms, key)
         if (
             vi
@@ -378,6 +394,8 @@ def price_options(row, prefix="") -> list[dict]:
             key, value("vat_mode") if tax else "unknown"
         )
         note = []
+        if is_ridan and source_terms.get("warning"):
+            note.append(source_terms["warning"])
         label = (source_terms.get("price_labels") or {}).get(key, label)
         if fx:
             if fx.get("rule") in {"kipa", "madas"}:
@@ -415,7 +433,9 @@ def price_options(row, prefix="") -> list[dict]:
         if source_terms.get("public_note"):
             label = "Публичная цена VALTEC"
             note = [source_terms["public_note"], *note] if fx else [source_terms["public_note"]]
-        unconfirmed = source_terms.get("cnp") and source_terms.get("unconfirmed_price_unit")
+        unconfirmed = (source_terms.get("cnp") or is_ridan) and source_terms.get(
+            "unconfirmed_price_unit"
+        )
         if unconfirmed:
             unit = False
         choices.append(
@@ -457,6 +477,11 @@ def price_options(row, prefix="") -> list[dict]:
     def same_source(left: str, right: str) -> bool:
         if value(left) is None or value(left) != value(right):
             return False
+        by_field = source_terms.get("currency_by_field") or {}
+        if is_ridan and by_field.get(left, value("currency")) != by_field.get(
+            right, value("currency")
+        ):
+            return False
         rates = source_terms.get("valuations") or {}
         if left not in rates and right not in rates:
             return True
@@ -466,11 +491,16 @@ def price_options(row, prefix="") -> list[dict]:
         )
 
     listed_alias = (
-        (document_date or source_terms.get("single_gross_price") or source_terms.get("valuation"))
+        (
+            is_ridan
+            or document_date
+            or source_terms.get("single_gross_price")
+            or source_terms.get("valuation")
+        )
         and value("vat_mode") == "included"
         and same_source("listed_price", "price_with_vat")
     ) or (
-        source_terms.get("valuations")
+        (is_ridan or source_terms.get("valuations"))
         and value("vat_mode") == "excluded"
         and same_source("listed_price", "price_without_vat")
     )
@@ -500,8 +530,9 @@ def quote(row, prefix: str = "") -> dict:
     choices = price_options(row, prefix)
     if choices:
         return choices[0]
+    terms = row.get(prefix + "source_terms") or {}
     return {
-        "label": (row.get(prefix + "source_terms") or {}).get("price_status_label")
+        "label": terms.get("price_status_label")
         or (
             "По запросу" if row.get(prefix + "price_status") == "on_request" else "Цена не указана"
         ),
@@ -510,7 +541,7 @@ def quote(row, prefix: str = "") -> dict:
         "unit": None,
         "quantity": None,
         "currency": None,
-        "note": "",
+        "note": (terms.get("warning") or "") if terms.get("ridan") else "",
     }
 
 
@@ -768,6 +799,17 @@ class Catalog:
                 raise Conflict(
                     "У поставщика с подключёнными прайсами CNP нельзя изменить ИНН и КПП"
                 )
+            if (
+                ident is not None
+                and {"inn", "kpp"} & values.keys()
+                and (row["inn"], row["kpp"]) != (ridan.INN, ridan.KPP)
+                and await conn.scalar(
+                    select(sources.c.id).where(
+                        sources.c.supplier_id == ident, sources.c.adapter == "ridan"
+                    )
+                )
+            ):
+                raise Conflict("У поставщика с прайсами Ридан нельзя изменить ИНН и КПП")
             if primary:
                 active = await self.main_source(conn, row["id"])
                 if active is not None and active["id"] != primary.source_id:
@@ -908,7 +950,7 @@ class Catalog:
                 select(sources.c.adapter)
                 .where(
                     sources.c.supplier_id == supplier_id,
-                    sources.c.adapter.in_(("fiztech", "adl", "ldrf", "cnp")),
+                    sources.c.adapter.in_(("fiztech", "adl", "ldrf", "cnp", "ridan")),
                 )
                 .limit(1)
             )
@@ -920,6 +962,8 @@ class Catalog:
                 raise Conflict("У ТД ЛД один управляемый источник прайса и остатков")
             if managed == "cnp" or code in cnp.TITLES:
                 raise Conflict("Оборудование и ЗИП CNP обновляются через общий источник")
+            if managed == "ridan" or code == "ridan" or values.get("adapter") == "ridan":
+                raise Conflict("Все прайсы Ридан обновляются через один существующий источник")
             ident = uuid4()
             if values.get("refresh_interval_hours"):
                 values["next_refresh_at"] = next_check(values, datetime.now(UTC), self.timezone)
@@ -952,8 +996,8 @@ class Catalog:
             values = {key: value for key, value in values.items() if row[key] != value}
             if row["adapter"] == "cnp" and row["code"] != cnp.RETAIL:
                 raise Conflict("Расписание ЗИП задаётся в общем источнике CNP")
-            if row["adapter"] in {"ldrf", "cnp"} and values:
-                name = "CNP" if row["adapter"] == "cnp" else "ТД ЛД"
+            if row["adapter"] in {"ldrf", "cnp", "ridan"} and values:
+                name = {"cnp": "CNP", "ldrf": "ТД ЛД", "ridan": "Ридан"}[row["adapter"]]
                 if values.keys() - {"refresh_interval_hours", "refresh_time", "refresh_weekday"}:
                     raise Conflict(f"Для {name} можно изменить только расписание")
                 if await conn.scalar(
@@ -1403,6 +1447,7 @@ class Catalog:
                     (r.get("source_terms") or {}).get("unconfirmed_client_prices")
                     or (r.get("source_terms") or {}).get("ldrf")
                     or (r.get("source_terms") or {}).get("cnp")
+                    or (r.get("source_terms") or {}).get("ridan")
                     for r in current
                 ):
                     continue
@@ -1675,6 +1720,9 @@ class Catalog:
             terms = row.get("source_terms") or {}
             if terms.get("adl") and terms.get("price_date"):
                 row["price_date"] = date.fromisoformat(terms["price_date"])
+            if terms.get("ridan"):
+                stamp = terms.get("price_date")
+                row["price_date"] = date.fromisoformat(stamp) if stamp else None
             display = row
             if (
                 row["source_kind"] == "openapi"

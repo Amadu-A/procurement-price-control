@@ -12,6 +12,7 @@ from app.domain.specification_prices import (
     best_price,
     choose_price,
     mark_cnp_reference,
+    mark_ridan_reference,
     source_tariffs,
     unit_amount,
 )
@@ -112,6 +113,13 @@ def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
     terms = offer.get("source_terms") or {}
     if terms.get("unconfirmed_client_prices") or terms.get("currency_assumption"):
         return {}
+    if terms.get("ridan"):
+        if calculated:
+            return calculated
+        if terms.get("price_kind") in {"blocked", "conflict", "on_request", "missing"}:
+            unavailable = {}
+            mark_ridan_reference(unavailable, offer)
+            return unavailable
     if fx := terms.get("valuation"):
         if calculated:
             return calculated
@@ -127,6 +135,10 @@ def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
             tariff["price_date"] = fx.get("price_date")
             if terms.get("unconfirmed_price_unit"):
                 tariff["supplier_unit"] = None
+        if terms.get("ridan"):
+            if not fx.get("rub"):
+                tariff["currency"] = fx.get("original_currency") or fx.get("currency")
+            mark_ridan_reference(tariff, offer)
         return tariff
     if (offer.get("source_terms") or {}).get("adl"):
         # У АДЛ цена одной штуки может быть недействительна для этой партии.
@@ -166,6 +178,14 @@ def _tariff(offer: dict, context: dict, calculated: dict | None = None) -> dict:
         supplier_unit=mass_pack(offer) or label,
         source_type="openapi_products" if quote else "price_list",
     )
+    if terms.get("ridan"):
+        result.update(
+            currency=offer.get("currency") or terms.get("original_currency"),
+            vat_basis=base.basis,
+            source_vat_mode=base.source_mode,
+            vat_comparable=base.comparable,
+        )
+        mark_ridan_reference(result, offer)
     if terms.get("ldrf"):
         title = ldrf_pricing.LABELS[terms["selected"]]
         result.update(
@@ -259,7 +279,12 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
     reasons = []
     terms = offer.get("source_terms") or {}
     if (
-        (terms.get("cnp") or terms.get("ldrf") and terms.get("selected") in {"moc", "retail"})
+        (
+            terms.get("cnp")
+            or terms.get("ridan")
+            or terms.get("ldrf")
+            and terms.get("selected") in {"moc", "retail"}
+        )
         and check.get("pricing_eligibility", "automatic") == "automatic"
         and check.get("accepted")
     ):
@@ -319,7 +344,8 @@ def _variant(row, pid, check, offer, rules, context, origin, chosen):
         relation=check.get("relation", "same"),
         differences=check.get("differences", []),
         article_evidence=check.get("article_evidence"),
-        source_url=tariff.get("source_url") or offer.get("product_url"),
+        source_url=tariff.get("source_url")
+        or (None if terms.get("ridan") else offer.get("product_url")),
         split_delivery=tariff.get("split_delivery", False),
         technical_comment=check.get("technical_comment", ""),
         product_name=unescape(offer.get("original_name") or ""),
