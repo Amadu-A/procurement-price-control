@@ -3,8 +3,6 @@
 
 from pathlib import Path
 
-from app.infrastructure.database.ridan_import import RidanImport
-
 from app.application.catalog_enrichment import CatalogEnrichment
 from app.application.import_price import ImportPrice
 from app.application.mapper_matching import MapperMatching
@@ -56,6 +54,7 @@ from app.infrastructure.database.onec import OneCRepository
 from app.infrastructure.database.petrovich_registry import RegistryPublication
 from app.infrastructure.database.procurement import ProcurementRepository
 from app.infrastructure.database.product_identity import ProductIdentityRepository
+from app.infrastructure.database.ridan_import import RidanImport
 from app.infrastructure.database.specification import SpecificationCatalog
 from app.infrastructure.database.specification_jobs import SpecificationJobs
 from app.infrastructure.database.term_observations import Observations
